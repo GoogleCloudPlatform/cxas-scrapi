@@ -36,6 +36,9 @@ from cxas_scrapi.cli.hot_patch_cli import (
     register as register_hot_patch_subparsers,
 )
 from cxas_scrapi.cli.insights_cli import populate_insights_parser
+from cxas_scrapi.cli.redaction_cli import (
+    register as register_redaction_subparser,
+)
 from cxas_scrapi.cli.resources_cli import (
     register as register_resources_subparsers,
 )
@@ -3667,6 +3670,9 @@ def get_parser() -> argparse.ArgumentParser:
 
     # Subparser for 'watch' — live differential hot-patching on file save.
     register_hot_patch_subparsers(subparsers)
+
+    # Subparsers for 'redaction' — verify logging redaction against a policy.
+    register_redaction_subparser(subparsers)
 
     return parser
 
