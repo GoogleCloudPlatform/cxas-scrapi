@@ -27,9 +27,11 @@ from config import (
     add_env_arg,
     clean_env_arg,
     format_app_name,
+    gemini_location_kwarg,
     get_project_path,
     guard_foundry_mutation,
     load_config as _load_shared_config,
+    resolve_gemini_location_from_config,
 )
 
 # --- Paths ---
@@ -55,6 +57,8 @@ def load_config(env: typing.Optional[str] = None) -> typing.Any:
         "app_resource": app_resource,
         "_env_ref": raw.get("_env_ref"),
         "_project_dir": raw.get("_project_dir"),
+        "gemini_location": raw.get("gemini_location")
+        or raw.get("vertex_location"),
     }
     print(
         f"Config loaded from gecx-config.json (app: {config['app_name_short']})"
@@ -125,6 +129,15 @@ def main() -> typing.Any:
         action="store_true",
         help="Keep one persistent bidi WebSocket open per audio simulation instead of one connection per turn (the default).",
     )
+    parser.add_argument(
+        "--gemini-location",
+        default=None,
+        help=(
+            "Google Cloud location for simulation and judge Gemini models "
+            "(defaults to GOOGLE_CLOUD_LOCATION, gecx-config.json "
+            "gemini_location, or 'global')."
+        ),
+    )
     add_env_arg(parser)
     add_allow_protected_arg(parser)
     args = parser.parse_args()
@@ -177,6 +190,10 @@ def main() -> typing.Any:
 
     from cxas_scrapi.utils.reporting import generate_combined_report_from_dir
 
+    gemini_location = resolve_gemini_location_from_config(
+        args.gemini_location, config
+    )
+
     print("\nRunning all evaluations in-process...")
     try:
         generate_combined_report_from_dir(
@@ -197,6 +214,9 @@ def main() -> typing.Any:
             deployment_id=args.deployment_id,
             skip_playback_wait=args.skip_playback_wait,
             single_bidi_stream=args.single_bidi_stream,
+            **gemini_location_kwarg(
+                generate_combined_report_from_dir, gemini_location
+            ),
         )
     except Exception as e:
         print(f"\n  ERROR: Evaluation run failed: {e}")
