@@ -77,7 +77,7 @@ from cxas_scrapi.utils.eval_utils import (
     Turn,
     evaluate_expectations,
 )
-from cxas_scrapi.utils.gemini import GeminiGenerate
+from cxas_scrapi.utils.gemini import GeminiGenerate, resolve_gemini_location
 from cxas_scrapi.utils.rate_limiter import RateLimiter
 from cxas_scrapi.utils.tracing import trace_report
 from cxas_scrapi.utils.tracing.audio_analysis import (
@@ -879,7 +879,7 @@ class SimulationEvals(Apps):
         rate_limiter: RateLimiter | None = None,
         expectations_only: bool = False,
         deployment_id: str | None = None,
-        vertex_location: str = "global",
+        vertex_location: str | None = None,
         naturalness: bool | dict[str, Any] | None = None,
         audio_analysis: bool = False,
         trace_config_path: str | os.PathLike[str] | None = None,
@@ -887,10 +887,19 @@ class SimulationEvals(Apps):
         audio_analysis_metrics: Sequence[str] | None = None,
         sim_user_voices: Sequence[str] | None = None,
         sim_user_tts_model: str | None = None,
+        gemini_location: str | None = None,
         **kwargs: typing.Any,
     ) -> None:
+        """Initializes SimulationEvals.
+
+        `gemini_location` (or legacy `vertex_location`) defaults to
+        `GOOGLE_CLOUD_LOCATION` or `'global'`.
+        """
         self.expectations_only = expectations_only
-        self.vertex_location = vertex_location
+        self.gemini_location = resolve_gemini_location(
+            gemini_location, vertex_location
+        )
+        self.vertex_location = self.gemini_location
         # Run-level override for the optional Naturalness Metric. `None`
         # defers entirely to each test case; True enables it everywhere with
         # defaults; a dict is merged over the test case's own block.
@@ -927,13 +936,14 @@ class SimulationEvals(Apps):
             app_name,
             deployment_id=deployment_id,
             rate_limiter=rate_limiter,
+            gemini_location=self.gemini_location,
             **kwargs,
         )
         self.tools_map = Tools(app_name=app_name, **kwargs).get_tools_map()
 
         self.genai_client = GeminiGenerate(
             project_id=self.project_id,
-            location=self.vertex_location,
+            location=self.gemini_location,
             credentials=self.creds,
         )
         self._client_local = threading.local()
@@ -1527,6 +1537,7 @@ class SimulationEvals(Apps):
     def _get_traces(self) -> Traces:
         local = self._get_client_local()
         trace_cfg_path = getattr(self, "trace_config_path", None)
+        gemini_location = getattr(self, "gemini_location", None)
         cached = getattr(local, "traces", None)
         if (
             cached is not None
@@ -1534,19 +1545,22 @@ class SimulationEvals(Apps):
             and cached[1] == self.app_name
             and cached[2] is self.creds
             and cached[3] == trace_cfg_path
+            and cached[4] == gemini_location
         ):
-            traces = cached[4]
+            traces = cached[5]
         else:
             traces = Traces(
                 app_name=self.app_name,
                 creds=self.creds,
                 trace_config_path=trace_cfg_path,
+                gemini_location=gemini_location,
             )
             local.traces = (
                 Traces,
                 self.app_name,
                 self.creds,
                 trace_cfg_path,
+                gemini_location,
                 traces,
             )
         if isinstance(Traces, type) and isinstance(traces, Traces):
