@@ -219,6 +219,7 @@ nav:
     - cxas target: cli/target.md
     - cxas app-lock: cli/app-lock.md
     - cxas rollback: cli/rollback.md
+    - cxas workspace: cli/workspace.md
     - cxas create: cli/create.md
     - cxas migrate: cli/migrate.md
     - cxas delete: cli/delete.md
