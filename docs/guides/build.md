@@ -232,14 +232,17 @@ endings, and emits a deterministic AST block.
 
 Re-running bundling on an already-bundled entrypoint replaces any valid prior
 `class _CXAS_SHARED_BUNDLE:` block idempotently while rejecting tampered or
-malformed blocks with `BundleDigestMismatchError`.
+malformed blocks with `BundleDigestMismatchError` (also enforced by
+`inspect_shared_bundle` and lint rule `C025`).
 
 In parallel, `pythonEnvFiles/pythonEnvFiles.yaml` and
 `pythonEnvFiles/content/python_lib/*.py` are synthesized from `python_lib/`
 while preserving any existing non-`python_lib/` entries declared in
 `pythonEnvFiles.yaml`. Passing `--native-python-env` on `cxas build` bypasses
 inline AST bundle injection and leaves `python_code.py` entrypoints untouched
-for native `PythonEnvFile` imports.
+for native `PythonEnvFile` imports. The matching `C025`
+(`shared-python-bundle-integrity`) lint rule is also gated behind
+`CXAS_EXPERIMENTAL_PROFILES=1`.
 
 ## Follow-ups
 

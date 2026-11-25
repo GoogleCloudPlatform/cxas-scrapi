@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared ``python_lib/`` bundling and ``pythonEnvFiles.yaml`` synthesis.
+"""Shared ``python_lib/`` bundling, ``pythonEnvFiles.yaml`` synthesis, and C025.
 
 Public entry point: :func:`bundle_python_lib` (or :func:`python_lib_hook`
 to obtain a :class:`~cxas_scrapi.core.hooks.PackageHook`).
@@ -42,6 +42,7 @@ from cxas_scrapi.core.python_bundler._paths import (
     SharedPythonIssue,
     locate_python_lib,
 )
+from cxas_scrapi.core.python_bundler._verify import verify_shared_python
 
 if TYPE_CHECKING:
     from cxas_scrapi.core.hooks import PackageHook
@@ -127,4 +128,5 @@ __all__ = [
     "prepare_shared_python",
     "python_lib_hook",
     "synthesize_python_env_files",
+    "verify_shared_python",
 ]
