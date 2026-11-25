@@ -36,6 +36,7 @@ from typing import Any, TypeAlias, TypeVar
 import yaml
 from pydantic import BaseModel, Field
 
+from cxas_scrapi.build.drift import write_lockfile
 from cxas_scrapi.build.manifests import (
     CHANNEL_PROFILE_TYPES,
     FIELD_ENV_APP,
@@ -162,6 +163,7 @@ class BuildReport(BaseModel):
     environment: str
     out_dir: Path
     zip_path: Path | None = None
+    lockfile_path: Path | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -2458,6 +2460,7 @@ def _build_targets(
     *,
     package_zip: bool = False,
     native_python_env: bool = False,
+    write_lock: bool = False,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -2486,6 +2489,14 @@ def _build_targets(
             backup = _swap_staging_dir(staging, report.out_dir)
             swapped.append((report.out_dir, backup))
             staged[idx] = (report.out_dir, report)
+        if write_lock:
+            for idx, (out_path, report) in enumerate(staged):
+                staged[idx] = (
+                    out_path,
+                    report.model_copy(
+                        update={"lockfile_path": write_lockfile(out_path)}
+                    ),
+                )
     except BaseException:
         _rollback_swapped_targets(swapped)
         for staging, report in staged:
@@ -2509,6 +2520,7 @@ def build_app(
     *,
     package_zip: bool = False,
     native_python_env: bool = False,
+    write_lock: bool = False,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
@@ -2521,6 +2533,7 @@ def build_app(
         [(tgt, out)],
         package_zip=package_zip,
         native_python_env=native_python_env,
+        write_lock=write_lock,
     )[0]
 
 
@@ -2532,6 +2545,7 @@ def build_all(
     *,
     package_zip: bool = False,
     native_python_env: bool = False,
+    write_locks: bool = False,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
     core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
@@ -2554,4 +2568,5 @@ def build_all(
         targets,
         package_zip=package_zip,
         native_python_env=native_python_env,
+        write_lock=write_locks,
     )
