@@ -2872,6 +2872,55 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     attach_hot_patch_args(parser_push)
+    if is_profiles_enabled():
+        parser_push.add_argument(
+            "--check-drift",
+            action="store_true",
+            default=False,
+            help="Run 3-way CES-to-Git drift gate before pushing.",
+        )
+        parser_push.add_argument(
+            "--live-dir",
+            default=None,
+            help=(
+                "Pre-exported live app directory for offline 3-way drift check "
+                "before pushing."
+            ),
+        )
+        parser_push.add_argument(
+            "--drift-version-id",
+            default=None,
+            help=(
+                "Specific CES app version UUID or resource name to export as "
+                "the live baseline during pre-push drift check."
+            ),
+        )
+        parser_push.add_argument(
+            "--lockfile",
+            default=None,
+            help=(
+                "Baseline <app>.lock.json lockfile path for pre-push drift "
+                "check."
+            ),
+        )
+        parser_push.add_argument(
+            "--conflicts-dir",
+            default=None,
+            help=(
+                "Directory for .diff conflict markers when pre-push drift "
+                "detects conflicts."
+            ),
+        )
+        parser_push.add_argument(
+            "--force-ours",
+            action="extend",
+            nargs="+",
+            default=[],
+            help=(
+                "Resource IDs to force from local bundle during pre-push drift "
+                "check."
+            ),
+        )
     parser_push.set_defaults(func=app_push)
 
     # Parser for 'lint'

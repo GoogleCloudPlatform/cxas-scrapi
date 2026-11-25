@@ -15,24 +15,29 @@
 # limitations under the License.
 
 import argparse
+import inspect
 import io
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
 from cxas_scrapi.build.builder import is_build_output
+from cxas_scrapi.build.bundle_io import BuildGateError
+from cxas_scrapi.build.drift import enforce_pre_push_gate
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.core.python_bundler import PythonBundlerError
 from cxas_scrapi.core.versions import Versions
 from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
@@ -407,6 +412,331 @@ def _app_pull(
         sys.exit(1)
 
 
+_VERSION_RESOURCE_PATH_RE = re.compile(
+    r"^projects/[^/]+/locations/[^/]+/apps/[^/]+/versions/([^/]+)$"
+)
+
+
+def _normalize_version_identifier(version_id: str) -> str:
+    """Normalize a version UUID, display name, or full resource path.
+
+    Extracts the trailing version ID from full resource names so project-number
+    vs. project-ID differences never break ``Versions.resolve_version_name``.
+    """
+    stripped = version_id.strip()
+    if not stripped:
+        raise BuildGateError("Version identifier must not be empty.")
+    if stripped.startswith("projects/") or "/versions/" in stripped:
+        match = _VERSION_RESOURCE_PATH_RE.fullmatch(stripped)
+        if match is None:
+            raise BuildGateError(
+                f"Invalid version resource name {version_id!r}."
+            )
+        return match.group(1)
+    return stripped
+
+
+def _resolve_live_export_version(
+    target_app_name: str, version_id: str | None
+) -> str | None:
+    if version_id is None:
+        return None
+    normalized_id = _normalize_version_identifier(version_id)
+    try:
+        return Versions(app_name=target_app_name).resolve_version_name(
+            normalized_id
+        )
+    except Exception as exc:
+        raise BuildGateError(
+            f"Failed to resolve version {version_id!r} for app "
+            f"{target_app_name!r}: {exc}"
+        ) from exc
+
+
+def resolve_live_app_target(
+    app_identifier: str,
+    *,
+    project_id: str | None = None,
+    location: str | None = None,
+) -> tuple[Apps, str]:
+    """Resolve an app display name or resource name into ``(Apps, app_name)``."""
+    identifier = app_identifier.strip()
+    if not identifier:
+        raise BuildGateError("--to must not be empty.")
+    eff_project = Common._get_project_id(identifier) or project_id
+    eff_location = Common._get_location(identifier) or location
+    if not eff_project or not eff_location:
+        raise BuildGateError(
+            "Could not determine project_id or location. Provide --project-id "
+            "and --location when using a display name."
+        )
+    apps_client = Apps(project_id=eff_project, location=eff_location)
+    if "projects/" in identifier:
+        return apps_client, identifier
+    app = apps_client.get_app_by_display_name(identifier)
+    if not app:
+        raise BuildGateError(f"App '{identifier}' not found.")
+    return apps_client, app.name
+
+
+def _extract_export_bytes(
+    export_res: Any, target_app_name: str
+) -> bytes | bytearray:
+    raw_bytes = getattr(export_res, "app_content", None)
+    if not isinstance(raw_bytes, (bytes, bytearray)) and hasattr(
+        export_res, "result"
+    ):
+        lro_resp = export_res.result()
+        raw_bytes = getattr(lro_resp, "app_content", None)
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise BuildGateError(
+            f"Failed to export live app {target_app_name!r} for drift gate."
+        )
+    return raw_bytes
+
+
+def _invoke_live_export(
+    apps_client: Apps,
+    target_app_name: str,
+    tmp_zip: Path,
+    *,
+    app_version: str | None,
+) -> tuple[bool, bytes | bytearray | None]:
+    try:
+        sig_params = inspect.signature(apps_client.export_app).parameters
+        if "app_id" in sig_params and "app_name" not in sig_params:
+            call_kwargs: dict[str, Any] = {
+                "app_id": target_app_name,
+                "export_format": "JSON",
+            }
+            if "filepath" in sig_params:
+                call_kwargs["filepath"] = str(tmp_zip)
+        else:
+            call_kwargs = {
+                "app_name": target_app_name,
+                "local_path": str(tmp_zip),
+                "export_format": "JSON",
+            }
+        if app_version is not None:
+            call_kwargs["app_version"] = app_version
+        export_res = apps_client.export_app(**call_kwargs)
+        if tmp_zip.is_file() and tmp_zip.stat().st_size > 0:
+            return True, None
+        return False, _extract_export_bytes(export_res, target_app_name)
+    except BuildGateError:
+        raise
+    except Exception as exc:
+        raise BuildGateError(
+            f"Failed to export live app {target_app_name!r} for drift gate: "
+            f"{exc}"
+        ) from exc
+
+
+def _is_safe_zip_entry_name(filename: str) -> bool:
+    if not filename or "\\" in filename or "\x00" in filename:
+        return False
+    posix = PurePosixPath(filename)
+    if posix.is_absolute() or filename.startswith("/"):
+        return False
+    return not any(
+        part == ".." or (len(part) >= 2 and part[1] == ":")
+        for part in posix.parts
+    )
+
+
+def _validate_live_zip_member(info: zipfile.ZipInfo, abs_extract: Path) -> None:
+    if not _is_safe_zip_entry_name(info.filename):
+        raise BuildGateError(
+            f"Unsafe archive path in live export: {info.filename}"
+        )
+    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+        raise BuildGateError(
+            f"Symlink entry not permitted in live export: {info.filename}"
+        )
+    dest_member = (abs_extract / info.filename).resolve()
+    if os.path.commonpath([str(abs_extract), str(dest_member)]) != str(
+        abs_extract
+    ):
+        raise BuildGateError(
+            f"Unsafe archive path in live export: {info.filename}"
+        )
+
+
+def _extract_live_export_zip(
+    zf_source: Path | io.BytesIO, abs_extract: Path, target_app_name: str
+) -> None:
+    try:
+        with zipfile.ZipFile(zf_source, "r") as zf:
+            for info in zf.infolist():
+                _validate_live_zip_member(info, abs_extract)
+            zf.extractall(abs_extract)
+    except BuildGateError:
+        raise
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise BuildGateError(
+            f"Invalid ZIP archive exported from live app "
+            f"{target_app_name!r}: {exc}"
+        ) from exc
+
+
+def _unwrap_exported_app_root(abs_extract: Path) -> Path:
+    if any((abs_extract / name).is_file() for name in APP_CONFIG_FILENAMES):
+        return abs_extract
+    subdirs = [
+        p
+        for p in sorted(abs_extract.iterdir())
+        if p.is_dir() and p.name != "__MACOSX"
+    ]
+    files = [p for p in abs_extract.iterdir() if p.is_file()]
+    if len(subdirs) == 1 and not files:
+        return subdirs[0]
+    return abs_extract
+
+
+def _export_live_app_to_dir(
+    apps_client: Apps,
+    target_app_name: str,
+    temp_root: Path,
+    *,
+    version_id: str | None = None,
+) -> Path:
+    """Exports an existing remote CES app as JSON and unwraps root wrapper."""
+    resolved_version = _resolve_live_export_version(target_app_name, version_id)
+    tmp_zip = temp_root / "live_export.zip"
+    extract_dir = temp_root / "live_extracted"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    has_file, raw_bytes = _invoke_live_export(
+        apps_client, target_app_name, tmp_zip, app_version=resolved_version
+    )
+    abs_extract = extract_dir.resolve()
+    zf_source: Path | io.BytesIO = (
+        tmp_zip if has_file else io.BytesIO(bytes(raw_bytes or b""))
+    )
+    _extract_live_export_zip(zf_source, abs_extract, target_app_name)
+    return _unwrap_exported_app_root(abs_extract)
+
+
+def _drift_gate_requested(args: argparse.Namespace | None) -> bool:
+    if args is None or not is_profiles_enabled():
+        return False
+    return bool(
+        getattr(args, "check_drift", False)
+        or getattr(args, "live_dir", None) is not None
+        or getattr(args, "lockfile", None) is not None
+        or getattr(args, "drift_version_id", None) is not None
+    )
+
+
+def _validate_push_drift_args(args: argparse.Namespace) -> None:
+    drift_version_id = getattr(args, "drift_version_id", None)
+    if drift_version_id is None:
+        return
+    if not getattr(args, "check_drift", False):
+        raise BuildGateError("--drift-version-id requires --check-drift.")
+    if getattr(args, "live_dir", None) is not None:
+        raise BuildGateError(
+            "--drift-version-id cannot be combined with --live-dir."
+        )
+    if not isinstance(drift_version_id, str) or not drift_version_id.strip():
+        raise BuildGateError("--drift-version-id must not be empty.")
+
+
+def _execute_pre_push_drift_gate(
+    app_dir: str,
+    apps_client: Apps | None,
+    target_app_name: str | None,
+    args: argparse.Namespace,
+) -> Any:
+    _validate_push_drift_args(args)
+    live_dir = getattr(args, "live_dir", None)
+    lockfile = getattr(args, "lockfile", None)
+    conflicts_dir = getattr(args, "conflicts_dir", None)
+    force_ours = tuple(getattr(args, "force_ours", None) or ())
+    drift_version_id = getattr(args, "drift_version_id", None)
+
+    if live_dir is not None:
+        return enforce_pre_push_gate(
+            app_dir,
+            live_dir=live_dir,
+            lockfile_path=lockfile,
+            conflicts_dir=conflicts_dir,
+            force_ours=force_ours,
+        )
+    if not target_app_name or apps_client is None:
+        raise BuildGateError(
+            "Pre-push drift check without --live-dir requires an existing "
+            "target app (--to or --app-name)."
+        )
+    with tempfile.TemporaryDirectory() as tmp_live_root:
+        eff_live_dir = _export_live_app_to_dir(
+            apps_client,
+            target_app_name,
+            Path(tmp_live_root),
+            version_id=drift_version_id,
+        )
+        return enforce_pre_push_gate(
+            app_dir,
+            live_dir=eff_live_dir,
+            lockfile_path=lockfile,
+            conflicts_dir=conflicts_dir,
+            force_ours=force_ours,
+        )
+
+
+def _maybe_run_pre_push_gate(
+    app_dir: str,
+    apps_client: Apps | None,
+    target_app_name: str | None,
+    args: argparse.Namespace | None,
+) -> None:
+    """Runs the 3-way drift gate prior to importing (when requested)."""
+    if not _drift_gate_requested(args):
+        return
+    assert args is not None
+    try:
+        report = _execute_pre_push_drift_gate(
+            app_dir, apps_client, target_app_name, args
+        )
+    except (BuildGateError, PythonBundlerError) as exc:
+        print(f"Pre-push gate failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if report is not None:
+        n_clean = sum(1 for r in report.resources if r.status == "CLEAN")
+        print(
+            f"Drift gate passed: {n_clean}/{len(report.resources)} "
+            "resource(s) CLEAN, 0 unresolved."
+        )
+
+
+def _prepare_push_drift_gate(
+    app_dir: str, identifier: str | None, args: argparse.Namespace
+) -> bool:
+    """Validate push drift flags early and run offline drift gate if requested."""
+    if not _drift_gate_requested(args):
+        return False
+    try:
+        _validate_push_drift_args(args)
+    except BuildGateError as exc:
+        print(f"Pre-push gate failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if getattr(args, "live_dir", None) is not None:
+        _maybe_run_pre_push_gate(
+            app_dir=app_dir,
+            apps_client=None,
+            target_app_name=None,
+            args=args,
+        )
+        return True
+    if not identifier:
+        print(
+            "Pre-push gate failed: Pre-push drift check without --live-dir "
+            "requires an existing target app (--to or --app-name).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return False
+
+
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
     if getattr(args, "patch", False):
@@ -421,6 +751,7 @@ def app_push(args: argparse.Namespace) -> str | None:
     target_app = getattr(args, "to", None)
     app_name_arg = getattr(args, "app_name", None)
     identifier = target_app or app_name_arg
+    gate_ran_offline = _prepare_push_drift_gate(app_dir, identifier, args)
 
     if identifier:
         apps_client, app_name, display_name = _resolve_app_args(
@@ -428,7 +759,10 @@ def app_push(args: argparse.Namespace) -> str | None:
         )
         print("Pushing to existing app... Overwriting if supported.")
     else:
-        apps_client = Apps(project_id=args.project_id, location=args.location)
+        apps_client = Apps(
+            project_id=getattr(args, "project_id", None),
+            location=getattr(args, "location", None),
+        )
         app_name = None
         print("No target specified, using existing name if needed.")
         display_name = getattr(args, "display_name", None) or "Pushed Agent"
@@ -441,6 +775,7 @@ def app_push(args: argparse.Namespace) -> str | None:
         display_name=getattr(args, "display_name", None) or display_name,
         env_file=getattr(args, "env_file", None),
         args=args,
+        _skip_pre_push_gate=gate_ran_offline,
     )
 
 
@@ -633,8 +968,17 @@ def _app_push(
     display_name: str | None = None,
     env_file: str | None = None,
     args: argparse.Namespace | None = None,
+    *,
+    _skip_pre_push_gate: bool = False,
 ) -> str | None:
     """Helper to push an app to CXAS."""
+    if not _skip_pre_push_gate:
+        _maybe_run_pre_push_gate(
+            app_dir=app_dir,
+            apps_client=apps_client,
+            target_app_name=target_app_name,
+            args=args,
+        )
     desired_lock = _bundle_lock_policy(app_dir)
     relock_target: str | None = None
 

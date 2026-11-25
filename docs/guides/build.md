@@ -1,7 +1,10 @@
 # Profile-Based Build and Packaging
 
-> **Experimental feature:** `cxas build` and `cxas package` are gated behind the
-> `CXAS_EXPERIMENTAL_PROFILES` environment variable (`1`, `true`, or `yes`):
+> **Experimental feature:** `cxas build`, `cxas package`, `cxas lock`,
+> `cxas drift`, and the `cxas push` drift-gate flags (`--check-drift`,
+> `--live-dir`, `--drift-version-id`, `--lockfile`, `--conflicts-dir`,
+> `--force-ours`) are gated behind the `CXAS_EXPERIMENTAL_PROFILES` environment
+> variable (`1`, `true`, or `yes`):
 >
 > ```bash
 > export CXAS_EXPERIMENTAL_PROFILES=1
@@ -306,3 +309,94 @@ inline AST bundle injection and leaves `python_code.py` entrypoints untouched
 for native `PythonEnvFile` imports. The matching `C025`
 (`shared-python-bundle-integrity`) lint rule is also gated behind
 `CXAS_EXPERIMENTAL_PROFILES=1`.
+
+## Lockfiles and 3-Way Drift Detection
+
+All lockfile and drift commands (`cxas lock`, `cxas drift`,
+`cxas build --write-locks`, and the `cxas push` drift-gate flags) require
+`CXAS_EXPERIMENTAL_PROFILES=1`.
+
+To detect out-of-band Console edits before overwriting a live CES app, generate
+canonical SHA-256 lockfiles (`<app>.lock.json`) next to built bundles and run
+3-way (`base` vs. `ours` vs. `live`) drift checks:
+
+- **Per-member bundle hashes (`bundle_sha256`)**: Every `BuildReport` emitted
+  by `cxas build` (and every `<app>.lock.json`) includes a deterministic
+  `bundle_sha256` computed over sorted `"<resource_id>:<sha256>\n"` lines across
+  normalized bundle resources, so any change to `core/` or `envs/<env>.yaml`
+  `app:` settings produces a verifiable hash change.
+- **Emit lockfiles during build**: Pass `--write-locks` to `cxas build` to
+  write `<out_dir>.lock.json` as a sibling of each built app directory (never
+  inside the app bundle itself).
+- **Generate a standalone lockfile**:
+
+  ```bash
+  cxas lock --bundle dist/profile_1/web
+  ```
+
+- **Run a 3-way drift check** (offline with `--live` or directly against a
+  remote CES app with `--to` and optional `--version-id`):
+
+  ```bash
+  # Offline against a pre-exported directory
+  cxas drift \
+    --app profile_1-web \
+    --dist dist/profile_1/web \
+    --live live_export/ \
+    --lockfile dist/profile_1/web.lock.json \
+    --conflicts-dir conflicts/profile_1-web
+
+  # Remote export against a live CES app or pinned version UUID / resource name
+  cxas drift \
+    --app profile_1-web \
+    --dist dist/profile_1/web \
+    --to my-ces-app \
+    --project-id my-gcp-project \
+    --location us \
+    --version-id 3947e789-0000-4000-8000-000000000001 \
+    --lockfile dist/profile_1/web.lock.json
+  ```
+
+  `--version-id` accepts a bare version UUID, display name, or full version
+  resource name (`projects/<num_or_id>/locations/.../apps/.../versions/<uuid>`);
+  full resource paths normalize to their trailing version ID so project-number
+  vs. project-ID differences do not break lookup.
+
+  Normalization handles CES round-trip export rewrites so an unchanged round
+  trip reports `CLEAN` across both camelCase JSON and snake_case YAML:
+
+  - Volatile envelope fields (`uuid`, `uid`, `etag`, `createTime`/`create_time`,
+    `updateTime`/`update_time`) and control-plane keys (`displayName`/
+    `display_name`, `locked`, resource `name`).
+  - Proto3 defaults (`false`, `null`, `[]`, `{}`, including empty
+    `dataStoreSettings`/`data_store_settings` and omitted `tools: []` /
+    `required: []`) and unmodified server defaults (`loggingSettings`/
+    `logging_settings` 1-year retention window).
+  - Order-insensitive reference lists (`tools`, `childAgents`/`child_agents`,
+    `guardrails`, `toolsets`, `variableDeclarations`/`variable_declarations`).
+  - OpenAPI `open_api_schema.{yaml,yml}` `$env_var` URL extraction from
+    `environment.json` (`openApiTool`/`open_api_tool`).
+  - Server-expanded `pythonFunction.description` / `python_function.description`
+    docstrings derived from the tool's `python_code.py` (while genuine
+    divergent description edits or code edits still report `DRIFT`).
+
+  Non-clean resources are classified as `DRIFT`, `ORPHAN`, or `CONFLICT`
+  (writing 3-way `.diff` conflict markers into `--conflicts-dir`) and can be
+  explicitly resolved via `--accept-live` or `--force-ours`.
+
+- **Gate `cxas push` on drift**:
+
+  ```bash
+  cxas push \
+    --app-dir dist/profile_1/web \
+    --to my-ces-app \
+    --check-drift \
+    --drift-version-id 3947e789-0000-4000-8000-000000000001 \
+    --lockfile dist/profile_1/web.lock.json
+  ```
+
+  Without `--live-dir`, `cxas push --check-drift` exports the live target app
+  (or the specific version named by `--drift-version-id`) to a temporary
+  directory and aborts before `import_app` if any unresolved `DRIFT`, `ORPHAN`,
+  or `CONFLICT` resource is detected. Pass `--live-dir` for offline checks or
+  `--force-ours <resource_id>` to intentionally override a specific resource.

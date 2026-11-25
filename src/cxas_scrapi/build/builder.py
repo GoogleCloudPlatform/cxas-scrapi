@@ -31,6 +31,11 @@ from typing import Any, TypeAlias
 import yaml
 from pydantic import BaseModel, Field
 
+from cxas_scrapi.build.drift import (
+    compute_bundle_sha256,
+    extract_normalized_resources,
+    write_lockfile,
+)
 from cxas_scrapi.build.manifests import (
     CHANNEL_PROFILE_TYPES,
     FIELD_ENV_APP,
@@ -131,6 +136,8 @@ class BuildReport(BaseModel):
     environment: str
     out_dir: Path
     zip_path: Path | None = None
+    lockfile_path: Path | None = None
+    bundle_sha256: str = ""
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1070,6 +1077,40 @@ def _stage_target(
     return staging, report
 
 
+def _finalize_swapped_reports(
+    staged: list[tuple[Path, BuildReport]], *, write_lock: bool
+) -> list[BuildReport]:
+    """Compute per-member ``bundle_sha256`` and optionally emit lockfiles."""
+    reports: list[BuildReport] = []
+    for out_path, report in staged:
+        resources = extract_normalized_resources(out_path)
+        bundle_sha = compute_bundle_sha256(
+            {res_id: res.sha256 for res_id, res in resources.items()}
+        )
+        updates: dict[str, Any] = {"bundle_sha256": bundle_sha}
+        if write_lock:
+            updates["lockfile_path"] = write_lockfile(out_path)
+        reports.append(report.model_copy(update=updates))
+    return reports
+
+
+def _cleanup_failed_build(
+    swapped: list[tuple[Path, Path | None]],
+    staging_dirs: list[Path],
+    created: list[Path],
+) -> None:
+    _rollback_swapped_targets(swapped)
+    for staging_dir in staging_dirs:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    _remove_empty_dirs(created)
+
+
+def _cleanup_swap_backups(swapped: list[tuple[Path, Path | None]]) -> None:
+    for _out_dir, backup in swapped:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+
+
 def _build_targets(
     core_dir: Path,
     manifests: Manifests,
@@ -1077,6 +1118,7 @@ def _build_targets(
     *,
     package_zip: bool = False,
     native_python_env: bool = False,
+    write_lock: bool = False,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -1120,16 +1162,12 @@ def _build_targets(
             backup = _swap_staging_dir(staging, report.out_dir)
             swapped.append((report.out_dir, backup))
             staged[idx] = (report.out_dir, report)
+        finalized = _finalize_swapped_reports(staged, write_lock=write_lock)
     except BaseException:
-        _rollback_swapped_targets(swapped)
-        for staging_dir in staging_dirs:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        _remove_empty_dirs(created)
+        _cleanup_failed_build(swapped, staging_dirs, created)
         raise
-    for _out_dir, backup in swapped:
-        if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
-    return [report for _, report in staged]
+    _cleanup_swap_backups(swapped)
+    return finalized
 
 
 def build_app(
@@ -1142,6 +1180,7 @@ def build_app(
     *,
     package_zip: bool = False,
     native_python_env: bool = False,
+    write_lock: bool = False,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
@@ -1154,6 +1193,7 @@ def build_app(
         [(tgt, out)],
         package_zip=package_zip,
         native_python_env=native_python_env,
+        write_lock=write_lock,
     )[0]
 
 
@@ -1165,6 +1205,7 @@ def build_all(
     *,
     package_zip: bool = False,
     native_python_env: bool = False,
+    write_locks: bool = False,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
     core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
@@ -1187,4 +1228,5 @@ def build_all(
         targets,
         package_zip=package_zip,
         native_python_env=native_python_env,
+        write_lock=write_locks,
     )
