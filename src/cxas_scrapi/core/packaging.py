@@ -27,6 +27,12 @@ from typing import Any
 
 import yaml
 
+from cxas_scrapi.core.python_bundler import (
+    MAX_TOTAL_ARCHIVE_BYTES,
+    BundleSizeError,
+    bundle_shared_python,
+    synthesize_python_env_files,
+)
 from cxas_scrapi.utils.env_vars import (
     extract_openapi_schema_file_ref,
     has_bool_env_var_placeholders,
@@ -321,7 +327,7 @@ def _stage_archive_dir(
     app_dir: Path, temp_dir: Path, env_file: Path | None, *, yaml12: bool
 ) -> _StagedInputs:
     staged = _StagedInputs()
-    for root_name in sorted(VALID_ARCHIVE_ROOTS):
+    for root_name in sorted(VALID_ARCHIVE_ROOTS | {"python_lib"}):
         cur = app_dir
         for part in PurePosixPath(root_name).parts:
             cur = cur / part
@@ -436,6 +442,12 @@ def _write_deterministic_zip(
         if p.is_file()
         for rel in (PurePosixPath(p.relative_to(temp_dir).as_posix()),)
     )
+    total_size = sum(fpath.stat().st_size for _, fpath in entries)
+    if total_size > MAX_TOTAL_ARCHIVE_BYTES:
+        raise BundleSizeError(
+            f"Total archive size {total_size} exceeds maximum "
+            f"{MAX_TOTAL_ARCHIVE_BYTES} bytes"
+        )
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(
         output_zip, "w", compression=zipfile.ZIP_DEFLATED
@@ -452,6 +464,7 @@ def package_app_archive(
     output_zip: Path,
     env_file: Path | None = None,
     *,
+    native_python_env: bool = False,
     wrapper_dir: str | None = None,
     resolve_env: bool = True,
     yaml12: bool = True,
@@ -502,5 +515,13 @@ def package_app_archive(
                 resolved_tool_env_vars,
                 yaml12=yaml12,
             )
+        synthesize_python_env_files(temp_dir)
+        bundle_shared_python(temp_dir, native_python_env=native_python_env)
+        staged_python_lib = temp_dir / "python_lib"
+        if staged_python_lib.exists():
+            if staged_python_lib.is_dir():
+                shutil.rmtree(staged_python_lib)
+            else:
+                staged_python_lib.unlink()
         _write_deterministic_zip(output_zip, temp_dir, prefix)
     return output_zip

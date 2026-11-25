@@ -49,6 +49,11 @@ from cxas_scrapi.build.manifests import (
     validate_app_overlay_mapping,
 )
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.core.python_bundler import (
+    PythonBundlerError,
+    bundle_shared_python,
+    synthesize_python_env_files,
+)
 from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
@@ -2205,7 +2210,10 @@ def _prepare_staging_context(
 
 
 def _run_staging_build(
-    ctx: _StagingContext, *, package_zip: bool
+    ctx: _StagingContext,
+    *,
+    package_zip: bool,
+    native_python_env: bool = False,
 ) -> tuple[list[str], str]:
     warnings: list[str] = []
     for root, dirs, files in os.walk(ctx.staging_dir):
@@ -2215,14 +2223,27 @@ def _run_staging_build(
             warnings.extend(_render_single_file(root_path / fname, ctx))
     _validate_final_app_configs(ctx)
     slug = _write_deployment_manifest(ctx)
+    if (ctx.staging_dir / "python_lib").is_dir() or (
+        ctx.staging_dir / "pythonEnvFiles" / "content" / "python_lib"
+    ).is_dir():
+        try:
+            synthesize_python_env_files(ctx.staging_dir)
+            bundle_shared_python(
+                ctx.staging_dir, native_python_env=native_python_env
+            )
+        except PythonBundlerError as exc:
+            raise BuildError(f"Failed to bundle shared Python: {exc}") from exc
     (ctx.staging_dir / _BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
     if package_zip:
         staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
         try:
             package_app_archive(
-                ctx.staging_dir, staged_zip, wrapper_dir="agent"
+                ctx.staging_dir,
+                staged_zip,
+                wrapper_dir="agent",
+                native_python_env=native_python_env,
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, PythonBundlerError) as exc:
             raise BuildError(
                 f"Failed to package {staged_zip.name}: {exc}"
             ) from exc
@@ -2260,6 +2281,7 @@ def _stage_target(
     out_dir: Path,
     *,
     package_zip: bool,
+    native_python_env: bool = False,
 ) -> tuple[Path, BuildReport]:
     pid, ch, env = target
     staging = Path(
@@ -2267,7 +2289,9 @@ def _stage_target(
     )
     try:
         ctx = _prepare_staging_context(core_dir, staging, manifests, target)
-        warnings, slug = _run_staging_build(ctx, package_zip=package_zip)
+        warnings, slug = _run_staging_build(
+            ctx, package_zip=package_zip, native_python_env=native_python_env
+        )
     except BuildError as exc:
         shutil.rmtree(staging, ignore_errors=True)
         # Report source paths, never the random (deleted) staging dir.
@@ -2292,6 +2316,7 @@ def _build_targets(
     targets: list[tuple[tuple[str, str, str], Path]],
     *,
     package_zip: bool = False,
+    native_python_env: bool = False,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -2313,6 +2338,7 @@ def _build_targets(
                     target,
                     out_dir,
                     package_zip=package_zip,
+                    native_python_env=native_python_env,
                 )
             )
         for idx, (staging, report) in enumerate(staged):
@@ -2341,6 +2367,7 @@ def build_app(
     out_dir: str | Path,
     *,
     package_zip: bool = False,
+    native_python_env: bool = False,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
@@ -2348,7 +2375,11 @@ def build_app(
     _validate_build_paths(core, mpath, out)
     tgt = (profile_id, channel, environment)
     return _build_targets(
-        core, load_manifests(mpath), [(tgt, out)], package_zip=package_zip
+        core,
+        load_manifests(mpath),
+        [(tgt, out)],
+        package_zip=package_zip,
+        native_python_env=native_python_env,
     )[0]
 
 
@@ -2359,6 +2390,7 @@ def build_all(
     environment: str,
     *,
     package_zip: bool = False,
+    native_python_env: bool = False,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
     core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
@@ -2375,4 +2407,10 @@ def build_all(
                 p_out / ch.lower(), "output directory", require_marker=True
             )
             targets.append(((pid, ch, environment), c_out))
-    return _build_targets(core, manifests, targets, package_zip=package_zip)
+    return _build_targets(
+        core,
+        manifests,
+        targets,
+        package_zip=package_zip,
+        native_python_env=native_python_env,
+    )
