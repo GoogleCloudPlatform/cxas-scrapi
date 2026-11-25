@@ -455,6 +455,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | S011 | `agent-resource-references` | Error | Agent JSON references guardrails, toolsets, or `instruction` files that don't exist |
     | S012 | `tool-file-references` | Error | Tool JSON references `pythonCode` or `openApiSchema` files that don't exist |
     | S013 | `toolset-file-references` | Error | Toolset JSON references `openApiSchema` files that don't exist |
+    | S014 | `require-agent-contracts` | Error | Opt-in: every non-root sub-agent must have `<agent_name>.md` in `contracts_dir` |
 
     These rules are similar to I009 and I013 but operate at a higher level, cross-referencing the agent JSON config against the local file system.
 
@@ -492,6 +493,12 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     Validates that `openApiToolset.openApiSchema` file paths in `<toolset>.json` exist on disk when non-inline paths are specified.
 
+    ---
+
+    **S014 — require-agent-contracts**
+
+    Opt-in governance rule enabled by setting `require_agent_contracts: true` in `cxaslint.yaml` (emits zero findings by default). Validates that every non-root sub-agent directory under `agents/` has a corresponding `<agent_name>.md` contract document in `contracts_dir` (default: `docs/contracts`).
+
 === "V — Schema"
 
     Rules in the `V` category validate resource configs against the CES protobuf schema. These catch structural issues that would cause API errors on push.
@@ -521,6 +528,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | V104 | `instruction-variable-ref` | Error | Instruction {var} references must resolve to a declared variable |
     | V105 | `variable-single-writer` | Warning | Each session variable should have one writer tool when tools run in parallel |
     | V106 | `tool-flat-variable-group` | Info | A tool that writes several flat variables should keep them in one OBJECT variable |
+    | V105 | `allowed-variable-prefixes` | Error | Opt-in: declared `variableDeclarations` names must match `allowed_variable_prefixes` |
 
     ---
 
@@ -591,3 +599,10 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     *Triggers:* A tool writes more than `max_flat_variables` (default 2) declared non-OBJECT variables.
 
     *Fix:* Move them into one OBJECT variable, declared with `properties` and a `default`, and write the whole object from that tool. Tune the threshold with `options: V106: max_flat_variables: N`, or exclude names with `ignore: [...]`.
+    **V105 — allowed-variable-prefixes**
+
+    Opt-in governance rule enabled by setting `allowed_variable_prefixes` in `cxaslint.yaml` (emits zero findings when unset or empty). Validates that every variable declared in `app.json`/`app.yaml` `variableDeclarations` starts with one of the configured prefixes.
+
+    *Triggers:* A declared variable name does not start with any prefix in `allowed_variable_prefixes`.
+
+    *Fix:* Rename the variable to use an allowed prefix, or update `allowed_variable_prefixes` in `cxaslint.yaml`.
