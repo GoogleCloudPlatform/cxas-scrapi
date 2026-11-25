@@ -247,7 +247,7 @@ def test_reset_registry() -> None:
 
     registry_restored = build_registry()
     assert len(registry_restored.all_rules()) == initial_count
-    assert len(registry_restored.all_rules()) == 108  # noqa: PLR2004
+    assert len(registry_restored.all_rules()) == 109  # noqa: PLR2004
 
 
 # ── LintConfig ───────────────────────────────────────────────────────────
@@ -549,7 +549,7 @@ def test_discovery_filtering(tmp_path: typing.Any) -> None:
 def test_build_registry_all_rules() -> None:
     registry = build_registry()
     all_rules = registry.all_rules()
-    assert len(all_rules) == 108  # noqa: PLR2004
+    assert len(all_rules) == 109  # noqa: PLR2004
 
 
 def test_build_context(tmp_path: typing.Any) -> None:
@@ -1675,3 +1675,36 @@ def test_discover_tools_skips_flat_openapi_schema_document(
         "other": tools_dir / "other.yaml",
         "search": tools_dir / "search" / "search.yaml",
     }
+
+
+def test_experimental_rule_gated_by_profiles_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = build_registry()
+    c025 = registry.get("C025")
+    assert c025 is not None
+    assert c025.experimental is True
+
+    a001 = registry.get("A001")
+    assert a001 is not None
+    assert a001.experimental is False
+
+    app_dir = tmp_path / "exp_app"
+    (app_dir / "python_lib").mkdir(parents=True)
+    (app_dir / "app.json").write_text('{"displayName": "E"}', encoding="utf-8")
+    (app_dir / "python_lib" / "bad.py").write_text("return 1\n", "utf-8")
+
+    cfg = LintConfig(app_dir=".")
+    disc = Discovery(app_dir, app_dir / "evals")
+    ctx = build_context(app_dir, cfg, disc)
+
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
+    rep_off = LintReport()
+    run_rules(registry, cfg, ctx, disc, rep_off, specific_rules={"C025"})
+    assert rep_off.results == []
+
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    rep_on = LintReport()
+    run_rules(registry, cfg, ctx, disc, rep_on, specific_rules={"C025"})
+    assert len(rep_on.results) == 1
+    assert rep_on.results[0].rule_id == "C025"

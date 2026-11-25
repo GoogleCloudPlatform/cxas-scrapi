@@ -43,17 +43,24 @@ def load_config_text(
     return json.loads(text)
 
 
+def _is_unsafe_relative_path(raw_rel: str, posix: PurePosixPath) -> bool:
+    normalized = posix.as_posix()
+    return (
+        not raw_rel
+        or "\x00" in raw_rel
+        or Path(raw_rel).is_absolute()
+        or normalized.startswith("/")
+        or ".." in posix.parts
+        or any(":" in part for part in posix.parts)
+    )
+
+
 def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
     """Resolve ``raw_rel`` within ``root``, rejecting traversal and symlinks."""
     ctx = f" in '{label}'" if label else ""
     normalized = raw_rel.replace("\\", "/")
     posix = PurePosixPath(normalized)
-    if (
-        not normalized
-        or Path(raw_rel).is_absolute()
-        or normalized.startswith("/")
-        or ".." in posix.parts
-    ):
+    if _is_unsafe_relative_path(raw_rel, posix):
         raise ValueError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
@@ -67,8 +74,14 @@ def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
                 f"Symlinks are not permitted in referenced path "
                 f"'{raw_rel}'{ctx}."
             )
-    resolved = cur.resolve()
-    if not resolved.is_relative_to(root.resolve()):
+    try:
+        resolved = cur.resolve()
+        resolved_root = root.resolve()
+    except OSError as exc:
+        raise ValueError(
+            f"Referenced path '{raw_rel}'{ctx} could not be resolved: {exc}"
+        ) from exc
+    if not resolved.is_relative_to(resolved_root):
         raise ValueError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
