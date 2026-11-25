@@ -37,11 +37,14 @@ import yaml
 from pydantic import BaseModel, Field
 
 from cxas_scrapi.build.drift import write_lockfile
+from cxas_scrapi.build.errors import BuildError
 from cxas_scrapi.build.manifests import (
     CHANNEL_PROFILE_TYPES,
+    COMPOSITION_MODES,
     FIELD_ENV_APP,
     ChannelCapabilities,
     ChannelPolicy,
+    CompositionMode,
     ContentBlockCatalog,
     EnvManifest,
     Manifests,
@@ -49,6 +52,10 @@ from cxas_scrapi.build.manifests import (
     ProfileIdentity,
     load_manifests,
     validate_app_overlay_mapping,
+)
+from cxas_scrapi.build.overrides import (
+    apply_brand_overrides,
+    pruned_reference_warnings,
 )
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.core.python_bundler import (
@@ -83,7 +90,6 @@ _ALLOWED_ENV_TEMPLATE_VARS = frozenset(
 _TAG_RE = re.compile(r"\{@(start|end)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}")
 _TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
 _TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
-_MENTION_RE = re.compile(r"\{@(AGENT|TOOL):\s*([^}]+?)\s*\}")
 
 _FSTRING_START = getattr(tokenize, "FSTRING_START", None)
 _FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", None)
@@ -149,10 +155,25 @@ _AGENT_PRUNE_MARKERS = (
     *_CHILD_AGENT_LIST_KEYS,
     *(k for k, _ in _TRANSFER_RULE_KEYS),
 )
-
-
-class BuildError(Exception):
-    """Raised when building a profile/channel app fails."""
+_CES_TOP_LEVEL_ENTRIES = frozenset(
+    {
+        "app.json",
+        "app.yaml",
+        "app.yml",
+        "global_instruction.txt",
+        "environment.json",
+        "agents",
+        "tools",
+        "toolsets",
+        "guardrails",
+        "examples",
+        "evaluations",
+        "evaluationDatasets",
+        "evaluationExpectations",
+        "python_lib",
+        "pythonEnvFiles",
+    }
+)
 
 
 class BuildReport(BaseModel):
@@ -164,6 +185,7 @@ class BuildReport(BaseModel):
     out_dir: Path
     zip_path: Path | None = None
     lockfile_path: Path | None = None
+    composition_mode: CompositionMode = "canonical_overlay"
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -185,6 +207,8 @@ class _StagingContext:
     app_layers: tuple[AppLayer, ...]
     expected_resource_ids: dict[Path, _IdPair]
     surviving_agents: frozenset[str]
+    known_agents: set[str] = field(default_factory=set)
+    known_tools: set[str] = field(default_factory=set)
     core_app_snapshots: dict[str, ConfigMap] = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(
         default_factory=dict
@@ -1257,6 +1281,145 @@ def _validate_build_paths(
     _validate_output_target(out_dir, "directory", require_marker=True)
 
 
+def _paths_overlap(path_a: Path, path_b: Path) -> bool:
+    return (
+        path_a == path_b or path_a in path_b.parents or path_b in path_a.parents
+    )
+
+
+def _find_safe_subdir(
+    candidates: list[tuple[Path, tuple[str, ...]]], *, label: str
+) -> Path | None:
+    """Resolve the first existing directory candidate, rejecting symlinks."""
+    for base, parts in candidates:
+        curr = base
+        found = True
+        for part in parts:
+            curr = curr / part
+            if curr.is_symlink():
+                raise BuildError(
+                    f"Symlinks are not permitted in {label}: {curr}"
+                )
+            if not curr.exists():
+                found = False
+                break
+        if found:
+            if not curr.is_dir():
+                raise BuildError(
+                    f"Expected directory for {label}, got file: {curr}"
+                )
+            resolved_base = base.resolve()
+            resolved_curr = curr.resolve()
+            if (
+                resolved_curr != resolved_base
+                and resolved_base not in resolved_curr.parents
+            ):
+                raise BuildError(
+                    f"Path escapes root ({resolved_base}) for {label}: {curr}"
+                )
+            return resolved_curr
+    return None
+
+
+def _overlay_non_destructive(src_dir: Path, dst_dir: Path) -> None:
+    """Copy ``src_dir`` into ``dst_dir`` without overwriting existing files."""
+    ignore = shutil.ignore_patterns(*_STAGE_IGNORE_PATTERNS)
+    for root, dirs, files in os.walk(src_dir, followlinks=False):
+        ignored = ignore(root, dirs + files)
+        dirs[:] = sorted(d for d in dirs if d not in ignored)
+        rel_root = Path(root).relative_to(src_dir)
+        target_root = dst_dir / rel_root
+        target_root.mkdir(parents=True, exist_ok=True)
+        for fname in sorted(f for f in files if f not in ignored):
+            dst_file = target_root / fname
+            if dst_file.exists():
+                continue
+            shutil.copy2(Path(root) / fname, dst_file)
+
+
+def _stage_brand_native(
+    *,
+    core_dir: Path,
+    manifests_path: Path,
+    profile_id: str,
+    out_dir: Path,
+    staging_dir: Path,
+    has_env_overrides: bool,
+) -> None:
+    """Stage profile-owned domains as base and overlay shared traits."""
+    domains_dir = _find_safe_subdir(
+        [
+            (core_dir, ("profiles", profile_id, "domains")),
+            (manifests_path, ("profiles", profile_id, "domains")),
+            (manifests_path.parent, ("profiles", profile_id, "domains")),
+        ],
+        label=f"profiles/{profile_id}/domains",
+    )
+    traits_dir = _find_safe_subdir(
+        [
+            (core_dir, ("traits",)),
+            (manifests_path.parent, ("traits",)),
+            (manifests_path, ("traits",)),
+        ],
+        label="traits",
+    )
+    if domains_dir is None and traits_dir is None:
+        raise BuildError(
+            f"composition_mode='brand_native' for profile '{profile_id}' "
+            f"requires 'profiles/{profile_id}/domains/' or 'traits/' (checked "
+            f"under '{core_dir}' and '{manifests_path}')."
+        )
+
+    for src_label, src_dir in (
+        (f"profiles/{profile_id}/domains", domains_dir),
+        ("traits", traits_dir),
+    ):
+        if src_dir is not None:
+            if _paths_overlap(out_dir, src_dir):
+                raise BuildError(
+                    f"Output directory '{out_dir}' must not overlap with "
+                    f"{src_label} directory '{src_dir}'."
+                )
+            _reject_symlinks(src_dir, src_label)
+
+    # Profile-owned domain files form the base layer (profile always wins).
+    if domains_dir is not None:
+        _overlay_non_destructive(domains_dir, staging_dir)
+
+    # Shared traits overlay non-destructively (flat CES tree or named packs).
+    if traits_dir is not None:
+        direct_names = {p.name for p in traits_dir.iterdir()}
+        if direct_names & _CES_TOP_LEVEL_ENTRIES:
+            _overlay_non_destructive(traits_dir, staging_dir)
+        else:
+            for pack_dir in sorted(
+                p for p in traits_dir.iterdir() if p.is_dir()
+            ):
+                _overlay_non_destructive(pack_dir, staging_dir)
+
+    if has_env_overrides and not (staging_dir / "environment.json").exists():
+        (staging_dir / "environment.json").write_text("{}\n", "utf-8")
+
+
+def _stage_core_dir(
+    core_dir: Path,
+    staging_dir: Path,
+    manifests_root: Path,
+    *,
+    has_env_overrides: bool,
+) -> None:
+    shutil.copytree(
+        core_dir,
+        staging_dir,
+        dirs_exist_ok=True,
+        ignore=_stage_ignore(core_dir, manifests_root),
+    )
+    # Seed environment.json so env_manifest.overrides flows through the normal
+    # merge, pruning, and token-substitution pass.
+    if has_env_overrides and not (staging_dir / "environment.json").exists():
+        (staging_dir / "environment.json").write_text("{}\n", "utf-8")
+
+
 def _swap_staging_dir(staging_dir: Path, out_dir: Path) -> Path | None:
     backup_dir: Path | None = None
     if out_dir.exists():
@@ -1762,24 +1925,6 @@ def _wrap(path: Path, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
         raise BuildError(f"{path}: {exc}") from exc
 
 
-def _collect_pruned_mentions(
-    text: str, rel_path: Path, renderer: _BuildRenderer
-) -> list[str]:
-    disabled_by_tag = {
-        "AGENT": ("agent", renderer.disabled_agents),
-        "TOOL": ("tool", renderer.disabled_tools),
-    }
-    found: set[tuple[str, str]] = set()
-    for match in _MENTION_RE.finditer(text):
-        label, disabled = disabled_by_tag[match.group(1)]
-        if _matches_resource_ref(match.group(2), disabled, f"{label}s"):
-            found.add((label, match.group(2)))
-    return [
-        f"{rel_path} mentions pruned {label} {name}"
-        for label, name in sorted(found)
-    ]
-
-
 def _env_key_disabled(
     key: Any, col: str, path: Path, renderer: _BuildRenderer
 ) -> bool:
@@ -1902,7 +2047,7 @@ def _read_utf8_text(path: Path) -> str:
         raise BuildError(f"{path}: cannot read UTF-8 text: {exc}") from exc
 
 
-def _render_text_file(path: Path, ctx: _StagingContext) -> list[str]:
+def _render_text_file(path: Path, ctx: _StagingContext) -> None:
     rel_path = path.relative_to(ctx.staging_dir)
     text = _read_utf8_text(path)
     text = _wrap(path, ctx.renderer.process_conditional_blocks, text)
@@ -1914,7 +2059,6 @@ def _render_text_file(path: Path, ctx: _StagingContext) -> list[str]:
         for part in (text.split(_IDENTITY_BLOCK_TOKEN) if is_global else [text])
     ]
     template = _IDENTITY_BLOCK_TOKEN.join(parts)
-    warnings = _collect_pruned_mentions(template, rel_path, ctx.renderer)
     validate_modalities(template, rel_path)
     if is_global:
         id_block = _build_identity_block(ctx.manifests, ctx.renderer.profile_id)
@@ -1924,7 +2068,6 @@ def _render_text_file(path: Path, ctx: _StagingContext) -> list[str]:
             else f"{id_block}\n\n{template}"
         )
     path.write_text(template, "utf-8")
-    return warnings
 
 
 def _parse_yaml_with_conditionals(
@@ -2006,17 +2149,16 @@ def _render_python_file(path: Path, renderer: _BuildRenderer) -> None:
         )
 
 
-def _render_single_file(path: Path, ctx: _StagingContext) -> list[str]:
+def _render_single_file(path: Path, ctx: _StagingContext) -> None:
     suffix = path.suffix
     if suffix == ".json":
         _render_json_file(path, ctx)
     elif suffix == ".txt":
-        return _render_text_file(path, ctx)
+        _render_text_file(path, ctx)
     elif suffix in YAML_EXTENSIONS:
         _render_yaml_file(path, ctx)
     elif suffix == ".py":
         _render_python_file(path, ctx.renderer)
-    return []
 
 
 def _compute_base_app_errors(
@@ -2289,9 +2431,11 @@ def _apply_lock_policy(out_dir: Path, locked: bool | None) -> None:
 
 def _prepare_staging_context(
     core_dir: Path,
+    out_dir: Path,
     staging_dir: Path,
     manifests: Manifests,
     target: tuple[str, str, str],
+    resolved_mode: CompositionMode,
 ) -> _StagingContext:
     pid, ch, env = target
     p, pol, env_m = (
@@ -2305,14 +2449,32 @@ def _prepare_staging_context(
         raise BuildError(
             f"Channel {ch} not permitted for profile {pid}."
         ) from exc
-    shutil.copytree(
-        core_dir,
-        staging_dir,
-        dirs_exist_ok=True,
-        ignore=_stage_ignore(core_dir, manifests.root),
+    if resolved_mode == "brand_native":
+        _stage_brand_native(
+            core_dir=core_dir,
+            manifests_path=manifests.root,
+            profile_id=pid,
+            out_dir=out_dir,
+            staging_dir=staging_dir,
+            has_env_overrides=bool(env_m.overrides),
+        )
+    else:
+        _stage_core_dir(
+            core_dir,
+            staging_dir,
+            manifests.root,
+            has_env_overrides=bool(env_m.overrides),
+        )
+    known_agents = (
+        {a.name for a in (staging_dir / "agents").iterdir() if a.is_dir()}
+        if (staging_dir / "agents").is_dir()
+        else set()
     )
-    if env_m.overrides and not (staging_dir / "environment.json").exists():
-        (staging_dir / "environment.json").write_text("{}\n", "utf-8")
+    known_tools = (
+        {t.name for t in (staging_dir / "tools").iterdir() if t.is_dir()}
+        if (staging_dir / "tools").is_dir()
+        else set()
+    )
     prelim = _BuildRenderer.from_context(
         p, pol, env_m, ch, env, allow_resource_conditionals=False
     )
@@ -2347,6 +2509,8 @@ def _prepare_staging_context(
         layers,
         exp,
         surv,
+        known_agents=known_agents,
+        known_tools=known_tools,
     )
 
 
@@ -2356,15 +2520,37 @@ def _run_staging_build(
     package_zip: bool,
     native_python_env: bool = False,
 ) -> tuple[list[str], str]:
-    warnings: list[str] = []
     for root, dirs, files in os.walk(ctx.staging_dir):
         dirs.sort()
         root_path = Path(root)
         for fname in sorted(files):
-            warnings.extend(_render_single_file(root_path / fname, ctx))
+            _render_single_file(root_path / fname, ctx)
     _apply_model_pins(ctx.staging_dir, ctx.env_manifest.models)
     _apply_lock_policy(ctx.staging_dir, ctx.env_manifest.locked)
+    profile_ov = ctx.manifests.profile_overrides(ctx.profile.profile_id)
+    if profile_ov is not None:
+        rendered_identity_block = ctx.renderer.render_string(
+            _build_identity_block(ctx.manifests, ctx.profile.profile_id)
+        )
+        apply_brand_overrides(
+            out_dir=ctx.staging_dir,
+            brand_id=ctx.profile.profile_id,
+            channel=ctx.channel,
+            permitted_channels=set(ctx.policy.channels.keys()),
+            ov=profile_ov,
+            render_fn=ctx.renderer.render_string,
+            global_identity_prefix=rendered_identity_block,
+            global_identity_block=rendered_identity_block,
+            known_agents=ctx.known_agents,
+            known_tools=ctx.known_tools,
+            validate_modalities_fn=validate_modalities,
+        )
     _validate_final_app_configs(ctx)
+    warnings = pruned_reference_warnings(
+        ctx.staging_dir,
+        ctx.renderer.disabled_agents,
+        ctx.renderer.disabled_tools,
+    )
     slug = _write_deployment_manifest(ctx)
     if (ctx.staging_dir / "python_lib").is_dir() or (
         ctx.staging_dir / "pythonEnvFiles" / "content" / "python_lib"
@@ -2417,6 +2603,24 @@ def _remove_empty_dirs(created: list[Path]) -> None:
             d.rmdir()
 
 
+def _resolve_composition_mode(
+    manifests: Manifests,
+    profile_id: str,
+    composition_mode: CompositionMode | None,
+) -> CompositionMode:
+    resolved_mode: CompositionMode = (
+        composition_mode
+        if composition_mode is not None
+        else manifests.profile(profile_id).composition_mode
+    )
+    if resolved_mode not in COMPOSITION_MODES:
+        raise BuildError(
+            f"Unknown composition_mode '{resolved_mode}'; expected one of "
+            f"{sorted(COMPOSITION_MODES)}."
+        )
+    return resolved_mode
+
+
 def _stage_target(
     core_dir: Path,
     manifests: Manifests,
@@ -2425,13 +2629,17 @@ def _stage_target(
     *,
     package_zip: bool,
     native_python_env: bool = False,
+    composition_mode: CompositionMode | None = None,
 ) -> tuple[Path, BuildReport]:
     pid, ch, env = target
+    resolved_mode = _resolve_composition_mode(manifests, pid, composition_mode)
     staging = Path(
         tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp-", dir=out_dir.parent)
     )
     try:
-        ctx = _prepare_staging_context(core_dir, staging, manifests, target)
+        ctx = _prepare_staging_context(
+            core_dir, out_dir, staging, manifests, target, resolved_mode
+        )
         warnings, slug = _run_staging_build(
             ctx, package_zip=package_zip, native_python_env=native_python_env
         )
@@ -2448,6 +2656,7 @@ def _stage_target(
         environment=env,
         out_dir=out_dir,
         zip_path=out_dir / f"{pid}_{slug}.zip" if package_zip else None,
+        composition_mode=resolved_mode,
         warnings=warnings,
     )
     return staging, report
@@ -2461,6 +2670,7 @@ def _build_targets(
     package_zip: bool = False,
     native_python_env: bool = False,
     write_lock: bool = False,
+    composition_mode: CompositionMode | None = None,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -2468,6 +2678,7 @@ def _build_targets(
     """
     for target, out_dir in targets:
         _validate_target_selection(manifests, target)
+        _resolve_composition_mode(manifests, target[0], composition_mode)
         _validate_build_paths(core_dir, manifests.root, out_dir)
     created: list[Path] = []
     staged: list[tuple[Path, BuildReport]] = []
@@ -2483,6 +2694,7 @@ def _build_targets(
                     out_dir,
                     package_zip=package_zip,
                     native_python_env=native_python_env,
+                    composition_mode=composition_mode,
                 )
             )
         for idx, (staging, report) in enumerate(staged):
@@ -2521,6 +2733,7 @@ def build_app(
     package_zip: bool = False,
     native_python_env: bool = False,
     write_lock: bool = False,
+    composition_mode: CompositionMode | None = None,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
@@ -2534,6 +2747,7 @@ def build_app(
         package_zip=package_zip,
         native_python_env=native_python_env,
         write_lock=write_lock,
+        composition_mode=composition_mode,
     )[0]
 
 
@@ -2546,9 +2760,18 @@ def build_all(
     package_zip: bool = False,
     native_python_env: bool = False,
     write_locks: bool = False,
+    composition_mode: CompositionMode | None = None,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
     core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
+    if (
+        composition_mode is not None
+        and composition_mode not in COMPOSITION_MODES
+    ):
+        raise BuildError(
+            f"Unknown composition_mode '{composition_mode}'; expected one of "
+            f"{sorted(COMPOSITION_MODES)}."
+        )
     out_root_path = _validate_output_target(Path(out_root), "output root")
     manifests = load_manifests(mpath)
     manifests.env(environment)
@@ -2569,4 +2792,5 @@ def build_all(
         package_zip=package_zip,
         native_python_env=native_python_env,
         write_lock=write_locks,
+        composition_mode=composition_mode,
     )
