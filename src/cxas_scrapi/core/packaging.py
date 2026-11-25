@@ -23,7 +23,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -42,6 +42,10 @@ from cxas_scrapi.utils.yaml_utils import (
     load_config_text,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+# Standard CES app archive roots plus pythonEnvFiles.
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
     {
         "app.yaml",
@@ -457,6 +461,7 @@ def package_app_archive(
     yaml12: bool = True,
     resolved_env_vars: list[str] | None = None,
     resolved_tool_env_vars: list[str] | None = None,
+    post_stage_hook: Callable[[Path], None] | None = None,
 ) -> Path:
     """Create a deterministic ZIP archive from ``app_dir``."""
     _reject_symlink(Path(app_dir), "app_dir")
@@ -494,6 +499,8 @@ def package_app_archive(
             resolved_app_dir, temp_dir, resolved_env_file, yaml12=yaml12
         )
         _validate_output_zip_target(output_zip, resolved_app_dir, staged)
+        if post_stage_hook is not None:
+            post_stage_hook(temp_dir)
         _validate_staged_env_file(temp_dir)
         if resolve_env:
             _resolve_staged_env(
