@@ -26,7 +26,13 @@ from pathlib import Path
 
 import pytest
 
-from cxas_scrapi.cli.build_cli import app_build, app_package
+from cxas_scrapi.cli.build_cli import (
+    app_backport,
+    app_build,
+    app_drift,
+    app_lock,
+    app_package,
+)
 from cxas_scrapi.cli.main import get_parser, main
 from cxas_scrapi.utils.feature_flags import (
     ENV_EXPERIMENTAL_PROFILES,
@@ -501,3 +507,77 @@ def test_cli_package_relative_parent_app_dir_uses_directory_name(
     assert not (tmp_path / "...zip").exists()
     with zipfile.ZipFile(expected_zip, "r") as zf:
         assert "agent/app.json" in zf.namelist()
+
+
+def test_direct_lock_drift_and_backport_require_profiles_flag(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "app.yaml").write_text(
+        "displayName: Demo\nrootAgent: root_agent\n", encoding="utf-8"
+    )
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    (live_dir / "app.yaml").write_text(
+        "displayName: Demo\nrootAgent: root_agent\n", encoding="utf-8"
+    )
+    lock_out = tmp_path / "blocked.lock.json"
+
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+
+    with pytest.raises(SystemExit) as exc_lock:
+        app_lock(
+            argparse.Namespace(
+                bundle=str(bundle_dir),
+                lockfile=str(lock_out),
+            )
+        )
+    assert exc_lock.value.code == 1
+    assert f"{ENV_EXPERIMENTAL_PROFILES}=1" in capsys.readouterr().err
+    assert not lock_out.exists()
+
+    with pytest.raises(SystemExit) as exc_drift:
+        app_drift(
+            argparse.Namespace(
+                app="demo_app",
+                dist=str(bundle_dir),
+                live=str(live_dir),
+                lockfile=None,
+                conflicts_dir=None,
+                accept_live=[],
+                force_ours=[],
+                git_mirror=None,
+                json=False,
+            )
+        )
+    assert exc_drift.value.code == 1
+    assert f"{ENV_EXPERIMENTAL_PROFILES}=1" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc_bp:
+        app_backport(
+            argparse.Namespace(
+                core_dir=str(core_dir),
+                manifests_dir=str(manifests_dir),
+                live=str(live_dir),
+                brand=None,
+                channel=None,
+                env=None,
+                dist=None,
+                lockfile=None,
+                target="brand",
+                scope="channel",
+                conflicts_dir=None,
+                force_live=[],
+                no_lint=True,
+                dry_run=True,
+                pr_body_out=None,
+                git_branch=None,
+                json=False,
+            )
+        )
+    assert exc_bp.value.code == 1
+    assert f"{ENV_EXPERIMENTAL_PROFILES}=1" in capsys.readouterr().err

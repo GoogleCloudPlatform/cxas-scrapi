@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import string
 import tempfile
 import tokenize
@@ -1321,6 +1322,24 @@ def _find_safe_subdir(
     return None
 
 
+def _ensure_tree_writable(root: Path) -> None:
+    """Ensure staged output files and dirs are owner-writable."""
+    for dirpath, _dirnames, filenames in os.walk(root):
+        dp = Path(dirpath)
+        with contextlib.suppress(OSError):
+            os.chmod(
+                dp,
+                dp.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR,
+            )
+        for fname in filenames:
+            fp = dp / fname
+            if not fp.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(
+                        fp, fp.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR
+                    )
+
+
 def _overlay_non_destructive(src_dir: Path, dst_dir: Path) -> None:
     """Copy ``src_dir`` into ``dst_dir`` without overwriting existing files."""
     ignore = shutil.ignore_patterns(*_STAGE_IGNORE_PATTERNS)
@@ -2465,6 +2484,7 @@ def _prepare_staging_context(
             manifests.root,
             has_env_overrides=bool(env_m.overrides),
         )
+    _ensure_tree_writable(staging_dir)
     known_agents = (
         {a.name for a in (staging_dir / "agents").iterdir() if a.is_dir()}
         if (staging_dir / "agents").is_dir()
