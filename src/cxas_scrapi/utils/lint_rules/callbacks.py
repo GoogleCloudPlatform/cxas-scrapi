@@ -22,6 +22,7 @@ import re
 import warnings
 from pathlib import Path
 
+from cxas_scrapi.core.python_bundler import verify_shared_python
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -29,6 +30,7 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 CALLBACK_SIGNATURES = {
     "before_model_callbacks": (
@@ -497,3 +499,48 @@ class InvalidPythonSyntax(Rule):
                 )
             ]
         return []
+
+
+@rule("callbacks")
+class SharedPythonBundleIntegrity(Rule):
+    """Validates ``python_lib/`` syntax and shared-Python bundle integrity."""
+
+    id = "C025"
+    name = "shared-python-bundle-integrity"
+    description = (
+        "Validates python_lib/ syntax and _CXAS_SHARED_BUNDLE / "
+        "pythonEnvFiles bundling"
+    )
+    default_severity = Severity.ERROR
+    target = "app_config"
+    experimental = True
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        app_root = (
+            file_path.parent
+            if file_path.name in APP_CONFIG_FILENAMES
+            else (context.app_root or context.app_dir)
+        )
+        results: list[LintResult] = []
+        for issue in verify_shared_python(app_root):
+            try:
+                rel = str(issue.file_path.relative_to(context.project_root))
+            except ValueError:
+                rel = str(issue.file_path)
+            sev = (
+                Severity.WARNING
+                if issue.severity == "warning"
+                else Severity.ERROR
+            )
+            results.append(
+                self.make_result(
+                    file=rel,
+                    line=issue.line,
+                    severity=sev,
+                    message=issue.message,
+                    fix=issue.suggestion or "",
+                )
+            )
+        return results
