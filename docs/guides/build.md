@@ -240,3 +240,34 @@ Each built app directory includes:
   `entryAgent` (this is local build metadata—excluded from packaged ZIPs—and
   **not** a live CES Deployment resource)
 - Optional `<profile_id>_<channel-slug>.zip` when `--zip` is passed
+
+## Shared Python Bundler
+
+`cxas build` automatically bundles shared Python modules from a `python_lib/`
+directory into callback entrypoints (`agents/*/*_callbacks*/**/python_code.py`)
+and Python tool entrypoints (`tools/*/python_function/python_code.py`).
+
+Bundling uses AST-based topological tree-shaking inside a single self-contained
+top-level `if _CXAS_SHARED_BUNDLE := "<64-char-sha256>":` block (with full
+64-character lowercase SHA-256 digests, a lazy PEP 451 `sys.meta_path` loader
+that preserves standard Python import timing, and automatic cleanup of internal
+temporary variables). For each entrypoint, the bundler computes the transitive
+dependency closure from `python_lib/`, validates compile-time Python syntax,
+enforces a `64 KiB` per-file bundle budget (`32 MiB` total archive budget on
+`cxas build --zip`), and emits a deterministic AST block.
+
+The `strip_shared_bundles` library helper in `cxas_scrapi.core.python_bundler`
+locates and removes this top-level `if _CXAS_SHARED_BUNDLE := "<sha256>":`
+block cleanly via Python's AST while preserving edits made *outside* the block
+(including original CRLF line endings). If the block itself was modified
+(digest mismatch, unexpected statements, comment/formatting edits, stray
+`_CXAS_SHARED_BUNDLE` references, or drift against local `python_lib/`),
+`strip_shared_bundles` raises `BundleDigestMismatchError` to prevent silent
+data loss unless `force=True` is passed.
+
+In parallel, `pythonEnvFiles/pythonEnvFiles.yaml` and
+`pythonEnvFiles/content/python_lib/*.py` are synthesized from `python_lib/`
+while preserving any existing non-`python_lib/` entries declared in
+`pythonEnvFiles.yaml`. Passing `--native-python-env` on `cxas build` bypasses
+inline AST bundle injection and leaves `python_code.py` entrypoints untouched
+for native `PythonEnvFile` imports.

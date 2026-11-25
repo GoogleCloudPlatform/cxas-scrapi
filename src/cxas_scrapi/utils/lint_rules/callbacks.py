@@ -20,8 +20,30 @@ Validates agent callback Python files against CXAS conventions.
 import ast
 import re
 import warnings
-from pathlib import Path
+from collections.abc import Iterable
+from pathlib import Path, PurePosixPath
 
+import yaml
+
+from cxas_scrapi.core.python_bundler import (
+    AGENTS_DIR_NAME,
+    BUNDLE_SENTINEL_NAME,
+    INIT_MODULE_SUFFIX,
+    PY_FILE_SUFFIX,
+    PYCACHE_DIR_NAME,
+    PYTHON_ENV_CONTENT_DIR_NAME,
+    PYTHON_ENV_ENTRY_FILE_PATH_KEY,
+    PYTHON_ENV_ENTRY_NAME_KEY,
+    PYTHON_ENV_FILES_DIR_NAME,
+    PYTHON_ENV_MANIFEST_FILENAME,
+    PYTHON_ENV_MANIFEST_KEY,
+    PYTHON_LIB_DIR_NAME,
+    PYTHON_LIB_MODULE_PREFIX,
+    TOOLS_DIR_NAME,
+    TYPE_CHECKING_NAME,
+    UTF8_BOM,
+    inspect_shared_bundle,
+)
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -497,3 +519,654 @@ class InvalidPythonSyntax(Rule):
                 )
             ]
         return []
+
+
+def _iter_safe_py_files(root: Path) -> list[Path]:
+    """Return sorted ``.py`` files under ``root``, skipping symlinks/hidden."""
+    if root.is_symlink() or not root.is_dir():
+        return []
+    found: list[Path] = []
+    stack: list[Path] = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = sorted(cur.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if (
+                entry.is_symlink()
+                or entry.name.startswith(".")
+                or entry.name == PYCACHE_DIR_NAME
+            ):
+                continue
+            if entry.is_dir():
+                stack.append(entry)
+            elif entry.is_file() and entry.suffix == PY_FILE_SUFFIX:
+                found.append(entry)
+    found.sort()
+    return found
+
+
+def _is_type_checking_expr(expr: ast.expr) -> bool:
+    return (isinstance(expr, ast.Name) and expr.id == TYPE_CHECKING_NAME) or (
+        isinstance(expr, ast.Attribute) and expr.attr == TYPE_CHECKING_NAME
+    )
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    """Return True if ``test`` checks ``TYPE_CHECKING``."""
+    if _is_type_checking_expr(test):
+        return True
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(_is_type_checking_guard(v) for v in test.values)
+    return False
+
+
+def _is_not_type_checking_expr(test: ast.expr) -> bool:
+    return (
+        isinstance(test, ast.UnaryOp)
+        and isinstance(test.op, ast.Not)
+        and _is_type_checking_expr(test.operand)
+    )
+
+
+def _is_python_lib_module(name: str | None) -> bool:
+    return bool(
+        name
+        and (
+            name == PYTHON_LIB_DIR_NAME
+            or name.startswith(PYTHON_LIB_MODULE_PREFIX)
+        )
+    )
+
+
+class _PythonLibImportVisitor(ast.NodeVisitor):
+    """Collect runtime ``python_lib.*`` imports, skipping ``TYPE_CHECKING``."""
+
+    def __init__(self) -> None:
+        self.imports: list[tuple[str, str | None, int]] = []
+
+    def visit_If(self, node: ast.If) -> None:
+        if _is_type_checking_guard(node.test):
+            for stmt in node.orelse:
+                self.visit(stmt)
+            return
+        if _is_not_type_checking_expr(node.test):
+            for stmt in node.body:
+                self.visit(stmt)
+            return
+        self.generic_visit(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if _is_python_lib_module(alias.name):
+                self.imports.append((alias.name, None, node.lineno))
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.level == 0 and _is_python_lib_module(node.module):
+            mod = node.module
+            assert mod is not None
+            for alias in node.names:
+                self.imports.append((mod, alias.name, node.lineno))
+
+
+def _collect_python_lib_imports(
+    tree: ast.AST,
+) -> list[tuple[str, str | None, int]]:
+    """Return ``(module, imported_name_or_none, lineno)`` for ``python_lib``."""
+    visitor = _PythonLibImportVisitor()
+    visitor.visit(tree)
+    return visitor.imports
+
+
+def _modules_cover_import(
+    modules: Iterable[str],
+    ancestor_packages: Iterable[str],
+    mod: str,
+    imported_name: str | None,
+) -> bool:
+    """Return True if ``(mod, imported_name)`` is satisfied by bundled/declared
+    modules or their Python 3 namespace ancestor packages.
+    """
+    mod_set = modules if isinstance(modules, (set, frozenset)) else set(modules)
+    anc_set = (
+        ancestor_packages
+        if isinstance(ancestor_packages, (set, frozenset))
+        else set(ancestor_packages)
+    )
+    if mod in mod_set:
+        return True
+    if imported_name is None:
+        return mod in anc_set
+    if imported_name != "*":
+        full = f"{mod}.{imported_name}"
+        return full in mod_set or full in anc_set
+    return False
+
+
+def _resolve_safe_rel_path(base: Path, rel_path: str) -> Path | None:
+    """Resolve a relative POSIX path safely inside ``base`` without symlinks."""
+    if not rel_path or "\\" in rel_path or "\x00" in rel_path:
+        return None
+    pure = PurePosixPath(rel_path)
+    if pure.is_absolute() or not pure.parts:
+        return None
+    if any(part in ("", ".", "..") or ":" in part for part in pure.parts):
+        return None
+    cur = base
+    for part in pure.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        resolved_base = base.resolve()
+        resolved_cur = cur.resolve()
+        if (
+            resolved_cur != resolved_base
+            and resolved_base not in resolved_cur.parents
+        ):
+            return None
+    except OSError:
+        return None
+    return cur
+
+
+@rule("callbacks")
+class SharedPythonBundleIntegrity(Rule):
+    """Validates ``python_lib/`` syntax and shared-Python bundle integrity."""
+
+    id = "C025"
+    name = "shared-python-bundle-integrity"
+    description = (
+        "Validates python_lib/ syntax and _CXAS_SHARED_BUNDLE / "
+        "pythonEnvFiles bundling"
+    )
+    default_severity = Severity.ERROR
+    target = "app_config"
+
+    def _rel_path(self, path: Path, project_root: Path) -> str:
+        try:
+            return str(path.relative_to(project_root))
+        except ValueError:
+            return str(path)
+
+    def _check_shared_py_syntax(
+        self, app_root: Path, env_dir: Path, project_root: Path
+    ) -> list[LintResult]:
+        results: list[LintResult] = []
+        py_roots = [app_root / PYTHON_LIB_DIR_NAME]
+        if not env_dir.is_symlink():
+            py_roots.append(env_dir / PYTHON_ENV_CONTENT_DIR_NAME)
+
+        for py_root in py_roots:
+            for py_path in _iter_safe_py_files(py_root):
+                rel = self._rel_path(py_path, project_root)
+                try:
+                    src = py_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as e:
+                    results.append(
+                        self.make_result(
+                            file=rel,
+                            severity=Severity.ERROR,
+                            message=(
+                                "Failed to read shared Python file as "
+                                f"UTF-8: {e}"
+                            ),
+                            fix="Re-save the Python file using UTF-8 encoding.",
+                        )
+                    )
+                    continue
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        compile(src.removeprefix(UTF8_BOM), rel, "exec")
+                except (SyntaxError, ValueError) as e:
+                    msg = e.msg if isinstance(e, SyntaxError) else str(e)
+                    lineno = e.lineno if isinstance(e, SyntaxError) else None
+                    results.append(
+                        self.make_result(
+                            file=rel,
+                            line=lineno,
+                            severity=Severity.ERROR,
+                            message=(
+                                f"Syntax error in shared Python file: {msg}"
+                            ),
+                            fix="Fix the Python syntax error.",
+                        )
+                    )
+        return results
+
+    def _register_declared_module(
+        self,
+        rel_content: str,
+        declared_modules: set[str],
+        declared_ancestors: set[str],
+    ) -> None:
+        if not rel_content.endswith(PY_FILE_SUFFIX):
+            return
+        mod_name = rel_content.removesuffix(PY_FILE_SUFFIX).replace("/", ".")
+        if mod_name.endswith(INIT_MODULE_SUFFIX):
+            mod_name = mod_name.removesuffix(INIT_MODULE_SUFFIX)
+        declared_modules.add(mod_name)
+        parts = mod_name.split(".")
+        for i in range(1, len(parts)):
+            declared_ancestors.add(".".join(parts[:i]))
+
+    def _validate_env_entry_path(
+        self,
+        fp: object,
+        idx: int,
+        env_dir: Path,
+        content_root: Path,
+        content_safe: bool,
+        env_yaml_rel: str,
+    ) -> tuple[str | None, LintResult | None]:
+        if not isinstance(fp, str) or not fp.strip():
+            return None, self.make_result(
+                file=env_yaml_rel,
+                severity=Severity.ERROR,
+                message=(
+                    f"Entry #{idx} in pythonEnvFiles/pythonEnvFiles.yaml "
+                    "is missing a non-empty 'filePath'."
+                ),
+                fix=(
+                    "Provide a relative 'filePath' under content/ or "
+                    "re-generate pythonEnvFiles.yaml."
+                ),
+            )
+        target = _resolve_safe_rel_path(env_dir, fp)
+        if target is None:
+            return None, self.make_result(
+                file=env_yaml_rel,
+                severity=Severity.ERROR,
+                message=(
+                    f"Invalid or unsafe filePath '{fp}' in "
+                    "pythonEnvFiles/pythonEnvFiles.yaml."
+                ),
+                fix=(
+                    "Use a safe relative path under pythonEnvFiles/content/ "
+                    "with no symlinks or '..' segments."
+                ),
+            )
+        if not target.is_file():
+            return None, self.make_result(
+                file=env_yaml_rel,
+                severity=Severity.ERROR,
+                message=(
+                    f"Declared filePath '{fp}' in "
+                    "pythonEnvFiles/pythonEnvFiles.yaml does not exist on disk."
+                ),
+                fix=(
+                    "Re-run cxas build --native-python-env to sync "
+                    "pythonEnvFiles.yaml with content/."
+                ),
+            )
+        if not content_safe:
+            return None, self.make_result(
+                file=env_yaml_rel,
+                severity=Severity.ERROR,
+                message=(
+                    f"Declared filePath '{fp}' requires a non-symlink "
+                    "pythonEnvFiles/content/ directory."
+                ),
+                fix="Re-run cxas build --native-python-env.",
+            )
+        try:
+            return target.relative_to(content_root).as_posix(), None
+        except ValueError:
+            return None, self.make_result(
+                file=env_yaml_rel,
+                severity=Severity.ERROR,
+                message=(
+                    f"Declared filePath '{fp}' in "
+                    "pythonEnvFiles/pythonEnvFiles.yaml must reside under "
+                    "'content/'."
+                ),
+                fix=(
+                    "Place shared modules under pythonEnvFiles/content/ and "
+                    "re-generate pythonEnvFiles.yaml."
+                ),
+            )
+
+    def _validate_env_entry(
+        self,
+        entry: object,
+        idx: int,
+        env_dir: Path,
+        content_root: Path,
+        content_safe: bool,
+        env_yaml_rel: str,
+        declared_modules: set[str],
+        declared_ancestors: set[str],
+    ) -> list[LintResult]:
+        if not isinstance(entry, dict):
+            return [
+                self.make_result(
+                    file=env_yaml_rel,
+                    severity=Severity.ERROR,
+                    message=(
+                        f"Entry #{idx} in pythonEnvFiles/pythonEnvFiles.yaml "
+                        "must be a mapping with 'name' and 'filePath'."
+                    ),
+                    fix=(
+                        "Re-generate pythonEnvFiles/pythonEnvFiles.yaml with "
+                        "cxas build --native-python-env."
+                    ),
+                )
+            ]
+        results: list[LintResult] = []
+        entry_name = entry.get(PYTHON_ENV_ENTRY_NAME_KEY)
+        if not isinstance(entry_name, str) or not entry_name.strip():
+            results.append(
+                self.make_result(
+                    file=env_yaml_rel,
+                    severity=Severity.ERROR,
+                    message=(
+                        f"Entry #{idx} in {PYTHON_ENV_FILES_DIR_NAME}/"
+                        f"{PYTHON_ENV_MANIFEST_FILENAME} "
+                        f"is missing a non-empty "
+                        f"'{PYTHON_ENV_ENTRY_NAME_KEY}'."
+                    ),
+                    fix=(
+                        f"Provide a non-empty string "
+                        f"'{PYTHON_ENV_ENTRY_NAME_KEY}' or re-generate "
+                        f"{PYTHON_ENV_MANIFEST_FILENAME}."
+                    ),
+                )
+            )
+        rel_content, path_err = self._validate_env_entry_path(
+            entry.get(PYTHON_ENV_ENTRY_FILE_PATH_KEY),
+            idx,
+            env_dir,
+            content_root,
+            content_safe,
+            env_yaml_rel,
+        )
+        if path_err is not None:
+            results.append(path_err)
+        elif rel_content is not None:
+            self._register_declared_module(
+                rel_content, declared_modules, declared_ancestors
+            )
+        return results
+
+    def _validate_env_manifest(
+        self, env_dir: Path, project_root: Path
+    ) -> tuple[bool, set[str], set[str], list[LintResult]]:
+        declared_modules: set[str] = set()
+        declared_ancestors: set[str] = set()
+        env_yaml = env_dir / PYTHON_ENV_MANIFEST_FILENAME
+        if (
+            env_dir.is_symlink()
+            or not env_yaml.is_file()
+            or env_yaml.is_symlink()
+        ):
+            return False, declared_modules, declared_ancestors, []
+
+        env_yaml_rel = self._rel_path(env_yaml, project_root)
+        try:
+            parsed_env = yaml.safe_load(env_yaml.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+            return (
+                False,
+                declared_modules,
+                declared_ancestors,
+                [
+                    self.make_result(
+                        file=env_yaml_rel,
+                        severity=Severity.ERROR,
+                        message=(
+                            f"Failed to parse {PYTHON_ENV_FILES_DIR_NAME}/"
+                            f"{PYTHON_ENV_MANIFEST_FILENAME}: {e}"
+                        ),
+                        fix=(
+                            f"Fix or re-generate {PYTHON_ENV_FILES_DIR_NAME}/"
+                            f"{PYTHON_ENV_MANIFEST_FILENAME} with cxas build "
+                            "--native-python-env."
+                        ),
+                    )
+                ],
+            )
+
+        entries = (
+            parsed_env.get(PYTHON_ENV_MANIFEST_KEY)
+            if isinstance(parsed_env, dict)
+            else None
+        )
+        if not isinstance(entries, list):
+            return (
+                False,
+                declared_modules,
+                declared_ancestors,
+                [
+                    self.make_result(
+                        file=env_yaml_rel,
+                        severity=Severity.ERROR,
+                        message=(
+                            f"Invalid {PYTHON_ENV_FILES_DIR_NAME}/"
+                            f"{PYTHON_ENV_MANIFEST_FILENAME}: "
+                            "expected a YAML mapping with a "
+                            f"'{PYTHON_ENV_MANIFEST_KEY}' list."
+                        ),
+                        fix=(
+                            f"Re-generate {PYTHON_ENV_FILES_DIR_NAME}/"
+                            f"{PYTHON_ENV_MANIFEST_FILENAME} "
+                            "with cxas build --native-python-env."
+                        ),
+                    )
+                ],
+            )
+
+        content_root = env_dir / PYTHON_ENV_CONTENT_DIR_NAME
+        content_safe = not content_root.is_symlink() and content_root.is_dir()
+        results: list[LintResult] = []
+        for idx, entry in enumerate(entries, 1):
+            results.extend(
+                self._validate_env_entry(
+                    entry,
+                    idx,
+                    env_dir,
+                    content_root,
+                    content_safe,
+                    env_yaml_rel,
+                    declared_modules,
+                    declared_ancestors,
+                )
+            )
+        return True, declared_modules, declared_ancestors, results
+
+    def _report_missing_imports(
+        self,
+        rel: str,
+        py_lib_imports: list[tuple[str, str | None, int]],
+        covered_modules: Iterable[str],
+        covered_ancestors: Iterable[str],
+        *,
+        message_template: str,
+        fix: str,
+    ) -> list[LintResult]:
+        results: list[LintResult] = []
+        missing_reported: set[str] = set()
+        for mod, imp_name, lineno in py_lib_imports:
+            if _modules_cover_import(
+                covered_modules, covered_ancestors, mod, imp_name
+            ):
+                continue
+            label = f"{mod}.{imp_name}" if imp_name and imp_name != "*" else mod
+            if label in missing_reported:
+                continue
+            missing_reported.add(label)
+            results.append(
+                self.make_result(
+                    file=rel,
+                    line=lineno,
+                    severity=Severity.ERROR,
+                    message=message_template.format(label=label),
+                    fix=fix,
+                )
+            )
+        return results
+
+    def _check_single_entrypoint(
+        self,
+        py_path: Path,
+        project_root: Path,
+        *,
+        has_env_manifest: bool,
+        declared_modules: set[str],
+        declared_ancestors: set[str],
+        has_local_py_lib: bool,
+    ) -> list[LintResult]:
+        rel = self._rel_path(py_path, project_root)
+        try:
+            src = py_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return []
+
+        inspection = inspect_shared_bundle(src, py_path)
+        if inspection.error is not None:
+            return [
+                self.make_result(
+                    file=rel,
+                    severity=Severity.ERROR,
+                    message=inspection.error,
+                    fix=(
+                        "Re-bundle with cxas build or restore the "
+                        f'top-level `if {BUNDLE_SENTINEL_NAME} := "<sha256>":` '
+                        "block."
+                    ),
+                )
+            ]
+
+        clean_src = src.removeprefix(UTF8_BOM)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(clean_src, filename=rel)
+                compile(tree, rel, "exec")
+        except (SyntaxError, ValueError) as e:
+            msg = e.msg if isinstance(e, SyntaxError) else str(e)
+            lineno = e.lineno if isinstance(e, SyntaxError) else None
+            return [
+                self.make_result(
+                    file=rel,
+                    line=lineno,
+                    severity=Severity.ERROR,
+                    message=f"Syntax error in Python entrypoint: {msg}",
+                    fix="Fix the Python syntax error.",
+                )
+            ]
+
+        py_lib_imports = _collect_python_lib_imports(tree)
+        if not py_lib_imports:
+            return []
+
+        if inspection.has_bundle:
+            return self._report_missing_imports(
+                rel,
+                py_lib_imports,
+                inspection.bundled_modules,
+                inspection.ancestor_packages,
+                message_template=(
+                    "Imports '{label}' which is not included in the inline "
+                    f"{BUNDLE_SENTINEL_NAME} block."
+                ),
+                fix=(
+                    "Re-run cxas build to refresh the inline "
+                    f"{BUNDLE_SENTINEL_NAME} block."
+                ),
+            )
+        if has_env_manifest:
+            return self._report_missing_imports(
+                rel,
+                py_lib_imports,
+                declared_modules,
+                declared_ancestors,
+                message_template=(
+                    "Imports '{label}' which is missing from "
+                    f"{PYTHON_ENV_FILES_DIR_NAME}/"
+                    f"{PYTHON_ENV_CONTENT_DIR_NAME}/ or "
+                    f"{PYTHON_ENV_FILES_DIR_NAME}/"
+                    f"{PYTHON_ENV_MANIFEST_FILENAME}."
+                ),
+                fix=(
+                    "Re-run cxas build with --native-python-env or add the "
+                    f"missing module under {PYTHON_LIB_DIR_NAME}/."
+                ),
+            )
+        first_line = py_lib_imports[0][2]
+        if has_local_py_lib:
+            return [
+                self.make_result(
+                    file=rel,
+                    line=first_line,
+                    severity=Severity.WARNING,
+                    message=(
+                        f"Imports {PYTHON_LIB_MODULE_PREFIX}* without inline "
+                        f"{BUNDLE_SENTINEL_NAME} or "
+                        f"{PYTHON_ENV_FILES_DIR_NAME}; run "
+                        "cxas build before deploying to CES."
+                    ),
+                    fix=(
+                        f"Run cxas build to bundle {PYTHON_LIB_DIR_NAME}/ "
+                        "before pushing to CES."
+                    ),
+                )
+            ]
+        return [
+            self.make_result(
+                file=rel,
+                line=first_line,
+                severity=Severity.ERROR,
+                message=(
+                    f"Imports {PYTHON_LIB_MODULE_PREFIX}* with neither "
+                    f"{BUNDLE_SENTINEL_NAME} nor {PYTHON_ENV_FILES_DIR_NAME} — "
+                    "guaranteed ModuleNotFoundError in CES runtime."
+                ),
+                fix=(
+                    f"Provide {PYTHON_LIB_DIR_NAME}/ and bundle via "
+                    f"cxas build, or remove the {PYTHON_LIB_DIR_NAME} import."
+                ),
+            )
+        ]
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        app_root = (
+            file_path.parent
+            if file_path.name in ("app.json", "app.yaml", "app.yml")
+            else (context.app_root or context.app_dir)
+        )
+        env_dir = app_root / PYTHON_ENV_FILES_DIR_NAME
+        results = self._check_shared_py_syntax(
+            app_root, env_dir, context.project_root
+        )
+        (
+            has_env_manifest,
+            declared_modules,
+            declared_ancestors,
+            manifest_results,
+        ) = self._validate_env_manifest(env_dir, context.project_root)
+        results.extend(manifest_results)
+
+        local_py_lib = app_root / PYTHON_LIB_DIR_NAME
+        has_local_py_lib = (
+            local_py_lib.is_dir() and not local_py_lib.is_symlink()
+        )
+        entry_files = _iter_safe_py_files(
+            app_root / AGENTS_DIR_NAME
+        ) + _iter_safe_py_files(app_root / TOOLS_DIR_NAME)
+        for py_path in entry_files:
+            results.extend(
+                self._check_single_entrypoint(
+                    py_path,
+                    context.project_root,
+                    has_env_manifest=has_env_manifest,
+                    declared_modules=declared_modules,
+                    declared_ancestors=declared_ancestors,
+                    has_local_py_lib=has_local_py_lib,
+                )
+            )
+        return results

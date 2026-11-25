@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import ast
 import filecmp
+import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tokenize
 import zipfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -34,9 +38,16 @@ from cxas_scrapi.build.builder import (
     _render_python_source,
     _render_string_token,
     build_all,
+    build_app,
     merge_app_config,
 )
 from cxas_scrapi.build.manifests import ManifestError
+from cxas_scrapi.cli.main import get_parser
+from cxas_scrapi.core.python_bundler import (
+    BUNDLE_SENTINEL_NAME,
+    MAX_TOTAL_ARCHIVE_BYTES,
+    PythonBundlerError,
+)
 from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.linter import (
     Discovery,
@@ -72,7 +83,6 @@ from tests.cxas_scrapi.build_fixtures import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
 
 def test_build_all_pruning_tokens_deployments_and_determinism(
@@ -2614,3 +2624,580 @@ def test_legacy_fstring_equals_aligned_format_spec_and_walrus(
     exec(f"out = {rendered_walrus}", ns_walrus)
     assert ns_walrus["x"] == -42
     assert ns_walrus["out"] == "-00042"
+
+
+def _run_build_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(repo_root / "src")
+    env["CXAS_EXPERIMENTAL_PROFILES"] = "1"
+    return subprocess.run(
+        [sys.executable, "-m", "cxas_scrapi.cli.main", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def _make_python_lib_build_workspace(
+    tmp_path: Path, *, display_name: str = 'O\'Brien "Café"\nLine2 — 日本語'
+) -> tuple[Path, Path]:
+    core = tmp_path / "core"
+    (core / "python_lib").mkdir(parents=True)
+    (core / "python_lib" / "__init__.py").write_text("", encoding="utf-8")
+    (core / "python_lib" / "branding.py").write_text(
+        "from __future__ import annotations\n"
+        'BRAND_NAME = "@@profile.display_name@@"\n'
+        "def greet(user: str) -> str:\n"
+        '    return f"Welcome to {BRAND_NAME}, {user}!"\n',
+        encoding="utf-8",
+    )
+    (core / "python_lib" / "web_only.py").write_text(
+        'WIDGET = "rich_card"\n', encoding="utf-8"
+    )
+    cb = (
+        core
+        / "agents"
+        / "root_agent"
+        / "before_model_callbacks"
+        / "cb_1"
+        / "python_code.py"
+    )
+    cb.parent.mkdir(parents=True)
+    cb.write_text(
+        "from __future__ import annotations\n"
+        "from python_lib.branding import greet as brand_greet\n"
+        "{@startChannel_WEB}\n"
+        "import python_lib.web_only\n"
+        "{@endChannel_WEB}\n"
+        'LABEL = "@@profile.display_name@@"\n'
+        "def run() -> tuple[str, str]:\n"
+        '    return (LABEL, brand_greet("Alice"))\n',
+        encoding="utf-8",
+    )
+    (core / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps({"displayName": "root_agent"}), encoding="utf-8"
+    )
+    (core / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Hi @@profile.display_name@@.\n", encoding="utf-8"
+    )
+    (core / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "App @@profile.profile_id@@",
+                "rootAgent": "root_agent",
+                "variableDeclarations": [
+                    {
+                        "name": "feature_flag",
+                        "schema": {"type": "BOOLEAN", "default": "$env_var"},
+                    },
+                    {
+                        "name": "api_host",
+                        "schema": {"type": "STRING", "default": "$env_var"},
+                    },
+                ],
+                "loggingSettings": {
+                    "bigqueryExportSettings": {"enabled": "$env_var"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (core / "environment.json").write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {"name": "feature_flag", "schema": {"default": True}},
+                        {
+                            "name": "api_host",
+                            "schema": {"default": "api.prod.example.com"},
+                        },
+                    ],
+                    "loggingSettings": {
+                        "bigqueryExportSettings": {"enabled": "true"}
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifests = tmp_path / "manifests"
+    bdir = manifests / "profiles" / "brand_x"
+    bdir.mkdir(parents=True)
+    (bdir / "identity.yaml").write_text(
+        yaml.safe_dump({"profile_id": "brand_x", "display_name": display_name}),
+        encoding="utf-8",
+    )
+    (bdir / "channel_policy.yaml").write_text(
+        "profile_id: brand_x\n"
+        "channels:\n"
+        "  WEB:\n"
+        "    supported_modalities: [TEXT]\n"
+        "  VOICE_TELEPHONY:\n"
+        "    supported_modalities: [AUDIO]\n",
+        encoding="utf-8",
+    )
+    (manifests / "envs").mkdir(parents=True)
+    (manifests / "envs" / "prod.yaml").write_text(
+        "environment: prod\n", encoding="utf-8"
+    )
+    return core, manifests
+
+
+def test_cli_build_native_python_env_flag_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    parser = get_parser()
+    parsed = parser.parse_args(
+        [
+            "build",
+            "--core-dir",
+            "c",
+            "--manifests-dir",
+            "m",
+            "--env",
+            "prod",
+            "--out",
+            "o",
+            "--all",
+            "--native-python-env",
+        ]
+    )
+    assert parsed.native_python_env is True
+
+
+def test_build_app_bundles_shared_python_and_native_mode(
+    tmp_path: Path,
+) -> None:
+    entrypoint = (
+        "import python_lib.guards\n"
+        "def before_model_callback(cb, llm_request):\n"
+        "    return python_lib.guards.check()\n"
+    )
+    core_dir = tmp_path / "core"
+    (core_dir / "python_lib").mkdir(parents=True)
+    (core_dir / "python_lib" / "guards.py").write_text(
+        'PROFILE = "@@profile.profile_id@@"\ndef check():\n    return PROFILE\n',
+        encoding="utf-8",
+    )
+    cb_rel = "agents/root_agent/before_model_callbacks/cb_1/python_code.py"
+    (core_dir / cb_rel).parent.mkdir(parents=True)
+    (core_dir / cb_rel).write_text(entrypoint, encoding="utf-8")
+    (core_dir / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps({"displayName": "root_agent"}), encoding="utf-8"
+    )
+    (core_dir / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Hi.", encoding="utf-8"
+    )
+    (core_dir / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+
+    manifests = tmp_path / "manifests"
+    profile_dir = manifests / "profiles" / "brand_a"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "identity.yaml").write_text(
+        "profile_id: brand_a\ndisplay_name: Brand A\n", encoding="utf-8"
+    )
+    (profile_dir / "channel_policy.yaml").write_text(
+        "profile_id: brand_a\nchannels:\n  WEB:\n    supported_modalities: [TEXT]\n",
+        encoding="utf-8",
+    )
+    (manifests / "envs").mkdir(parents=True)
+    (manifests / "envs" / "prod.yaml").write_text(
+        "environment: prod\n", encoding="utf-8"
+    )
+
+    out_bundled = tmp_path / "dist_bundled"
+    rep = build_app(
+        core_dir,
+        manifests,
+        "brand_a",
+        "WEB",
+        "prod",
+        out_bundled,
+        package_zip=True,
+    )
+    assert f"if {BUNDLE_SENTINEL_NAME} :=" in (out_bundled / cb_rel).read_text(
+        "utf-8"
+    )
+    assert rep.zip_path is not None
+    with zipfile.ZipFile(rep.zip_path) as z:
+        assert f"if {BUNDLE_SENTINEL_NAME} :=" in z.read(
+            f"agent/{cb_rel}"
+        ).decode("utf-8")
+        assert not any(
+            n.startswith(("python_lib/", "agent/python_lib/"))
+            for n in z.namelist()
+        )
+
+    out_native = tmp_path / "dist_native"
+    rep_native = build_app(
+        core_dir,
+        manifests,
+        "brand_a",
+        "WEB",
+        "prod",
+        out_native,
+        package_zip=True,
+        native_python_env=True,
+    )
+    assert (out_native / cb_rel).read_text("utf-8") == entrypoint
+    assert (out_native / "pythonEnvFiles" / "pythonEnvFiles.yaml").is_file()
+    assert rep_native.zip_path is not None
+    with zipfile.ZipFile(rep_native.zip_path) as z:
+        assert z.read(f"agent/{cb_rel}").decode("utf-8") == entrypoint
+        assert "agent/pythonEnvFiles/pythonEnvFiles.yaml" in z.namelist()
+        assert not any(
+            n.startswith(("python_lib/", "agent/python_lib/"))
+            for n in z.namelist()
+        )
+
+
+def test_build_app_zip_archive_32mib_exact_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert MAX_TOTAL_ARCHIVE_BYTES == 32 * 1024 * 1024
+    core, manifests = _make_python_lib_build_workspace(tmp_path)
+
+    probe_out = tmp_path / "probe"
+    probe_rep = build_app(
+        core, manifests, "brand_x", "WEB", "prod", probe_out, package_zip=True
+    )
+    assert probe_rep.zip_path is not None
+    with zipfile.ZipFile(probe_rep.zip_path) as zf:
+        exact_bytes = sum(info.file_size for info in zf.infolist())
+
+    monkeypatch.setattr(builder_mod, "MAX_TOTAL_ARCHIVE_BYTES", exact_bytes)
+    ok_rep = build_app(
+        core,
+        manifests,
+        "brand_x",
+        "WEB",
+        "prod",
+        tmp_path / "exact_ok",
+        package_zip=True,
+    )
+    assert ok_rep.zip_path is not None
+    assert ok_rep.zip_path.is_file()
+
+    monkeypatch.setattr(builder_mod, "MAX_TOTAL_ARCHIVE_BYTES", exact_bytes - 1)
+    with pytest.raises(BuildError, match="exceeds total archive budget"):
+        build_app(
+            core,
+            manifests,
+            "brand_x",
+            "WEB",
+            "prod",
+            tmp_path / "over_limit",
+            package_zip=True,
+        )
+
+
+def test_build_profile_tokens_in_python_lib_and_channel_treeshaking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, manifests = _make_python_lib_build_workspace(tmp_path)
+
+    out_web = tmp_path / "dist_web"
+    rep_web = build_app(
+        core, manifests, "brand_x", "WEB", "prod", out_web, package_zip=True
+    )
+    out_voice = tmp_path / "dist_voice"
+    rep_voice = build_app(
+        core,
+        manifests,
+        "brand_x",
+        "VOICE_TELEPHONY",
+        "prod",
+        out_voice,
+        package_zip=True,
+    )
+    assert rep_web.zip_path is not None
+    assert rep_voice.zip_path is not None
+
+    cb_rel = "agents/root_agent/before_model_callbacks/cb_1/python_code.py"
+    with zipfile.ZipFile(rep_web.zip_path) as zf:
+        assert not any(
+            n.startswith(("python_lib/", "agent/python_lib/"))
+            for n in zf.namelist()
+        )
+        web_cb = zf.read(f"agent/{cb_rel}").decode("utf-8")
+        assert "python_lib/web_only.py" in web_cb
+        for mod in [
+            m
+            for m in list(sys.modules)
+            if m == "python_lib" or m.startswith("python_lib.")
+        ]:
+            monkeypatch.delitem(sys.modules, mod, raising=False)
+        ns: dict[str, object] = {}
+        exec(web_cb, ns)
+        label, greeting = ns["run"]()  # type: ignore[operator]
+        expected_name = 'O\'Brien "Café"\nLine2 — 日本語'
+        assert label == expected_name
+        assert greeting == f"Welcome to {expected_name}, Alice!"
+
+    with zipfile.ZipFile(rep_voice.zip_path) as zf:
+        assert not any(
+            n.startswith(("python_lib/", "agent/python_lib/"))
+            for n in zf.namelist()
+        )
+        voice_cb = zf.read(f"agent/{cb_rel}").decode("utf-8")
+        assert "python_lib/web_only.py" not in voice_cb
+
+
+def test_build_zip_with_python_lib_env_var_booleans_and_determinism(
+    tmp_path: Path,
+) -> None:
+    core, manifests = _make_python_lib_build_workspace(tmp_path)
+    rep1 = build_app(
+        core,
+        manifests,
+        "brand_x",
+        "WEB",
+        "prod",
+        tmp_path / "out1",
+        package_zip=True,
+    )
+    rep2 = build_app(
+        core,
+        manifests,
+        "brand_x",
+        "WEB",
+        "prod",
+        tmp_path / "out2",
+        package_zip=True,
+    )
+    assert rep1.zip_path is not None
+    assert rep2.zip_path is not None
+
+    sha1 = hashlib.sha256(rep1.zip_path.read_bytes()).hexdigest()
+    sha2 = hashlib.sha256(rep2.zip_path.read_bytes()).hexdigest()
+    assert sha1 == sha2
+
+    with zipfile.ZipFile(rep1.zip_path) as zf:
+        app_cfg = json.loads(zf.read("agent/app.json").decode("utf-8"))
+        assert (
+            app_cfg["loggingSettings"]["bigqueryExportSettings"]["enabled"]
+            is True
+        )
+        decls = {
+            d["name"]: d["schema"]["default"]
+            for d in app_cfg["variableDeclarations"]
+        }
+        assert decls["feature_flag"] is True
+        assert decls["api_host"] == "api.prod.example.com"
+
+
+def test_cli_build_native_python_env_zip_e2e(tmp_path: Path) -> None:
+    r_help = _run_build_cli(["build", "--help"])
+    assert r_help.returncode == 0, r_help.stderr
+    assert "--native-python-env" in r_help.stdout
+
+    core, manifests = _make_python_lib_build_workspace(tmp_path)
+    out_native = tmp_path / "cli_native"
+    r_build = _run_build_cli(
+        [
+            "build",
+            "--core-dir",
+            str(core),
+            "--manifests-dir",
+            str(manifests),
+            "--profile",
+            "brand_x",
+            "--channel",
+            "WEB",
+            "--env",
+            "prod",
+            "--out",
+            str(out_native),
+            "--native-python-env",
+            "--zip",
+        ]
+    )
+    assert r_build.returncode == 0, r_build.stderr
+    assert (out_native / "pythonEnvFiles" / "pythonEnvFiles.yaml").is_file()
+    cb_rel = "agents/root_agent/before_model_callbacks/cb_1/python_code.py"
+    assert BUNDLE_SENTINEL_NAME not in (out_native / cb_rel).read_text("utf-8")
+
+    zips = list(out_native.glob("*.zip"))
+    assert len(zips) == 1
+    with zipfile.ZipFile(zips[0]) as zf:
+        assert "agent/pythonEnvFiles/pythonEnvFiles.yaml" in zf.namelist()
+        assert not any(
+            n.startswith(("python_lib/", "agent/python_lib/"))
+            for n in zf.namelist()
+        )
+        assert BUNDLE_SENTINEL_NAME not in zf.read(f"agent/{cb_rel}").decode(
+            "utf-8"
+        )
+
+
+def test_build_app_rejects_symlinks_in_core_python_lib(tmp_path: Path) -> None:
+    secret = tmp_path / "outside_secret.py"
+    secret.write_text(
+        "SECRET = 'EXFILTRATED_VIA_BUILD_APP'\n", encoding="utf-8"
+    )
+    core, manifests = _make_python_lib_build_workspace(tmp_path / "ws")
+    os.symlink(secret, core / "python_lib" / "leak.py")
+    cb = (
+        core
+        / "agents"
+        / "root_agent"
+        / "before_model_callbacks"
+        / "cb_leak"
+        / "python_code.py"
+    )
+    cb.parent.mkdir(parents=True)
+    cb.write_text(
+        "import python_lib.leak\ndef run():\n    return python_lib.leak.SECRET\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises((BuildError, PythonBundlerError, ValueError)):
+        build_app(
+            core,
+            manifests,
+            "brand_x",
+            "WEB",
+            "prod",
+            tmp_path / "dist_leak",
+            package_zip=True,
+        )
+
+
+def test_cli_build_non_utf8_python_lib_clean_error(tmp_path: Path) -> None:
+    core, manifests = _make_python_lib_build_workspace(tmp_path / "cli_enc")
+    (core / "python_lib" / "bad_enc.py").write_bytes(b"\xff\xfe\x00invalid\n")
+    r = _run_build_cli(
+        [
+            "build",
+            "--core-dir",
+            str(core),
+            "--manifests-dir",
+            str(manifests),
+            "--profile",
+            "brand_x",
+            "--channel",
+            "WEB",
+            "--env",
+            "prod",
+            "--out",
+            str(tmp_path / "cli_enc_out"),
+        ]
+    )
+    assert r.returncode != 0
+    assert "Traceback" not in r.stderr
+
+
+def test_build_app_rejects_syntax_errors_in_native_and_unimported_python_lib(
+    tmp_path: Path,
+) -> None:
+    core_native, manifests_native = _make_python_lib_build_workspace(
+        tmp_path / "ws_native"
+    )
+    (core_native / "python_lib" / "branding.py").write_text(
+        "def broken_native(:\n    pass\n", encoding="utf-8"
+    )
+    with pytest.raises(BuildError):
+        build_app(
+            core_native,
+            manifests_native,
+            "brand_x",
+            "WEB",
+            "prod",
+            tmp_path / "dist_native_broken",
+            package_zip=True,
+            native_python_env=True,
+        )
+
+    core_unused, manifests_unused = _make_python_lib_build_workspace(
+        tmp_path / "ws_unused"
+    )
+    (core_unused / "python_lib" / "unused_broken.py").write_text(
+        "def broken_unused(:\n    pass\n", encoding="utf-8"
+    )
+    with pytest.raises(BuildError):
+        build_app(
+            core_unused,
+            manifests_unused,
+            "brand_x",
+            "WEB",
+            "prod",
+            tmp_path / "dist_unused_broken",
+            package_zip=True,
+        )
+
+
+def test_build_app_preserves_custom_python_env_entries_and_rejects_top_level_return(
+    tmp_path: Path,
+) -> None:
+    core, manifests = _make_python_lib_build_workspace(tmp_path / "ws_custom")
+    env_dir = core / "pythonEnvFiles"
+    (env_dir / "content").mkdir(parents=True)
+    (env_dir / "content" / "custom.py").write_text(
+        "CUSTOM = True\n", encoding="utf-8"
+    )
+    (env_dir / "pythonEnvFiles.yaml").write_text(
+        yaml.dump(
+            {
+                "pythonEnvFiles": [
+                    {
+                        "name": "python-lib-branding",
+                        "filePath": "content/custom.py",
+                    }
+                ]
+            },
+            default_flow_style=False,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "dist_custom"
+    build_app(
+        core,
+        manifests,
+        "brand_x",
+        "WEB",
+        "prod",
+        out_dir,
+        package_zip=True,
+    )
+    manifest = yaml.safe_load(
+        (out_dir / "pythonEnvFiles" / "pythonEnvFiles.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    entries = manifest["pythonEnvFiles"]
+    by_path = {e["filePath"]: e for e in entries}
+    assert "content/custom.py" in by_path
+    assert by_path["content/custom.py"]["name"] == "python-lib-branding"
+    assert "content/python_lib/branding.py" in by_path
+    assert (
+        by_path["content/python_lib/branding.py"]["name"]
+        != "python-lib-branding"
+    )
+
+    core_bad, manifests_bad = _make_python_lib_build_workspace(
+        tmp_path / "ws_bad_return"
+    )
+    (core_bad / "python_lib" / "branding.py").write_text(
+        "return 1\n", encoding="utf-8"
+    )
+    with pytest.raises(BuildError):
+        build_app(
+            core_bad,
+            manifests_bad,
+            "brand_x",
+            "WEB",
+            "prod",
+            tmp_path / "dist_bad_return",
+            package_zip=True,
+        )
