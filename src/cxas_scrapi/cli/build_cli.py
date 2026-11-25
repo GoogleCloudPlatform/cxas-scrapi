@@ -30,6 +30,7 @@ from cxas_scrapi.build.builder import (
 )
 from cxas_scrapi.build.manifests import ManifestError
 from cxas_scrapi.core.contracts import descriptor_path_for_archive
+from cxas_scrapi.core.hooks import PackageHookError
 from cxas_scrapi.core.packaging import package_app_archive
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ def _run_all_builds(args: argparse.Namespace) -> None:
         out_root=args.out,
         environment=args.env,
         package_zip=args.zip,
+        native_python_env=getattr(args, "native_python_env", False),
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports]))
@@ -74,6 +76,7 @@ def _run_single_build(args: argparse.Namespace) -> None:
         environment=args.env,
         out_dir=args.out,
         package_zip=args.zip,
+        native_python_env=getattr(args, "native_python_env", False),
     )
     if args.json:
         print(report.model_dump_json())
@@ -88,7 +91,7 @@ def app_build(args: argparse.Namespace) -> None:
             _run_all_builds(args)
         else:
             _run_single_build(args)
-    except (BuildError, ManifestError) as exc:
+    except (BuildError, ManifestError, PackageHookError) as exc:
         print(f"Build Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -143,6 +146,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     parser_build.add_argument(
         "--json", action="store_true", help="Emit JSON build report(s)."
+    )
+    parser_build.add_argument(
+        "--native-python-env",
+        action="store_true",
+        help="Synthesize pythonEnvFiles.yaml without mutating python_code.py.",
     )
     parser_build.set_defaults(func=app_build)
 

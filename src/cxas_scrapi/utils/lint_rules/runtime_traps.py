@@ -46,6 +46,7 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
+from cxas_scrapi.utils.python_ast import is_type_checking_guard
 
 VARIABLE_COUNT_WARNING_LIMIT = 95
 LLM_POLICY_GUARDRAIL_LIMIT = 10
@@ -737,16 +738,6 @@ class CallbackLlmResponseTraps(Rule):
 # ── Sandbox Typing & Blocked Imports (C019 across callbacks & tools) ─────
 
 
-def _is_type_checking_guard(test: ast.expr) -> bool:
-    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-        return True
-    return (
-        isinstance(test, ast.Attribute)
-        and test.attr == "TYPE_CHECKING"
-        and isinstance(test.value, ast.Name)
-    )
-
-
 def _check_sandbox_typing_and_imports(
     rule_obj: Rule, rel: str, content: str
 ) -> list[LintResult]:
@@ -762,7 +753,7 @@ def _check_sandbox_typing_and_imports(
     def _walk_runtime(nodes: list[ast.stmt]) -> None:
         nonlocal has_future_annotations, uses_thread_pool
         for stmt in nodes:
-            if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
+            if isinstance(stmt, ast.If) and is_type_checking_guard(stmt.test):
                 continue
             if isinstance(stmt, ast.Import):
                 for alias in stmt.names:
