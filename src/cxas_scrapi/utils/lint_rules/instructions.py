@@ -20,9 +20,12 @@ Validates agent instruction files against CXAS design guide best practices.
 import ast
 import contextlib
 import re
-import warnings
 from pathlib import Path
 
+from cxas_scrapi.utils.app_workspace import (
+    _find_dir_config,
+    _load_config_dict,
+)
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -31,17 +34,18 @@ from cxas_scrapi.utils.linter import (
     find_agent_config,
     load_structured_config,
     rule,
+    safe_ast_parse,
 )
 
 TOOL_REF_PATTERN = re.compile(r"\{@TOOL:\s*([^}]+)\}")
 
 
 def _load_agent_config(file_path: Path) -> tuple[dict | None, Path | None]:
-    """Load the agent config adjacent to an instruction file."""
-    cfg_path = find_agent_config(file_path.parent)
+    """Load the agent JSON/YAML config adjacent to an instruction file."""
+    cfg_path = _find_dir_config(file_path.parent)
     if cfg_path is None:
         return None, None
-    return load_structured_config(cfg_path), cfg_path
+    return _load_config_dict(cfg_path), cfg_path
 
 
 def _extract_tool_refs(content: str) -> set[str]:
@@ -358,11 +362,8 @@ def _extract_py_tool_refs_and_dags(
     """Extract candidate tool references and ``*_dag`` calls from Python AST."""
     matched: set[str] = set()
     dags: set[str] = set()
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(text)
-    except SyntaxError:
+    tree = safe_ast_parse(text)
+    if tree is None:
         for tool in candidate_tools:
             if re.search(rf"\btools\.{re.escape(tool)}\b", text):
                 matched.add(tool)
@@ -480,13 +481,20 @@ class UnusedToolInConfig(Rule):
         if not config or cfg_path is None:
             return []
 
-        config_tools = set(config.get("tools") or [])
+        raw_tools = config.get("tools")
+        config_tools = (
+            {t for t in raw_tools if isinstance(t, str)}
+            if isinstance(raw_tools, list)
+            else set()
+        )
         instruction_refs = _extract_tool_refs(content)
         app_root = context.app_root or file_path.parent.parent.parent
         global_inst = app_root / "global_instruction.txt"
         if global_inst.exists():
-            with contextlib.suppress(OSError):
-                instruction_refs |= _extract_tool_refs(global_inst.read_text())
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                instruction_refs |= _extract_tool_refs(
+                    global_inst.read_text(encoding="utf-8")
+                )
 
         unused = config_tools - instruction_refs - {"end_session"}
         if unused:
@@ -532,7 +540,11 @@ class MissingCurrentDate(Rule):
         """Check if global_instruction.txt already references current_date."""
         global_inst = context.app_dir / "global_instruction.txt"
         if global_inst.exists():
-            return bool(self.VALID_PATTERNS.search(global_inst.read_text()))
+            try:
+                text = global_inst.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return False
+            return bool(self.VALID_PATTERNS.search(text))
         return False
 
     def _all_agent_instructions_have_date(self, context: LintContext) -> bool:
@@ -544,10 +556,13 @@ class MissingCurrentDate(Rule):
             if not agent_dir.is_dir():
                 continue
             inst = agent_dir / "instruction.txt"
-            if inst.exists() and not self.VALID_PATTERNS.search(
-                inst.read_text()
-            ):
-                return False
+            if inst.exists():
+                try:
+                    text = inst.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if not self.VALID_PATTERNS.search(text):
+                    return False
         return True
 
     def check(
