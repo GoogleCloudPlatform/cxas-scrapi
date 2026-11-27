@@ -60,6 +60,8 @@ from cxas_scrapi.utils.app_workspace import (
     ToolsetResolution,  # noqa: F401
     ToolsetValidationBehavior,
     _build_agent_ref_resolver,
+    _discover_agent_entries,
+    _extract_dict_agent_refs,  # noqa: F401
     _find_cycles,  # noqa: F401
     _find_dir_config,
     _iter_subdirs,
@@ -360,6 +362,9 @@ class LintContext:
     _workspace_cache: dict[Path, AppWorkspace] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _agent_ref_resolver_cache: dict[
+        Path, typing.Callable[[typing.Any], str | None]
+    ] = field(default_factory=dict, repr=False)
 
     @property
     def workspace(self) -> AppWorkspace | None:
@@ -394,6 +399,25 @@ class LintContext:
     @property
     def all_known_tools(self) -> set:
         return self.all_tool_names | self.platform_tools
+
+    def get_agent_ref_resolver(
+        self, app_root: Path
+    ) -> typing.Callable[[typing.Any], str | None]:
+        """Return a cached resolver mapping agent references to dir names."""
+        try:
+            cache_key = app_root.resolve()
+        except OSError:
+            cache_key = app_root
+        cached = self._agent_ref_resolver_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        agent_dirs, agent_configs, _, _ = _discover_agent_entries(app_root)
+        resolver = _build_agent_ref_resolver(
+            set(self.all_agent_names) | set(agent_dirs.keys()),
+            agent_configs,
+        )
+        self._agent_ref_resolver_cache[cache_key] = resolver
+        return resolver
 
     def get_model_for_agent(self, agent_name: str) -> str | None:
         """Get agent-configured model (or fallback to app-level model)."""
@@ -762,11 +786,16 @@ class Discovery:
         return result
 
     def discover_evals(self) -> dict[str, Path]:
-        """Return ``{filename: path}`` for all eval YAMLs."""
+        """Return ``{filename: path}`` for all eval ``.yaml``/``.yml`` files."""
         result = {}
         if not self.evals_dir.exists():
             return result
-        for yaml_path in sorted(self.evals_dir.rglob("*.yaml")):
+        for yaml_path in sorted(
+            p
+            for pat in ("*.yaml", "*.yml")
+            for p in self.evals_dir.rglob(pat)
+            if not p.is_symlink()
+        ):
             rel = str(yaml_path.relative_to(self.evals_dir))
             result[rel] = yaml_path
         return result

@@ -812,12 +812,9 @@ def _parse_openapi_toolset_tools(
     toolset_name: str,
     allowed_tool_ids: list[str] | None,
 ) -> list[str]:
-    """Parse tool names from an OpenAPI toolset schema YAML file."""
-    try:
-        schema = yaml.safe_load(schema_file.read_text(encoding="utf-8")) or {}
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return []
-    if not isinstance(schema, dict):
+    """Parse tool names from an OpenAPI toolset schema config file."""
+    schema = _load_config_dict(schema_file)
+    if schema is None:
         return []
     paths = schema.get("paths")
     if not isinstance(paths, dict):
@@ -849,23 +846,20 @@ def get_toolset_tools(
         return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
 
     toolset_dir = app_root / "toolsets" / toolset_name
-    json_file = toolset_dir / f"{toolset_name}.json"
-    if not json_file.exists():
-        return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
-
-    try:
-        config = json.loads(json_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
-    if not isinstance(config, dict):
+    cfg_file = _find_dir_config(toolset_dir)
+    config = _load_config_dict(cfg_file) if cfg_file is not None else None
+    if config is None:
         return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
 
     if any(k in config for k in FIELD_OPEN_API_TOOLSET):
-        schema_file = toolset_dir / "open_api_toolset" / "open_api_schema.yaml"
-        if not schema_file.exists():
-            return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
-        tools = _parse_openapi_toolset_tools(
-            schema_file, toolset_name, allowed_tool_ids
+        schema_dir = toolset_dir / "open_api_toolset"
+        schema_file = _find_dir_config(schema_dir, "open_api_schema")
+        tools = (
+            _parse_openapi_toolset_tools(
+                schema_file, toolset_name, allowed_tool_ids
+            )
+            if schema_file is not None
+            else []
         )
         return ToolsetResolution(
             behavior=ToolsetValidationBehavior.STRICT, tools=tools
