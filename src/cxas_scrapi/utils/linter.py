@@ -732,11 +732,16 @@ class Discovery:
         return result
 
     def discover_evals(self) -> dict[str, Path]:
-        """Return ``{filename: path}`` for all eval YAMLs."""
+        """Return ``{filename: path}`` for all eval ``.yaml``/``.yml`` files."""
         result = {}
         if not self.evals_dir.exists():
             return result
-        for yaml_path in sorted(self.evals_dir.rglob("*.yaml")):
+        for yaml_path in sorted(
+            p
+            for pat in ("*.yaml", "*.yml")
+            for p in self.evals_dir.rglob(pat)
+            if not p.is_symlink()
+        ):
             rel = str(yaml_path.relative_to(self.evals_dir))
             result[rel] = yaml_path
         return result

@@ -22,25 +22,27 @@ configs reference missing/unused guardrails, toolsets, or code/schema
 files).
 """
 
-import json
 import re
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
-import yaml
-
 from cxas_scrapi.utils.app_workspace import (
     APP_CONFIG_NAMES,
     CONFIG_EXTENSIONS,
+    FIELD_CHILD_AGENTS,
     AgentGraph,
     LocalResource,
     ToolsetValidationBehavior,
+    _extract_dict_agent_refs,
     _load_config_dict,
+    extract_resource_ref_candidates,
+    get_field,
     get_toolset_tools,
     load_dir_config,
     match_local_resources,
     normalize_path,
+    parse_config_content,
     rel_to_project,
     resolve_app_root,
     resolve_safe_app_file,
@@ -76,25 +78,24 @@ class AgentToolReferences(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         agent_dir = file_path.parent
-        agent_json = agent_dir / f"{agent_dir.name}.json"
-        if not agent_json.exists():
-            return []
-
-        try:
-            agent_config = json.loads(agent_json.read_text())
-        except (json.JSONDecodeError, OSError):
+        agent_config, agent_json = load_dir_config(agent_dir)
+        if agent_config is None or agent_json is None:
             return []
 
         app_root = file_path.parent.parent.parent
 
+        raw_tools = agent_config.get("tools")
         known_tools = (
-            set(agent_config.get("tools", [])) | context.platform_tools
-        )
+            {t for t in raw_tools if isinstance(t, str)}
+            if isinstance(raw_tools, list)
+            else set()
+        ) | context.platform_tools
 
         bypass_prefixes = set()
 
         # Resolve toolsets and add their tools to known_tools
-        for ts_entry in agent_config.get("toolsets", []):
+        raw_toolsets = agent_config.get("toolsets")
+        for ts_entry in raw_toolsets if isinstance(raw_toolsets, list) else []:
             if isinstance(ts_entry, dict):
                 toolset_name = ts_entry.get("toolset")
                 allowed_tool_ids = ts_entry.get("toolIds") or ts_entry.get(
@@ -194,16 +195,16 @@ class CallbackFileReferences(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        try:
-            agent_config = json.loads(content)
-        except json.JSONDecodeError:
+        agent_config = parse_config_content(file_path, content)
+        if agent_config is None:
             return []
 
         results = []
         code_paths = [
             cb.get("pythonCode", "")
             for cb_type in _CALLBACK_TYPES
-            for cb in agent_config.get(cb_type, [])
+            for cb in (agent_config.get(cb_type) or [])
+            if isinstance(cb, dict)
         ]
         for code_path in filter(None, code_paths):
             resolved = _resolve_path(context.app_dir, code_path)
@@ -222,9 +223,29 @@ class CallbackFileReferences(Rule):
         return results
 
 
+def _extract_child_agent_candidates(
+    child_entry: object,
+) -> tuple[set[str], str]:
+    """Return ``(lookup_candidates, display_label)`` for a childAgents entry."""
+    if isinstance(child_entry, dict):
+        raws = _extract_dict_agent_refs(child_entry)
+        cands = {
+            c
+            for raw in raws
+            for c in extract_resource_ref_candidates(raw, "agents")
+        }
+        return cands, (raws[0] if raws else str(child_entry))
+    if isinstance(child_entry, str):
+        return (
+            extract_resource_ref_candidates(child_entry, "agents"),
+            child_entry,
+        )
+    return set(), str(child_entry)
+
+
 @rule("structure")
 class ChildAgentReferences(Rule):
-    """Agent JSON references child agents that don't exist."""
+    """Agent config references child agents that don't exist."""
 
     id = "S004"
     name = "child-agent-references"
@@ -237,29 +258,41 @@ class ChildAgentReferences(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        try:
-            agent_config = json.loads(content)
-        except json.JSONDecodeError:
+        agent_config = parse_config_content(file_path, content)
+        if agent_config is None:
             return []
 
-        results = []
-        child_agents = agent_config.get("childAgents", [])
+        raw_children = get_field(agent_config, FIELD_CHILD_AGENTS)
+        if not isinstance(raw_children, list):
+            return []
+
+        ws = context.get_workspace(file_path)
+        resolve_ref = ws.agent_graph.resolve_ref
         valid_agents = context.all_agent_names | context.all_agent_display_names
-        for child_name in child_agents:
-            if child_name not in valid_agents:
-                results.append(
-                    self.make_result(
-                        str(file_path),
-                        (
-                            "References child agent"
-                            f" '{child_name}' but no"
-                            " agent directory found."
-                            " Available agents:"
-                            f" {sorted(valid_agents)}"
-                        ),
-                        fix="Create the agent directory or fix the reference",
-                    )
+        rel = rel_to_project(file_path, context)
+
+        results = []
+        for child_entry in raw_children:
+            if resolve_ref(child_entry) is not None:
+                continue
+            candidates, child_label = _extract_child_agent_candidates(
+                child_entry
+            )
+            if candidates & valid_agents:
+                continue
+            results.append(
+                self.make_result(
+                    rel,
+                    (
+                        "References child agent"
+                        f" '{child_label}' but no"
+                        " agent directory found."
+                        " Available agents:"
+                        f" {sorted(valid_agents)}"
+                    ),
+                    fix="Create the agent directory or fix the reference",
                 )
+            )
         return results
 
 
@@ -278,9 +311,8 @@ class StrictAgentPathLayout(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         agent_name = file_path.stem
-        try:
-            agent_config = json.loads(content)
-        except json.JSONDecodeError:
+        agent_config = parse_config_content(file_path, content)
+        if agent_config is None:
             return []
 
         results = []
@@ -347,29 +379,8 @@ class StrictToolPathLayout(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         tool_name = file_path.name
-
-        yaml_path = file_path / f"{tool_name}.yaml"
-        json_path = file_path / f"{tool_name}.json"
-
-        config_data = None
-        target_path = None
-
-        if yaml_path.exists():
-            try:
-                config_data = yaml.safe_load(yaml_path.read_text())
-                target_path = yaml_path
-            except Exception:
-                return []
-        elif json_path.exists():
-            try:
-                config_data = json.loads(json_path.read_text())
-                target_path = json_path
-            except Exception:
-                return []
-        else:
-            return []
-
-        if not config_data:
+        config_data, target_path = load_dir_config(file_path)
+        if not config_data or target_path is None:
             return []
 
         results = []
@@ -579,15 +590,8 @@ class AppResourceReferences(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        try:
-            app_config = (
-                json.loads(content)
-                if file_path.suffix == ".json"
-                else yaml.safe_load(content)
-            )
-        except Exception:
-            return []
-        if not isinstance(app_config, dict):
+        app_config = parse_config_content(file_path, content)
+        if app_config is None:
             return []
 
         ws = context.get_workspace(file_path)
@@ -658,11 +662,8 @@ class AgentResourceReferences(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        try:
-            agent_config = json.loads(content)
-        except json.JSONDecodeError:
-            return []
-        if not isinstance(agent_config, dict):
+        agent_config = parse_config_content(file_path, content)
+        if agent_config is None:
             return []
 
         ws = context.get_workspace(file_path)
