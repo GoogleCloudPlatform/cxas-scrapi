@@ -1,5 +1,12 @@
 # Profile-Based Build and Packaging
 
+> **Experimental feature:** `cxas build` and `cxas package` are gated behind the
+> `CXAS_EXPERIMENTAL_PROFILES` environment variable (`1`, `true`, or `yes`):
+>
+> ```bash
+> export CXAS_EXPERIMENTAL_PROFILES=1
+> ```
+
 ## Overview
 
 The `cxas build` command builds deterministic, profile- and channel-specific CES

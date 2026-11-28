@@ -28,14 +28,29 @@ import pytest
 
 from cxas_scrapi.cli.build_cli import app_build, app_package
 from cxas_scrapi.cli.main import get_parser
+from cxas_scrapi.utils.feature_flags import (
+    ENV_EXPERIMENTAL_PROFILES,
+    is_profiles_enabled,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    args: list[str],
+    *,
+    profiles_enabled: bool = True,
+    env_override: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPATH"] = str(_REPO_ROOT / "src")
+    if env_override is not None:
+        env[ENV_EXPERIMENTAL_PROFILES] = env_override
+    elif profiles_enabled:
+        env[ENV_EXPERIMENTAL_PROFILES] = "1"
+    else:
+        env.pop(ENV_EXPERIMENTAL_PROFILES, None)
     return subprocess.run(
         [sys.executable, "-m", "cxas_scrapi.cli.main", *args],
         capture_output=True,
@@ -82,7 +97,10 @@ def _setup_cli_workspace(tmp_path: Path) -> tuple[Path, Path]:
     return core_dir, manifests_dir
 
 
-def test_parser_registers_build_and_package() -> None:
+def test_parser_registers_build_and_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
     parser = get_parser()
     build_args = parser.parse_args(
         [
@@ -113,8 +131,11 @@ def test_parser_registers_build_and_package() -> None:
 
 
 def test_cli_build_single_json_and_package(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
     core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
     out_dir = tmp_path / "cli_out"
     app_build(
@@ -146,8 +167,11 @@ def test_cli_build_single_json_and_package(
 
 
 def test_cli_build_all_json(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
     core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
     out_root = tmp_path / "all_out"
     app_build(
@@ -169,8 +193,11 @@ def test_cli_build_all_json(
 
 
 def test_cli_build_and_package_error_exits(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
     core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
 
     # Missing --profile / --channel without --all
@@ -474,3 +501,152 @@ def test_cli_package_rejects_symlink_app_dir_and_env_file(
     assert "Symlinks are not permitted" in res_zip.stderr
     assert "Traceback" not in res_zip.stderr
     assert precious.read_text("utf-8") == "keep intact"
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("0", False),
+        ("false", False),
+        ("no", False),
+        ("1", True),
+        ("true", True),
+        ("TRUE", True),
+        ("yes", True),
+        (" 1 ", True),
+    ],
+)
+def test_feature_flag_is_profiles_enabled_values(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_value: str | None,
+    expected: bool,
+) -> None:
+    if raw_value is None:
+        monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    else:
+        monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, raw_value)
+    assert is_profiles_enabled() is expected
+
+
+def test_cli_hides_and_blocks_build_and_package_when_flag_disabled(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+
+    for raw_val in (None, "", "0", "false"):
+        help_res = _run_cli(
+            ["--help"],
+            profiles_enabled=False,
+            env_override=raw_val,
+        )
+        assert help_res.returncode == 0, help_res.stderr
+        assert ",build," not in help_res.stdout
+        assert ",package," not in help_res.stdout
+        assert "\n    build " not in help_res.stdout
+        assert "\n    package " not in help_res.stdout
+
+    build_res = _run_cli(
+        [
+            "build",
+            "--core-dir",
+            str(core_dir),
+            "--manifests-dir",
+            str(manifests_dir),
+            "--profile",
+            "profile_1",
+            "--channel",
+            "WEB",
+            "--env",
+            "prod",
+            "--out",
+            str(tmp_path / "blocked_out"),
+        ],
+        profiles_enabled=False,
+    )
+    assert build_res.returncode != 0
+
+    pkg_res = _run_cli(
+        [
+            "package",
+            "--app-dir",
+            str(core_dir),
+            "--zip",
+            str(tmp_path / "blocked.zip"),
+        ],
+        profiles_enabled=False,
+    )
+    assert pkg_res.returncode != 0
+
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    with pytest.raises(SystemExit) as exc_b:
+        app_build(
+            argparse.Namespace(
+                core_dir=str(core_dir),
+                manifests_dir=str(manifests_dir),
+                profile="profile_1",
+                channel="WEB",
+                env="prod",
+                out=str(tmp_path / "direct_blocked"),
+                all=False,
+                zip=False,
+                json=False,
+            )
+        )
+    assert exc_b.value.code == 1
+    assert f"{ENV_EXPERIMENTAL_PROFILES}=1" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc_p:
+        app_package(
+            argparse.Namespace(
+                app_dir=str(core_dir),
+                zip=str(tmp_path / "direct_blocked.zip"),
+                env_file=None,
+            )
+        )
+    assert exc_p.value.code == 1
+    assert f"{ENV_EXPERIMENTAL_PROFILES}=1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag_value", ["1", "true", "TRUE", "yes", " 1 "])
+def test_cli_exposes_and_runs_build_and_package_when_flag_truthy(
+    tmp_path: Path, flag_value: str
+) -> None:
+    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+
+    help_res = _run_cli(["--help"], env_override=flag_value)
+    assert help_res.returncode == 0, help_res.stderr
+    assert "build" in help_res.stdout
+    assert "package" in help_res.stdout
+
+    out_dir = tmp_path / "enabled_out"
+    build_res = _run_cli(
+        [
+            "build",
+            "--core-dir",
+            str(core_dir),
+            "--manifests-dir",
+            str(manifests_dir),
+            "--profile",
+            "profile_1",
+            "--channel",
+            "WEB",
+            "--env",
+            "prod",
+            "--out",
+            str(out_dir),
+        ],
+        env_override=flag_value,
+    )
+    assert build_res.returncode == 0, build_res.stderr
+
+    pkg_zip = tmp_path / "enabled_pkg.zip"
+    pkg_res = _run_cli(
+        ["package", "--app-dir", str(out_dir), "--zip", str(pkg_zip)],
+        env_override=flag_value,
+    )
+    assert pkg_res.returncode == 0, pkg_res.stderr
+    assert pkg_zip.is_file()

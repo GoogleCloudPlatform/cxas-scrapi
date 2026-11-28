@@ -45,6 +45,7 @@ from cxas_scrapi.utils.eval_utils import (
     COMBINED_REPORT_FILENAME,
     COMBINED_REPORT_JSON_FILENAME,
 )
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 
 DEFAULT_MODEL = "gemini-3.1-flash-live"
 
@@ -3476,7 +3477,8 @@ def get_parser() -> argparse.ArgumentParser:
     register_trace_subparser(subparsers)
 
     # Subparsers for 'build' and 'package' — Profile-Based Build & ZIP packaging.
-    register_build_subparsers(subparsers)
+    if is_profiles_enabled():
+        register_build_subparsers(subparsers)
 
     # Subparsers for 'arc' — the CX Agent Studio AI assistant.
     register_arc_subparser(subparsers)
