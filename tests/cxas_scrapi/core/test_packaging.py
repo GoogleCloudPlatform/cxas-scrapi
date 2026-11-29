@@ -662,3 +662,76 @@ def test_package_app_archive_rejects_case_variants_hardlinks_and_external_schema
     with pytest.raises(ValueError, match="output_zip"):
         package_app_archive(app_dir, shared_schema)
     assert shared_schema.read_text(encoding="utf-8") == schema_orig
+
+
+def test_package_app_archive_stages_confined_openapi_schema_outside_valid_roots(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    tool_dir = app_dir / "tools" / "search_api"
+    schema_dir = app_dir / "schemas"
+    tool_dir.mkdir(parents=True)
+    schema_dir.mkdir(parents=True)
+
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Search App"}), encoding="utf-8"
+    )
+    schema_file = schema_dir / "search.yaml"
+    schema_orig = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
+    schema_file.write_text(schema_orig, encoding="utf-8")
+    (tool_dir / "search_api.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search_api",
+                "openApiTool": {
+                    "url": "$env_var",
+                    "openApiSchema": "schemas/search.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    env_file = tmp_path / "env.json"
+    env_file.write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "search_api": {
+                        "openApiTool": {
+                            "url": "https://search.prod.example.com"
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Resolved and included in ZIP (both wrapped and unwrapped), source untouched.
+    wrapped_zip = package_app_archive(
+        app_dir, tmp_path / "wrapped.zip", env_file, wrapper_dir="agent"
+    )
+    with zipfile.ZipFile(wrapped_zip, "r") as zf:
+        assert "agent/schemas/search.yaml" in zf.namelist()
+        staged_schema = zf.read("agent/schemas/search.yaml").decode("utf-8")
+    assert "https://search.prod.example.com" in staged_schema
+    assert "$env_var" not in staged_schema
+    assert schema_file.read_text(encoding="utf-8") == schema_orig
+
+    unwrapped_zip = package_app_archive(
+        app_dir, tmp_path / "unwrapped.zip", env_file
+    )
+    with zipfile.ZipFile(unwrapped_zip, "r") as zf:
+        assert "schemas/search.yaml" in zf.namelist()
+
+    # 2. Missing environment.json value for $env_var inside schemas/search.yaml fails.
+    empty_env = tmp_path / "empty_env.json"
+    empty_env.write_text(json.dumps({}), encoding="utf-8")
+    with pytest.raises(ValueError, match="search_api"):
+        package_app_archive(app_dir, tmp_path / "missing_env.zip", empty_env)
+
+    # 3. output_zip aliasing schemas/search.yaml (exact or case-folded) is rejected.
+    for bad_zip in (schema_file, app_dir / "SCHEMAS" / "SEARCH.YAML"):
+        with pytest.raises(ValueError, match="output_zip"):
+            package_app_archive(app_dir, bad_zip, env_file)
+    assert schema_file.read_text(encoding="utf-8") == schema_orig

@@ -4072,3 +4072,75 @@ def test_dynamic_cond_non_identity_json_key_allowed_and_templated_yaml_id_reject
             "prod",
             tmp_path / "out_bad_dyn_templated_id",
         )
+
+
+def test_env_json_list_item_literal_name_pruned_before_rendering_display_name(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests_dir = _setup_sample_workspace(tmp_path)
+    (core_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "tools": [
+                    {
+                        "displayName": "@@profile.urls.nonexistent_video@@",
+                        "name": "secret_tool_disabled",
+                    },
+                    {
+                        "name": "active_tool",
+                        "url": "@@routing.core_api@@",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_env_list_key_order"
+    build_app(
+        core_dir, manifests_dir, "profile_1", "VOICE_TELEPHONY", "prod", out_dir
+    )
+    rendered_env = json.loads(
+        (out_dir / "environment.json").read_text(encoding="utf-8")
+    )
+    assert rendered_env["tools"] == [
+        {
+            "name": "active_tool",
+            "url": "https://core.profile1.example.com",
+        }
+    ]
+
+
+@pytest.mark.parametrize("fmt", ["json", "yaml"])
+def test_three_sibling_dynamic_blocks_forming_display_name_rejected(
+    tmp_path: Path, fmt: str
+) -> None:
+    core_dir, manifests_dir = _setup_sample_workspace(tmp_path)
+    tricky_key = (
+        "{@startToolEnabled_active_tool}display{@endToolEnabled_active_tool}"
+        "{@startAgentEnabled_custom_entry}Name{@endAgentEnabled_custom_entry}"
+        "{@startToolEnabled_secret_tool_disabled}Suffix"
+        "{@endToolEnabled_secret_tool_disabled}"
+    )
+    tool_dir = core_dir / "tools" / "three_sibling_tool"
+    tool_dir.mkdir()
+    if fmt == "json":
+        (tool_dir / "three_sibling_tool.json").write_text(
+            json.dumps({tricky_key: "Conditional Display"}),
+            encoding="utf-8",
+        )
+    else:
+        (tool_dir / "three_sibling_tool.yaml").write_text(
+            f'"{tricky_key}": "Conditional Display"\n',
+            encoding="utf-8",
+        )
+
+    with pytest.raises(BuildError, match=r"Conditional tag|identity"):
+        build_app(
+            core_dir,
+            manifests_dir,
+            "profile_1",
+            "VOICE_TELEPHONY",
+            "prod",
+            tmp_path / f"out_three_siblings_{fmt}",
+        )

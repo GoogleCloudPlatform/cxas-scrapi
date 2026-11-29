@@ -128,6 +128,48 @@ def _check_root_ancestors(app_dir: Path, root_name: str) -> Path:
     return current
 
 
+def _stage_one_openapi_schema(
+    app_dir: Path, app_resolved: Path, temp_dir: Path, schema_ref: str
+) -> None:
+    normalized = schema_ref.replace("\\", "/")
+    posix = PurePosixPath(normalized)
+    if (
+        Path(schema_ref).is_absolute()
+        or normalized.startswith("/")
+        or ".." in posix.parts
+    ):
+        return
+    current = app_dir
+    for part in posix.parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        _reject_symlink(current, "archive source")
+    resolved = current.resolve()
+    if not resolved.is_relative_to(app_resolved) or not resolved.is_file():
+        return
+    dst = temp_dir / resolved.relative_to(app_resolved)
+    if not dst.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(resolved, dst)
+
+
+def _stage_referenced_openapi_schemas(app_dir: Path, temp_dir: Path) -> None:
+    app_resolved = app_dir.resolve()
+    for category in ("tools", "toolsets"):
+        cat_dir = temp_dir / category
+        if not cat_dir.is_dir():
+            continue
+        for cur, subdirs, fnames in os.walk(cat_dir):
+            subdirs.sort()
+            for fname in sorted(fnames):
+                schema_ref = _extract_openapi_schema_ref(Path(cur) / fname)
+                if schema_ref is not None:
+                    _stage_one_openapi_schema(
+                        app_dir, app_resolved, temp_dir, schema_ref
+                    )
+
+
 def _stage_archive_dir(
     app_dir: Path, temp_dir: Path, env_file: Path | None
 ) -> None:
@@ -142,6 +184,8 @@ def _stage_archive_dir(
         elif src_path.is_file():
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_path, dst_path)
+
+    _stage_referenced_openapi_schemas(app_dir, temp_dir)
 
     if env_file is not None:
         shutil.copy2(env_file, temp_dir / "environment.json")
@@ -230,7 +274,9 @@ def _iter_referenced_openapi_schemas(
 
 
 def _check_output_zip_relative_path(
-    output_zip: Path, resolved_app_dir: Path
+    output_zip: Path,
+    resolved_app_dir: Path,
+    referenced_schemas: list[Path],
 ) -> None:
     if not output_zip.is_relative_to(resolved_app_dir):
         return
@@ -238,13 +284,20 @@ def _check_output_zip_relative_path(
     rel_posix = rel.as_posix()
     rel_lower = rel_posix.lower()
     first_lower = rel.parts[0].lower()
+    protected_lower = set(_VALID_ARCHIVE_ROOTS_LOWER)
+    for schema_path in referenced_schemas:
+        resolved_schema = schema_path.resolve()
+        if resolved_schema.is_relative_to(resolved_app_dir):
+            protected_lower.add(
+                resolved_schema.relative_to(resolved_app_dir).as_posix().lower()
+            )
     if (
         first_lower in _VALID_ARCHIVE_ROOTS_LOWER
-        or rel_lower in _VALID_ARCHIVE_ROOTS_LOWER
+        or rel_lower in protected_lower
         or any(
             rel_lower.startswith(f"{root_lower}/")
             or root_lower.startswith(f"{rel_lower}/")
-            for root_lower in _VALID_ARCHIVE_ROOTS_LOWER
+            for root_lower in protected_lower
         )
     ):
         raise ValueError(
@@ -257,8 +310,10 @@ def _check_output_zip_samefile(
     output_zip: Path,
     resolved_app_dir: Path,
     resolved_env_file: Path | None,
+    archived_files: list[Path],
+    archived_dirs: list[Path],
+    referenced_schemas: list[Path],
 ) -> None:
-    archived_files, archived_dirs = _iter_archived_input_paths(resolved_app_dir)
     if output_zip.parent.exists():
         for archived_dir in archived_dirs:
             if _is_same_path(output_zip.parent, archived_dir):
@@ -273,9 +328,7 @@ def _check_output_zip_samefile(
         protected.append(resolved_env_file)
     protected.extend(archived_files)
     protected.extend(archived_dirs)
-    protected.extend(
-        _iter_referenced_openapi_schemas(resolved_app_dir, archived_files)
-    )
+    protected.extend(referenced_schemas)
     for src_path in protected:
         if _is_same_path(output_zip, src_path):
             raise ValueError(
@@ -294,8 +347,21 @@ def _validate_output_zip_target(
         raise ValueError(
             f"output_zip '{output_zip}' cannot alias app_dir or env_file."
         )
-    _check_output_zip_relative_path(output_zip, resolved_app_dir)
-    _check_output_zip_samefile(output_zip, resolved_app_dir, resolved_env_file)
+    archived_files, archived_dirs = _iter_archived_input_paths(resolved_app_dir)
+    referenced_schemas = _iter_referenced_openapi_schemas(
+        resolved_app_dir, archived_files
+    )
+    _check_output_zip_relative_path(
+        output_zip, resolved_app_dir, referenced_schemas
+    )
+    _check_output_zip_samefile(
+        output_zip,
+        resolved_app_dir,
+        resolved_env_file,
+        archived_files,
+        archived_dirs,
+        referenced_schemas,
+    )
 
 
 def _resolve_staged_env(

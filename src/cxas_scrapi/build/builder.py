@@ -333,18 +333,34 @@ def _build_dynamic_branches(
     return branches
 
 
+_MAX_INLINE_SUBSET_BLOCKS = 6
+
+
+def _iter_closed_subsets(
+    block_ancestors: list[frozenset[int]],
+) -> list[frozenset[int]]:
+    n = len(block_ancestors)
+    if n > _MAX_INLINE_SUBSET_BLOCKS:
+        return [*block_ancestors, frozenset(range(n))]
+    subsets: list[frozenset[int]] = []
+    for mask in range(1, 1 << n):
+        chosen = frozenset(i for i in range(n) if mask & (1 << i))
+        if all(block_ancestors[i] <= chosen for i in chosen):
+            subsets.append(chosen)
+    return subsets
+
+
 def _build_inline_dynamic_variants(
     segments: list[tuple[str, tuple[int, ...]]],
     block_ancestors: list[frozenset[int]],
 ) -> list[str]:
     variants = ["".join(seg for seg, ids in segments if not ids)]
-    for enabled in block_ancestors:
+    for enabled in _iter_closed_subsets(block_ancestors):
         variants.append(
             "".join(
                 seg for seg, ids in segments if all(d in enabled for d in ids)
             )
         )
-    variants.append("".join(seg for seg, _ in segments))
     return variants
 
 
@@ -1304,8 +1320,30 @@ def _is_resource_config_file(rel_path: Path, collection: str) -> bool:
     )
 
 
+def _assert_resource_identity_invariant(
+    data: Mapping[str, JsonValue],
+    rel_path: Path,
+    expected_resource_ids: Mapping[Path, tuple[JsonValue, JsonValue]] | None,
+) -> None:
+    if (
+        expected_resource_ids is not None
+        and rel_path in expected_resource_ids
+        and _extract_identity_pair(data) != expected_resource_ids[rel_path]
+    ):
+        raise BuildError(
+            f"{rel_path}: Conditional tag kind 'AgentEnabled/ToolEnabled' is "
+            "not allowed inside resource identity fields (displayName/name); "
+            "use Channel or Profile conditionals instead."
+        )
+
+
 def _assert_rendered_resource_not_disabled(
-    data: JsonValue, rel_path: Path, renderer: _BuildRenderer
+    data: JsonValue,
+    rel_path: Path,
+    renderer: _BuildRenderer,
+    expected_resource_ids: (
+        Mapping[Path, tuple[JsonValue, JsonValue]] | None
+    ) = None,
 ) -> None:
     if not isinstance(data, Mapping):
         return
@@ -1315,6 +1353,7 @@ def _assert_rendered_resource_not_disabled(
         collection, disabled = "tools", renderer.disabled_tools
     else:
         return
+    _assert_resource_identity_invariant(data, rel_path, expected_resource_ids)
     if not disabled:
         return
     for ident in _extract_raw_identifiers(data):
@@ -1443,6 +1482,53 @@ def _prune_resource_dir(
     return frozenset(pruned)
 
 
+def _expected_identity_pair_for_config(
+    cfg_path: Path, prelim_renderer: _BuildRenderer
+) -> tuple[JsonValue, JsonValue]:
+    data = (
+        _read_json_strict(cfg_path)
+        if cfg_path.suffix == ".json"
+        else _read_yaml_with_renderer(cfg_path, prelim_renderer)
+    )
+    if not isinstance(data, Mapping):
+        return _MISSING_IDENTITY, _MISSING_IDENTITY
+    pair: dict[str, JsonValue] = {
+        "name": _MISSING_IDENTITY,
+        "displayName": _MISSING_IDENTITY,
+    }
+    for raw_key, raw_val in data.items():
+        identity_key = _resolve_identity_key(raw_key, cfg_path, prelim_renderer)
+        if identity_key is not None:
+            pair[identity_key] = _wrap_path_error(
+                cfg_path,
+                functools.partial(prelim_renderer.render_data, raw_val),
+            )
+    return pair["name"], pair["displayName"]
+
+
+def _iter_collection_config_paths(col_dir: Path) -> list[Path]:
+    if not col_dir.is_dir():
+        return []
+    return [
+        cfg_path
+        for entry in sorted(p for p in col_dir.iterdir() if p.is_dir())
+        for suffix in _RESOURCE_CONFIG_SUFFIXES
+        if (cfg_path := entry / f"{entry.name}{suffix}").is_file()
+    ]
+
+
+def _collect_expected_resource_identities(
+    staging_dir: Path, prelim_renderer: _BuildRenderer
+) -> dict[Path, tuple[JsonValue, JsonValue]]:
+    expected: dict[Path, tuple[JsonValue, JsonValue]] = {}
+    for collection in ("agents", "tools"):
+        for cfg_path in _iter_collection_config_paths(staging_dir / collection):
+            expected[cfg_path.relative_to(staging_dir)] = (
+                _expected_identity_pair_for_config(cfg_path, prelim_renderer)
+            )
+    return expected
+
+
 def _prune_all_resources(
     staging_dir: Path,
     profile: ProfileIdentity,
@@ -1451,7 +1537,9 @@ def _prune_all_resources(
     channel: str,
     environment: str,
     channel_caps: ChannelCapabilities,
-) -> tuple[frozenset[str], frozenset[str]]:
+) -> tuple[
+    frozenset[str], frozenset[str], dict[Path, tuple[JsonValue, JsonValue]]
+]:
     prelim_renderer = _BuildRenderer.from_context(
         profile,
         policy,
@@ -1474,7 +1562,10 @@ def _prune_all_resources(
         "agents",
         prelim_renderer,
     )
-    return disabled_agents, disabled_tools
+    expected_ids = _collect_expected_resource_identities(
+        staging_dir, prelim_renderer
+    )
+    return disabled_agents, disabled_tools, expected_ids
 
 
 def _collect_surviving_agent_names(
@@ -1771,13 +1862,21 @@ def _env_item_matches_disabled(
     path: Path,
     renderer: _BuildRenderer,
 ) -> bool:
-    if isinstance(item, dict):
-        return any(
-            _env_key_matches_disabled(val, disabled, collection, path, renderer)
-            for k, val in item.items()
-            if _resolve_identity_key(k, path, renderer) is not None
+    if not isinstance(item, dict):
+        return _env_key_matches_disabled(
+            item, disabled, collection, path, renderer
         )
-    return _env_key_matches_disabled(item, disabled, collection, path, renderer)
+    id_vals = [
+        val
+        for k, val in item.items()
+        if _resolve_identity_key(k, path, renderer) is not None
+    ]
+    return any(
+        _matches_resource_ref(val, disabled, collection) for val in id_vals
+    ) or any(
+        _env_key_matches_disabled(val, disabled, collection, path, renderer)
+        for val in id_vals
+    )
 
 
 def _prune_env_section_value(
@@ -1864,6 +1963,9 @@ def _render_json_file(
     app_layers: Sequence[AppLayer] = (),
     core_app_snapshots: dict[str, ConfigMap] | None = None,
     root_agent_sources: dict[str, tuple[str, bool]] | None = None,
+    expected_resource_ids: (
+        Mapping[Path, tuple[JsonValue, JsonValue]] | None
+    ) = None,
 ) -> None:
     rel_path = path.relative_to(out_dir)
     is_env_json = rel_path == Path("environment.json")
@@ -1878,7 +1980,9 @@ def _render_json_file(
         _prune_agent_config_refs(
             rendered, renderer.disabled_agents, renderer.disabled_tools
         )
-    _assert_rendered_resource_not_disabled(rendered, rel_path, renderer)
+    _assert_rendered_resource_not_disabled(
+        rendered, rel_path, renderer, expected_resource_ids
+    )
 
     if rel_path == Path("app.json") and isinstance(rendered, dict):
         rendered, _ = _finalize_app_config(
@@ -1987,6 +2091,9 @@ def _render_yaml_file(
     app_layers: Sequence[AppLayer] = (),
     core_app_snapshots: dict[str, ConfigMap] | None = None,
     root_agent_sources: dict[str, tuple[str, bool]] | None = None,
+    expected_resource_ids: (
+        Mapping[Path, tuple[JsonValue, JsonValue]] | None
+    ) = None,
 ) -> None:
     try:
         text = path.read_text("utf-8")
@@ -2008,7 +2115,9 @@ def _render_yaml_file(
             path,
             lambda: renderer.render_data(data, evaluate_conditionals=False),
         )
-    _assert_rendered_resource_not_disabled(data, rel_path, renderer)
+    _assert_rendered_resource_not_disabled(
+        data, rel_path, renderer, expected_resource_ids
+    )
     data, modified = _apply_yaml_mutations(
         data,
         renderer,
@@ -2048,6 +2157,9 @@ def _render_single_file(
     app_layers: Sequence[AppLayer] = (),
     core_app_snapshots: dict[str, ConfigMap] | None = None,
     root_agent_sources: dict[str, tuple[str, bool]] | None = None,
+    expected_resource_ids: (
+        Mapping[Path, tuple[JsonValue, JsonValue]] | None
+    ) = None,
 ) -> list[str]:
     suffix = path.suffix
     if suffix == ".json":
@@ -2061,6 +2173,7 @@ def _render_single_file(
             app_layers,
             core_app_snapshots,
             root_agent_sources,
+            expected_resource_ids,
         )
     elif suffix == ".txt":
         return _render_text_file(path, out_dir, manifests, renderer)
@@ -2074,6 +2187,7 @@ def _render_single_file(
             app_layers,
             core_app_snapshots,
             root_agent_sources,
+            expected_resource_ids,
         )
     elif suffix == ".py":
         _render_python_file(path, renderer)
@@ -2090,6 +2204,9 @@ def _render_staged_tree(
     app_layers: Sequence[AppLayer] = (),
     core_app_snapshots: dict[str, ConfigMap] | None = None,
     root_agent_sources: dict[str, tuple[str, bool]] | None = None,
+    expected_resource_ids: (
+        Mapping[Path, tuple[JsonValue, JsonValue]] | None
+    ) = None,
 ) -> list[str]:
     warnings: list[str] = []
     for root, dirs, files in os.walk(out_dir):
@@ -2108,6 +2225,7 @@ def _render_staged_tree(
                     app_layers,
                     core_app_snapshots,
                     root_agent_sources,
+                    expected_resource_ids,
                 )
             )
     return warnings
@@ -2306,14 +2424,16 @@ def _build_in_staging(
     _stage_core_dir(
         core_dir, staging_dir, has_env_overrides=bool(env_manifest.overrides)
     )
-    all_disabled_agents, all_disabled_tools = _prune_all_resources(
-        staging_dir,
-        profile,
-        policy,
-        env_manifest,
-        channel,
-        environment,
-        channel_caps,
+    all_disabled_agents, all_disabled_tools, expected_resource_ids = (
+        _prune_all_resources(
+            staging_dir,
+            profile,
+            policy,
+            env_manifest,
+            channel,
+            environment,
+            channel_caps,
+        )
     )
     renderer = _BuildRenderer.from_context(
         profile,
@@ -2349,6 +2469,7 @@ def _build_in_staging(
         app_layers,
         core_app_snapshots,
         root_agent_sources,
+        expected_resource_ids,
     )
     _validate_final_app_configs(
         core_dir,
