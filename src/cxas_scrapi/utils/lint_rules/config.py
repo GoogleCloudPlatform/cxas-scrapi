@@ -38,6 +38,7 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 
 @rule("config")
@@ -958,7 +959,7 @@ class AppVariableDefaultsAndEnvVars(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml", "app.yml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
 
         rel = _rel_or_str(file_path, context.project_root)
@@ -1173,7 +1174,7 @@ class ToolAndToolsetEnvVars(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml", "app.yml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
 
         app_root = file_path.parent

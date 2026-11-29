@@ -614,3 +614,51 @@ def test_package_app_archive_rejects_output_zip_aliasing_inputs(
         app_dir, app_dir / "profile_1_web.zip", env_file
     )
     assert allowed_zip.is_file()
+
+
+def test_package_app_archive_rejects_case_variants_hardlinks_and_external_schema(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    tool_dir = app_dir / "tools" / "api_tool"
+    tool_dir.mkdir(parents=True)
+    app_json = app_dir / "app.json"
+    app_orig = json.dumps({"displayName": "Case And Hardlink App"})
+    app_json.write_text(app_orig, encoding="utf-8")
+
+    shared_schema = tmp_path / "shared.yaml"
+    schema_orig = "openapi: 3.0.0\ninfo:\n  title: Shared\n"
+    shared_schema.write_text(schema_orig, encoding="utf-8")
+    (tool_dir / "api_tool.json").write_text(
+        json.dumps(
+            {
+                "displayName": "api_tool",
+                "openApiTool": {
+                    "url": "https://api.example.com",
+                    "openApiSchema": "../shared.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Case-insensitive archive root targets rejected on every platform.
+    for case_target in (
+        app_dir / "APP.JSON",
+        app_dir / "APP.YAML",
+        app_dir / "TOOLS" / "out.zip",
+    ):
+        with pytest.raises(ValueError, match="output_zip"):
+            package_app_archive(app_dir, case_target)
+
+    # 2. Hard-linked output_zip aliasing an archived file is rejected.
+    hardlink_zip = tmp_path / "hardlink.zip"
+    os.link(app_json, hardlink_zip)
+    with pytest.raises(ValueError, match="output_zip"):
+        package_app_archive(app_dir, hardlink_zip)
+    assert app_json.read_text(encoding="utf-8") == app_orig
+
+    # 3. output_zip pointing at an external openApiSchema file is rejected.
+    with pytest.raises(ValueError, match="output_zip"):
+        package_app_archive(app_dir, shared_schema)
+    assert shared_schema.read_text(encoding="utf-8") == schema_orig

@@ -21,6 +21,9 @@ from typing import Any
 
 import yaml
 
+# Supported CES app-level configuration filenames in precedence order.
+APP_CONFIG_FILENAMES: tuple[str, ...] = ("app.json", "app.yaml", "app.yml")
+
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 
 

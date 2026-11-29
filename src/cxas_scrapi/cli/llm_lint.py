@@ -24,6 +24,7 @@ import yaml
 
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
 from cxas_scrapi.utils.gemini import GeminiGenerate
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 
 def discover_agent_callbacks(agent_dir: Path) -> list[tuple[str, Path]]:
@@ -194,7 +195,7 @@ def build_agent_config_context(agent_dir: Path) -> str:
         app_cfg_path = next(
             (
                 p
-                for name in ("app.json", "app.yaml")
+                for name in APP_CONFIG_FILENAMES
                 if (p := current_dir / name).exists()
             ),
             None,
@@ -351,8 +352,7 @@ def llm_lint(args: argparse.Namespace) -> None:
             global_instruction_file = p
             break
         if (
-            (current_dir / "app.json").exists()
-            or (current_dir / "app.yaml").exists()
+            any((current_dir / name).exists() for name in APP_CONFIG_FILENAMES)
             or (current_dir / "gecx-config.json").exists()
         ):
             # Stop walking up once we hit app root markers

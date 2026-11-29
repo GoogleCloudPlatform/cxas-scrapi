@@ -217,27 +217,49 @@ _MISSING_IDENTITY = object()
 _IDENTITY_KEYS = frozenset({"displayName", "name"})
 
 
+def _try_resolve_identity_key_tokens(
+    raw_key: JsonValue, renderer: _BuildRenderer | None
+) -> JsonValue:
+    if renderer is None or not isinstance(raw_key, str) or "@@" not in raw_key:
+        return raw_key
+    with contextlib.suppress(BuildError):
+        return renderer.substitute_tokens(raw_key)
+    return raw_key
+
+
 def _extract_identity_pair(
-    data: JsonValue,
+    data: JsonValue, renderer: _BuildRenderer | None = None
 ) -> tuple[JsonValue, JsonValue]:
     if not isinstance(data, dict):
         return _MISSING_IDENTITY, _MISSING_IDENTITY
-    return (
-        data.get("name", _MISSING_IDENTITY),
-        data.get("displayName", _MISSING_IDENTITY),
-    )
+    name_val: JsonValue = _MISSING_IDENTITY
+    display_val: JsonValue = _MISSING_IDENTITY
+    for raw_k, val in data.items():
+        key = _try_resolve_identity_key_tokens(raw_k, renderer)
+        if key == "name":
+            name_val = val
+        elif key == "displayName":
+            display_val = val
+    return name_val, display_val
 
 
-def _check_branch_duplicate_identity(branch_text: str, dyn_kind: str) -> None:
+def _check_branch_duplicate_identity(
+    branch_text: str, dyn_kind: str, renderer: _BuildRenderer | None = None
+) -> None:
     with contextlib.suppress(yaml.YAMLError):
         root = yaml.compose(branch_text, Loader=Yaml12SafeLoader)
         if not isinstance(root, yaml.MappingNode):
             return
         keys = [
-            key_node.value
+            resolved
             for key_node, _ in root.value
             if isinstance(key_node, yaml.ScalarNode)
-            and key_node.value in _IDENTITY_KEYS
+            and (
+                resolved := _try_resolve_identity_key_tokens(
+                    key_node.value, renderer
+                )
+            )
+            in _IDENTITY_KEYS
         ]
         if len(keys) != len(set(keys)):
             _raise_identity_cond_error(dyn_kind)
@@ -247,15 +269,16 @@ def _verify_single_dynamic_branch(
     base_ids: tuple[JsonValue, JsonValue],
     dyn_kind: str,
     branch_text: str,
+    renderer: _BuildRenderer | None = None,
 ) -> None:
-    _check_branch_duplicate_identity(branch_text, dyn_kind)
+    _check_branch_duplicate_identity(branch_text, dyn_kind, renderer)
     try:
         branch_data = yaml.load(branch_text, Loader=Yaml12SafeLoader)
     except yaml.YAMLError:
         _raise_identity_cond_error(dyn_kind)
     if not isinstance(branch_data, dict):
         _raise_identity_cond_error(dyn_kind)
-    if _extract_identity_pair(branch_data) != base_ids:
+    if _extract_identity_pair(branch_data, renderer) != base_ids:
         _raise_identity_cond_error(dyn_kind)
 
 
@@ -263,15 +286,16 @@ def _verify_all_on_dynamic_branch(
     base_ids: tuple[JsonValue, JsonValue],
     dyn_kind: str,
     all_text: str,
+    renderer: _BuildRenderer | None = None,
 ) -> None:
-    _check_branch_duplicate_identity(all_text, dyn_kind)
+    _check_branch_duplicate_identity(all_text, dyn_kind, renderer)
     try:
         all_data = yaml.load(all_text, Loader=Yaml12SafeLoader)
     except yaml.YAMLError:
         return
     if (
         isinstance(all_data, dict)
-        and _extract_identity_pair(all_data) != base_ids
+        and _extract_identity_pair(all_data, renderer) != base_ids
     ):
         _raise_identity_cond_error(dyn_kind)
 
@@ -280,12 +304,14 @@ def _verify_dynamic_yaml_branches(
     base_data: JsonValue,
     branches: Sequence[tuple[str, str]],
     all_on: tuple[str, str] | None = None,
+    *,
+    renderer: _BuildRenderer | None = None,
 ) -> None:
-    base_ids = _extract_identity_pair(base_data)
+    base_ids = _extract_identity_pair(base_data, renderer)
     for dyn_kind, branch_text in branches:
-        _verify_single_dynamic_branch(base_ids, dyn_kind, branch_text)
+        _verify_single_dynamic_branch(base_ids, dyn_kind, branch_text, renderer)
     if all_on is not None:
-        _verify_all_on_dynamic_branch(base_ids, all_on[0], all_on[1])
+        _verify_all_on_dynamic_branch(base_ids, all_on[0], all_on[1], renderer)
 
 
 def _build_dynamic_branches(
@@ -305,6 +331,21 @@ def _build_dynamic_branches(
         if branch_text != stripped:
             branches.append((dyn_kind, branch_text))
     return branches
+
+
+def _build_inline_dynamic_variants(
+    segments: list[tuple[str, tuple[int, ...]]],
+    block_ancestors: list[frozenset[int]],
+) -> list[str]:
+    variants = ["".join(seg for seg, ids in segments if not ids)]
+    for enabled in block_ancestors:
+        variants.append(
+            "".join(
+                seg for seg, ids in segments if all(d in enabled for d in ids)
+            )
+        )
+    variants.append("".join(seg for seg, _ in segments))
+    return variants
 
 
 def _assert_cond_stack_empty(
@@ -562,6 +603,61 @@ class _BuildRenderer:
             else None
         )
         return stripped, branches, all_on
+
+    def _step_inline_dynamic_token(
+        self,
+        match: re.Match[str],
+        stack: list[tuple[str, str, bool]],
+        dyn_stack: list[int],
+        block_kinds: list[str],
+        block_ancestors: list[frozenset[int]],
+    ) -> None:
+        action, kind, arg = match.group(1), match.group(2), match.group(3)
+        if action == "start":
+            if kind in _DYNAMIC_COND_KINDS:
+                bid = len(block_kinds)
+                block_kinds.append(kind)
+                block_ancestors.append(frozenset(dyn_stack) | {bid})
+                dyn_stack.append(bid)
+                stack.append((kind, arg, False))
+            else:
+                stack.append((kind, arg, self._eval_cond(kind, arg)))
+            return
+        _pop_cond_stack(
+            stack,
+            kind,
+            arg,
+            f"Unbalanced or overlapping inline conditional tag "
+            f"{match.group(0)}.",
+        )
+        if kind in _DYNAMIC_COND_KINDS and dyn_stack:
+            dyn_stack.pop()
+
+    def collect_inline_dynamic_variants(
+        self, text: str
+    ) -> tuple[str, list[str]]:
+        """Evaluate static inline conditionals and expand dynamic variants."""
+        segments: list[tuple[str, tuple[int, ...]]] = []
+        stack: list[tuple[str, str, bool]] = []
+        dyn_stack: list[int] = []
+        block_kinds: list[str] = []
+        block_ancestors: list[frozenset[int]] = []
+        pos = 0
+        for match in _COND_TOKEN_RE.finditer(text):
+            static_active, _ = _active_dynamic_kind(stack)
+            if static_active and match.start() > pos:
+                segments.append((text[pos : match.start()], tuple(dyn_stack)))
+            self._step_inline_dynamic_token(
+                match, stack, dyn_stack, block_kinds, block_ancestors
+            )
+            pos = match.end()
+        static_active, _ = _active_dynamic_kind(stack)
+        if static_active and pos < len(text):
+            segments.append((text[pos:], tuple(dyn_stack)))
+        _assert_cond_stack_empty(stack)
+        return block_kinds[0], _build_inline_dynamic_variants(
+            segments, block_ancestors
+        )
 
     def process_conditional_blocks(self, content: str) -> str:
         if "{@start" not in content and "{@end" not in content:
@@ -948,13 +1044,40 @@ def _read_yaml_with_renderer(path: Path, renderer: _BuildRenderer) -> JsonValue:
                 renderer.preprocess_yaml_for_identifiers(text)
             )
             base_data = yaml.load(stripped, Loader=UniqueKeyYaml12SafeLoader)
-            _verify_dynamic_yaml_branches(base_data, branches, all_on)
+            _verify_dynamic_yaml_branches(
+                base_data, branches, all_on, renderer=renderer
+            )
             return base_data
         except (yaml.YAMLError, BuildError) as exc:
             raise BuildError(f"{path}: {exc}") from exc
     return _parse_yaml_with_conditionals(
         path, text, renderer, has_tokens=has_cond
     )
+
+
+def _has_dynamic_cond_tag(text: str) -> bool:
+    return any(
+        match.group(2) in _DYNAMIC_COND_KINDS
+        for match in _COND_TOKEN_RE.finditer(text)
+    )
+
+
+def _check_dynamic_identity_key(
+    raw_key: str, cfg_path: Path, renderer: _BuildRenderer
+) -> None:
+    dyn_kind, variants = _wrap_path_error(
+        cfg_path,
+        functools.partial(renderer.collect_inline_dynamic_variants, raw_key),
+    )
+    for variant in variants:
+        if (
+            _try_resolve_identity_key_tokens(variant, renderer)
+            in _IDENTITY_KEYS
+        ):
+            _wrap_path_error(
+                cfg_path,
+                functools.partial(_raise_identity_cond_error, dyn_kind),
+            )
 
 
 def _resolve_identity_key(
@@ -967,6 +1090,11 @@ def _resolve_identity_key(
     if not isinstance(raw_key, str) or (
         "@@" not in raw_key and "{@" not in raw_key
     ):
+        return None
+    if not renderer.allow_resource_conditionals and _has_dynamic_cond_tag(
+        raw_key
+    ):
+        _check_dynamic_identity_key(raw_key, cfg_path, renderer)
         return None
     rendered_key = _wrap_path_error(
         cfg_path, functools.partial(renderer.render_string, raw_key)
@@ -1636,24 +1764,72 @@ def _env_key_matches_disabled(
     return _matches_resource_ref(rendered_key, disabled, collection)
 
 
-def _prune_env_json_before_render(
-    data: ConfigMap, path: Path, renderer: _BuildRenderer
-) -> None:
-    sections = (
-        ("agents", renderer.disabled_agents, "agents"),
-        ("tools", renderer.disabled_tools, "tools"),
-    )
-    for section_key, disabled, collection in sections:
-        section = data.get(section_key)
-        if not disabled or not isinstance(section, dict):
-            continue
-        data[section_key] = {
+def _env_item_matches_disabled(
+    item: JsonValue,
+    disabled: frozenset[str],
+    collection: str,
+    path: Path,
+    renderer: _BuildRenderer,
+) -> bool:
+    if isinstance(item, dict):
+        return any(
+            _env_key_matches_disabled(val, disabled, collection, path, renderer)
+            for k, val in item.items()
+            if _resolve_identity_key(k, path, renderer) is not None
+        )
+    return _env_key_matches_disabled(item, disabled, collection, path, renderer)
+
+
+def _prune_env_section_value(
+    raw_v: JsonValue,
+    disabled: frozenset[str],
+    collection: str,
+    path: Path,
+    renderer: _BuildRenderer,
+) -> JsonValue:
+    if isinstance(raw_v, dict):
+        return {
             k: v
-            for k, v in section.items()
+            for k, v in raw_v.items()
             if not _env_key_matches_disabled(
                 k, disabled, collection, path, renderer
             )
         }
+    if isinstance(raw_v, list):
+        return [
+            item
+            for item in raw_v
+            if not _env_item_matches_disabled(
+                item, disabled, collection, path, renderer
+            )
+        ]
+    return raw_v
+
+
+def _prune_env_json_before_render(
+    data: ConfigMap, path: Path, renderer: _BuildRenderer
+) -> None:
+    section_map = {
+        "agents": (renderer.disabled_agents, "agents"),
+        "tools": (renderer.disabled_tools, "tools"),
+    }
+    for raw_k, raw_v in list(data.items()):
+        rendered_k = (
+            _wrap_path_error(
+                path, functools.partial(renderer.render_string, raw_k)
+            )
+            if isinstance(raw_k, str)
+            else raw_k
+        )
+        target = (
+            section_map.get(rendered_k) if isinstance(rendered_k, str) else None
+        )
+        if target is None or not target[0]:
+            continue
+        disabled, collection = target
+        data[raw_k] = _prune_env_section_value(
+            raw_v, disabled, collection, path, renderer
+        )
 
 
 def _prepare_env_json(

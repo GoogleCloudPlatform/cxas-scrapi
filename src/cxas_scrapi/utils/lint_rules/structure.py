@@ -36,6 +36,7 @@ from cxas_scrapi.utils.linter import (
     get_toolset_tools,
     rule,
 )
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 
 @rule("structure")
@@ -520,11 +521,9 @@ def _find_app_root_for_path(file_path: Path, context: LintContext) -> Path:
     """Resolve the app root directory from context or file_path hierarchy."""
     if context.app_root and context.app_root.exists():
         return context.app_root
-    if (context.app_dir / "app.json").exists() or (
-        context.app_dir / "app.yaml"
-    ).exists():
+    if any((context.app_dir / name).exists() for name in APP_CONFIG_FILENAMES):
         return context.app_dir
-    if file_path.name in ("app.json", "app.yaml"):
+    if file_path.name in APP_CONFIG_FILENAMES:
         return file_path.parent
     if file_path.parent.parent.name in (
         "agents",

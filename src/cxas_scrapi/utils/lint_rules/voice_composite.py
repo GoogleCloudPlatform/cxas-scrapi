@@ -38,6 +38,7 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 COMPOSITE_V2_MODELS = ["gemini-composite-v2"]
 LIVE_AUDIO_MODELS = [
@@ -235,7 +236,7 @@ class CompositeV2SpeechInstruction(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
         rel = str(file_path.relative_to(context.project_root))
         try:

@@ -35,6 +35,8 @@ from pathlib import Path
 
 import yaml
 
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+
 # ── Severity ─────────────────────────────────────────────────────────────
 
 
@@ -510,7 +512,7 @@ class Discovery:
         self.limit_tools = limit_tools
         self.app_root = self._find_app_root()
 
-    _APP_CONFIG_NAMES = ("app.json", "app.yaml", "app.yml")
+    _APP_CONFIG_NAMES = APP_CONFIG_FILENAMES
 
     def _find_app_root(self) -> Path | None:
         """Find the actual app root directory.

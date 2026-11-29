@@ -36,6 +36,7 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 # ── Schema loading & caching ─────────────────────────────────────────────
 
@@ -85,24 +86,24 @@ def _resolve_app_root(context: LintContext) -> Path | None:
     app_dir = context.app_dir
     if app_dir is None or not app_dir.exists():
         return None
-    for name in ("app.json", "app.yaml"):
+    for name in APP_CONFIG_FILENAMES:
         if (app_dir / name).exists():
             return app_dir
     for d in app_dir.iterdir():
         if d.is_dir() and not d.name.startswith("."):  # noqa: SIM102
-            if (d / "app.json").exists() or (d / "app.yaml").exists():
+            if any((d / name).exists() for name in APP_CONFIG_FILENAMES):
                 return d
     return None
 
 
 def _load_app_config(app_root: Path) -> dict:
-    for name in ("app.json", "app.yaml"):
+    for name in APP_CONFIG_FILENAMES:
         p = app_root / name
         if not p.exists():
             continue
         try:
             text = p.read_text()
-            if name.endswith(".yaml"):
+            if name.endswith((".yaml", ".yml")):
                 return yaml.safe_load(text) or {}
             return json.loads(text)
         except (json.JSONDecodeError, yaml.YAMLError, OSError):

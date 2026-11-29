@@ -16,11 +16,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
+
+import yaml
+
+from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
 
 # Standard CES app archive roots plus pythonEnvFiles.
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
@@ -42,6 +47,16 @@ VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
         "pythonEnvFiles",
     }
 )
+_VALID_ARCHIVE_ROOTS_LOWER: frozenset[str] = frozenset(
+    root.lower() for root in VALID_ARCHIVE_ROOTS
+)
+_OPENAPI_SECTION_KEYS: tuple[str, ...] = (
+    "openApiTool",
+    "open_api_tool",
+    "openApiToolset",
+    "open_api_toolset",
+)
+_OPENAPI_SCHEMA_KEYS: tuple[str, ...] = ("openApiSchema", "open_api_schema")
 
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 _EXCLUDED_DIR_NAMES = frozenset({"__pycache__"})
@@ -132,6 +147,142 @@ def _stage_archive_dir(
         shutil.copy2(env_file, temp_dir / "environment.json")
 
 
+def _is_same_path(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _iter_archived_input_paths(
+    resolved_app_dir: Path,
+) -> tuple[list[Path], list[Path]]:
+    files: list[Path] = []
+    dirs: list[Path] = []
+    for root_name in sorted(VALID_ARCHIVE_ROOTS):
+        src = resolved_app_dir / root_name
+        if src.is_symlink() or not src.exists():
+            continue
+        if src.is_file():
+            files.append(src)
+            continue
+        if not src.is_dir():
+            continue
+        dirs.append(src)
+        for cur, subdirs, fnames in os.walk(src, followlinks=False):
+            cur_path = Path(cur)
+            subdirs[:] = [d for d in subdirs if not (cur_path / d).is_symlink()]
+            dirs.extend(cur_path / d for d in subdirs)
+            files.extend(
+                fpath
+                for fname in fnames
+                if not (fpath := cur_path / fname).is_symlink()
+            )
+    return files, dirs
+
+
+def _extract_openapi_schema_ref(manifest_path: Path) -> str | None:
+    if manifest_path.suffix.lower() not in (".json", ".yaml", ".yml"):
+        return None
+    try:
+        raw = manifest_path.read_text(encoding="utf-8")
+        data = (
+            json.loads(raw)
+            if manifest_path.suffix.lower() == ".json"
+            else yaml.load(raw, Loader=Yaml12SafeLoader)
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for oa_key in _OPENAPI_SECTION_KEYS:
+        oa = data.get(oa_key)
+        if not isinstance(oa, dict):
+            continue
+        for schema_key in _OPENAPI_SCHEMA_KEYS:
+            val = oa.get(schema_key)
+            if isinstance(val, str):
+                stripped = val.strip()
+                if (
+                    stripped
+                    and "\n" not in val
+                    and not stripped.startswith(("{", "["))
+                ):
+                    return stripped
+    return None
+
+
+def _iter_referenced_openapi_schemas(
+    resolved_app_dir: Path, archived_files: list[Path]
+) -> list[Path]:
+    schemas: list[Path] = []
+    for fpath in archived_files:
+        rel_parts = fpath.relative_to(resolved_app_dir).parts
+        if not rel_parts or rel_parts[0] not in ("tools", "toolsets"):
+            continue
+        schema_ref = _extract_openapi_schema_ref(fpath)
+        if schema_ref is None:
+            continue
+        candidate = resolved_app_dir / schema_ref
+        if candidate.exists() and not candidate.is_symlink():
+            schemas.append(candidate)
+    return schemas
+
+
+def _check_output_zip_relative_path(
+    output_zip: Path, resolved_app_dir: Path
+) -> None:
+    if not output_zip.is_relative_to(resolved_app_dir):
+        return
+    rel = output_zip.relative_to(resolved_app_dir)
+    rel_posix = rel.as_posix()
+    rel_lower = rel_posix.lower()
+    first_lower = rel.parts[0].lower()
+    if (
+        first_lower in _VALID_ARCHIVE_ROOTS_LOWER
+        or rel_lower in _VALID_ARCHIVE_ROOTS_LOWER
+        or any(
+            rel_lower.startswith(f"{root_lower}/")
+            or root_lower.startswith(f"{rel_lower}/")
+            for root_lower in _VALID_ARCHIVE_ROOTS_LOWER
+        )
+    ):
+        raise ValueError(
+            f"output_zip '{output_zip}' cannot be placed inside an archived "
+            f"input path ('{rel_posix}')."
+        )
+
+
+def _check_output_zip_samefile(
+    output_zip: Path,
+    resolved_app_dir: Path,
+    resolved_env_file: Path | None,
+) -> None:
+    archived_files, archived_dirs = _iter_archived_input_paths(resolved_app_dir)
+    if output_zip.parent.exists():
+        for archived_dir in archived_dirs:
+            if _is_same_path(output_zip.parent, archived_dir):
+                raise ValueError(
+                    f"output_zip '{output_zip}' cannot be placed inside an "
+                    f"archived directory ('{archived_dir}')."
+                )
+    if not output_zip.exists():
+        return
+    protected: list[Path] = [resolved_app_dir]
+    if resolved_env_file is not None:
+        protected.append(resolved_env_file)
+    protected.extend(archived_files)
+    protected.extend(archived_dirs)
+    protected.extend(
+        _iter_referenced_openapi_schemas(resolved_app_dir, archived_files)
+    )
+    for src_path in protected:
+        if _is_same_path(output_zip, src_path):
+            raise ValueError(
+                f"output_zip '{output_zip}' aliases input path '{src_path}'."
+            )
+
+
 def _validate_output_zip_target(
     output_zip: Path,
     resolved_app_dir: Path,
@@ -143,23 +294,8 @@ def _validate_output_zip_target(
         raise ValueError(
             f"output_zip '{output_zip}' cannot alias app_dir or env_file."
         )
-    if not output_zip.is_relative_to(resolved_app_dir):
-        return
-    rel = output_zip.relative_to(resolved_app_dir)
-    rel_posix = rel.as_posix()
-    if (
-        rel.parts[0] in VALID_ARCHIVE_ROOTS
-        or rel_posix in VALID_ARCHIVE_ROOTS
-        or any(
-            rel_posix.startswith(f"{root_name}/")
-            or root_name.startswith(f"{rel_posix}/")
-            for root_name in VALID_ARCHIVE_ROOTS
-        )
-    ):
-        raise ValueError(
-            f"output_zip '{output_zip}' cannot be placed inside an archived "
-            f"input path ('{rel_posix}')."
-        )
+    _check_output_zip_relative_path(output_zip, resolved_app_dir)
+    _check_output_zip_samefile(output_zip, resolved_app_dir, resolved_env_file)
 
 
 def _resolve_staged_env(

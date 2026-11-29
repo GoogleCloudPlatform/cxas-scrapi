@@ -3939,3 +3939,136 @@ def test_metadata_filename_field_not_treated_as_file_reference(
     )
     rendered = json.loads((out_dir / "app.json").read_text(encoding="utf-8"))
     assert rendered["metadata"] == {"filename": "report.json"}
+
+
+def test_env_json_templated_section_and_list_section_pruned_before_render(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests_dir = _setup_sample_workspace(tmp_path)
+    env_yaml = manifests_dir / "envs" / "prod.yaml"
+    env_data = yaml.safe_load(env_yaml.read_text(encoding="utf-8"))
+    env_data["templates"]["tools_key"] = "tools"
+    env_yaml.write_text(
+        yaml.safe_dump(env_data, sort_keys=False), encoding="utf-8"
+    )
+
+    # 1. Templated top-level section key ("@@env.tools_key@@" -> "tools")
+    (core_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "@@env.tools_key@@": {
+                    "active_tool": {"url": "@@routing.core_api@@"},
+                    "secret_tool_disabled": {
+                        "url": "@@profile.urls.nonexistent_video@@"
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_templated = tmp_path / "out_templated_env_section"
+    build_app(
+        core_dir,
+        manifests_dir,
+        "profile_1",
+        "VOICE_TELEPHONY",
+        "prod",
+        out_templated,
+    )
+    rendered_t = json.loads(
+        (out_templated / "environment.json").read_text(encoding="utf-8")
+    )
+    assert list(rendered_t["tools"].keys()) == ["active_tool"]
+
+    # 2. List-shaped "tools" section with disabled dict & string entries
+    (core_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "tools": [
+                    {
+                        "name": "active_tool",
+                        "url": "@@routing.core_api@@",
+                    },
+                    {
+                        "displayName": "secret_tool_disabled",
+                        "url": "@@profile.urls.nonexistent_video@@",
+                    },
+                    "secret_tool_disabled",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_list = tmp_path / "out_list_env_section"
+    build_app(
+        core_dir,
+        manifests_dir,
+        "profile_1",
+        "VOICE_TELEPHONY",
+        "prod",
+        out_list,
+    )
+    rendered_l = json.loads(
+        (out_list / "environment.json").read_text(encoding="utf-8")
+    )
+    assert rendered_l["tools"] == [
+        {
+            "name": "active_tool",
+            "url": "https://core.profile1.example.com",
+        }
+    ]
+
+
+def test_dynamic_cond_non_identity_json_key_allowed_and_templated_yaml_id_rejected(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests_dir = _setup_sample_workspace(tmp_path)
+    identity_path = manifests_dir / "profiles" / "profile_1" / "identity.yaml"
+    identity_data = yaml.safe_load(identity_path.read_text(encoding="utf-8"))
+    identity_data["lexicon"]["display_key"] = "displayName"
+    identity_path.write_text(
+        yaml.safe_dump(identity_data, sort_keys=False), encoding="utf-8"
+    )
+
+    # 1. Non-identity JSON key with dynamic conditional builds cleanly.
+    agent_cfg = core_dir / "agents" / "custom_entry" / "custom_entry.json"
+    agent_cfg.write_text(
+        json.dumps(
+            {
+                "displayName": "custom_entry",
+                "description{@startToolEnabled_active_tool}Extra{@endToolEnabled_active_tool}": "ok",
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_ok = tmp_path / "out_non_id_dyn_key"
+    build_app(
+        core_dir, manifests_dir, "profile_1", "VOICE_TELEPHONY", "prod", out_ok
+    )
+    rendered_agent = json.loads(
+        (out_ok / "agents" / "custom_entry" / "custom_entry.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert rendered_agent["descriptionExtra"] == "ok"
+
+    # 2. YAML dynamic block wrapping a templated key resolving to displayName
+    # must be rejected.
+    bad_tool = core_dir / "tools" / "dyn_templated_id"
+    bad_tool.mkdir()
+    (bad_tool / "dyn_templated_id.yaml").write_text(
+        "displayName: Base Tool\n"
+        "{@startToolEnabled_active_tool}\n"
+        '"@@profile.lexicon.display_key@@": "Conditional Alias"\n'
+        "{@endToolEnabled_active_tool}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BuildError, match=r"Conditional tag|identity"):
+        build_app(
+            core_dir,
+            manifests_dir,
+            "profile_1",
+            "VOICE_TELEPHONY",
+            "prod",
+            tmp_path / "out_bad_dyn_templated_id",
+        )

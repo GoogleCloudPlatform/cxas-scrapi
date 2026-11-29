@@ -46,6 +46,7 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 VARIABLE_COUNT_WARNING_LIMIT = 95
 LLM_POLICY_GUARDRAIL_LIMIT = 10
@@ -1053,7 +1054,7 @@ class AsyncToolMissingInactivityTimeout(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
         data = _load_structured(file_path, content)
         if data is None:
@@ -1067,7 +1068,7 @@ class AsyncToolMissingInactivityTimeout(Rule):
         for tool_dir in sorted(tools_root.iterdir()):
             if not tool_dir.is_dir():
                 continue
-            for suffix in (".json", ".yaml"):
+            for suffix in (".json", ".yaml", ".yml"):
                 cfg_path = tool_dir / f"{tool_dir.name}{suffix}"
                 if not cfg_path.is_file():
                     continue
@@ -1129,7 +1130,7 @@ class VariableCountLimit(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
         data = _load_structured(file_path, content)
         if data is None:
@@ -1172,7 +1173,7 @@ class LlmPolicyGuardrailLimit(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
         data = _load_structured(file_path, content)
         if data is None:
@@ -1193,7 +1194,7 @@ class LlmPolicyGuardrailLimit(Rule):
         for gdir in sorted(guardrails_dir.iterdir()):
             if not gdir.is_dir():
                 continue
-            for suffix in (".json", ".yaml"):
+            for suffix in (".json", ".yaml", ".yml"):
                 gfile = gdir / f"{gdir.name}{suffix}"
                 if not gfile.is_file():
                     continue

@@ -550,7 +550,10 @@ def test_cli_hides_and_blocks_build_and_package_when_flag_disabled(
         assert "\n    build " not in help_res.stdout
         assert "\n    package " not in help_res.stdout
 
-    build_res = _run_cli(
+    expected_hint = f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it."
+    blocked_invocations = [
+        ["build"],
+        ["build", "--help"],
         [
             "build",
             "--core-dir",
@@ -566,11 +569,8 @@ def test_cli_hides_and_blocks_build_and_package_when_flag_disabled(
             "--out",
             str(tmp_path / "blocked_out"),
         ],
-        profiles_enabled=False,
-    )
-    assert build_res.returncode != 0
-
-    pkg_res = _run_cli(
+        ["package"],
+        ["package", "--help"],
         [
             "package",
             "--app-dir",
@@ -578,9 +578,11 @@ def test_cli_hides_and_blocks_build_and_package_when_flag_disabled(
             "--zip",
             str(tmp_path / "blocked.zip"),
         ],
-        profiles_enabled=False,
-    )
-    assert pkg_res.returncode != 0
+    ]
+    for argv in blocked_invocations:
+        res = _run_cli(argv, profiles_enabled=False)
+        assert res.returncode == 1, (argv, res.returncode, res.stderr)
+        assert expected_hint in res.stderr, (argv, res.stderr)
 
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
     with pytest.raises(SystemExit) as exc_b:

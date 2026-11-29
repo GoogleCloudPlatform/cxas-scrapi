@@ -1271,3 +1271,36 @@ def test_app_yml_lint_v001_and_a017_parity(tmp_path: typing.Any) -> None:
         yml_report.results
     )
     assert any("api_host" in r.message for r in yml_report.results)
+
+
+def test_app_yml_lint_a014_parity(tmp_path: typing.Any) -> None:
+    registry = build_registry()
+    cfg = LintConfig(app_dir=".")
+    app_text = "displayName: Async Tool App\n"
+    tool_text = json.dumps(
+        {"displayName": "slow_tool", "executionType": "ASYNCHRONOUS"}
+    )
+
+    reports = {}
+    for ext in ("yaml", "yml"):
+        app_dir = tmp_path / f"async_{ext}"
+        tool_dir = app_dir / "tools" / "slow_tool"
+        tool_dir.mkdir(parents=True)
+        (app_dir / f"app.{ext}").write_text(app_text, encoding="utf-8")
+        (tool_dir / "slow_tool.json").write_text(tool_text, encoding="utf-8")
+
+        disc = Discovery(app_dir, app_dir / "evals")
+        rep = LintReport()
+        run_rules(
+            registry,
+            cfg,
+            build_context(app_dir, cfg, disc),
+            disc,
+            rep,
+            specific_rules={"A014"},
+        )
+        reports[ext] = rep
+
+    assert len(reports["yml"].results) == len(reports["yaml"].results) == 1
+    assert reports["yml"].results[0].rule_id == "A014"
+    assert "inactivityTimeout" in reports["yml"].results[0].message
