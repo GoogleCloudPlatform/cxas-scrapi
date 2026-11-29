@@ -12,19 +12,76 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared YAML 1.2 parsing helpers."""
+"""Shared YAML 1.2 parsing and confined-path helpers."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import re
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any
 
 import yaml
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 # Supported CES app-level configuration filenames in precedence order.
 APP_CONFIG_FILENAMES: tuple[str, ...] = ("app.json", "app.yaml", "app.yml")
 
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_USE_YAML12: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cxas_use_yaml12", default=False
+)
+
+
+@contextlib.contextmanager
+def yaml12_context() -> Iterator[None]:
+    """Enable YAML 1.2 parsing for ``load_yaml_compat`` within this block."""
+    token = _USE_YAML12.set(True)
+    try:
+        yield
+    finally:
+        _USE_YAML12.reset(token)
+
+
+def load_yaml_compat(text: str) -> Any:
+    """Parse YAML using YAML 1.2 inside ``yaml12_context()``, else YAML 1.1."""
+    loader = Yaml12SafeLoader if _USE_YAML12.get() else yaml.SafeLoader
+    return yaml.load(text, Loader=loader)
+
+
+def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
+    """Resolve ``raw_rel`` within ``root``, rejecting traversal and symlinks."""
+    ctx = f" in '{label}'" if label else ""
+    normalized = raw_rel.replace("\\", "/")
+    posix = PurePosixPath(normalized)
+    if (
+        not normalized
+        or Path(raw_rel).is_absolute()
+        or normalized.startswith("/")
+        or ".." in posix.parts
+    ):
+        raise ValueError(
+            f"Referenced path '{raw_rel}'{ctx} escapes app directory."
+        )
+    cur = root
+    for part in posix.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(
+                f"Symlinks are not permitted in referenced path "
+                f"'{raw_rel}'{ctx}."
+            )
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise ValueError(
+            f"Referenced path '{raw_rel}'{ctx} escapes app directory."
+        )
+    return resolved
 
 
 class Yaml12SafeLoader(yaml.SafeLoader):
@@ -52,38 +109,41 @@ for _bool_lead in "tTfF":
 class UniqueKeyYaml12SafeLoader(Yaml12SafeLoader):
     """YAML 1.2 SafeLoader rejecting duplicate explicit mapping keys.
 
-    Allows standard ``<<: *anchor`` merge-key overrides and nested anchors
-    while failing fast on explicit duplicate keys (including inside inline
-    merge targets).
+    Supports ``<<: *anchor`` merge-key overrides while failing fast on explicit
+    duplicate keys (including inside merged mappings).
     """
 
-    def __init__(self, stream: Any) -> None:
-        super().__init__(stream)
-        self._checked_nodes: set[int] = set()
-
-    def _check_merge_target(self, val_node: yaml.Node, *, deep: bool) -> None:
-        if isinstance(val_node, yaml.MappingNode):
-            self._check_mapping_node(val_node, deep=deep)
-        elif isinstance(val_node, yaml.SequenceNode):
-            for sub_node in val_node.value:
-                if isinstance(sub_node, yaml.MappingNode):
-                    self._check_mapping_node(sub_node, deep=deep)
-
-    def _check_mapping_node(
-        self, node: yaml.MappingNode, *, deep: bool
+    def _apply_merge(
+        self,
+        merged: dict[Any, Any],
+        val_node: yaml.Node,
+        node: yaml.MappingNode,
     ) -> None:
-        node_id = id(node)
-        if node_id in self._checked_nodes:
-            return
-        self._checked_nodes.add(node_id)
-        seen: set[Any] = set()
+        target = self.construct_object(val_node, deep=True)
+        entries = target if isinstance(target, list) else [target]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "expected a mapping for merging",
+                    val_node.start_mark,
+                )
+            for mk, mv in entry.items():
+                merged.setdefault(mk, mv)
+
+    def construct_mapping(
+        self, node: yaml.MappingNode, deep: bool = False
+    ) -> dict[Any, Any]:
+        merged: dict[Any, Any] = {}
+        explicit: dict[Any, Any] = {}
         for key_node, val_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
-                self._check_merge_target(val_node, deep=deep)
+                self._apply_merge(merged, val_node, node)
                 continue
             key = self.construct_object(key_node, deep=deep)
             try:
-                duplicate = key in seen
+                duplicate = key in explicit
             except TypeError as exc:
                 raise yaml.constructor.ConstructorError(
                     "while constructing a mapping",
@@ -98,10 +158,5 @@ class UniqueKeyYaml12SafeLoader(Yaml12SafeLoader):
                     f"Duplicate mapping key '{key}'",
                     key_node.start_mark,
                 )
-            seen.add(key)
-
-    def construct_mapping(
-        self, node: yaml.MappingNode, deep: bool = False
-    ) -> dict[Any, Any]:
-        self._check_mapping_node(node, deep=deep)
-        return super().construct_mapping(node, deep=deep)
+            explicit[key] = self.construct_object(val_node, deep=deep)
+        return {**merged, **explicit}

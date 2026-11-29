@@ -17,12 +17,16 @@
 import json
 import re
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 import yaml
 
-from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    load_yaml_compat,
+    resolve_confined_path,
+)
 
 ENV_VAR_PLACEHOLDER = "$env_var"
 CONNECTION_NAME_RE = re.compile(
@@ -235,21 +239,17 @@ def extract_env_variable_defaults(
 
 
 def _find_app_config_file(app_dir: Path) -> Path | None:
-    for name in ("app.json", "app.yaml", "app.yml"):
+    for name in APP_CONFIG_FILENAMES:
         candidate = app_dir / name
         if candidate.is_file():
             return candidate
     return None
 
 
-def _load_config_file(path: Path, *, yaml12: bool = False) -> Any:
+def _load_config_file(path: Path) -> Any:
     text = path.read_text(encoding="utf-8")
     if path.suffix in (".yaml", ".yml"):
-        return (
-            yaml.load(text, Loader=Yaml12SafeLoader)
-            if yaml12
-            else yaml.safe_load(text)
-        )
+        return load_yaml_compat(text)
     return json.loads(text)
 
 
@@ -306,9 +306,7 @@ def collect_env_var_declaration_names(app_dir: str | Path) -> set[str]:
     return names
 
 
-def resolve_app_env_variables_in_dir(
-    app_dir: str | Path, *, yaml12: bool = False
-) -> list[str]:
+def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
     """Resolve ``"$env_var"`` defaults in staged ``app.json`` / ``app.yaml``.
 
     Reads ``environment.json`` in ``app_dir``, validates structure and schema
@@ -324,7 +322,7 @@ def resolve_app_env_variables_in_dir(
     app_data: Any = None
     if app_cfg is not None:
         try:
-            app_data = _load_config_file(app_cfg, yaml12=yaml12)
+            app_data = _load_config_file(app_cfg)
         except (json.JSONDecodeError, yaml.YAMLError) as e:
             raise ValueError(f"Invalid {app_cfg.name}: {e}") from e
         if isinstance(app_data, dict):
@@ -870,85 +868,21 @@ def _collect_placeholders_from_dict(
                         )
 
 
-def _classify_schema_path(
-    root: Path, schema_val: str, label: str
-) -> tuple[Path | None, str | None]:
-    """Return ``(confined_path, escape_error)`` for an ``openApiSchema``."""
-    stripped = schema_val.strip()
-    if not stripped or "\n" in schema_val or stripped.startswith(("{", "[")):
-        return None, None
-    normalized = stripped.replace("\\", "/")
-    posix = PurePosixPath(normalized)
-    if (
-        Path(stripped).is_absolute()
-        or normalized.startswith("/")
-        or ".." in posix.parts
-    ):
-        return (
-            None,
-            f"OpenAPI schema path '{schema_val}' in '{label}' escapes app "
-            "directory.",
-        )
-    root_resolved = root.resolve()
-    cur = root
-    for part in posix.parts:
-        if part in ("", "."):
-            continue
-        cur = cur / part
-        if cur.is_symlink():
-            return (
-                None,
-                f"Symlinks are not permitted in OpenAPI schema path "
-                f"'{schema_val}' for '{label}'.",
-            )
-    resolved = cur.resolve()
-    if not resolved.is_relative_to(root_resolved):
-        return (
-            None,
-            f"OpenAPI schema path '{schema_val}' in '{label}' escapes app "
-            "directory.",
-        )
-    return resolved, None
-
-
-def _external_file_has_placeholder(
-    root: Path, schema_val: str, source_root: Path | None = None
-) -> bool:
-    stripped = schema_val.strip()
-    roots = (root, source_root) if source_root is not None else (root,)
-    for base in roots:
-        try:
-            candidate = base / stripped
-            if candidate.is_file() and ENV_VAR_PLACEHOLDER in (
-                candidate.read_text(encoding="utf-8")
-            ):
-                return True
-        except (OSError, UnicodeDecodeError):
-            continue
-    return False
-
-
 def _inspect_openapi_schema_value(
-    root: Path,
-    oa_key: str,
-    schema_val: str,
-    label: str,
-    *,
-    strict_schema_paths: bool = False,
-    source_root: Path | None = None,
+    root: Path, oa_key: str, schema_val: str
 ) -> tuple[tuple[str, str], Path | None, bool] | None:
     if schema_val == ENV_VAR_PLACEHOLDER:
         return None
     if ENV_VAR_PLACEHOLDER in schema_val:
         return (oa_key, "url"), None, True
-    candidate_path, escape_err = _classify_schema_path(root, schema_val, label)
-    if escape_err is not None:
-        if strict_schema_paths and _external_file_has_placeholder(
-            root, schema_val, source_root
-        ):
-            raise ValueError(escape_err)
+    stripped = schema_val.strip()
+    if not stripped or "\n" in schema_val or stripped.startswith(("{", "[")):
         return None
-    if candidate_path is None or not candidate_path.is_file():
+    try:
+        candidate_path = resolve_confined_path(root, stripped)
+    except ValueError:
+        return None
+    if not candidate_path.is_file():
         return None
     try:
         raw = candidate_path.read_text(encoding="utf-8")
@@ -960,13 +894,7 @@ def _inspect_openapi_schema_value(
 
 
 def _detect_openapi_schema_placeholder(
-    root: Path,
-    category: str,
-    data: dict[str, Any],
-    *,
-    label: str = "",
-    strict_schema_paths: bool = False,
-    source_root: Path | None = None,
+    root: Path, category: str, data: dict[str, Any]
 ) -> tuple[tuple[str, str], Path | None, bool] | None:
     """Return ``((oa_key, 'url'), schema_path, is_inline)`` if OpenAPI schema
     contains ``$env_var``.
@@ -984,29 +912,17 @@ def _detect_openapi_schema_placeholder(
         schema_val = oa.get(schema_key) if schema_key is not None else None
         if not isinstance(schema_val, str) or not schema_val.strip():
             continue
-        return _inspect_openapi_schema_value(
-            root,
-            oa_key,
-            schema_val,
-            label or category,
-            strict_schema_paths=strict_schema_paths,
-            source_root=source_root,
-        )
+        return _inspect_openapi_schema_value(root, oa_key, schema_val)
     return None
 
 
 def collect_tool_and_toolset_env_var_placeholders(
     app_dir: str | Path,
-    *,
-    strict_schema_paths: bool = False,
-    source_app_dir: str | Path | None = None,
-    yaml12: bool = False,
 ) -> list[ResourceEnvPlaceholder]:
     """Return all non-boolean ``"$env_var"`` placeholders across ``tools/``
     and ``toolsets/`` manifests (including OpenAPI schemas with ``$env_var``).
     """
     root = Path(app_dir)
-    source_root = Path(source_app_dir) if source_app_dir is not None else None
     descriptors = _get_proto_descriptors()
     found: list[ResourceEnvPlaceholder] = []
 
@@ -1014,7 +930,7 @@ def collect_tool_and_toolset_env_var_placeholders(
         cat_desc = descriptors.get(category)
         for entry, mpath in _iter_category_manifests(root, category):
             try:
-                data = _load_config_file(mpath, yaml12=yaml12)
+                data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):
                 continue
             if not isinstance(data, dict):
@@ -1038,14 +954,7 @@ def collect_tool_and_toolset_env_var_placeholders(
                     )
                 )
 
-            oa_hit = _detect_openapi_schema_placeholder(
-                root,
-                category,
-                data,
-                label=label,
-                strict_schema_paths=strict_schema_paths,
-                source_root=source_root,
-            )
+            oa_hit = _detect_openapi_schema_placeholder(root, category, data)
             if oa_hit is not None:
                 oa_url_path, schema_path, is_inline = oa_hit
                 found.append(
@@ -1194,25 +1103,10 @@ def _dedupe_resource_issues(
     return unique
 
 
-def _assert_confined_schema_file(
-    root: Path, schema_path: Path, label: str
-) -> None:
-    root_resolved = root.resolve()
-    if schema_path.is_symlink() or not schema_path.resolve().is_relative_to(
-        root_resolved
-    ):
-        raise ValueError(
-            f"OpenAPI schema path '{schema_path}' in '{label}' escapes app "
-            "directory or uses a symlink."
-        )
-
-
 def validate_tool_and_toolset_env_vars(
     app_dir: str | Path,
     env_data: Any,
     env_label: str = "environment.json",
-    *,
-    yaml12: bool = False,
 ) -> tuple[
     list[tuple[ResourceEnvPlaceholder, Any]],
     list[str],
@@ -1223,26 +1117,7 @@ def validate_tool_and_toolset_env_vars(
 
     Returns ``(resolutions, resolved_labels, issues)``.
     """
-    try:
-        placeholders = collect_tool_and_toolset_env_var_placeholders(
-            app_dir, strict_schema_paths=True, yaml12=yaml12
-        )
-    except ValueError as exc:
-        return (
-            [],
-            [],
-            [
-                ResourceEnvIssue(
-                    is_env_file_issue=False,
-                    manifest_path=None,
-                    message=str(exc),
-                    fix=(
-                        "Use a relative OpenAPI schema path inside the app "
-                        "directory without symlinks"
-                    ),
-                )
-            ],
-        )
+    placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
     if not placeholders:
         return [], [], []
 
@@ -1373,20 +1248,12 @@ def validate_tool_and_toolset_env_vars(
 
 def resolve_tool_and_toolset_env_vars_in_dir(
     app_dir: str | Path,
-    *,
-    source_app_dir: str | Path | None = None,
-    yaml12: bool = False,
 ) -> list[str]:
     """Resolve ``"$env_var"`` placeholders across staged ``tools/`` and
     ``toolsets/`` manifests (and OpenAPI schemas) from ``environment.json``.
     """
     root = Path(app_dir)
-    placeholders = collect_tool_and_toolset_env_var_placeholders(
-        root,
-        strict_schema_paths=True,
-        source_app_dir=source_app_dir,
-        yaml12=yaml12,
-    )
+    placeholders = collect_tool_and_toolset_env_var_placeholders(root)
     if not placeholders:
         return []
 
@@ -1412,7 +1279,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         raise ValueError(f"Invalid JSON in environment.json: {e}") from e
 
     resolutions, resolved_labels, issues = validate_tool_and_toolset_env_vars(
-        root, env_data, yaml12=yaml12
+        root, env_data
     )
     if issues:
         raise ValueError("; ".join(i.message for i in issues))
@@ -1420,7 +1287,6 @@ def resolve_tool_and_toolset_env_vars_in_dir(
     by_manifest: dict[Path, list[tuple[ResourceEnvPlaceholder, Any]]] = {}
     for ph, val in resolutions:
         if ph.openapi_schema_path is not None:
-            _assert_confined_schema_file(root, ph.openapi_schema_path, ph.label)
             raw = ph.openapi_schema_path.read_text(encoding="utf-8")
             ph.openapi_schema_path.write_text(
                 raw.replace(ENV_VAR_PLACEHOLDER, str(val)), encoding="utf-8"
@@ -1429,7 +1295,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
             by_manifest.setdefault(ph.manifest_path, []).append((ph, val))
 
     for mpath, items in by_manifest.items():
-        data = _load_config_file(mpath, yaml12=yaml12)
+        data = _load_config_file(mpath)
         for ph, val in items:
             if ph.openapi_schema_inline:
                 oa_dict = data.get(ph.field_path[0])

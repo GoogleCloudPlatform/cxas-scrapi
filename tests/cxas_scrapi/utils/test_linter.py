@@ -1159,14 +1159,17 @@ def test_lint_context_model_resolution(tmp_path: typing.Any) -> None:
     assert ctx.get_model_for_file(agent_b_file) == "gemini-composite-v1"
 
 
-def test_app_yml_discovery_metadata_non_path_and_push_valid_roots(
+def test_app_yml_discovery_metadata_non_path_and_archive_roots(
     tmp_path: typing.Any,
 ) -> None:
-    import inspect  # noqa: PLC0415
-
-    from cxas_scrapi.cli.app import _app_push  # noqa: PLC0415
+    from cxas_scrapi.core.packaging import (  # noqa: PLC0415
+        VALID_ARCHIVE_ROOTS,
+    )
     from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
         _resolve_paths,
+    )
+    from cxas_scrapi.utils.yaml_utils import (  # noqa: PLC0415
+        APP_CONFIG_FILENAMES,
     )
 
     # Direct app.yml layout
@@ -1196,8 +1199,8 @@ def test_app_yml_discovery_metadata_non_path_and_push_valid_roots(
     )
     assert resolved == {"metadata": {"filename": "report.json"}}
 
-    # cli/app.py _app_push stages app.yml alongside app.yaml and app.json
-    assert '"app.yml"' in inspect.getsource(_app_push)
+    assert "app.yml" in VALID_ARCHIVE_ROOTS
+    assert "app.yml" in APP_CONFIG_FILENAMES
 
 
 def test_app_yml_lint_v001_and_a017_parity(tmp_path: typing.Any) -> None:

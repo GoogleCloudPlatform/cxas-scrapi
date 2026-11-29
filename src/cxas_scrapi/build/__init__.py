@@ -31,9 +31,7 @@ from cxas_scrapi.build.builder import (
     merge_app_config,
 )
 from cxas_scrapi.build.manifests import (
-    APP_CONFIG_FILENAMES,
     FIELD_ENV_APP,
-    FORBIDDEN_APP_KEY_PAIRS,
     FORBIDDEN_APP_KEYS,
     ChannelCapabilities,
     ChannelPolicy,
@@ -46,12 +44,12 @@ from cxas_scrapi.build.manifests import (
     load_manifests,
     validate_app_overlay_mapping,
 )
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 __all__ = [
     "APP_CONFIG_FILENAMES",
     "FIELD_ENV_APP",
     "FORBIDDEN_APP_KEYS",
-    "FORBIDDEN_APP_KEY_PAIRS",
     "BuildError",
     "BuildReport",
     "ChannelCapabilities",

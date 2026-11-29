@@ -19,25 +19,24 @@ from __future__ import annotations
 import ast
 import contextlib
 import copy
-import functools
 import io
 import itertools
 import json
 import os
 import re
 import shutil
+import string
 import tempfile
 import tokenize
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
+from typing import Any, TypeAlias, TypeVar
 
 import yaml
 from pydantic import BaseModel, Field
 
 from cxas_scrapi.build.manifests import (
-    APP_CONFIG_FILENAMES,
     CHANNEL_PROFILE_TYPES,
     FIELD_ENV_APP,
     ChannelCapabilities,
@@ -51,17 +50,16 @@ from cxas_scrapi.build.manifests import (
 )
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
     UniqueKeyYaml12SafeLoader,
     Yaml12SafeLoader,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
 _T = TypeVar("_T")
-JsonValue: TypeAlias = Any
-ConfigMap: TypeAlias = dict[str, JsonValue]
-AppLayer: TypeAlias = tuple[str, Mapping[str, JsonValue]]
+ConfigMap: TypeAlias = dict[str, Any]
+AppLayer: TypeAlias = tuple[str, Mapping[str, Any]]
+_IdPair: TypeAlias = tuple[Any, Any]
+_CondFrame: TypeAlias = tuple[str, str, bool]
 
 _KEY_ROOT_AGENT = "rootAgent"
 _KEY_AUDIO_PROCESSING_CONFIG = "audioProcessingConfig"
@@ -71,22 +69,11 @@ _KEY_LANGUAGE_SETTINGS = "languageSettings"
 _ALLOWED_ENV_TEMPLATE_VARS = frozenset(
     {"profile", "profile_slug", "env", "channel", "service"}
 )
-_ENV_TEMPLATE_BRACE_RE = re.compile(r"\{([^{}]*)\}")
-_UNRESOLVED_TOKEN_RE = re.compile(r"@@[^@\s]+@@")
-_DANGLING_TOKEN_RE = re.compile(
-    r"@@(?:profile|env|routing|build)\.[A-Za-z0-9_.:-]+"
-)
-_COND_START_RE = re.compile(
-    r"^\{@start(?!Modality_)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}$"
-)
-_COND_END_RE = re.compile(
-    r"^\{@end(?!Modality_)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}$"
-)
-_COND_TOKEN_RE = re.compile(
-    r"\{@(start|end)(?!Modality_)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}"
-)
-_MODALITY_TAG_RE = re.compile(r"({@startModality_[^}]+}|{@endModality_[^}]+})")
-_PY_STR_PREFIX_RE = re.compile(r"^([rRuUbBfF]*)('''|\"\"\"|'|\")")
+_TAG_RE = re.compile(r"\{@(start|end)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}")
+_TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
+_TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
+_MENTION_RE = re.compile(r"\{@(AGENT|TOOL):\s*([^}]+?)\s*\}")
+
 _FSTRING_START = getattr(tokenize, "FSTRING_START", None)
 _FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", None)
 _FSTRING_END = getattr(tokenize, "FSTRING_END", None)
@@ -94,11 +81,9 @@ _STAGE_IGNORE_PATTERNS = ("__pycache__", "*.pyc", ".DS_Store", "manifests")
 _RESOURCE_CONFIG_SUFFIXES = (".json", ".yaml", ".yml")
 _BUILD_MARKER_FILE = ".cxas-build-output"
 _DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
-_ILLEGAL_COND_ERROR_MARKERS = (
-    "Conditional tag",
-    "Unbalanced",
-    "Unknown conditional",
-)
+_ILLEGAL_COND_MARKERS = ("Conditional tag", "Unbalanced", "Unknown conditional")
+_MISSING_IDENTITY = object()
+_IDENTITY_KEYS = frozenset({"displayName", "name"})
 
 
 class BuildError(Exception):
@@ -116,110 +101,121 @@ class BuildReport(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
-def deep_merge(
-    target: Mapping[str, JsonValue], overrides: Mapping[str, JsonValue]
-) -> ConfigMap:
-    """Recursively merge ``overrides`` into a deep copy of ``target``."""
-    merged: ConfigMap = copy.deepcopy(dict(target))
-    merged.update(
-        {
-            k: deep_merge(merged[k], v)
-            if isinstance(v, Mapping) and isinstance(merged.get(k), Mapping)
-            else copy.deepcopy(v)
-            for k, v in overrides.items()
-        }
+@dataclass
+class _StagingContext:
+    """Shared state threaded across staging, rendering, and validation."""
+
+    core_dir: Path
+    staging_dir: Path
+    manifests: Manifests
+    renderer: _BuildRenderer
+    profile: ProfileIdentity
+    policy: ChannelPolicy
+    env_manifest: EnvManifest
+    channel: str
+    environment: str
+    channel_caps: ChannelCapabilities
+    env_source_label: str
+    app_layers: tuple[AppLayer, ...]
+    expected_resource_ids: dict[Path, _IdPair]
+    surviving_agents: frozenset[str]
+    core_app_snapshots: dict[str, ConfigMap] = field(default_factory=dict)
+    root_agent_sources: dict[str, tuple[str, bool]] = field(
+        default_factory=dict
     )
-    return merged
 
 
-def _merge_app_entry(target: ConfigMap, key: str, val: JsonValue) -> None:
-    if val is None:
+def _merge_one(
+    target: ConfigMap, key: str, val: Any, *, delete_none: bool
+) -> None:
+    if delete_none and val is None:
         target.pop(key, None)
-    elif isinstance(val, Mapping):
-        existing = target.get(key)
+        return
+    existing = target.get(key)
+    if isinstance(val, Mapping) and (
+        delete_none or isinstance(existing, Mapping)
+    ):
         nested: ConfigMap = existing if isinstance(existing, dict) else {}
-        target[key] = _merge_app_layer(nested, val)
-    else:
-        target[key] = copy.deepcopy(val)
+        target[key] = _merge_into(nested, val, delete_none=delete_none)
+        return
+    target[key] = copy.deepcopy(val)
 
 
-def _merge_app_layer(
-    target: ConfigMap, layer: Mapping[str, JsonValue]
+def _merge_into(
+    target: ConfigMap, layer: Mapping[str, Any], *, delete_none: bool
 ) -> ConfigMap:
     for key, val in layer.items():
-        _merge_app_entry(target, key, val)
+        _merge_one(target, key, val, delete_none=delete_none)
     return target
 
 
 def merge_app_config(
-    base: Mapping[str, JsonValue],
-    *layers: Mapping[str, JsonValue] | None,
+    base: Mapping[str, Any],
+    *layers: Mapping[str, Any] | None,
+    delete_none: bool = True,
 ) -> ConfigMap:
-    """Deep-merge ordered ``app:`` overlay layers onto a deep copy of ``base``.
-
-    Merge semantics (later layers win):
-    - Nested mappings deep-merge recursively.
-    - Lists replace wholesale (never concatenated).
-    - Scalars replace.
-    - Explicit ``None`` (YAML ``null``) deletes the key at any depth.
-    """
+    """Deep-merge ordered ``app:`` overlays onto a deep copy of ``base``."""
     merged: ConfigMap = copy.deepcopy(dict(base))
     for layer in layers:
         if layer is not None:
-            _merge_app_layer(merged, layer)
+            _merge_into(merged, layer, delete_none=delete_none)
     return merged
+
+
+def deep_merge(
+    target: Mapping[str, Any], overrides: Mapping[str, Any]
+) -> ConfigMap:
+    """Recursively merge ``overrides`` into a deep copy of ``target``."""
+    return merge_app_config(target, overrides, delete_none=False)
+
+
+def _resolve_env_field(
+    key: str,
+    name: str,
+    spec: str | None,
+    conv: str | None,
+    vals: Mapping[str, str],
+) -> str:
+    if conv is not None or spec or name not in _ALLOWED_ENV_TEMPLATE_VARS:
+        raise BuildError(
+            f"Invalid placeholder '{{{name}}}' in env template '{key}'; "
+            f"allowed: {sorted(_ALLOWED_ENV_TEMPLATE_VARS)}"
+        )
+    return vals[name]
 
 
 def _render_env_template(
     key: str, template: str, values: Mapping[str, str]
 ) -> str:
-    """Safely render an env template allowing only known simple placeholders."""
-
-    def _sub(match: re.Match[str]) -> str:
-        name = match.group(1)
-        if name not in _ALLOWED_ENV_TEMPLATE_VARS:
-            raise BuildError(
-                f"Invalid placeholder '{{{name}}}' in env template '{key}'; "
-                f"allowed: {sorted(_ALLOWED_ENV_TEMPLATE_VARS)}"
-            )
-        return values[name]
-
-    stripped = _ENV_TEMPLATE_BRACE_RE.sub("", template)
-    if "{" in stripped or "}" in stripped:
+    try:
+        parsed = list(string.Formatter().parse(template))
+    except ValueError as exc:
         raise BuildError(
             f"Unmatched brace in env template '{key}': {template!r}"
-        )
-    return _ENV_TEMPLATE_BRACE_RE.sub(_sub, template)
-
-
-def _active_dynamic_kind(
-    stack: list[tuple[str, str, bool]],
-) -> tuple[bool, str | None]:
-    static_active = True
-    dyn_kind: str | None = None
-    for kind, _, active in stack:
-        if kind in _DYNAMIC_COND_KINDS:
-            dyn_kind = kind
-        elif not active:
-            static_active = False
-    return static_active, dyn_kind
+        ) from exc
+    parts: list[str] = []
+    for literal, name, spec, conv in parsed:
+        if "{" in literal or "}" in literal:
+            raise BuildError(
+                f"Unmatched brace in env template '{key}': {template!r}"
+            )
+        parts.append(literal)
+        if name is not None:
+            parts.append(_resolve_env_field(key, name, spec, conv, values))
+    return "".join(parts)
 
 
 def _raise_identity_cond_error(dyn_kind: str) -> None:
     raise BuildError(
-        f"Conditional tag kind '{dyn_kind}' is not allowed inside "
-        "resource identity fields (displayName/name); use Channel "
-        "or Profile conditionals instead."
+        f"Conditional tag kind '{dyn_kind}' is not allowed inside resource "
+        "identity fields (displayName/name); use Channel or Profile "
+        "conditionals instead."
     )
 
 
-_MISSING_IDENTITY = object()
-_IDENTITY_KEYS = frozenset({"displayName", "name"})
-
-
-def _try_resolve_identity_key_tokens(
-    raw_key: JsonValue, renderer: _BuildRenderer | None
-) -> JsonValue:
+def _try_resolve_key_tokens(
+    raw_key: Any, renderer: _BuildRenderer | None
+) -> Any:
     if renderer is None or not isinstance(raw_key, str) or "@@" not in raw_key:
         return raw_key
     with contextlib.suppress(BuildError):
@@ -228,181 +224,86 @@ def _try_resolve_identity_key_tokens(
 
 
 def _extract_identity_pair(
-    data: JsonValue, renderer: _BuildRenderer | None = None
-) -> tuple[JsonValue, JsonValue]:
-    if not isinstance(data, dict):
+    data: Any, renderer: _BuildRenderer | None = None
+) -> _IdPair:
+    if not isinstance(data, Mapping):
         return _MISSING_IDENTITY, _MISSING_IDENTITY
-    name_val: JsonValue = _MISSING_IDENTITY
-    display_val: JsonValue = _MISSING_IDENTITY
+    pair: dict[str, Any] = {
+        "name": _MISSING_IDENTITY,
+        "displayName": _MISSING_IDENTITY,
+    }
     for raw_k, val in data.items():
-        key = _try_resolve_identity_key_tokens(raw_k, renderer)
-        if key == "name":
-            name_val = val
-        elif key == "displayName":
-            display_val = val
-    return name_val, display_val
+        key = _try_resolve_key_tokens(raw_k, renderer)
+        if isinstance(key, str) and key in pair:
+            pair[key] = val
+    return pair["name"], pair["displayName"]
 
 
-def _check_branch_duplicate_identity(
-    branch_text: str, dyn_kind: str, renderer: _BuildRenderer | None = None
-) -> None:
+def _has_duplicate_root_identity(
+    branch_text: str, renderer: _BuildRenderer | None
+) -> bool:
     with contextlib.suppress(yaml.YAMLError):
         root = yaml.compose(branch_text, Loader=Yaml12SafeLoader)
         if not isinstance(root, yaml.MappingNode):
-            return
+            return False
         keys = [
             resolved
             for key_node, _ in root.value
             if isinstance(key_node, yaml.ScalarNode)
-            and (
-                resolved := _try_resolve_identity_key_tokens(
-                    key_node.value, renderer
-                )
-            )
+            and (resolved := _try_resolve_key_tokens(key_node.value, renderer))
             in _IDENTITY_KEYS
         ]
-        if len(keys) != len(set(keys)):
-            _raise_identity_cond_error(dyn_kind)
+        return len(keys) != len(set(keys))
+    return False
 
 
-def _verify_single_dynamic_branch(
-    base_ids: tuple[JsonValue, JsonValue],
+def _verify_branch_identity(
+    base_ids: _IdPair,
     dyn_kind: str,
     branch_text: str,
-    renderer: _BuildRenderer | None = None,
+    renderer: _BuildRenderer | None,
+    *,
+    ignore_yaml_error: bool = False,
 ) -> None:
-    _check_branch_duplicate_identity(branch_text, dyn_kind, renderer)
-    try:
+    if _has_duplicate_root_identity(branch_text, renderer):
+        _raise_identity_cond_error(dyn_kind)
+    branch_data: Any = None
+    with contextlib.suppress(yaml.YAMLError):
         branch_data = yaml.load(branch_text, Loader=Yaml12SafeLoader)
-    except yaml.YAMLError:
-        _raise_identity_cond_error(dyn_kind)
     if not isinstance(branch_data, dict):
-        _raise_identity_cond_error(dyn_kind)
+        if not ignore_yaml_error:
+            _raise_identity_cond_error(dyn_kind)
+        return
     if _extract_identity_pair(branch_data, renderer) != base_ids:
         _raise_identity_cond_error(dyn_kind)
 
 
-def _verify_all_on_dynamic_branch(
-    base_ids: tuple[JsonValue, JsonValue],
-    dyn_kind: str,
-    all_text: str,
-    renderer: _BuildRenderer | None = None,
-) -> None:
-    _check_branch_duplicate_identity(all_text, dyn_kind, renderer)
-    try:
-        all_data = yaml.load(all_text, Loader=Yaml12SafeLoader)
-    except yaml.YAMLError:
-        return
-    if (
-        isinstance(all_data, dict)
-        and _extract_identity_pair(all_data, renderer) != base_ids
-    ):
-        _raise_identity_cond_error(dyn_kind)
-
-
-def _verify_dynamic_yaml_branches(
-    base_data: JsonValue,
-    branches: Sequence[tuple[str, str]],
-    all_on: tuple[str, str] | None = None,
-    *,
-    renderer: _BuildRenderer | None = None,
-) -> None:
-    base_ids = _extract_identity_pair(base_data, renderer)
-    for dyn_kind, branch_text in branches:
-        _verify_single_dynamic_branch(base_ids, dyn_kind, branch_text, renderer)
-    if all_on is not None:
-        _verify_all_on_dynamic_branch(base_ids, all_on[0], all_on[1], renderer)
-
-
-def _build_dynamic_branches(
-    collected: list[tuple[str, str | None, tuple[int, ...]]],
-    block_kinds: list[str],
-    block_ancestors: list[frozenset[int]],
-    stripped: str,
-) -> list[tuple[str, str]]:
-    branches: list[tuple[str, str]] = []
-    for bid, dyn_kind in enumerate(block_kinds):
-        enabled = block_ancestors[bid]
-        branch_text = "\n".join(
-            line
-            for line, _, dyn_ids in collected
-            if all(d in enabled for d in dyn_ids)
-        )
-        if branch_text != stripped:
-            branches.append((dyn_kind, branch_text))
-    return branches
-
-
-_MAX_INLINE_SUBSET_BLOCKS = 6
-
-
-def _iter_closed_subsets(
-    block_ancestors: list[frozenset[int]],
-) -> list[frozenset[int]]:
-    n = len(block_ancestors)
-    if n > _MAX_INLINE_SUBSET_BLOCKS:
-        return [*block_ancestors, frozenset(range(n))]
-    subsets: list[frozenset[int]] = []
-    for mask in range(1, 1 << n):
-        chosen = frozenset(i for i in range(n) if mask & (1 << i))
-        if all(block_ancestors[i] <= chosen for i in chosen):
-            subsets.append(chosen)
-    return subsets
-
-
-def _build_inline_dynamic_variants(
-    segments: list[tuple[str, tuple[int, ...]]],
-    block_ancestors: list[frozenset[int]],
-) -> list[str]:
-    variants = ["".join(seg for seg, ids in segments if not ids)]
-    for enabled in _iter_closed_subsets(block_ancestors):
-        variants.append(
-            "".join(
-                seg for seg, ids in segments if all(d in enabled for d in ids)
-            )
-        )
-    return variants
-
-
 def _assert_cond_stack_empty(
-    stack: list[tuple[str, str, bool]],
-    *,
-    inline_line_no: int | None = None,
+    stack: list[_CondFrame], *, inline_line_no: int | None = None
 ) -> None:
     if not stack:
         return
     unclosed = [f"{{@start{k}_{a}}}" for k, a, _ in stack]
-    if inline_line_no is not None:
-        raise BuildError(
-            f"Line {inline_line_no}: Unbalanced inline conditional tag(s): "
-            f"{unclosed}"
-        )
-    raise BuildError(f"Unbalanced conditional tags remain: {unclosed}")
+    msg = (
+        f"Line {inline_line_no}: Unbalanced inline conditional tag(s): "
+        f"{unclosed}"
+        if inline_line_no is not None
+        else f"Unbalanced conditional tags remain: {unclosed}"
+    )
+    raise BuildError(msg)
 
 
-def _pop_cond_stack(
-    stack: list[tuple[str, str, bool]],
-    kind: str,
-    arg: str,
-    error_message: str,
-) -> None:
-    if not stack or stack[-1][0] != kind or stack[-1][1] != arg:
-        raise BuildError(error_message)
-    stack.pop()
-
-
-def _check_remaining_tokens(
-    text: str, *, check_closed: bool = True, unclosed_label: str = "Unresolved"
-) -> None:
-    checks: list[tuple[re.Pattern[str], str]] = [
-        (_DANGLING_TOKEN_RE, unclosed_label)
-    ]
-    if check_closed:
-        checks.insert(0, (_UNRESOLVED_TOKEN_RE, "Unresolved"))
-    for pattern, label in checks:
-        found = pattern.findall(text)
-        if found:
-            raise BuildError(f"{label} placeholders remain in string: {found}")
+def _find_dangling_tokens(text: str) -> list[str]:
+    if "@@" not in text:
+        return []
+    found: list[str] = []
+    for word in text.split():
+        for prefix in _TOKEN_PREFIXES:
+            idx = word.find(prefix)
+            if idx != -1:
+                found.append(word[idx:])
+                break
+    return found
 
 
 @dataclass(frozen=True)
@@ -414,75 +315,89 @@ class _BuildRenderer:
     disabled_agents: frozenset[str]
     disabled_tools: frozenset[str]
     replacements: dict[str, str]
-    env_templates: tuple[tuple[re.Pattern[str], str], ...]
+    env_templates: dict[str, str]
     cond_predicates: dict[str, Callable[[str], bool]]
     allow_resource_conditionals: bool = True
 
     @classmethod
     def from_context(
         cls,
-        profile: ProfileIdentity,
-        policy: ChannelPolicy,
-        env_manifest: EnvManifest,
+        p: ProfileIdentity,
+        pol: ChannelPolicy,
+        env_m: EnvManifest,
         channel: str,
-        environment: str,
-        disabled_agents: frozenset[str],
-        disabled_tools: frozenset[str],
+        env: str,
         *,
         allow_resource_conditionals: bool = True,
     ) -> _BuildRenderer:
-        replacements: dict[str, str] = {
-            "@@profile.profile_id@@": profile.profile_id,
-            "@@profile.display_name@@": profile.display_name,
-            "@@profile.assistant_title@@": profile.assistant_title or "",
-            "@@profile.legal_entity@@": profile.legal_entity or "",
-            "@@profile.tone_guidelines@@": profile.tone_guidelines or "",
+        reps: dict[str, str] = {
+            "@@profile.profile_id@@": p.profile_id,
+            "@@profile.display_name@@": p.display_name,
+            "@@profile.assistant_title@@": p.assistant_title or "",
+            "@@profile.legal_entity@@": p.legal_entity or "",
+            "@@profile.tone_guidelines@@": p.tone_guidelines or "",
             "@@build.channel@@": channel,
-            "@@build.environment@@": environment,
-            **{
-                f"@@profile.lexicon.{k}@@": v
-                for k, v in profile.lexicon.items()
-            },
-            **{f"@@profile.urls.{k}@@": v for k, v in profile.urls.items()},
-            **{f"@@routing.{k}@@": v for k, v in policy.api_routing.items()},
+            "@@build.environment@@": env,
+            **{f"@@profile.lexicon.{k}@@": v for k, v in p.lexicon.items()},
+            **{f"@@profile.urls.{k}@@": v for k, v in p.urls.items()},
+            **{f"@@routing.{k}@@": v for k, v in pol.api_routing.items()},
         }
-        template_values = {
-            "profile": profile.profile_id,
-            "profile_slug": profile.profile_id.replace("_", "-"),
-            "env": environment,
+        tv = {
+            "profile": p.profile_id,
+            "profile_slug": p.profile_id.replace("_", "-"),
+            "env": env,
             "channel": channel,
             "service": "{service}",
         }
-        env_templates: list[tuple[re.Pattern[str], str]] = []
-        for k, v in sorted(env_manifest.templates.items()):
-            rendered = _render_env_template(k, v, template_values)
-            replacements[f"@@env.{k}@@"] = rendered.replace("{service}", "")
-            env_templates.append(
-                (re.compile(rf"@@env\.{re.escape(k)}:([^@\s]+)@@"), rendered)
-            )
-
-        predicates: dict[str, Callable[[str], bool]] = {
+        tpls: dict[str, str] = {}
+        for k, v in sorted(env_m.templates.items()):
+            rendered = _render_env_template(k, v, tv)
+            reps[f"@@env.{k}@@"] = rendered.replace("{service}", "")
+            tpls[k] = rendered
+        preds: dict[str, Callable[[str], bool]] = {
             "Channel": lambda arg: arg == channel,
-            "Profile": lambda arg: arg == profile.profile_id,
-            "AgentEnabled": lambda arg: arg not in disabled_agents,
-            "ToolEnabled": lambda arg: arg not in disabled_tools,
+            "Profile": lambda arg: arg == p.profile_id,
+            "AgentEnabled": lambda _: True,
+            "ToolEnabled": lambda _: True,
         }
         return cls(
-            profile_id=profile.profile_id,
-            channel=channel,
-            disabled_agents=disabled_agents,
-            disabled_tools=disabled_tools,
-            replacements=replacements,
-            env_templates=tuple(env_templates),
-            cond_predicates=predicates,
-            allow_resource_conditionals=allow_resource_conditionals,
+            p.profile_id,
+            channel,
+            frozenset(),
+            frozenset(),
+            reps,
+            tpls,
+            preds,
+            allow_resource_conditionals,
+        )
+
+    def with_predicates(
+        self,
+        agent_pred: Callable[[str], bool],
+        tool_pred: Callable[[str], bool],
+        *,
+        disabled_agents: frozenset[str] | None = None,
+        disabled_tools: frozenset[str] | None = None,
+    ) -> _BuildRenderer:
+        da = (
+            self.disabled_agents if disabled_agents is None else disabled_agents
+        )
+        dt = self.disabled_tools if disabled_tools is None else disabled_tools
+        preds = {
+            **self.cond_predicates,
+            "AgentEnabled": agent_pred,
+            "ToolEnabled": tool_pred,
+        }
+        return replace(
+            self,
+            disabled_agents=da,
+            disabled_tools=dt,
+            cond_predicates=preds,
+            allow_resource_conditionals=True,
         )
 
     def _eval_cond(self, kind: str, arg: str) -> bool:
-        if not self.allow_resource_conditionals and kind in (
-            "AgentEnabled",
-            "ToolEnabled",
-        ):
+        if not self.allow_resource_conditionals and kind in _DYNAMIC_COND_KINDS:
             raise BuildError(
                 f"Conditional tag kind '{kind}' is not allowed inside resource "
                 "identity fields (displayName/name) or resource-config block "
@@ -492,224 +407,107 @@ class _BuildRenderer:
             raise BuildError(f"Unknown conditional tag kind: {kind}")
         return self.cond_predicates[kind](arg)
 
-    def _apply_inline_token(
-        self,
-        match: re.Match[str],
-        line_no: int,
-        inline_stack: list[tuple[str, str, bool]],
+    def _apply_cond_tag(
+        self, match: re.Match[str], error_msg: str, stack: list[_CondFrame]
     ) -> None:
         action, kind, arg = match.group(1), match.group(2), match.group(3)
         if action == "start":
-            inline_stack.append((kind, arg, self._eval_cond(kind, arg)))
+            stack.append((kind, arg, self._eval_cond(kind, arg)))
             return
-        _pop_cond_stack(
-            inline_stack,
-            kind,
-            arg,
-            f"Line {line_no}: Unbalanced or overlapping inline "
-            f"conditional tag {match.group(0)}.",
+        if not stack or stack[-1][0] != kind or stack[-1][1] != arg:
+            raise BuildError(error_msg)
+        stack.pop()
+
+    def _maybe_apply_block_tag(
+        self, line: str, idx: int, stack: list[_CondFrame]
+    ) -> bool:
+        stripped = line.strip()
+        match = _TAG_RE.fullmatch(stripped)
+        if match is None or match.group(2) == "Modality":
+            return False
+        self._apply_cond_tag(
+            match,
+            f"Line {idx}: Unbalanced or mismatched conditional tag {stripped}.",
+            stack,
         )
+        return True
 
     def _process_inline_conditionals(
         self, line: str, line_no: int, outer_active: bool
     ) -> str:
-        inline_stack: list[tuple[str, str, bool]] = []
+        inline_stack: list[_CondFrame] = []
         parts: list[str] = []
         pos = 0
-
-        for match in _COND_TOKEN_RE.finditer(line):
-            segment = line[pos : match.start()]
+        for match in _TAG_RE.finditer(line):
+            if match.group(2) == "Modality":
+                continue
             if outer_active and all(item[2] for item in inline_stack):
-                parts.append(segment)
+                parts.append(line[pos : match.start()])
             pos = match.end()
-            self._apply_inline_token(match, line_no, inline_stack)
-
+            self._apply_cond_tag(
+                match,
+                f"Line {line_no}: Unbalanced or overlapping inline "
+                f"conditional tag {match.group(0)}.",
+                inline_stack,
+            )
         _assert_cond_stack_empty(inline_stack, inline_line_no=line_no)
         if not outer_active:
             return ""
         parts.append(line[pos:])
         return "".join(parts)
 
-    def _handle_block_tag(
-        self,
-        stripped: str,
-        line_no: int,
-        stack: list[tuple[str, str, bool]],
-        *,
-        defer_dynamic: bool = False,
-    ) -> bool:
-        m_start = _COND_START_RE.match(stripped)
-        if m_start:
-            kind, arg = m_start.group(1), m_start.group(2)
-            active = (
-                False
-                if defer_dynamic and kind in _DYNAMIC_COND_KINDS
-                else self._eval_cond(kind, arg)
-            )
-            stack.append((kind, arg, active))
-        elif m_end := _COND_END_RE.match(stripped):
-            _pop_cond_stack(
-                stack,
-                m_end.group(1),
-                m_end.group(2),
-                f"Line {line_no}: Unbalanced or mismatched conditional "
-                f"tag {stripped}.",
-            )
-        else:
-            return False
-        return True
-
-    def _track_dynamic_block_tag(
-        self,
-        stripped: str,
-        line_no: int,
-        stack: list[tuple[str, str, bool]],
-        dyn_stack: list[int],
-        block_kinds: list[str],
-        block_ancestors: list[frozenset[int]],
-    ) -> bool:
-        prev_len = len(stack)
-        prev_top_kind = stack[-1][0] if stack else ""
-        if not self._handle_block_tag(
-            stripped, line_no, stack, defer_dynamic=True
-        ):
-            return False
-        if len(stack) > prev_len and stack[-1][0] in _DYNAMIC_COND_KINDS:
-            bid = len(block_kinds)
-            block_kinds.append(stack[-1][0])
-            block_ancestors.append(frozenset(dyn_stack) | {bid})
-            dyn_stack.append(bid)
-        elif len(stack) < prev_len and prev_top_kind in _DYNAMIC_COND_KINDS:
-            dyn_stack.pop()
-        return True
-
-    def preprocess_yaml_for_identifiers(
-        self, content: str
-    ) -> tuple[str, list[tuple[str, str]], tuple[str, str] | None]:
-        """Evaluate static block conditionals and collect dynamic branches."""
-        collected: list[tuple[str, str | None, tuple[int, ...]]] = []
-        stack: list[tuple[str, str, bool]] = []
-        dyn_stack: list[int] = []
-        block_kinds: list[str] = []
-        block_ancestors: list[frozenset[int]] = []
-        for idx, line in enumerate(content.split("\n"), start=1):
-            if self._track_dynamic_block_tag(
-                line.strip(),
-                idx,
-                stack,
-                dyn_stack,
-                block_kinds,
-                block_ancestors,
-            ):
-                continue
-            static_active, dyn_kind = _active_dynamic_kind(stack)
-            if static_active:
-                collected.append((line, dyn_kind, tuple(dyn_stack)))
-        _assert_cond_stack_empty(stack)
-        stripped = "\n".join(
-            line for line, dyn_kind, _ in collected if dyn_kind is None
-        )
-        branches = _build_dynamic_branches(
-            collected, block_kinds, block_ancestors, stripped
-        )
-        all_on_text = "\n".join(line for line, _, _ in collected)
-        all_on = (
-            (block_kinds[0], all_on_text)
-            if block_kinds and all_on_text != stripped
-            else None
-        )
-        return stripped, branches, all_on
-
-    def _step_inline_dynamic_token(
-        self,
-        match: re.Match[str],
-        stack: list[tuple[str, str, bool]],
-        dyn_stack: list[int],
-        block_kinds: list[str],
-        block_ancestors: list[frozenset[int]],
-    ) -> None:
-        action, kind, arg = match.group(1), match.group(2), match.group(3)
-        if action == "start":
-            if kind in _DYNAMIC_COND_KINDS:
-                bid = len(block_kinds)
-                block_kinds.append(kind)
-                block_ancestors.append(frozenset(dyn_stack) | {bid})
-                dyn_stack.append(bid)
-                stack.append((kind, arg, False))
-            else:
-                stack.append((kind, arg, self._eval_cond(kind, arg)))
-            return
-        _pop_cond_stack(
-            stack,
-            kind,
-            arg,
-            f"Unbalanced or overlapping inline conditional tag "
-            f"{match.group(0)}.",
-        )
-        if kind in _DYNAMIC_COND_KINDS and dyn_stack:
-            dyn_stack.pop()
-
-    def collect_inline_dynamic_variants(
-        self, text: str
-    ) -> tuple[str, list[str]]:
-        """Evaluate static inline conditionals and expand dynamic variants."""
-        segments: list[tuple[str, tuple[int, ...]]] = []
-        stack: list[tuple[str, str, bool]] = []
-        dyn_stack: list[int] = []
-        block_kinds: list[str] = []
-        block_ancestors: list[frozenset[int]] = []
-        pos = 0
-        for match in _COND_TOKEN_RE.finditer(text):
-            static_active, _ = _active_dynamic_kind(stack)
-            if static_active and match.start() > pos:
-                segments.append((text[pos : match.start()], tuple(dyn_stack)))
-            self._step_inline_dynamic_token(
-                match, stack, dyn_stack, block_kinds, block_ancestors
-            )
-            pos = match.end()
-        static_active, _ = _active_dynamic_kind(stack)
-        if static_active and pos < len(text):
-            segments.append((text[pos:], tuple(dyn_stack)))
-        _assert_cond_stack_empty(stack)
-        return block_kinds[0], _build_inline_dynamic_variants(
-            segments, block_ancestors
-        )
-
-    def process_conditional_blocks(self, content: str) -> str:
+    def process_conditional_blocks(
+        self, content: str, *, evaluate_inline: bool = True
+    ) -> str:
         if "{@start" not in content and "{@end" not in content:
             return content
-
         out_lines: list[str] = []
-        stack: list[tuple[str, str, bool]] = []
-
+        stack: list[_CondFrame] = []
         for idx, line in enumerate(content.split("\n"), start=1):
-            if self._handle_block_tag(line.strip(), idx, stack):
+            if self._maybe_apply_block_tag(line, idx, stack):
                 continue
             outer_active = all(item[2] for item in stack)
-            rendered = self._process_inline_conditionals(
-                line, idx, outer_active
+            rendered = (
+                self._process_inline_conditionals(line, idx, outer_active)
+                if evaluate_inline
+                else line
             )
             if outer_active:
                 out_lines.append(rendered)
-
         _assert_cond_stack_empty(stack)
         return "\n".join(out_lines)
 
+    def _resolve_token(self, token: str, body: str) -> str | None:
+        if token in self.replacements:
+            return self.replacements[token]
+        if body.startswith("env.") and ":" in body:
+            env_key, service = body[4:].split(":", 1)
+            if (tmpl := self.env_templates.get(env_key)) is not None:
+                return tmpl.replace("{service}", service)
+        return None
+
     def substitute_tokens(self, text: str) -> str:
-        for pattern, base_rendered in self.env_templates:
-            text = pattern.sub(
-                lambda m, rendered=base_rendered: rendered.replace(
-                    "{service}", m.group(1)
-                ),
-                text,
+        if "@@" not in text:
+            return text
+        unresolved: list[str] = []
+
+        def _replace(match: re.Match[str]) -> str:
+            token, body = match.group(0), match.group(1)
+            val = self._resolve_token(token, body)
+            if val is not None:
+                return val
+            unresolved.append(token)
+            return token
+
+        result = _TOKEN_RE.sub(_replace, text)
+        unclosed = [] if unresolved else _find_dangling_tokens(result)
+        if unresolved or unclosed:
+            label = "Unresolved" if unresolved else "Unresolved or unclosed"
+            raise BuildError(
+                f"{label} placeholders remain in string: "
+                f"{unresolved or unclosed}"
             )
-
-        for token, value in self.replacements.items():
-            if token in text:
-                text = text.replace(token, value)
-
-        _check_remaining_tokens(text, unclosed_label="Unresolved or unclosed")
-        return text
+        return result
 
     def render_string(
         self, text: str, *, evaluate_conditionals: bool = True
@@ -719,43 +517,37 @@ class _BuildRenderer:
         return self.substitute_tokens(text)
 
     def _render_mapping(
-        self,
-        mapping: dict[JsonValue, JsonValue],
-        *,
-        evaluate_conditionals: bool,
-    ) -> dict[JsonValue, JsonValue]:
-        rendered: dict[JsonValue, JsonValue] = {}
+        self, mapping: dict[Any, Any], *, evaluate_conditionals: bool
+    ) -> dict[Any, Any]:
+        rendered: dict[Any, Any] = {}
         for k, v in mapping.items():
-            rendered_k = (
+            rk = (
                 self.render_string(
                     k, evaluate_conditionals=evaluate_conditionals
                 )
                 if isinstance(k, str)
                 else k
             )
-            if rendered_k in rendered:
+            if rk in rendered:
                 raise BuildError(
-                    f"Duplicate key '{rendered_k}' after placeholder "
-                    "substitution."
+                    f"Duplicate key '{rk}' after placeholder substitution."
                 )
-            rendered[rendered_k] = self.render_data(
+            rendered[rk] = self.render_data(
                 v, evaluate_conditionals=evaluate_conditionals
             )
         return rendered
 
     def render_data(
-        self, val: JsonValue, *, evaluate_conditionals: bool = True
-    ) -> JsonValue:
+        self, val: Any, *, evaluate_conditionals: bool = True
+    ) -> Any:
         if isinstance(val, dict):
             return self._render_mapping(
                 val, evaluate_conditionals=evaluate_conditionals
             )
         if isinstance(val, list):
             return [
-                self.render_data(
-                    item, evaluate_conditionals=evaluate_conditionals
-                )
-                for item in val
+                self.render_data(i, evaluate_conditionals=evaluate_conditionals)
+                for i in val
             ]
         return (
             self.render_string(val, evaluate_conditionals=evaluate_conditionals)
@@ -764,57 +556,15 @@ class _BuildRenderer:
         )
 
 
-def _escape_for_python_quote(
-    value: str, quote: str, *, escape_braces: bool = False
-) -> str:
-    escaped = value.replace("\\", "\\\\")
-    if len(quote) == 1:
-        escaped = (
-            escaped.replace(quote, f"\\{quote}")
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-        )
-    else:
-        escaped = escaped.replace(quote[0], f"\\{quote[0]}").replace(
-            "\r", "\\r"
-        )
-    if escape_braces:
-        escaped = escaped.replace("{", "{{").replace("}", "}}")
-    return escaped
-
-
-def _escape_for_raw_python_quote(
-    value: str, quote: str, *, escape_braces: bool = False
-) -> str:
-    """Validate and prepare a value for substitution inside a raw string."""
-    trailing_bs = len(value) - len(value.rstrip("\\"))
-    violations = (
-        (
-            "\r" in value or (len(quote) == 1 and "\n" in value),
-            "Cannot safely substitute multiline value into a raw Python "
-            "string literal.",
-        ),
-        (
-            quote in value,
-            "Cannot safely substitute value containing quote delimiter into "
-            "a raw Python string literal.",
-        ),
-        (
-            len(quote) == 3 and value.endswith(quote[0]),
-            "Cannot safely substitute value ending in quote delimiter into a "
-            "raw triple-quoted Python string literal.",
-        ),
-        (
-            trailing_bs % 2 == 1,
-            "Cannot safely substitute value ending in an odd number of "
-            "backslashes into a raw Python string literal.",
-        ),
-    )
-    for failed, message in violations:
-        if failed:
-            raise BuildError(message)
-    return (
-        value.replace("{", "{{").replace("}", "}}") if escape_braces else value
+def _split_py_string_prefix(raw: str) -> tuple[str, str]:
+    idx = 0
+    while idx < len(raw) and raw[idx] not in ("'", '"'):
+        idx += 1
+    if idx >= len(raw):
+        return "", ""
+    ch = raw[idx]
+    return raw[:idx], (
+        raw[idx : idx + 3] if raw[idx : idx + 3] == ch * 3 else ch
     )
 
 
@@ -827,46 +577,61 @@ def _parse_python_or_raise(source: str, path: Path, stage: str) -> None:
         ) from exc
 
 
-def _substitute_python_literal(
-    body: str,
-    quote: str,
-    substitute: Callable[[str], str],
-    *,
-    is_raw: bool = False,
-    escape_braces: bool = False,
+def _escape_fstring_value(val: str, quote: str, *, is_raw: bool) -> str:
+    if is_raw:
+        candidate = val.replace("{", "{{").replace("}", "}}")
+        parsed: Any = None
+        with contextlib.suppress(SyntaxError):
+            parsed = ast.literal_eval(f"r{quote}{candidate}{quote}")
+        if parsed != candidate or "\r" in val:
+            raise BuildError(
+                "Cannot safely substitute value into a raw Python f-string."
+            )
+        return candidate
+    literal = repr(val)
+    escaped = literal[1:-1]
+    if literal[0] != quote[0]:
+        escaped = escaped.replace(quote[0], f"\\{quote[0]}")
+    return escaped.replace("{", "{{").replace("}", "}}")
+
+
+def _substitute_fstring_segment(
+    body: str, quote: str, substitute: Callable[[str], str], *, is_raw: bool
 ) -> str:
-    escaper = (
-        _escape_for_raw_python_quote if is_raw else _escape_for_python_quote
-    )
-    replaced = _UNRESOLVED_TOKEN_RE.sub(
-        lambda match: escaper(
-            substitute(match.group(0)), quote, escape_braces=escape_braces
+    result = _TOKEN_RE.sub(
+        lambda m: _escape_fstring_value(
+            substitute(m.group(0)), quote, is_raw=is_raw
         ),
         body,
     )
-    _check_remaining_tokens(replaced, check_closed=False)
-    return replaced
+    if unclosed := _find_dangling_tokens(result):
+        raise BuildError(
+            f"Unresolved or unclosed placeholders remain in string: {unclosed}"
+        )
+    return result
 
 
 def _render_string_token(
-    tok: tokenize.TokenInfo,
-    path: Path,
-    substitute: Callable[[str], str],
+    tok: tokenize.TokenInfo, path: Path, substitute: Callable[[str], str]
 ) -> str:
-    match = _PY_STR_PREFIX_RE.match(tok.string)
-    if not match:
+    prefix, quote = _split_py_string_prefix(tok.string)
+    if not quote:
         raise BuildError(f"{path}:{tok.start[0]}: unsupported string literal")
-    prefix, quote = match.group(1), match.group(2)
+    if "f" not in prefix.lower():
+        val = ast.literal_eval(tok.string)
+        if isinstance(val, bytes):
+            try:
+                decoded = val.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise BuildError(
+                    f"{path}:{tok.start[0]}: cannot substitute tokens into "
+                    "non-UTF-8 bytes literal."
+                ) from exc
+            return repr(substitute(decoded).encode("utf-8"))
+        return repr(substitute(val))
     body = tok.string[len(prefix) + len(quote) : -len(quote)]
-    is_f = "f" in prefix.lower()
-    is_raw = "r" in prefix.lower()
-    if is_raw and not is_f:
-        rendered_val = substitute(body)
-        new_prefix = "".join(c for c in prefix if c not in "rR")
-        escaped = _escape_for_python_quote(rendered_val, quote)
-        return f"{new_prefix}{quote}{escaped}{quote}"
-    new_body = _substitute_python_literal(
-        body, quote, substitute, is_raw=is_raw, escape_braces=is_f
+    new_body = _substitute_fstring_segment(
+        body, quote, substitute, is_raw="r" in prefix.lower()
     )
     return f"{prefix}{quote}{new_body}{quote}"
 
@@ -879,18 +644,12 @@ def _render_non_string_token(
 ) -> str:
     if _FSTRING_MIDDLE is not None and tok.type == _FSTRING_MIDDLE:
         if not fstring_stack:
-            msg = (
-                f"{path}:{tok.start[0]}: unexpected f-string segment outside "
-                "f-string literal"
+            raise BuildError(
+                f"{path}:{tok.start[0]}: unexpected f-string segment"
             )
-            raise BuildError(msg)
         prefix, quote = fstring_stack[-1]
-        return _substitute_python_literal(
-            tok.string,
-            quote,
-            substitute,
-            is_raw="r" in prefix.lower(),
-            escape_braces=True,
+        return _substitute_fstring_segment(
+            tok.string, quote, substitute, is_raw="r" in prefix.lower()
         )
     if tok.type == tokenize.COMMENT:
         return substitute(tok.string).replace("\r", " ").replace("\n", " ")
@@ -901,9 +660,9 @@ def _advance_fstring_stack(
     tok: tokenize.TokenInfo, fstring_stack: list[tuple[str, str]]
 ) -> bool:
     if tok.type == _FSTRING_START:
-        m_fs = _PY_STR_PREFIX_RE.match(tok.string)
-        if m_fs:
-            fstring_stack.append((m_fs.group(1), m_fs.group(2)))
+        prefix, quote = _split_py_string_prefix(tok.string)
+        if quote:
+            fstring_stack.append((prefix, quote))
     elif tok.type == _FSTRING_END:
         if fstring_stack:
             fstring_stack.pop()
@@ -915,11 +674,7 @@ def _advance_fstring_stack(
 def _collect_python_edits(
     text: str, path: Path, substitute: Callable[[str], str]
 ) -> list[tuple[int, int, str]]:
-    line_offsets = list(
-        itertools.accumulate(
-            (len(ln) for ln in io.StringIO(text).readlines()), initial=0
-        )
-    )
+    offsets = list(itertools.accumulate(map(len, io.StringIO(text)), initial=0))
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
     except (tokenize.TokenError, IndentationError) as exc:
@@ -930,8 +685,8 @@ def _collect_python_edits(
     for tok in tokens:
         if _advance_fstring_stack(tok, fstring_stack) or "@@" not in tok.string:
             continue
-        start_off = line_offsets[tok.start[0] - 1] + tok.start[1]
-        end_off = line_offsets[tok.end[0] - 1] + tok.end[1]
+        start_off = offsets[tok.start[0] - 1] + tok.start[1]
+        end_off = offsets[tok.end[0] - 1] + tok.end[1]
         replacement = (
             _render_string_token(tok, path, substitute)
             if tok.type == tokenize.STRING
@@ -944,17 +699,10 @@ def _collect_python_edits(
 def _render_python_source(
     source: str, path: Path, renderer: _BuildRenderer
 ) -> str:
-    """Process conditionals and tokens in Python code with safe string escaping.
-
-    Escapes substituted values inside Python string literals (and f-strings,
-    including doubling ``{``/``}``) so quotes, backslashes, newlines, or braces
-    cannot corrupt syntax or inject code, then validates with ``ast.parse``.
-    """
     text = renderer.process_conditional_blocks(source)
     if "@@" not in text:
         _parse_python_or_raise(text, path, "after build")
         return text
-
     edits = _collect_python_edits(text, path, renderer.substitute_tokens)
     result = text
     for start_off, end_off, replacement in reversed(edits):
@@ -964,18 +712,18 @@ def _render_python_source(
 
 
 def _apply_modality_tag(
-    tag: str, line: str, path: Path, line_no: int, stack: list[str]
+    match: re.Match[str], line: str, path: Path, line_no: int, stack: list[str]
 ) -> None:
+    tag = match.group(0)
     if tag != line.strip():
         raise BuildError(
             f"{path}:{line_no}: Modality tag {tag} must be on its own line "
             "(found inline)."
         )
-    if tag.startswith("{@startModality_"):
-        stack.append(tag[16:-1])
+    if match.group(1) == "start":
+        stack.append(match.group(3))
         return
-    modality = tag[14:-1]
-    if not stack or stack[-1] != modality:
+    if not stack or stack[-1] != match.group(3):
         raise BuildError(
             f"{path}:{line_no}: Unbalanced or mismatched modality tag {tag}."
         )
@@ -986,31 +734,25 @@ def validate_modalities(content: str, path: Path) -> None:
     """Validate that ``{@startModality_*}`` / ``{@endModality_*}`` balance."""
     stack: list[str] = []
     for line_no, line in enumerate(content.split("\n"), start=1):
-        for tag in _MODALITY_TAG_RE.findall(line):
-            _apply_modality_tag(tag, line, path, line_no, stack)
+        for match in _TAG_RE.finditer(line):
+            if match.group(2) == "Modality":
+                _apply_modality_tag(match, line, path, line_no, stack)
     if stack:
         raise BuildError(f"{path}: Unbalanced modality tags remain: {stack}")
 
 
-def _format_kv_section(title: str, mapping: Mapping[str, str]) -> list[str]:
-    if not mapping:
-        return []
-    return [f"{title}:", *(f"  - {k}: {v}" for k, v in sorted(mapping.items()))]
-
-
 def _format_locale_blocks(
-    catalog: ContentBlockCatalog | None,
-    profile_id: str,
-    countries: Sequence[str],
-    languages: Sequence[str],
+    cat: ContentBlockCatalog | None,
+    pid: str,
+    countries: list[str],
+    langs: list[str],
 ) -> list[str]:
-    if catalog is None:
+    if cat is None:
         return []
     lines: list[str] = []
     for country in sorted(countries):
-        for lang in sorted(languages):
-            blocks = catalog.blocks_for(profile_id, country, lang)
-            if blocks:
+        for lang in sorted(langs):
+            if blocks := cat.blocks_for(pid, country, lang):
                 lines.extend(
                     f"[{country}-{lang}] {bk}: {bv}"
                     for bk, bv in sorted(blocks.items())
@@ -1019,36 +761,73 @@ def _format_locale_blocks(
 
 
 def _build_identity_block(manifests: Manifests, profile_id: str) -> str:
-    profile = manifests.profile(profile_id)
-    policy = manifests.policy(profile_id)
-    scalar_fields = (
-        ("Title", profile.assistant_title),
-        ("Legal Entity", profile.legal_entity),
-        ("Tone", profile.tone_guidelines),
-    )
+    p, pol = manifests.profile(profile_id), manifests.policy(profile_id)
     lines = [
-        f"# Profile: {profile.display_name}",
-        *(f"{label}: {val}" for label, val in scalar_fields if val),
-        *_format_kv_section("Lexicon", profile.lexicon),
-        *_format_kv_section("URLs", profile.urls),
-        *_format_locale_blocks(
-            manifests.content_blocks,
-            profile_id,
-            policy.supported_countries,
-            profile.languages,
+        f"# Profile: {p.display_name}",
+        *(
+            f"{lbl}: {val}"
+            for lbl, val in (
+                ("Title", p.assistant_title),
+                ("Legal Entity", p.legal_entity),
+                ("Tone", p.tone_guidelines),
+            )
+            if val
         ),
     ]
+    for title, mapping in (("Lexicon", p.lexicon), ("URLs", p.urls)):
+        if mapping:
+            lines.append(f"{title}:")
+            lines.extend(f"  - {k}: {v}" for k, v in sorted(mapping.items()))
+    lines.extend(
+        _format_locale_blocks(
+            manifests.content_blocks,
+            profile_id,
+            pol.supported_countries,
+            p.languages,
+        )
+    )
     return "\n".join(lines)
 
 
-def _read_json_strict(path: Path) -> JsonValue:
+def _read_json_strict(path: Path) -> Any:
     try:
         return json.loads(path.read_text("utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
         raise BuildError(f"{path}: invalid JSON: {exc}") from exc
 
 
-def _read_yaml_with_renderer(path: Path, renderer: _BuildRenderer) -> JsonValue:
+def _verify_yaml_dynamic_blocks(
+    text: str, base_data: Any, stripped: str, renderer: _BuildRenderer
+) -> None:
+    dyn_tags = sorted(
+        {
+            (m.group(2), m.group(3))
+            for line in text.split("\n")
+            if (m := _TAG_RE.fullmatch(line.strip())) is not None
+            and m.group(2) in _DYNAMIC_COND_KINDS
+        }
+    )
+    if not dyn_tags:
+        return
+    base_ids = _extract_identity_pair(base_data, renderer)
+    for kind, arg in dyn_tags:
+        single = renderer.with_predicates(
+            lambda a, k=kind, t=arg: k == "AgentEnabled" and a == t,
+            lambda a, k=kind, t=arg: k == "ToolEnabled" and a == t,
+        )
+        branch = single.process_conditional_blocks(text, evaluate_inline=False)
+        if branch != stripped:
+            _verify_branch_identity(base_ids, kind, branch, renderer)
+    all_on = renderer.with_predicates(
+        lambda _: True, lambda _: True
+    ).process_conditional_blocks(text, evaluate_inline=False)
+    if all_on != stripped:
+        _verify_branch_identity(
+            base_ids, dyn_tags[0][0], all_on, renderer, ignore_yaml_error=True
+        )
+
+
+def _read_yaml_with_renderer(path: Path, renderer: _BuildRenderer) -> Any:
     try:
         text = path.read_text("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -1056,13 +835,11 @@ def _read_yaml_with_renderer(path: Path, renderer: _BuildRenderer) -> JsonValue:
     has_cond = "{@start" in text or "{@end" in text
     if not renderer.allow_resource_conditionals and has_cond:
         try:
-            stripped, branches, all_on = (
-                renderer.preprocess_yaml_for_identifiers(text)
-            )
+            stripped = renderer.with_predicates(
+                lambda _: False, lambda _: False
+            ).process_conditional_blocks(text, evaluate_inline=False)
             base_data = yaml.load(stripped, Loader=UniqueKeyYaml12SafeLoader)
-            _verify_dynamic_yaml_branches(
-                base_data, branches, all_on, renderer=renderer
-            )
+            _verify_yaml_dynamic_blocks(text, base_data, stripped, renderer)
             return base_data
         except (yaml.YAMLError, BuildError) as exc:
             raise BuildError(f"{path}: {exc}") from exc
@@ -1071,35 +848,30 @@ def _read_yaml_with_renderer(path: Path, renderer: _BuildRenderer) -> JsonValue:
     )
 
 
-def _has_dynamic_cond_tag(text: str) -> bool:
-    return any(
-        match.group(2) in _DYNAMIC_COND_KINDS
-        for match in _COND_TOKEN_RE.finditer(text)
-    )
-
-
-def _check_dynamic_identity_key(
-    raw_key: str, cfg_path: Path, renderer: _BuildRenderer
+def _check_inline_dynamic_key(
+    raw_key: str, cfg_path: Path, r: _BuildRenderer
 ) -> None:
-    dyn_kind, variants = _wrap_path_error(
-        cfg_path,
-        functools.partial(renderer.collect_inline_dynamic_variants, raw_key),
+    dyn = next(
+        m.group(2)
+        for m in _TAG_RE.finditer(raw_key)
+        if m.group(2) in _DYNAMIC_COND_KINDS
     )
-    for variant in variants:
-        if (
-            _try_resolve_identity_key_tokens(variant, renderer)
-            in _IDENTITY_KEYS
-        ):
-            _wrap_path_error(
-                cfg_path,
-                functools.partial(_raise_identity_cond_error, dyn_kind),
-            )
+    vals = [
+        _wrap(
+            cfg_path,
+            r.with_predicates(
+                lambda _, v=f: v, lambda _, v=f: v
+            ).process_conditional_blocks,
+            raw_key,
+        )
+        for f in (False, True)
+    ]
+    if any(_try_resolve_key_tokens(v, r) in _IDENTITY_KEYS for v in vals):
+        _wrap(cfg_path, _raise_identity_cond_error, dyn)
 
 
 def _resolve_identity_key(
-    raw_key: JsonValue,
-    cfg_path: Path,
-    renderer: _BuildRenderer,
+    raw_key: Any, cfg_path: Path, renderer: _BuildRenderer
 ) -> str | None:
     if raw_key in _IDENTITY_KEYS:
         return str(raw_key)
@@ -1107,77 +879,43 @@ def _resolve_identity_key(
         "@@" not in raw_key and "{@" not in raw_key
     ):
         return None
-    if not renderer.allow_resource_conditionals and _has_dynamic_cond_tag(
-        raw_key
+    if not renderer.allow_resource_conditionals and any(
+        m.group(2) in _DYNAMIC_COND_KINDS for m in _TAG_RE.finditer(raw_key)
     ):
-        _check_dynamic_identity_key(raw_key, cfg_path, renderer)
+        _check_inline_dynamic_key(raw_key, cfg_path, renderer)
         return None
-    rendered_key = _wrap_path_error(
-        cfg_path, functools.partial(renderer.render_string, raw_key)
-    )
+    rendered_key = _wrap(cfg_path, renderer.render_string, raw_key)
     return rendered_key if rendered_key in _IDENTITY_KEYS else None
 
 
-def _add_identity_value(
-    identity_key: str,
-    raw_val: str,
-    cfg_path: Path,
-    renderer: _BuildRenderer,
-    ids: set[str],
-) -> None:
-    rendered = _wrap_path_error(
-        cfg_path, functools.partial(renderer.render_string, raw_val)
-    )
-    if not rendered:
+def _record_identity_ids(identity_key: str, val: Any, ids: set[str]) -> None:
+    if not isinstance(val, str) or not val:
         return
-    ids.add(rendered)
+    ids.add(val)
     if (
         identity_key == "name"
-        and "/" in rendered
-        and (tail := rendered.rsplit("/", 1)[-1])
+        and "/" in val
+        and (tail := val.rsplit("/", 1)[-1])
     ):
         ids.add(tail)
 
 
-def _add_config_identifiers(
-    data: Mapping[str, JsonValue],
-    cfg_path: Path,
-    renderer: _BuildRenderer,
-    ids: set[str],
-) -> None:
+def _extract_rendered_config_identities(
+    data: Mapping[str, Any], cfg_path: Path, renderer: _BuildRenderer
+) -> tuple[set[str], _IdPair]:
+    ids: set[str] = set()
+    pair: dict[str, Any] = {
+        "name": _MISSING_IDENTITY,
+        "displayName": _MISSING_IDENTITY,
+    }
     for raw_key, raw_val in data.items():
-        if not isinstance(raw_val, str) or not raw_val:
-            continue
         identity_key = _resolve_identity_key(raw_key, cfg_path, renderer)
-        if identity_key is not None:
-            _add_identity_value(identity_key, raw_val, cfg_path, renderer, ids)
-
-
-def _read_resource_identifiers(
-    resource_dir: Path, renderer: _BuildRenderer
-) -> tuple[bool, set[str]]:
-    """Read identifiers from ``<id>.{json,yaml,yml}`` if present."""
-    cfg_path = next(
-        (
-            candidate
-            for suffix in _RESOURCE_CONFIG_SUFFIXES
-            if (
-                candidate := resource_dir / f"{resource_dir.name}{suffix}"
-            ).is_file()
-        ),
-        None,
-    )
-    if cfg_path is None:
-        return False, set()
-    data = (
-        _read_json_strict(cfg_path)
-        if cfg_path.suffix == ".json"
-        else _read_yaml_with_renderer(cfg_path, renderer)
-    )
-    ids: set[str] = {resource_dir.name}
-    if isinstance(data, dict):
-        _add_config_identifiers(data, cfg_path, renderer, ids)
-    return True, ids
+        if identity_key is None:
+            continue
+        rendered_val = _wrap(cfg_path, renderer.render_data, raw_val)
+        pair[identity_key] = rendered_val
+        _record_identity_ids(identity_key, rendered_val, ids)
+    return ids, (pair["name"], pair["displayName"])
 
 
 def _reject_symlinks(root: Path, label: str) -> None:
@@ -1200,73 +938,51 @@ def _validate_output_target(
 ) -> Path:
     if raw_out.is_symlink():
         raise BuildError(f"Symlinks are not permitted for {label}: {raw_out}")
-    resolved = raw_out.resolve()
-    if resolved.exists() and not resolved.is_dir():
+    res = raw_out.resolve()
+    if res.exists() and not res.is_dir():
         raise BuildError(
-            f"Output {label} '{resolved}' already exists and is not a "
-            "directory."
+            f"Output {label} '{res}' already exists and is not a directory."
         )
+    marker = res / _BUILD_MARKER_FILE
+    missing_marker = marker.is_symlink() or not marker.is_file()
     if (
         require_marker
-        and resolved.exists()
-        and any(resolved.iterdir())
-        and (
-            (marker := resolved / _BUILD_MARKER_FILE).is_symlink()
-            or not marker.is_file()
-        )
+        and res.exists()
+        and any(res.iterdir())
+        and missing_marker
     ):
         raise BuildError(
-            f"Output directory '{resolved}' is non-empty and was not created "
+            f"Output directory '{res}' is non-empty and was not created "
             f"by 'cxas build' (missing '{_BUILD_MARKER_FILE}'). "
             "Refusing to overwrite unrelated files."
         )
-    return resolved
+    return res
 
 
 def _resolve_input_dirs(
     core_dir: str | Path, manifests_dir: str | Path
 ) -> tuple[Path, Path]:
-    raw_core = Path(core_dir)
-    raw_manifests = Path(manifests_dir)
+    raw_core, raw_manifests = Path(core_dir), Path(manifests_dir)
     _reject_symlinks(raw_core, "core directory")
     _reject_symlinks(raw_manifests, "manifests directory")
-    return raw_core.resolve(), raw_manifests.resolve()
+    core, manifests = raw_core.resolve(), raw_manifests.resolve()
+    if not core.is_dir():
+        raise BuildError(
+            f"Core directory '{core}' does not exist or is not a directory."
+        )
+    return core, manifests
 
 
 def _validate_build_paths(
     core_dir: Path, manifests_path: Path, out_dir: Path
 ) -> None:
-    if not core_dir.is_dir():
-        msg = (
-            f"Core directory '{core_dir}' does not exist or is not a directory."
-        )
-        raise BuildError(msg)
-    _validate_output_target(out_dir, "directory", require_marker=True)
-    for label, source in (("core", core_dir), ("manifests", manifests_path)):
-        if (
-            out_dir == source
-            or out_dir in source.parents
-            or source in out_dir.parents
-        ):
+    for label, src in (("core", core_dir), ("manifests", manifests_path)):
+        if out_dir == src or out_dir in src.parents or src in out_dir.parents:
             raise BuildError(
                 f"Output directory '{out_dir}' must not overlap with {label} "
-                f"directory '{source}'."
+                f"directory '{src}'."
             )
-
-
-def _stage_core_dir(
-    core_dir: Path, staging_dir: Path, *, has_env_overrides: bool
-) -> None:
-    shutil.copytree(
-        core_dir,
-        staging_dir,
-        dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns(*_STAGE_IGNORE_PATTERNS),
-    )
-    # Seed environment.json so env_manifest.overrides flows through the normal
-    # merge, pruning, and token-substitution pass.
-    if has_env_overrides and not (staging_dir / "environment.json").exists():
-        (staging_dir / "environment.json").write_text("{}\n", "utf-8")
+    _validate_output_target(out_dir, "directory", require_marker=True)
 
 
 def _swap_staging_dir(staging_dir: Path, out_dir: Path) -> None:
@@ -1288,7 +1004,7 @@ def _swap_staging_dir(staging_dir: Path, out_dir: Path) -> None:
 
 
 def _matches_resource_ref(
-    ref: JsonValue, names: frozenset[str], collection: str
+    ref: Any, names: frozenset[str], collection: str
 ) -> bool:
     if not isinstance(ref, str):
         return False
@@ -1297,12 +1013,11 @@ def _matches_resource_ref(
     prefix = f"{collection}/"
     if ref.startswith(prefix) and ref[len(prefix) :] in names:
         return True
-    marker = f"/{collection}/"
-    return marker in ref and ref.rsplit("/", 1)[-1] in names
+    return f"/{collection}/" in ref and ref.rsplit("/", 1)[-1] in names
 
 
-def _entry_matches_disabled(
-    item: JsonValue, disabled: frozenset[str], collection: str
+def _item_matches_disabled(
+    item: Any, disabled: frozenset[str], collection: str
 ) -> bool:
     if isinstance(item, dict):
         return _matches_resource_ref(
@@ -1320,61 +1035,37 @@ def _is_resource_config_file(rel_path: Path, collection: str) -> bool:
     )
 
 
-def _assert_resource_identity_invariant(
-    data: Mapping[str, JsonValue],
-    rel_path: Path,
-    expected_resource_ids: Mapping[Path, tuple[JsonValue, JsonValue]] | None,
+def _assert_rendered_resource_not_disabled(
+    data: Any, rel_path: Path, ctx: _StagingContext
 ) -> None:
-    if (
-        expected_resource_ids is not None
-        and rel_path in expected_resource_ids
-        and _extract_identity_pair(data) != expected_resource_ids[rel_path]
-    ):
+    if not isinstance(data, Mapping):
+        return
+    if _is_resource_config_file(rel_path, "agents"):
+        col, disabled = "agents", ctx.renderer.disabled_agents
+    elif _is_resource_config_file(rel_path, "tools"):
+        col, disabled = "tools", ctx.renderer.disabled_tools
+    else:
+        return
+    expected = ctx.expected_resource_ids.get(rel_path)
+    if expected is not None and _extract_identity_pair(data) != expected:
         raise BuildError(
             f"{rel_path}: Conditional tag kind 'AgentEnabled/ToolEnabled' is "
             "not allowed inside resource identity fields (displayName/name); "
             "use Channel or Profile conditionals instead."
         )
-
-
-def _assert_rendered_resource_not_disabled(
-    data: JsonValue,
-    rel_path: Path,
-    renderer: _BuildRenderer,
-    expected_resource_ids: (
-        Mapping[Path, tuple[JsonValue, JsonValue]] | None
-    ) = None,
-) -> None:
-    if not isinstance(data, Mapping):
-        return
-    if _is_resource_config_file(rel_path, "agents"):
-        collection, disabled = "agents", renderer.disabled_agents
-    elif _is_resource_config_file(rel_path, "tools"):
-        collection, disabled = "tools", renderer.disabled_tools
-    else:
-        return
-    _assert_resource_identity_invariant(data, rel_path, expected_resource_ids)
     if not disabled:
         return
-    for ident in _extract_raw_identifiers(data):
-        if _matches_resource_ref(ident, disabled, collection):
-            raise BuildError(
-                f"{rel_path}: rendered resource identity '{ident}' matches a "
-                f"disabled {collection[:-1]} for channel '{renderer.channel}'."
-            )
-
-
-def _extract_raw_identifiers(data: Mapping[str, JsonValue]) -> set[str]:
-    ids: set[str] = set()
-    display_name = data.get("displayName")
-    if isinstance(display_name, str) and display_name:
-        ids.add(display_name)
-    resource_name = data.get("name")
-    if isinstance(resource_name, str) and resource_name:
-        ids.add(resource_name)
-        if "/" in resource_name and (tail := resource_name.rsplit("/", 1)[-1]):
-            ids.add(tail)
-    return ids
+    raw_ids: set[str] = set()
+    _record_identity_ids("displayName", data.get("displayName"), raw_ids)
+    _record_identity_ids("name", data.get("name"), raw_ids)
+    bad = next(
+        (i for i in raw_ids if _matches_resource_ref(i, disabled, col)), None
+    )
+    if bad is not None:
+        raise BuildError(
+            f"{rel_path}: rendered resource identity '{bad}' matches a "
+            f"disabled {col[:-1]} for channel '{ctx.channel}'."
+        )
 
 
 def _read_raw_config_identifiers(cfg_path: Path) -> set[str]:
@@ -1387,217 +1078,150 @@ def _read_raw_config_identifiers(cfg_path: Path) -> set[str]:
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
         return set()
-    return _extract_raw_identifiers(data) if isinstance(data, dict) else set()
+    if not isinstance(data, dict):
+        return set()
+    ids: set[str] = set()
+    _record_identity_ids("displayName", data.get("displayName"), ids)
+    _record_identity_ids("name", data.get("name"), ids)
+    return ids
 
 
 def _matches_any_disabled(
-    entry_ids: frozenset[str],
-    disabled_set: frozenset[str],
-    collection: str,
+    entry_ids: frozenset[str], disabled_set: frozenset[str], collection: str
 ) -> bool:
-    if any(
-        _matches_resource_ref(ident, disabled_set, collection)
-        for ident in entry_ids
-    ):
-        return True
     return any(
-        _matches_resource_ref(ref, entry_ids, collection)
-        for ref in disabled_set
+        _matches_resource_ref(i, disabled_set, collection) for i in entry_ids
+    ) or any(
+        _matches_resource_ref(r, entry_ids, collection) for r in disabled_set
     )
 
 
-def _inspect_prunable_entry(
+def _read_entry_identities(
+    cfg_path: Path, renderer: _BuildRenderer, *, allow_token_error: bool
+) -> tuple[set[str], _IdPair | None]:
+    try:
+        data = (
+            _read_json_strict(cfg_path)
+            if cfg_path.suffix == ".json"
+            else _read_yaml_with_renderer(cfg_path, renderer)
+        )
+        if not isinstance(data, Mapping):
+            return set(), (_MISSING_IDENTITY, _MISSING_IDENTITY)
+        return _extract_rendered_config_identities(data, cfg_path, renderer)
+    except BuildError as exc:
+        if not allow_token_error or any(
+            m in str(exc) for m in _ILLEGAL_COND_MARKERS
+        ):
+            raise
+        return set(), None
+
+
+@dataclass(frozen=True)
+class _InspectedResource:
+    entry: Path
+    cfg_path: Path | None
+    matched: bool
+    all_ids: set[str]
+    surviving_ids: set[str]
+    expected_pair: _IdPair | None
+
+
+def _inspect_resource_entry(
     entry: Path,
     disabled_set: frozenset[str],
-    collection: str,
+    col: str,
     renderer: _BuildRenderer,
-) -> tuple[bool, set[str]]:
+) -> _InspectedResource:
+    cfg = next(
+        (
+            c
+            for s in _RESOURCE_CONFIG_SUFFIXES
+            if (c := entry / f"{entry.name}{s}").is_file()
+        ),
+        None,
+    )
     raw_ids: set[str] = {entry.name}
-    for suffix in _RESOURCE_CONFIG_SUFFIXES:
-        candidate = entry / f"{entry.name}{suffix}"
-        if candidate.is_file():
-            raw_ids.update(_read_raw_config_identifiers(candidate))
-            break
-    if _matches_any_disabled(frozenset(raw_ids), disabled_set, collection):
-        try:
-            _, rendered_ids = _read_resource_identifiers(entry, renderer)
-        except BuildError as exc:
-            if any(m in str(exc) for m in _ILLEGAL_COND_ERROR_MARKERS):
-                raise
-            rendered_ids = set()
-        return True, raw_ids | rendered_ids
-
-    _, rendered_ids = _read_resource_identifiers(entry, renderer)
-    all_ids = raw_ids | rendered_ids
-    return (
-        _matches_any_disabled(frozenset(all_ids), disabled_set, collection),
-        all_ids,
+    if cfg is None:
+        m = _matches_any_disabled(frozenset(raw_ids), disabled_set, col)
+        return _InspectedResource(entry, None, m, raw_ids, set(), None)
+    raw_ids.update(_read_raw_config_identifiers(cfg))
+    m_raw = _matches_any_disabled(frozenset(raw_ids), disabled_set, col)
+    r_ids, pair = _read_entry_identities(cfg, renderer, allow_token_error=m_raw)
+    all_ids = raw_ids | r_ids
+    m = m_raw or _matches_any_disabled(frozenset(all_ids), disabled_set, col)
+    return _InspectedResource(
+        entry, cfg, m, all_ids, {entry.name} | r_ids, pair
     )
 
 
 def _register_unique_identifiers(
-    owner_by_id: dict[str, str],
-    entry_name: str,
-    entry_ids: set[str],
-    collection: str,
+    owner_by_id: dict[str, str], entry_name: str, entry_ids: set[str], col: str
 ) -> None:
     for ident in sorted(entry_ids):
         if "@@" in ident or "{@" in ident:
             continue
-        prev_owner = owner_by_id.get(ident)
-        if prev_owner is not None and prev_owner != entry_name:
+        prev = owner_by_id.get(ident)
+        if prev is not None and prev != entry_name:
             raise BuildError(
-                f"Ambiguous {collection} identifier '{ident}' is shared by "
-                f"'{prev_owner}' and '{entry_name}'; resource folder names, "
-                "names, and displayNames must be unique within "
-                f"'{collection}/'."
+                f"Ambiguous {col} identifier '{ident}' is shared by "
+                f"'{prev}' and '{entry_name}'; resource folder names, names, "
+                f"and displayNames must be unique within '{col}/'."
             )
         owner_by_id[ident] = entry_name
 
 
-def _prune_resource_dir(
-    resource_dir: Path,
-    disabled: set[str],
-    collection: str,
-    renderer: _BuildRenderer,
-) -> frozenset[str]:
-    pruned: set[str] = set(disabled)
-    if not resource_dir.exists():
-        return frozenset(pruned)
-    disabled_set = frozenset(disabled)
-    owner_by_id: dict[str, str] = {}
-    to_prune: list[tuple[Path, set[str]]] = []
-    for entry in sorted(p for p in resource_dir.iterdir() if p.is_dir()):
-        matched, entry_ids = _inspect_prunable_entry(
-            entry, disabled_set, collection, renderer
-        )
-        _register_unique_identifiers(
-            owner_by_id, entry.name, entry_ids, collection
-        )
-        if matched:
-            to_prune.append((entry, entry_ids))
-    for entry, entry_ids in to_prune:
-        pruned.update(entry_ids)
-        shutil.rmtree(entry)
-    return frozenset(pruned)
-
-
-def _expected_identity_pair_for_config(
-    cfg_path: Path, prelim_renderer: _BuildRenderer
-) -> tuple[JsonValue, JsonValue]:
-    data = (
-        _read_json_strict(cfg_path)
-        if cfg_path.suffix == ".json"
-        else _read_yaml_with_renderer(cfg_path, prelim_renderer)
-    )
-    if not isinstance(data, Mapping):
-        return _MISSING_IDENTITY, _MISSING_IDENTITY
-    pair: dict[str, JsonValue] = {
-        "name": _MISSING_IDENTITY,
-        "displayName": _MISSING_IDENTITY,
-    }
-    for raw_key, raw_val in data.items():
-        identity_key = _resolve_identity_key(raw_key, cfg_path, prelim_renderer)
-        if identity_key is not None:
-            pair[identity_key] = _wrap_path_error(
-                cfg_path,
-                functools.partial(prelim_renderer.render_data, raw_val),
-            )
-    return pair["name"], pair["displayName"]
-
-
-def _iter_collection_config_paths(col_dir: Path) -> list[Path]:
-    if not col_dir.is_dir():
-        return []
-    return [
-        cfg_path
-        for entry in sorted(p for p in col_dir.iterdir() if p.is_dir())
-        for suffix in _RESOURCE_CONFIG_SUFFIXES
-        if (cfg_path := entry / f"{entry.name}{suffix}").is_file()
-    ]
-
-
-def _collect_expected_resource_identities(
-    staging_dir: Path, prelim_renderer: _BuildRenderer
-) -> dict[Path, tuple[JsonValue, JsonValue]]:
-    expected: dict[Path, tuple[JsonValue, JsonValue]] = {}
-    for collection in ("agents", "tools"):
-        for cfg_path in _iter_collection_config_paths(staging_dir / collection):
-            expected[cfg_path.relative_to(staging_dir)] = (
-                _expected_identity_pair_for_config(cfg_path, prelim_renderer)
-            )
-    return expected
-
-
-def _prune_all_resources(
+def _apply_resource_outcome(
+    info: _InspectedResource,
     staging_dir: Path,
-    profile: ProfileIdentity,
-    policy: ChannelPolicy,
-    env_manifest: EnvManifest,
-    channel: str,
-    environment: str,
-    channel_caps: ChannelCapabilities,
-) -> tuple[
-    frozenset[str], frozenset[str], dict[Path, tuple[JsonValue, JsonValue]]
-]:
-    prelim_renderer = _BuildRenderer.from_context(
-        profile,
-        policy,
-        env_manifest,
-        channel,
-        environment,
-        frozenset(),
-        frozenset(),
-        allow_resource_conditionals=False,
-    )
-    disabled_tools = _prune_resource_dir(
-        staging_dir / "tools",
-        set(channel_caps.disabled_tools),
-        "tools",
-        prelim_renderer,
-    )
-    disabled_agents = _prune_resource_dir(
-        staging_dir / "agents",
-        set(channel_caps.disabled_agents),
-        "agents",
-        prelim_renderer,
-    )
-    expected_ids = _collect_expected_resource_identities(
-        staging_dir, prelim_renderer
-    )
-    return disabled_agents, disabled_tools, expected_ids
+    pruned: set[str],
+    surviving: set[str],
+    expected_ids: dict[Path, _IdPair],
+) -> None:
+    if info.matched:
+        pruned.update(info.all_ids)
+        shutil.rmtree(info.entry)
+    elif info.cfg_path is not None:
+        surviving.update(info.surviving_ids)
+        if info.expected_pair is not None:
+            rel = info.cfg_path.relative_to(staging_dir)
+            expected_ids[rel] = info.expected_pair
 
 
-def _collect_surviving_agent_names(
-    agents_dir: Path, renderer: _BuildRenderer
-) -> frozenset[str]:
-    if not agents_dir.is_dir():
-        return frozenset()
-    names: set[str] = set()
-    for entry in sorted(p for p in agents_dir.iterdir() if p.is_dir()):
-        has_cfg, ids = _read_resource_identifiers(entry, renderer)
-        if has_cfg:
-            names.update(ids)
-    return frozenset(names)
+def _prune_resource_dir(
+    staging_dir: Path,
+    disabled: set[str],
+    col: str,
+    renderer: _BuildRenderer,
+    expected_ids: dict[Path, _IdPair],
+) -> tuple[frozenset[str], frozenset[str]]:
+    res_dir = staging_dir / col
+    pruned, surviving = set(disabled), set()
+    if not res_dir.exists():
+        return frozenset(pruned), frozenset(surviving)
+    dis_set, owners, inspected = frozenset(disabled), {}, []
+    for entry in sorted(p for p in res_dir.iterdir() if p.is_dir()):
+        info = _inspect_resource_entry(entry, dis_set, col, renderer)
+        _register_unique_identifiers(owners, entry.name, info.all_ids, col)
+        inspected.append(info)
+    for info in inspected:
+        _apply_resource_outcome(
+            info, staging_dir, pruned, surviving, expected_ids
+        )
+    return frozenset(pruned), frozenset(surviving)
 
 
 def _validate_entry_agent(
-    entry_agent: str | None,
-    channel: str,
-    disabled_agents: frozenset[str],
-    surviving_agents: frozenset[str],
+    entry: str | None, ch: str, dis: frozenset[str], surv: frozenset[str]
 ) -> None:
-    if not entry_agent:
+    if not entry:
         return
-    if _matches_resource_ref(entry_agent, disabled_agents, "agents"):
+    if _matches_resource_ref(entry, dis, "agents"):
         reason = "cannot also be in disabled_agents."
-    elif not _matches_resource_ref(entry_agent, surviving_agents, "agents"):
+    elif not _matches_resource_ref(entry, surv, "agents"):
         reason = "does not match any surviving agent under 'agents/'."
     else:
         return
-    raise BuildError(
-        f"Channel '{channel}' entry_agent '{entry_agent}' {reason}"
-    )
+    raise BuildError(f"Channel '{ch}' entry_agent '{entry}' {reason}")
 
 
 def _prune_mapping_key(
@@ -1610,10 +1234,10 @@ def _prune_mapping_key(
 ) -> bool:
     value = data.get(key)
     if isinstance(value, list):
-        filtered = [
-            item
-            for item in value
-            if not _entry_matches_disabled(item, disabled, collection)
+        filtered: Any = [
+            i
+            for i in value
+            if not _item_matches_disabled(i, disabled, collection)
         ]
     elif allow_dict and isinstance(value, dict):
         filtered = {
@@ -1623,27 +1247,22 @@ def _prune_mapping_key(
         }
     else:
         return False
-
     if len(filtered) == len(value):
         return False
     data[key] = filtered
     return True
 
 
-def _prune_agent_config_refs(
-    data: JsonValue,
-    disabled_agents: frozenset[str],
-    disabled_tools: frozenset[str],
-) -> bool:
+def _prune_agent_config_refs(data: Any, ctx: _StagingContext) -> bool:
     if not isinstance(data, dict):
         return False
-    pruned_agents = _prune_mapping_key(
-        data, "childAgents", disabled_agents, "agents"
+    a = _prune_mapping_key(
+        data, "childAgents", ctx.renderer.disabled_agents, "agents"
     )
-    pruned_tools = _prune_mapping_key(
-        data, "tools", disabled_tools, "tools", allow_dict=True
+    t = _prune_mapping_key(
+        data, "tools", ctx.renderer.disabled_tools, "tools", allow_dict=True
     )
-    return pruned_agents or pruned_tools
+    return a or t
 
 
 def _ensure_dict_section(data: ConfigMap, key: str) -> ConfigMap:
@@ -1661,72 +1280,53 @@ def _ensure_dict_section(data: ConfigMap, key: str) -> ConfigMap:
 
 
 def _validate_existing_root_agent(
-    current_root: JsonValue,
-    owner_label: str,
-    channel: str,
-    disabled_agents: frozenset[str],
-    surviving_agents: frozenset[str],
+    current_root: Any, owner_label: str, ctx: _StagingContext
 ) -> None:
     if not isinstance(current_root, str) or not current_root.strip():
         raise BuildError(
             f"{owner_label}: rootAgent cannot be empty or null for channel "
-            f"'{channel}' when no replacement entry_agent is configured."
+            f"'{ctx.channel}' when no replacement entry_agent is configured."
         )
-    if _matches_resource_ref(current_root, disabled_agents, "agents"):
+    if _matches_resource_ref(
+        current_root, ctx.renderer.disabled_agents, "agents"
+    ):
         raise BuildError(
             f"{owner_label}: rootAgent '{current_root}' is disabled for "
-            f"channel '{channel}' and no replacement entry_agent is configured."
+            f"channel '{ctx.channel}' and no replacement entry_agent is "
+            "configured."
         )
-    if not _matches_resource_ref(current_root, surviving_agents, "agents"):
+    if not _matches_resource_ref(current_root, ctx.surviving_agents, "agents"):
         raise BuildError(
             f"{owner_label}: rootAgent '{current_root}' does not match any "
-            f"surviving agent for channel '{channel}'."
+            f"surviving agent for channel '{ctx.channel}'."
         )
 
 
 def _validate_final_root_agent(
-    data: Mapping[str, JsonValue],
+    data: Mapping[str, Any],
     core_app_path: Path,
-    channel: str,
-    entry_agent: str | None,
-    disabled_agents: frozenset[str],
-    surviving_agents: frozenset[str],
+    ctx: _StagingContext,
     root_agent_source: tuple[str, bool] | None,
 ) -> None:
-    if entry_agent:
+    if ctx.channel_caps.entry_agent:
         return
     if root_agent_source is not None:
         layer_source, was_nulled = root_agent_source
         owner_label = f"{layer_source} (merged into {core_app_path.name})"
     else:
-        owner_label = str(core_app_path)
-        was_nulled = False
+        owner_label, was_nulled = str(core_app_path), False
     if was_nulled:
         raise BuildError(
             f"{owner_label}: rootAgent cannot be null for channel "
-            f"'{channel}' when no replacement entry_agent is configured."
+            f"'{ctx.channel}' when no replacement entry_agent is configured."
         )
     if _KEY_ROOT_AGENT in data:
-        _validate_existing_root_agent(
-            data[_KEY_ROOT_AGENT],
-            owner_label,
-            channel,
-            disabled_agents,
-            surviving_agents,
-        )
-    elif surviving_agents:
+        _validate_existing_root_agent(data[_KEY_ROOT_AGENT], owner_label, ctx)
+    elif ctx.surviving_agents:
         raise BuildError(
             f"{owner_label}: App config is missing 'rootAgent' for "
-            f"channel '{channel}'."
+            f"channel '{ctx.channel}'."
         )
-
-
-def _update_root_agent(data: ConfigMap, entry_agent: str | None) -> bool:
-    if not entry_agent:
-        return False
-    changed = data.get(_KEY_ROOT_AGENT) != entry_agent
-    data[_KEY_ROOT_AGENT] = entry_agent
-    return changed
 
 
 def _apply_profile_sections(data: ConfigMap, profile: ProfileIdentity) -> bool:
@@ -1738,7 +1338,6 @@ def _apply_profile_sections(data: ConfigMap, profile: ProfileIdentity) -> bool:
             for lang, tts in profile.tts_voices.items()
         }
         updated = True
-
     if profile.languages:
         lang_cfg = _ensure_dict_section(data, _KEY_LANGUAGE_SETTINGS)
         lang_cfg.update(
@@ -1752,28 +1351,16 @@ def _apply_profile_sections(data: ConfigMap, profile: ProfileIdentity) -> bool:
     return updated
 
 
-def _apply_app_manifest_settings(
-    data: ConfigMap,
-    profile: ProfileIdentity,
-    channel_caps: ChannelCapabilities,
-) -> bool:
-    updated = _update_root_agent(data, channel_caps.entry_agent)
-    return _apply_profile_sections(data, profile) or updated
-
-
 def _apply_app_layers(
-    data: ConfigMap,
-    app_layers: Sequence[AppLayer],
-    renderer: _BuildRenderer,
+    data: ConfigMap, ctx: _StagingContext
 ) -> tuple[ConfigMap, tuple[str, bool] | None]:
-    merged = data
-    root_agent_source: tuple[str, bool] | None = None
-    for source_label, layer in app_layers:
-        rendered_layer = _wrap_path_error(
+    merged, root_agent_source = data, None
+    for source_label, layer in ctx.app_layers:
+        rendered_layer = _wrap(
             Path(source_label),
-            functools.partial(
-                renderer.render_data, layer, evaluate_conditionals=True
-            ),
+            ctx.renderer.render_data,
+            layer,
+            evaluate_conditionals=True,
         )
         try:
             validate_app_overlay_mapping(rendered_layer)
@@ -1789,34 +1376,26 @@ def _apply_app_layers(
 
 
 def _finalize_app_config(
-    data: ConfigMap,
-    app_layers: Sequence[AppLayer],
-    renderer: _BuildRenderer,
-    profile: ProfileIdentity,
-    channel_caps: ChannelCapabilities,
-    *,
-    rel_name: str = "",
-    core_app_snapshots: dict[str, ConfigMap] | None = None,
-    root_agent_sources: dict[str, tuple[str, bool]] | None = None,
+    data: ConfigMap, rel_name: str, ctx: _StagingContext
 ) -> tuple[ConfigMap, bool]:
-    if core_app_snapshots is not None and rel_name:
-        core_app_snapshots[rel_name] = copy.deepcopy(data)
-    layered = bool(app_layers)
-    if app_layers:
-        data, root_agent_source = _apply_app_layers(data, app_layers, renderer)
-        if (
-            root_agent_sources is not None
-            and rel_name
-            and root_agent_source is not None
-        ):
-            root_agent_sources[rel_name] = root_agent_source
-    updated = _apply_app_manifest_settings(data, profile, channel_caps)
-    return data, layered or updated
+    if rel_name:
+        ctx.core_app_snapshots[rel_name] = copy.deepcopy(data)
+    layered = bool(ctx.app_layers)
+    if ctx.app_layers:
+        data, root_agent_source = _apply_app_layers(data, ctx)
+        if rel_name and root_agent_source is not None:
+            ctx.root_agent_sources[rel_name] = root_agent_source
+    entry = ctx.channel_caps.entry_agent
+    root_changed = bool(entry) and data.get(_KEY_ROOT_AGENT) != entry
+    if entry:
+        data[_KEY_ROOT_AGENT] = entry
+    prof_changed = _apply_profile_sections(data, ctx.profile)
+    return data, layered or prof_changed or root_changed
 
 
-def _wrap_path_error(path: Path, fn: Callable[[], _T]) -> _T:
+def _wrap(path: Path, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
     try:
-        return fn()
+        return fn(*args, **kwargs)
     except BuildError as exc:
         raise BuildError(f"{path}: {exc}") from exc
 
@@ -1824,208 +1403,150 @@ def _wrap_path_error(path: Path, fn: Callable[[], _T]) -> _T:
 def _collect_pruned_mentions(
     text: str, rel_path: Path, renderer: _BuildRenderer
 ) -> list[str]:
-    checks = (
-        ("AGENT", "agent", renderer.disabled_agents),
-        ("TOOL", "tool", renderer.disabled_tools),
-    )
-    warnings: list[str] = []
-    for tag_name, resource_label, disabled in checks:
-        warnings.extend(
-            f"{rel_path} mentions pruned {resource_label} {name}"
-            for name in sorted(disabled)
-            if re.search(rf"\{{@{tag_name}:\s*{re.escape(name)}\s*\}}", text)
-        )
-    return warnings
+    disabled_by_tag = {
+        "AGENT": ("agent", renderer.disabled_agents),
+        "TOOL": ("tool", renderer.disabled_tools),
+    }
+    found: set[tuple[str, str]] = set()
+    for match in _MENTION_RE.finditer(text):
+        label, disabled = disabled_by_tag[match.group(1)]
+        if match.group(2) in disabled:
+            found.add((label, match.group(2)))
+    return [
+        f"{rel_path} mentions pruned {label} {name}"
+        for label, name in sorted(found)
+    ]
 
 
-def _env_key_matches_disabled(
-    key: JsonValue,
-    disabled: frozenset[str],
-    collection: str,
-    path: Path,
-    renderer: _BuildRenderer,
+def _env_key_disabled(
+    key: Any, col: str, path: Path, renderer: _BuildRenderer
 ) -> bool:
-    if _matches_resource_ref(key, disabled, collection):
+    disabled = (
+        renderer.disabled_agents if col == "agents" else renderer.disabled_tools
+    )
+    if _matches_resource_ref(key, disabled, col):
         return True
     if not isinstance(key, str):
         return False
-    rendered_key = _wrap_path_error(
-        path, functools.partial(renderer.render_string, key)
+    return _matches_resource_ref(
+        _wrap(path, renderer.render_string, key), disabled, col
     )
-    return _matches_resource_ref(rendered_key, disabled, collection)
 
 
-def _env_item_matches_disabled(
-    item: JsonValue,
-    disabled: frozenset[str],
-    collection: str,
-    path: Path,
-    renderer: _BuildRenderer,
+def _any_env_key_disabled(
+    vals: list[Any], col: str, path: Path, renderer: _BuildRenderer
+) -> bool:
+    first_err: BuildError | None = None
+    for val in vals:
+        try:
+            if _env_key_disabled(val, col, path, renderer):
+                return True
+        except BuildError as exc:
+            first_err = first_err or exc
+    if first_err is not None:
+        raise first_err
+    return False
+
+
+def _env_item_disabled(
+    item: Any, col: str, path: Path, renderer: _BuildRenderer
 ) -> bool:
     if not isinstance(item, dict):
-        return _env_key_matches_disabled(
-            item, disabled, collection, path, renderer
-        )
+        return _env_key_disabled(item, col, path, renderer)
+    disabled = (
+        renderer.disabled_agents if col == "agents" else renderer.disabled_tools
+    )
     id_vals = [
         val
         for k, val in item.items()
         if _resolve_identity_key(k, path, renderer) is not None
     ]
-    return any(
-        _matches_resource_ref(val, disabled, collection) for val in id_vals
-    ) or any(
-        _env_key_matches_disabled(val, disabled, collection, path, renderer)
-        for val in id_vals
-    )
+    if any(_matches_resource_ref(v, disabled, col) for v in id_vals):
+        return True
+    return _any_env_key_disabled(id_vals, col, path, renderer)
 
 
-def _prune_env_section_value(
-    raw_v: JsonValue,
-    disabled: frozenset[str],
-    collection: str,
-    path: Path,
-    renderer: _BuildRenderer,
-) -> JsonValue:
+def _prune_env_section(
+    raw_v: Any, col: str, path: Path, renderer: _BuildRenderer
+) -> Any:
     if isinstance(raw_v, dict):
         return {
             k: v
             for k, v in raw_v.items()
-            if not _env_key_matches_disabled(
-                k, disabled, collection, path, renderer
-            )
+            if not _env_key_disabled(k, col, path, renderer)
         }
     if isinstance(raw_v, list):
         return [
             item
             for item in raw_v
-            if not _env_item_matches_disabled(
-                item, disabled, collection, path, renderer
-            )
+            if not _env_item_disabled(item, col, path, renderer)
         ]
     return raw_v
 
 
-def _prune_env_json_before_render(
-    data: ConfigMap, path: Path, renderer: _BuildRenderer
-) -> None:
-    section_map = {
-        "agents": (renderer.disabled_agents, "agents"),
-        "tools": (renderer.disabled_tools, "tools"),
+def _prepare_env_json(data: Any, path: Path, ctx: _StagingContext) -> Any:
+    if not isinstance(data, dict):
+        return data
+    prepared = (
+        deep_merge(data, ctx.env_manifest.overrides)
+        if ctx.env_manifest.overrides
+        else data
+    )
+    active = {
+        c
+        for c, d in (
+            ("agents", ctx.renderer.disabled_agents),
+            ("tools", ctx.renderer.disabled_tools),
+        )
+        if d
     }
-    for raw_k, raw_v in list(data.items()):
-        rendered_k = (
-            _wrap_path_error(
-                path, functools.partial(renderer.render_string, raw_k)
-            )
+    for raw_k, raw_v in list(prepared.items()):
+        rk = (
+            _wrap(path, ctx.renderer.render_string, raw_k)
             if isinstance(raw_k, str)
             else raw_k
         )
-        target = (
-            section_map.get(rendered_k) if isinstance(rendered_k, str) else None
-        )
-        if target is None or not target[0]:
-            continue
-        disabled, collection = target
-        data[raw_k] = _prune_env_section_value(
-            raw_v, disabled, collection, path, renderer
-        )
-
-
-def _prepare_env_json(
-    data: JsonValue,
-    env_overrides: Mapping[str, JsonValue],
-    path: Path,
-    renderer: _BuildRenderer,
-) -> JsonValue:
-    if not isinstance(data, dict):
-        return data
-    prepared = deep_merge(data, env_overrides) if env_overrides else data
-    _prune_env_json_before_render(prepared, path, renderer)
+        if isinstance(rk, str) and rk in active:
+            prepared[raw_k] = _prune_env_section(raw_v, rk, path, ctx.renderer)
     return prepared
 
 
-def _prune_env_json(data: ConfigMap, renderer: _BuildRenderer) -> None:
-    _prune_mapping_key(
-        data, "agents", renderer.disabled_agents, "agents", allow_dict=True
-    )
-    _prune_mapping_key(
-        data, "tools", renderer.disabled_tools, "tools", allow_dict=True
-    )
-
-
-def _render_json_file(
-    path: Path,
-    out_dir: Path,
-    renderer: _BuildRenderer,
-    profile: ProfileIdentity,
-    channel_caps: ChannelCapabilities,
-    env_overrides: Mapping[str, JsonValue],
-    app_layers: Sequence[AppLayer] = (),
-    core_app_snapshots: dict[str, ConfigMap] | None = None,
-    root_agent_sources: dict[str, tuple[str, bool]] | None = None,
-    expected_resource_ids: (
-        Mapping[Path, tuple[JsonValue, JsonValue]] | None
-    ) = None,
-) -> None:
-    rel_path = path.relative_to(out_dir)
-    is_env_json = rel_path == Path("environment.json")
+def _render_json_file(path: Path, ctx: _StagingContext) -> None:
+    rel_path = path.relative_to(ctx.staging_dir)
+    is_env = rel_path == Path("environment.json")
     data = _read_json_strict(path)
-    if is_env_json:
-        data = _prepare_env_json(data, env_overrides, path, renderer)
-
-    rendered = _wrap_path_error(path, lambda: renderer.render_data(data))
-    if is_env_json and isinstance(rendered, dict):
-        _prune_env_json(rendered, renderer)
-    elif _is_resource_config_file(rel_path, "agents"):
-        _prune_agent_config_refs(
-            rendered, renderer.disabled_agents, renderer.disabled_tools
-        )
-    _assert_rendered_resource_not_disabled(
-        rendered, rel_path, renderer, expected_resource_ids
-    )
-
+    if is_env:
+        data = _prepare_env_json(data, path, ctx)
+    rendered = _wrap(path, ctx.renderer.render_data, data)
+    if not is_env and _is_resource_config_file(rel_path, "agents"):
+        _prune_agent_config_refs(rendered, ctx)
+    _assert_rendered_resource_not_disabled(rendered, rel_path, ctx)
     if rel_path == Path("app.json") and isinstance(rendered, dict):
-        rendered, _ = _finalize_app_config(
-            rendered,
-            app_layers,
-            renderer,
-            profile,
-            channel_caps,
-            rel_name=rel_path.name,
-            core_app_snapshots=core_app_snapshots,
-            root_agent_sources=root_agent_sources,
-        )
+        rendered, _ = _finalize_app_config(rendered, rel_path.name, ctx)
     path.write_text(json.dumps(rendered, indent=2) + "\n", "utf-8")
 
 
-def _render_text_file(
-    path: Path,
-    out_dir: Path,
-    manifests: Manifests,
-    renderer: _BuildRenderer,
-) -> list[str]:
+def _render_text_file(path: Path, ctx: _StagingContext) -> list[str]:
     text = path.read_text("utf-8")
     if path.name == "global_instruction.txt":
-        identity_block = _build_identity_block(manifests, renderer.profile_id)
-        if "@@profile.identity_block@@" in text:
-            text = text.replace("@@profile.identity_block@@", identity_block)
-        else:
-            text = identity_block + "\n\n" + text
-
-    text = _wrap_path_error(
-        path, lambda: renderer.process_conditional_blocks(text)
-    )
-    rel_path = path.relative_to(out_dir)
-    file_warnings = _collect_pruned_mentions(text, rel_path, renderer)
-    text = _wrap_path_error(path, lambda: renderer.substitute_tokens(text))
+        id_block = _build_identity_block(ctx.manifests, ctx.renderer.profile_id)
+        text = (
+            text.replace("@@profile.identity_block@@", id_block)
+            if "@@profile.identity_block@@" in text
+            else id_block + "\n\n" + text
+        )
+    text = _wrap(path, ctx.renderer.process_conditional_blocks, text)
+    rel_path = path.relative_to(ctx.staging_dir)
+    warnings = _collect_pruned_mentions(text, rel_path, ctx.renderer)
+    text = _wrap(path, ctx.renderer.substitute_tokens, text)
     path.write_text(text, "utf-8")
     validate_modalities(text, rel_path)
-    return file_warnings
+    return warnings
 
 
 def _parse_yaml_with_conditionals(
     path: Path, text: str, renderer: _BuildRenderer, *, has_tokens: bool
-) -> JsonValue:
+) -> Any:
     try:
         if has_tokens and ("{@start" in text or "{@end" in text):
             text = renderer.process_conditional_blocks(text)
@@ -2034,101 +1555,59 @@ def _parse_yaml_with_conditionals(
         raise BuildError(f"{path}: {exc}") from exc
 
 
-def _yaml_render_flags(
-    rel_path: Path, text: str, renderer: _BuildRenderer
-) -> tuple[bool, bool, bool, bool]:
-    has_tokens = "@@" in text or "{@start" in text or "{@end" in text
-    is_agent_cfg = _is_resource_config_file(rel_path, "agents")
-    has_disabled = bool(renderer.disabled_agents or renderer.disabled_tools)
-    needs_prune = (
-        is_agent_cfg
-        and has_disabled
-        and ("childAgents" in text or "tools" in text)
-    )
-    is_app_yaml = rel_path in (Path("app.yaml"), Path("app.yml"))
-    return has_tokens, is_agent_cfg, needs_prune, is_app_yaml
-
-
 def _apply_yaml_mutations(
-    data: JsonValue,
-    renderer: _BuildRenderer,
-    profile: ProfileIdentity,
-    channel_caps: ChannelCapabilities,
-    app_layers: Sequence[AppLayer],
+    data: Any,
+    rel_name: str,
+    ctx: _StagingContext,
     *,
     is_agent_cfg: bool,
     is_app_yaml: bool,
-    rel_name: str,
-    core_app_snapshots: dict[str, ConfigMap] | None = None,
-    root_agent_sources: dict[str, tuple[str, bool]] | None = None,
-) -> tuple[JsonValue, bool]:
-    pruned = is_agent_cfg and _prune_agent_config_refs(
-        data, renderer.disabled_agents, renderer.disabled_tools
-    )
+) -> tuple[Any, bool]:
+    pruned = is_agent_cfg and _prune_agent_config_refs(data, ctx)
     if is_app_yaml and data is None:
         data = {}
     if not (is_app_yaml and isinstance(data, dict)):
         return data, pruned
-    data, app_updated = _finalize_app_config(
-        data,
-        app_layers,
-        renderer,
-        profile,
-        channel_caps,
-        rel_name=rel_name,
-        core_app_snapshots=core_app_snapshots,
-        root_agent_sources=root_agent_sources,
-    )
+    data, app_updated = _finalize_app_config(data, rel_name, ctx)
     return data, pruned or app_updated
 
 
-def _render_yaml_file(
-    path: Path,
-    out_dir: Path,
-    renderer: _BuildRenderer,
-    profile: ProfileIdentity,
-    channel_caps: ChannelCapabilities,
-    app_layers: Sequence[AppLayer] = (),
-    core_app_snapshots: dict[str, ConfigMap] | None = None,
-    root_agent_sources: dict[str, tuple[str, bool]] | None = None,
-    expected_resource_ids: (
-        Mapping[Path, tuple[JsonValue, JsonValue]] | None
-    ) = None,
-) -> None:
+def _has_template_syntax(text: str) -> bool:
+    return "@@" in text or "{@start" in text or "{@end" in text
+
+
+def _yaml_needs_prune(rel: Path, text: str, renderer: _BuildRenderer) -> bool:
+    return (
+        _is_resource_config_file(rel, "agents")
+        and bool(renderer.disabled_agents or renderer.disabled_tools)
+        and ("childAgents" in text or "tools" in text)
+    )
+
+
+def _render_yaml_file(path: Path, ctx: _StagingContext) -> None:
     try:
         text = path.read_text("utf-8")
     except UnicodeDecodeError as exc:
         raise BuildError(f"{path}: file is not valid UTF-8: {exc}") from exc
-
-    rel_path = path.relative_to(out_dir)
-    has_tokens, is_agent_cfg, needs_prune, is_app_yaml = _yaml_render_flags(
-        rel_path, text, renderer
-    )
-    if not (has_tokens or needs_prune or is_app_yaml):
+    rel = path.relative_to(ctx.staging_dir)
+    has_tokens = _has_template_syntax(text)
+    is_app = rel in (Path("app.yaml"), Path("app.yml"))
+    if not (has_tokens or is_app or _yaml_needs_prune(rel, text, ctx.renderer)):
         return
-
     data = _parse_yaml_with_conditionals(
-        path, text, renderer, has_tokens=has_tokens
+        path, text, ctx.renderer, has_tokens=has_tokens
     )
     if has_tokens:
-        data = _wrap_path_error(
-            path,
-            lambda: renderer.render_data(data, evaluate_conditionals=False),
+        data = _wrap(
+            path, ctx.renderer.render_data, data, evaluate_conditionals=False
         )
-    _assert_rendered_resource_not_disabled(
-        data, rel_path, renderer, expected_resource_ids
-    )
+    _assert_rendered_resource_not_disabled(data, rel, ctx)
     data, modified = _apply_yaml_mutations(
         data,
-        renderer,
-        profile,
-        channel_caps,
-        app_layers,
-        is_agent_cfg=is_agent_cfg,
-        is_app_yaml=is_app_yaml,
-        rel_name=rel_path.name,
-        core_app_snapshots=core_app_snapshots,
-        root_agent_sources=root_agent_sources,
+        rel.name,
+        ctx,
+        is_agent_cfg=_is_resource_config_file(rel, "agents"),
+        is_app_yaml=is_app,
     )
     if has_tokens or modified:
         path.write_text(
@@ -2138,102 +1617,69 @@ def _render_yaml_file(
 
 def _render_python_file(path: Path, renderer: _BuildRenderer) -> None:
     text = path.read_text("utf-8")
-    if "@@" not in text and "{@start" not in text and "{@end" not in text:
-        return
-    rendered = _wrap_path_error(
-        path, lambda: _render_python_source(text, path, renderer)
-    )
-    path.write_text(rendered, "utf-8")
+    if _has_template_syntax(text):
+        path.write_text(
+            _wrap(path, _render_python_source, text, path, renderer), "utf-8"
+        )
 
 
-def _render_single_file(
-    path: Path,
-    out_dir: Path,
-    manifests: Manifests,
-    renderer: _BuildRenderer,
-    profile: ProfileIdentity,
-    channel_caps: ChannelCapabilities,
-    env_overrides: Mapping[str, JsonValue],
-    app_layers: Sequence[AppLayer] = (),
-    core_app_snapshots: dict[str, ConfigMap] | None = None,
-    root_agent_sources: dict[str, tuple[str, bool]] | None = None,
-    expected_resource_ids: (
-        Mapping[Path, tuple[JsonValue, JsonValue]] | None
-    ) = None,
-) -> list[str]:
+def _render_single_file(path: Path, ctx: _StagingContext) -> list[str]:
     suffix = path.suffix
     if suffix == ".json":
-        _render_json_file(
-            path,
-            out_dir,
-            renderer,
-            profile,
-            channel_caps,
-            env_overrides,
-            app_layers,
-            core_app_snapshots,
-            root_agent_sources,
-            expected_resource_ids,
-        )
+        _render_json_file(path, ctx)
     elif suffix == ".txt":
-        return _render_text_file(path, out_dir, manifests, renderer)
+        return _render_text_file(path, ctx)
     elif suffix in (".yaml", ".yml"):
-        _render_yaml_file(
-            path,
-            out_dir,
-            renderer,
-            profile,
-            channel_caps,
-            app_layers,
-            core_app_snapshots,
-            root_agent_sources,
-            expected_resource_ids,
-        )
+        _render_yaml_file(path, ctx)
     elif suffix == ".py":
-        _render_python_file(path, renderer)
+        _render_python_file(path, ctx.renderer)
     return []
 
 
-def _render_staged_tree(
-    out_dir: Path,
-    manifests: Manifests,
-    renderer: _BuildRenderer,
-    profile: ProfileIdentity,
-    channel_caps: ChannelCapabilities,
-    env_overrides: Mapping[str, JsonValue],
-    app_layers: Sequence[AppLayer] = (),
-    core_app_snapshots: dict[str, ConfigMap] | None = None,
-    root_agent_sources: dict[str, tuple[str, bool]] | None = None,
-    expected_resource_ids: (
-        Mapping[Path, tuple[JsonValue, JsonValue]] | None
-    ) = None,
+def _validate_app_schema(
+    data: Mapping[str, Any], staging_dir: Path
 ) -> list[str]:
-    warnings: list[str] = []
-    for root, dirs, files in os.walk(out_dir):
-        dirs.sort()
-        root_path = Path(root)
-        for fname in sorted(files):
-            warnings.extend(
-                _render_single_file(
-                    root_path / fname,
-                    out_dir,
-                    manifests,
-                    renderer,
-                    profile,
-                    channel_caps,
-                    env_overrides,
-                    app_layers,
-                    core_app_snapshots,
-                    root_agent_sources,
-                    expected_resource_ids,
-                )
-            )
-    return warnings
+    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
+        validate_app_config_data,
+    )
+
+    return validate_app_config_data(data, staging_dir)
 
 
-def _read_app_config_for_validation(app_cfg_path: Path) -> JsonValue:
+def _compute_base_app_errors(
+    core_snapshot: ConfigMap, ctx: _StagingContext
+) -> set[str]:
+    base_data = copy.deepcopy(core_snapshot)
+    if ctx.channel_caps.entry_agent:
+        base_data[_KEY_ROOT_AGENT] = ctx.channel_caps.entry_agent
+    with contextlib.suppress(BuildError):
+        _apply_profile_sections(base_data, ctx.profile)
+    return set(_validate_app_schema(base_data, ctx.staging_dir))
+
+
+def _format_app_validation_error(
+    errs: list[str], core_app: Path, src_lbl: str, base_errs: set[str] | None
+) -> str:
+    if base_errs is None:
+        return f"{core_app}: invalid App config: {'; '.join(errs)}"
+    core_errs = [e for e in errs if e in base_errs]
+    overlay_errs = [e for e in errs if e not in base_errs]
+    parts: list[str] = []
+    if core_errs:
+        parts.append(f"{core_app}: invalid App config: {'; '.join(core_errs)}")
+    if overlay_errs:
+        parts.append(
+            f"{src_lbl} (merged into {core_app.name}): invalid "
+            f"App config: {'; '.join(overlay_errs)}"
+        )
+    return "; ".join(parts)
+
+
+def _validate_single_app_config(
+    app_cfg_path: Path, ctx: _StagingContext
+) -> None:
     try:
-        return (
+        data = (
             _read_json_strict(app_cfg_path)
             if app_cfg_path.suffix == ".json"
             else yaml.load(
@@ -2243,261 +1689,148 @@ def _read_app_config_for_validation(app_cfg_path: Path) -> JsonValue:
         )
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise BuildError(f"{app_cfg_path}: invalid YAML: {exc}") from exc
-
-
-def _compute_base_app_errors(
-    core_snapshot: ConfigMap,
-    staging_dir: Path,
-    profile: ProfileIdentity,
-    channel_caps: ChannelCapabilities,
-) -> set[str]:
-    base_data = copy.deepcopy(core_snapshot)
-    if channel_caps.entry_agent:
-        base_data[_KEY_ROOT_AGENT] = channel_caps.entry_agent
-    with contextlib.suppress(BuildError):
-        _apply_profile_sections(base_data, profile)
-    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
-        validate_app_config_data,
+    errors = (
+        _validate_app_schema(data, ctx.staging_dir)
+        if isinstance(data, Mapping)
+        else [f"expected a mapping, got {type(data).__name__}"]
     )
-
-    return set(validate_app_config_data(base_data, staging_dir))
-
-
-def _format_app_validation_error(
-    errors: list[str],
-    core_app_path: Path,
-    source_label: str,
-    base_errors: set[str] | None,
-) -> str:
-    if base_errors is None:
-        return f"{core_app_path}: invalid App config: {'; '.join(errors)}"
-    core_errs = [err for err in errors if err in base_errors]
-    overlay_errs = [err for err in errors if err not in base_errors]
-    parts: list[str] = []
-    if core_errs:
-        parts.append(
-            f"{core_app_path}: invalid App config: {'; '.join(core_errs)}"
-        )
-    if overlay_errs:
-        parts.append(
-            f"{source_label} (merged into {core_app_path.name}): invalid "
-            f"App config: {'; '.join(overlay_errs)}"
-        )
-    return "; ".join(parts)
-
-
-def _validate_single_app_config(
-    app_cfg_path: Path,
-    core_dir: Path,
-    staging_dir: Path,
-    source_label: str,
-    *,
-    has_app_layers: bool,
-    core_snapshot: ConfigMap | None,
-    profile: ProfileIdentity,
-    channel: str,
-    channel_caps: ChannelCapabilities,
-    disabled_agents: frozenset[str],
-    surviving_agents: frozenset[str],
-    root_agent_source: tuple[str, bool] | None,
-) -> None:
-    data = _read_app_config_for_validation(app_cfg_path)
-    if isinstance(data, Mapping):
-        from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
-            validate_app_config_data,
-        )
-
-        errors = validate_app_config_data(data, staging_dir)
-    else:
-        errors = [f"expected a mapping, got {type(data).__name__}"]
+    core_app = ctx.core_dir / app_cfg_path.name
     if errors:
-        base_errors = (
-            _compute_base_app_errors(
-                core_snapshot, staging_dir, profile, channel_caps
-            )
-            if has_app_layers and core_snapshot is not None
+        snap = ctx.core_app_snapshots.get(app_cfg_path.name)
+        base = (
+            _compute_base_app_errors(snap, ctx)
+            if ctx.app_layers and snap is not None
             else None
         )
-        raise BuildError(
-            _format_app_validation_error(
-                errors, core_dir / app_cfg_path.name, source_label, base_errors
-            )
+        msg = _format_app_validation_error(
+            errors, core_app, ctx.env_source_label, base
         )
+        raise BuildError(msg)
     if isinstance(data, Mapping):
         _validate_final_root_agent(
-            data,
-            core_dir / app_cfg_path.name,
-            channel,
-            channel_caps.entry_agent,
-            disabled_agents,
-            surviving_agents,
-            root_agent_source,
+            data, core_app, ctx, ctx.root_agent_sources.get(app_cfg_path.name)
         )
 
 
-def _validate_final_app_configs(
-    core_dir: Path,
-    staging_dir: Path,
-    source_label: str,
-    *,
-    has_app_layers: bool,
-    core_app_snapshots: Mapping[str, ConfigMap],
-    profile: ProfileIdentity,
-    channel: str,
-    channel_caps: ChannelCapabilities,
-    disabled_agents: frozenset[str],
-    surviving_agents: frozenset[str],
-    root_agent_sources: Mapping[str, tuple[str, bool]],
-) -> None:
-    app_cfg_paths = [
-        candidate
-        for fname in APP_CONFIG_FILENAMES
-        if (candidate := staging_dir / fname).is_file()
+def _validate_final_app_configs(ctx: _StagingContext) -> None:
+    paths = [
+        c for f in APP_CONFIG_FILENAMES if (c := ctx.staging_dir / f).is_file()
     ]
-    if not app_cfg_paths:
-        if has_app_layers:
+    if not paths:
+        if ctx.app_layers:
             names = ", ".join(APP_CONFIG_FILENAMES)
             raise BuildError(
-                f"{source_label}: '{FIELD_ENV_APP}:' overrides configured, "
-                f"but no app config ({names}) found in core directory."
+                f"{ctx.env_source_label}: '{FIELD_ENV_APP}:' overrides "
+                f"configured, but no app config ({names}) found in core "
+                "directory."
             )
         return
-    for app_cfg_path in app_cfg_paths:
-        _validate_single_app_config(
-            app_cfg_path,
-            core_dir,
-            staging_dir,
-            source_label,
-            has_app_layers=has_app_layers,
-            core_snapshot=core_app_snapshots.get(app_cfg_path.name),
-            profile=profile,
-            channel=channel,
-            channel_caps=channel_caps,
-            disabled_agents=disabled_agents,
-            surviving_agents=surviving_agents,
-            root_agent_source=root_agent_sources.get(app_cfg_path.name),
-        )
+    for p in paths:
+        _validate_single_app_config(p, ctx)
 
 
-def _write_deployment_manifest(
-    out_dir: Path,
-    profile: ProfileIdentity,
-    policy: ChannelPolicy,
-    channel: str,
-    environment: str,
-    channel_caps: ChannelCapabilities,
-) -> str:
-    deployments_dir = out_dir / "deployments"
-    deployments_dir.mkdir(exist_ok=True)
-    slug = channel.lower().replace("_", "-")
+def _write_deployment_manifest(ctx: _StagingContext) -> str:
+    dep_dir = ctx.staging_dir / "deployments"
+    dep_dir.mkdir(exist_ok=True)
+    slug = ctx.channel.lower().replace("_", "-")
     dep_data: ConfigMap = {
-        "displayName": f"{profile.display_name} {channel}",
-        "profileId": profile.profile_id,
-        "channel": channel,
-        "environment": environment,
-        "channelProfile": {"channelType": CHANNEL_PROFILE_TYPES[channel]},
-        "supportedCountries": policy.supported_countries,
-        "supportedLanguages": profile.languages,
-        "supportedModalities": channel_caps.supported_modalities,
-        "deeplinkWidgets": channel_caps.deeplink_widgets,
+        "displayName": f"{ctx.profile.display_name} {ctx.channel}",
+        "profileId": ctx.profile.profile_id,
+        "channel": ctx.channel,
+        "environment": ctx.environment,
+        "channelProfile": {"channelType": CHANNEL_PROFILE_TYPES[ctx.channel]},
+        "supportedCountries": ctx.policy.supported_countries,
+        "supportedLanguages": ctx.profile.languages,
+        "supportedModalities": ctx.channel_caps.supported_modalities,
+        "deeplinkWidgets": ctx.channel_caps.deeplink_widgets,
     }
-    if channel_caps.entry_agent:
-        dep_data["entryAgent"] = channel_caps.entry_agent
-    with open(deployments_dir / f"{slug}.yaml", "w", encoding="utf-8") as fh:
+    if ctx.channel_caps.entry_agent:
+        dep_data["entryAgent"] = ctx.channel_caps.entry_agent
+    with open(dep_dir / f"{slug}.yaml", "w", encoding="utf-8") as fh:
         yaml.safe_dump(dep_data, fh, sort_keys=False, allow_unicode=True)
     return slug
 
 
-def _build_in_staging(
+def _prepare_staging_context(
     core_dir: Path,
     staging_dir: Path,
     manifests: Manifests,
-    profile: ProfileIdentity,
-    policy: ChannelPolicy,
-    env_manifest: EnvManifest,
-    channel: str,
-    environment: str,
-    channel_caps: ChannelCapabilities,
-    *,
-    package_zip: bool,
-) -> tuple[list[str], str]:
-    _stage_core_dir(
-        core_dir, staging_dir, has_env_overrides=bool(env_manifest.overrides)
+    target: tuple[str, str, str],
+) -> _StagingContext:
+    pid, ch, env = target
+    p, pol, env_m = (
+        manifests.profile(pid),
+        manifests.policy(pid),
+        manifests.env(env),
     )
-    all_disabled_agents, all_disabled_tools, expected_resource_ids = (
-        _prune_all_resources(
-            staging_dir,
-            profile,
-            policy,
-            env_manifest,
-            channel,
-            environment,
-            channel_caps,
-        )
+    try:
+        caps = pol.channels[ch]
+    except KeyError as exc:
+        raise BuildError(
+            f"Channel {ch} not permitted for profile {pid}."
+        ) from exc
+    shutil.copytree(
+        core_dir,
+        staging_dir,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns(*_STAGE_IGNORE_PATTERNS),
     )
-    renderer = _BuildRenderer.from_context(
-        profile,
-        policy,
-        env_manifest,
-        channel,
-        environment,
-        all_disabled_agents,
-        all_disabled_tools,
+    if env_m.overrides and not (staging_dir / "environment.json").exists():
+        (staging_dir / "environment.json").write_text("{}\n", "utf-8")
+    prelim = _BuildRenderer.from_context(
+        p, pol, env_m, ch, env, allow_resource_conditionals=False
     )
-    surviving_agents = _collect_surviving_agent_names(
-        staging_dir / "agents", renderer
+    exp: dict[Path, _IdPair] = {}
+    dis_t, _ = _prune_resource_dir(
+        staging_dir, set(caps.disabled_tools), "tools", prelim, exp
     )
-    _validate_entry_agent(
-        channel_caps.entry_agent, channel, all_disabled_agents, surviving_agents
+    dis_a, surv = _prune_resource_dir(
+        staging_dir, set(caps.disabled_agents), "agents", prelim, exp
     )
-
-    env_source_label = str(manifests.root / "envs" / f"{environment}.yaml")
-    app_layers: tuple[AppLayer, ...] = (
-        ((env_source_label, env_manifest.app),)
-        if env_manifest.app is not None
-        else ()
+    renderer = prelim.with_predicates(
+        lambda a: a not in dis_a,
+        lambda a: a not in dis_t,
+        disabled_agents=dis_a,
+        disabled_tools=dis_t,
     )
-    core_app_snapshots: dict[str, ConfigMap] = {}
-    root_agent_sources: dict[str, tuple[str, bool]] = {}
-    warnings = _render_staged_tree(
+    _validate_entry_agent(caps.entry_agent, ch, dis_a, surv)
+    env_lbl = str(manifests.root / "envs" / f"{env}.yaml")
+    layers = ((env_lbl, env_m.app),) if env_m.app is not None else ()
+    return _StagingContext(
+        core_dir,
         staging_dir,
         manifests,
         renderer,
-        profile,
-        channel_caps,
-        env_manifest.overrides,
-        app_layers,
-        core_app_snapshots,
-        root_agent_sources,
-        expected_resource_ids,
+        p,
+        pol,
+        env_m,
+        ch,
+        env,
+        caps,
+        env_lbl,
+        layers,
+        exp,
+        surv,
     )
-    _validate_final_app_configs(
-        core_dir,
-        staging_dir,
-        env_source_label,
-        has_app_layers=bool(app_layers),
-        core_app_snapshots=core_app_snapshots,
-        profile=profile,
-        channel=channel,
-        channel_caps=channel_caps,
-        disabled_agents=all_disabled_agents,
-        surviving_agents=surviving_agents,
-        root_agent_sources=root_agent_sources,
-    )
-    slug = _write_deployment_manifest(
-        staging_dir, profile, policy, channel, environment, channel_caps
-    )
-    (staging_dir / _BUILD_MARKER_FILE).write_text(
-        "cxas-build\n", encoding="utf-8"
-    )
+
+
+def _run_staging_build(
+    ctx: _StagingContext, *, package_zip: bool
+) -> tuple[list[str], str]:
+    warnings: list[str] = []
+    for root, dirs, files in os.walk(ctx.staging_dir):
+        dirs.sort()
+        root_path = Path(root)
+        for fname in sorted(files):
+            warnings.extend(_render_single_file(root_path / fname, ctx))
+    _validate_final_app_configs(ctx)
+    slug = _write_deployment_manifest(ctx)
+    (ctx.staging_dir / _BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
     if package_zip:
-        staged_zip = staging_dir / f"{profile.profile_id}_{slug}.zip"
+        staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
         try:
             package_app_archive(
-                staging_dir,
-                staged_zip,
-                wrapper_dir="agent",
-                source_app_dir=core_dir,
+                ctx.staging_dir, staged_zip, wrapper_dir="agent"
             )
         except (OSError, ValueError) as exc:
             raise BuildError(f"Failed to package {staged_zip}: {exc}") from exc
@@ -2506,55 +1839,31 @@ def _build_in_staging(
 
 def _build_app_from_manifests(
     core_dir: Path,
-    manifests_path: Path,
     manifests: Manifests,
-    profile_id: str,
-    channel: str,
-    environment: str,
+    target: tuple[str, str, str],
     out_dir: Path,
     *,
     package_zip: bool = False,
 ) -> BuildReport:
-    _validate_build_paths(core_dir, manifests_path, out_dir)
-    profile = manifests.profile(profile_id)
-    policy = manifests.policy(profile_id)
-    env_manifest = manifests.env(environment)
-
-    try:
-        channel_caps = policy.channels[channel]
-    except KeyError as exc:
-        raise BuildError(
-            f"Channel {channel} not permitted for profile {profile_id}."
-        ) from exc
-
+    pid, ch, env = target
+    _validate_build_paths(core_dir, manifests.root, out_dir)
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(
+    staging = Path(
         tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp-", dir=out_dir.parent)
     )
     try:
-        warnings, slug = _build_in_staging(
-            core_dir,
-            staging_dir,
-            manifests,
-            profile,
-            policy,
-            env_manifest,
-            channel,
-            environment,
-            channel_caps,
-            package_zip=package_zip,
-        )
-        _swap_staging_dir(staging_dir, out_dir)
+        ctx = _prepare_staging_context(core_dir, staging, manifests, target)
+        warnings, slug = _run_staging_build(ctx, package_zip=package_zip)
+        _swap_staging_dir(staging, out_dir)
     except BaseException:
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
         raise
-
-    zip_path = out_dir / f"{profile_id}_{slug}.zip" if package_zip else None
+    zip_path = out_dir / f"{pid}_{slug}.zip" if package_zip else None
     return BuildReport(
-        profile_id=profile_id,
-        channel=channel,
-        environment=environment,
+        profile_id=pid,
+        channel=ch,
+        environment=env,
         out_dir=out_dir,
         zip_path=zip_path,
         warnings=warnings,
@@ -2572,21 +1881,12 @@ def build_app(
     package_zip: bool = False,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
-    core_path, manifests_path = _resolve_input_dirs(core_dir, manifests_dir)
-    out_path = _validate_output_target(
-        Path(out_dir), "output directory", require_marker=True
-    )
-    _validate_build_paths(core_path, manifests_path, out_path)
-    manifests = load_manifests(manifests_path)
+    core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
+    out = _validate_output_target(Path(out_dir), "output directory")
+    _validate_build_paths(core, mpath, out)
+    tgt = (profile_id, channel, environment)
     return _build_app_from_manifests(
-        core_path,
-        manifests_path,
-        manifests,
-        profile_id,
-        channel,
-        environment,
-        out_path,
-        package_zip=package_zip,
+        core, load_manifests(mpath), tgt, out, package_zip=package_zip
     )
 
 
@@ -2599,38 +1899,23 @@ def build_all(
     package_zip: bool = False,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
-    core_path, manifests_path = _resolve_input_dirs(core_dir, manifests_dir)
-    if not core_path.is_dir():
-        raise BuildError(
-            f"Core directory '{core_path}' does not exist or is not a "
-            "directory."
-        )
-
+    core, mpath = _resolve_input_dirs(core_dir, manifests_dir)
     out_root_path = _validate_output_target(Path(out_root), "output root")
-    manifests = load_manifests(manifests_path)
+    manifests = load_manifests(mpath)
     manifests.env(environment)
-
     reports: list[BuildReport] = []
-    for profile_id, policy in sorted(manifests.policies.items()):
-        profile_out_dir = _validate_output_target(
-            out_root_path / profile_id, "profile output directory"
+    for pid, pol in sorted(manifests.policies.items()):
+        p_out = _validate_output_target(
+            out_root_path / pid, "profile output directory"
         )
-        for channel in sorted(policy.channels):
-            channel_out_dir = _validate_output_target(
-                profile_out_dir / channel.lower(),
-                "output directory",
-                require_marker=True,
+        for ch in sorted(pol.channels):
+            c_out = _validate_output_target(
+                p_out / ch.lower(), "output directory", require_marker=True
             )
+            tgt = (pid, ch, environment)
             reports.append(
                 _build_app_from_manifests(
-                    core_path,
-                    manifests_path,
-                    manifests,
-                    profile_id,
-                    channel,
-                    environment,
-                    channel_out_dir,
-                    package_zip=package_zip,
+                    core, manifests, tgt, c_out, package_zip=package_zip
                 )
             )
     return reports

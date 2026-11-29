@@ -16,10 +16,10 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from cxas_scrapi.build.builder import (
     BuildError,
@@ -34,8 +34,15 @@ from cxas_scrapi.utils.feature_flags import (
     is_profiles_enabled,
 )
 
+if TYPE_CHECKING:
+    import argparse
 
-def _require_profiles_enabled(command: str) -> None:
+
+EXPERIMENTAL_PROFILE_COMMANDS: frozenset[str] = frozenset({"build", "package"})
+
+
+def require_profiles_enabled(command: str) -> None:
+    """Exit with an opt-in hint when experimental profile commands are off."""
     if not is_profiles_enabled():
         print(
             f"Error: 'cxas {command}' is an experimental feature. "
@@ -92,7 +99,7 @@ def _run_single_build(args: argparse.Namespace) -> None:
 
 def app_build(args: argparse.Namespace) -> None:
     """Build one target or the full profile/channel matrix and emit reports."""
-    _require_profiles_enabled("build")
+    require_profiles_enabled("build")
     try:
         if args.all:
             _run_all_builds(args)
@@ -105,7 +112,7 @@ def app_build(args: argparse.Namespace) -> None:
 
 def app_package(args: argparse.Namespace) -> None:
     """Package a CES app directory into a deterministic ZIP archive."""
-    _require_profiles_enabled("package")
+    require_profiles_enabled("package")
     raw_app_dir = Path(args.app_dir)
     raw_env_file = Path(args.env_file) if args.env_file else None
     abs_app_dir = raw_app_dir.absolute()
@@ -125,53 +132,8 @@ def app_package(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
-_EXPERIMENTAL_COMMANDS: tuple[str, ...] = ("build", "package")
-
-
-class _DisabledCommandParser(argparse.ArgumentParser):
-    """Stub parser accepting arbitrary args so experimental commands fail
-    cleanly with the feature-flag hint instead of argparse usage errors.
-    """
-
-    def parse_known_args(
-        self,
-        args: list[str] | None = None,
-        namespace: argparse.Namespace | None = None,
-    ) -> tuple[argparse.Namespace, list[str]]:
-        if namespace is None:
-            namespace = argparse.Namespace()
-        for key, value in self._defaults.items():
-            if not hasattr(namespace, key):
-                setattr(namespace, key, value)
-        return namespace, []
-
-
-def _register_disabled_stubs(
-    subparsers: argparse._SubParsersAction,
-) -> None:
-    visible = [
-        name
-        for name in subparsers.choices
-        if name not in _EXPERIMENTAL_COMMANDS
-    ]
-    prog_prefix = getattr(subparsers, "_prog_prefix", "cxas")
-    for cmd in _EXPERIMENTAL_COMMANDS:
-        stub = _DisabledCommandParser(
-            prog=f"{prog_prefix} {cmd}", add_help=False
-        )
-        stub.set_defaults(
-            func=lambda _args, command=cmd: _require_profiles_enabled(command)
-        )
-        subparsers._name_parser_map[cmd] = stub  # noqa: SLF001
-    subparsers.metavar = "{" + ",".join(visible) + "}"
-
-
 def register(subparsers: argparse._SubParsersAction) -> None:
     """Register `build` and `package` subcommands on the root CLI parser."""
-    if not is_profiles_enabled():
-        _register_disabled_stubs(subparsers)
-        return
-
     parser_build = subparsers.add_parser(
         "build",
         help="Build profile/channel CES apps from a core app and manifests.",

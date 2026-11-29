@@ -36,7 +36,10 @@ import yaml
 from google.cloud.ces_v1beta import types as ces_types
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 
-from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    load_yaml_compat,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -634,32 +637,19 @@ def _iter_component_manifests(cat_dir: str) -> list[tuple[str, str, bool]]:
     return manifests
 
 
-def _load_yaml(stream: Any, *, yaml12: bool = False) -> Any:
-    return (
-        yaml.load(stream, Loader=Yaml12SafeLoader)
-        if yaml12
-        else yaml.safe_load(stream)
-    )
-
-
-def has_bool_env_var_placeholders(
-    agent_dir: str, *, yaml12: bool = False
-) -> bool:
+def has_bool_env_var_placeholders(agent_dir: str) -> bool:
     """Returns True if any staged manifest in `agent_dir` has a boolean
     `"$env_var"` placeholder.
     """
     app_desc = _RESOURCE_DESCRIPTORS["app"]
-    for fname, is_yaml in (
-        ("app.json", False),
-        ("app.yaml", True),
-        ("app.yml", True),
-    ):
+    for fname in APP_CONFIG_FILENAMES:
+        is_yaml = fname.endswith((".yaml", ".yml"))
         fpath = os.path.join(agent_dir, fname)
         if not os.path.isfile(fpath):
             continue
         try:
             with open(fpath, encoding="utf-8") as f:
-                data = _load_yaml(f, yaml12=yaml12) if is_yaml else json.load(f)
+                data = load_yaml_compat(f.read()) if is_yaml else json.load(f)
             if isinstance(data, dict):
                 target = (
                     data["app"] if isinstance(data.get("app"), dict) else data
@@ -678,9 +668,7 @@ def has_bool_env_var_placeholders(
             try:
                 with open(fpath, encoding="utf-8") as f:
                     comp_data = (
-                        _load_yaml(f, yaml12=yaml12)
-                        if is_yaml
-                        else json.load(f)
+                        load_yaml_compat(f.read()) if is_yaml else json.load(f)
                     )
                 if isinstance(comp_data, dict) and _dict_has_bool_placeholders(
                     comp_data, cat_desc
@@ -801,9 +789,7 @@ def resolve_env_booleans_for_lint(
             _merge_env_booleans_into_dict(data, spec, desc)
 
 
-def resolve_env_booleans_in_dir(
-    agent_dir: str, *, yaml12: bool = False
-) -> bool:
+def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
     """Resolves boolean `$env_var` placeholders and boolean overrides from
     `environment.json` into staged resource manifests inside `agent_dir`.
 
@@ -875,7 +861,7 @@ def resolve_env_booleans_in_dir(
             continue
         try:
             with open(app_yaml_path, encoding="utf-8") as f:
-                app_yaml_data = _load_yaml(f, yaml12=yaml12)
+                app_yaml_data = load_yaml_compat(f.read())
             if isinstance(app_yaml_data, dict):
                 target_app = (
                     app_yaml_data["app"]
@@ -925,9 +911,7 @@ def resolve_env_booleans_in_dir(
             try:
                 with open(fpath, encoding="utf-8") as f:
                     comp_data = (
-                        _load_yaml(f, yaml12=yaml12)
-                        if is_yaml
-                        else json.load(f)
+                        load_yaml_compat(f.read()) if is_yaml else json.load(f)
                     )
                 if not isinstance(comp_data, dict):
                     continue

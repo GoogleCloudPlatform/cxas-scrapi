@@ -112,98 +112,85 @@ def test_deployments_channel_types_include_whatsapp_and_instagram() -> None:
     assert CHANNEL_PROFILE_TYPES["INSTAGRAM"] == "INSTAGRAM"
 
 
-def test_load_manifests_validation_errors(tmp_path: Path) -> None:
-    with pytest.raises(ManifestError, match="not a directory"):
-        load_manifests(tmp_path / "missing")
-
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    with pytest.raises(ManifestError, match="Missing"):
-        load_manifests(empty)
-
-    # Profile ID directory mismatch
-    bad_dir = tmp_path / "bad_mismatch"
-    profile_dir = bad_dir / "profiles" / "profile_1"
-    profile_dir.mkdir(parents=True)
-    (profile_dir / "identity.yaml").write_text(
-        "profile_id: profile_2\ndisplay_name: Profile Two\n", encoding="utf-8"
-    )
-    with pytest.raises(ManifestError, match="does not match directory name"):
-        load_manifests(bad_dir)
-
-    # Unknown channel
-    bad_ch = tmp_path / "bad_channel"
-    pdir = _write_minimal_profile(bad_ch)
-    (pdir / "channel_policy.yaml").write_text(
-        "profile_id: profile_1\nchannels:\n  PIGEON: {}\n", encoding="utf-8"
-    )
-    with pytest.raises(ManifestError, match="unknown channel"):
-        load_manifests(bad_ch)
-
-    # Bad ISO country code
-    bad_iso = tmp_path / "bad_iso"
-    pdir = _write_minimal_profile(bad_iso)
-    (pdir / "channel_policy.yaml").write_text(
-        "profile_id: profile_1\n"
-        "supported_countries: ['USA']\n"
-        "channels:\n"
-        "  WEB: {}\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ManifestError, match="ISO-3166 alpha-2"):
-        load_manifests(bad_iso)
-
-    # Empty supported_modalities
-    bad_mod = tmp_path / "bad_mod"
-    pdir = _write_minimal_profile(bad_mod)
-    (pdir / "channel_policy.yaml").write_text(
-        "profile_id: profile_1\n"
-        "channels:\n"
-        "  WEB:\n"
-        "    supported_modalities: []\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(
-        ManifestError, match="supported_modalities must not be empty"
-    ):
-        load_manifests(bad_mod)
-
-    # Extra unknown key rejected (extra="forbid")
-    bad_extra = tmp_path / "bad_extra"
-    pdir = _write_minimal_profile(bad_extra)
-    (pdir / "identity.yaml").write_text(
-        "profile_id: profile_1\ndisplay_name: Profile One\nextra_field: nope\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ManifestError, match="Extra inputs are not permitted"):
-        load_manifests(bad_extra)
-
-    # Environment filename mismatch
-    bad_env = tmp_path / "bad_env"
-    _write_minimal_profile(bad_env)
-    (bad_env / "envs").mkdir()
-    (bad_env / "envs" / "prod.yaml").write_text(
-        "environment: staging\n", encoding="utf-8"
-    )
-    with pytest.raises(ManifestError, match="does not match file name"):
-        load_manifests(bad_env)
-
-    # Invalid YAML
-    bad_yaml = tmp_path / "bad_yaml"
-    pdir = _write_minimal_profile(bad_yaml)
-    (pdir / "identity.yaml").write_text(":\n  - [unclosed", encoding="utf-8")
-    with pytest.raises(ManifestError, match="invalid YAML"):
-        load_manifests(bad_yaml)
-
-    # Non-dict templates in env YAML must raise ManifestError (not TypeError)
-    bad_tpl = tmp_path / "bad_tpl"
-    _write_minimal_profile(bad_tpl)
-    (bad_tpl / "envs").mkdir()
-    (bad_tpl / "envs" / "prod.yaml").write_text(
-        "environment: prod\ntemplates: 123\n", encoding="utf-8"
-    )
-    with pytest.raises(ManifestError):
-        load_manifests(bad_tpl)
+@pytest.mark.parametrize(
+    ("setup_kind", "rel_path", "content", "expected_match"),
+    [
+        ("missing_root", None, None, "not a directory"),
+        ("empty_root", None, None, "Missing"),
+        (
+            "raw_profile",
+            "profiles/profile_1/identity.yaml",
+            "profile_id: profile_2\ndisplay_name: Profile Two\n",
+            "does not match directory name",
+        ),
+        (
+            "minimal",
+            "profiles/profile_1/channel_policy.yaml",
+            "profile_id: profile_1\nchannels:\n  PIGEON: {}\n",
+            "unknown channel",
+        ),
+        (
+            "minimal",
+            "profiles/profile_1/channel_policy.yaml",
+            "profile_id: profile_1\nsupported_countries: ['USA']\n"
+            "channels:\n  WEB: {}\n",
+            "ISO-3166 alpha-2",
+        ),
+        (
+            "minimal",
+            "profiles/profile_1/channel_policy.yaml",
+            "profile_id: profile_1\nchannels:\n  WEB:\n"
+            "    supported_modalities: []\n",
+            "supported_modalities must not be empty",
+        ),
+        (
+            "minimal",
+            "profiles/profile_1/identity.yaml",
+            "profile_id: profile_1\ndisplay_name: Profile One\n"
+            "extra_field: nope\n",
+            "Extra inputs are not permitted",
+        ),
+        (
+            "minimal",
+            "envs/prod.yaml",
+            "environment: staging\n",
+            "does not match file name",
+        ),
+        (
+            "minimal",
+            "profiles/profile_1/identity.yaml",
+            ":\n  - [unclosed",
+            "invalid YAML",
+        ),
+        (
+            "minimal",
+            "envs/prod.yaml",
+            "environment: prod\ntemplates: 123\n",
+            r"prod\.yaml",
+        ),
+    ],
+)
+def test_load_manifests_validation_errors(
+    tmp_path: Path,
+    setup_kind: str,
+    rel_path: str | None,
+    content: str | None,
+    expected_match: str,
+) -> None:
+    root = tmp_path / "manifests"
+    if setup_kind == "missing_root":
+        with pytest.raises(ManifestError, match=expected_match):
+            load_manifests(root)
+        return
+    root.mkdir()
+    if setup_kind == "minimal":
+        _write_minimal_profile(root)
+    if rel_path is not None and content is not None:
+        target = root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    with pytest.raises(ManifestError, match=expected_match):
+        load_manifests(root)
 
 
 def test_manifests_lookup_errors(tmp_path: Path) -> None:

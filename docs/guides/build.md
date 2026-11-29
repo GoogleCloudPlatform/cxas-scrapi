@@ -192,10 +192,11 @@ cxas package \
   --zip dist/profile_1_web.zip
 ```
 
-**YAML parsing semantics**: `cxas build` and `cxas package` parse YAML with YAML
-1.2 boolean rules (only `true`/`false` are booleans; unquoted values such as
-`NO`, `no`, `yes`, `on`, and `off` stay strings). Existing commands (`cxas push`
-and `cxas lint`) retain standard YAML 1.1 parsing for backward compatibility.
+**YAML parsing semantics**: `cxas build` and `cxas package` parse YAML with
+YAML 1.2 boolean rules (only `true`/`false` are booleans; unquoted values such
+as `NO`, `no`, `yes`, `on`, and `off` stay strings). Standalone commands
+(`cxas push` and `cxas lint`) retain standard YAML 1.1 parsing for backward
+compatibility.
 
 ## Placeholders and Conditional Blocks
 

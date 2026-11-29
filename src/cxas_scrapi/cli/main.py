@@ -29,6 +29,10 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.cli.arc_cli import register as register_arc_subparser
+from cxas_scrapi.cli.build_cli import (
+    EXPERIMENTAL_PROFILE_COMMANDS,
+    require_profiles_enabled,
+)
 from cxas_scrapi.cli.build_cli import register as register_build_subparsers
 from cxas_scrapi.cli.hot_patch_cli import (
     attach_hot_patch_args,
@@ -45,6 +49,7 @@ from cxas_scrapi.utils.eval_utils import (
     COMBINED_REPORT_FILENAME,
     COMBINED_REPORT_JSON_FILENAME,
 )
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 
 DEFAULT_MODEL = "gemini-3.1-flash-live"
 
@@ -3482,13 +3487,33 @@ def get_parser() -> argparse.ArgumentParser:
     register_hot_patch_subparsers(subparsers)
 
     # Subparsers for 'build' and 'package' — Profile-Based Build & ZIP packaging
-    # (registered last so hidden disabled stubs exclude themselves from metavar).
-    register_build_subparsers(subparsers)
+    if is_profiles_enabled():
+        register_build_subparsers(subparsers)
 
     return parser
 
 
+def _first_subcommand(argv: list[str]) -> str | None:
+    skip_next = False
+    for tok in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("-h", "--help"):
+            return None
+        if tok == "--oauth-token":
+            skip_next = True
+            continue
+        if not tok.startswith("-"):
+            return tok
+    return None
+
+
 def main() -> None:
+    if not is_profiles_enabled():
+        cmd = _first_subcommand(sys.argv[1:])
+        if cmd in EXPERIMENTAL_PROFILE_COMMANDS:
+            require_profiles_enabled(cmd)
     parser = get_parser()
     args = parser.parse_args()
 

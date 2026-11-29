@@ -32,7 +32,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, TypeAlias, TypeVar
+from typing import Any, TypeVar
 
 import yaml
 from pydantic import (
@@ -49,23 +49,26 @@ PROFILE_ID_PATTERN = r"^[a-z0-9_-]{2,64}$"
 _PROFILE_ID_RE = re.compile(PROFILE_ID_PATTERN)
 _T = TypeVar("_T")
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
-ManifestValue: TypeAlias = Any
 
-APP_CONFIG_FILENAMES: tuple[str, ...] = ("app.json", "app.yaml", "app.yml")
 FIELD_ENV_APP: str = "app"
-FORBIDDEN_APP_KEY_PAIRS: tuple[tuple[str, ...], ...] = (
-    ("name",),
-    ("locked",),
-    ("scmSettings", "scm_settings"),
-    ("createTime", "create_time"),
-    ("updateTime", "update_time"),
-    ("etag",),
-    ("deploymentCount", "deployment_count"),
-    ("predefinedVariableDeclarations", "predefined_variable_declarations"),
-    ("validationErrors", "validation_errors"),
-)
 FORBIDDEN_APP_KEYS: frozenset[str] = frozenset(
-    k for pair in FORBIDDEN_APP_KEY_PAIRS for k in pair
+    {
+        "name",
+        "locked",
+        "scmSettings",
+        "scm_settings",
+        "createTime",
+        "create_time",
+        "updateTime",
+        "update_time",
+        "etag",
+        "deploymentCount",
+        "deployment_count",
+        "predefinedVariableDeclarations",
+        "predefined_variable_declarations",
+        "validationErrors",
+        "validation_errors",
+    }
 )
 
 # Channel name (manifest key) -> CES deployment ChannelProfile type.
@@ -174,7 +177,7 @@ class ChannelPolicy(_StrictModel):
         return value
 
 
-def _validate_string_keys(value: ManifestValue, path: str) -> None:
+def _validate_string_keys(value: Any, path: str) -> None:
     if isinstance(value, list):
         for idx, item in enumerate(value):
             _validate_string_keys(item, f"{path}[{idx}]")
@@ -192,7 +195,7 @@ def _validate_string_keys(value: ManifestValue, path: str) -> None:
 
 
 def validate_app_overlay_mapping(
-    mapping: ManifestValue, *, prefix: str = FIELD_ENV_APP
+    mapping: Any, *, prefix: str = FIELD_ENV_APP
 ) -> None:
     """Validate ``app:`` overlay key types and reject forbidden App fields."""
     if not isinstance(mapping, Mapping):
@@ -225,19 +228,19 @@ class EnvManifest(_StrictModel):
 
     environment: str = Field(pattern=r"^[a-z0-9_-]{1,32}$")
     templates: dict[str, str] = Field(default_factory=dict)
-    overrides: dict[str, ManifestValue] = Field(default_factory=dict)
-    app: dict[str, ManifestValue] | None = None
+    overrides: dict[str, Any] = Field(default_factory=dict)
+    app: dict[str, Any] | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _validate_raw_app_block(cls, data: ManifestValue) -> ManifestValue:
+    def _validate_raw_app_block(cls, data: Any) -> Any:
         if isinstance(data, dict) and data.get(FIELD_ENV_APP) is not None:
             validate_app_overlay_mapping(data[FIELD_ENV_APP])
         return data
 
     @model_validator(mode="before")
     @classmethod
-    def _parse_top_level_templates(cls, data: ManifestValue) -> ManifestValue:
+    def _parse_top_level_templates(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
 
@@ -324,7 +327,7 @@ class Manifests(BaseModel):
         return _lookup_known(self.envs, environment, "environment", "Known")
 
 
-def _read_yaml(path: Path) -> dict[str, ManifestValue]:
+def _read_yaml(path: Path) -> dict[str, Any]:
     try:
         data = yaml.load(
             path.read_text(encoding="utf-8"), Loader=UniqueKeyYaml12SafeLoader
@@ -346,11 +349,7 @@ def _load_model(model: type[_ModelT], path: Path) -> _ModelT:
 
 
 def _assert_matching_id(
-    path: Path,
-    field_name: str,
-    actual: str,
-    expected: str,
-    source_kind: str,
+    path: Path, field_name: str, actual: str, expected: str, source_kind: str
 ) -> None:
     if actual != expected:
         raise ManifestError(
@@ -393,19 +392,6 @@ def _load_profile_dir(
     return identity, policy
 
 
-def _load_profile_manifests(
-    profiles_dir: Path,
-) -> tuple[dict[str, ProfileIdentity], dict[str, ChannelPolicy]]:
-    profiles: dict[str, ProfileIdentity] = {}
-    policies: dict[str, ChannelPolicy] = {}
-    for profile_dir in sorted(p for p in profiles_dir.iterdir() if p.is_dir()):
-        identity, policy = _load_profile_dir(profile_dir)
-        profiles[identity.profile_id] = identity
-        if policy is not None:
-            policies[policy.profile_id] = policy
-    return profiles, policies
-
-
 def _load_env_manifests(envs_dir: Path) -> dict[str, EnvManifest]:
     if not envs_dir.is_dir():
         return {}
@@ -420,23 +406,21 @@ def _load_env_manifests(envs_dir: Path) -> dict[str, EnvManifest]:
 
 
 def load_manifests(root: str | Path) -> Manifests:
-    """Load and validate every manifest under ``root``.
-
-    Raises:
-        ManifestError: when the directory layout is wrong, a YAML file is
-            malformed, a model fails validation, or a profile directory name
-            disagrees with the ``profile_id`` declared inside its files.
-    """
+    """Load and validate every manifest under ``root``."""
     root_path = Path(root)
     if not root_path.is_dir():
         raise ManifestError(f"Manifests root '{root_path}' is not a directory")
-
     profiles_dir = root_path / "profiles"
     if not profiles_dir.is_dir():
         raise ManifestError(f"Missing '{profiles_dir}' directory")
 
-    profiles, policies = _load_profile_manifests(profiles_dir)
-    envs = _load_env_manifests(root_path / "envs")
+    profiles: dict[str, ProfileIdentity] = {}
+    policies: dict[str, ChannelPolicy] = {}
+    for profile_dir in sorted(p for p in profiles_dir.iterdir() if p.is_dir()):
+        identity, policy = _load_profile_dir(profile_dir)
+        profiles[identity.profile_id] = identity
+        if policy is not None:
+            policies[policy.profile_id] = policy
 
     blocks_path = root_path / "locales" / "content_blocks.yaml"
     content_blocks = (
@@ -444,11 +428,10 @@ def load_manifests(root: str | Path) -> Manifests:
         if blocks_path.is_file()
         else None
     )
-
     return Manifests(
         root=root_path,
         profiles=profiles,
         policies=policies,
-        envs=envs,
+        envs=_load_env_manifests(root_path / "envs"),
         content_blocks=content_blocks,
     )
