@@ -175,7 +175,9 @@ cxas build \
   --zip
 ```
 
-Package any CES app directory into a deterministic ZIP archive:
+Package any CES app directory into a deterministic ZIP archive (ZIPs emitted by
+`cxas build --zip` and `cxas package` place app contents under a top-level
+`agent/` wrapper directory, matching `cxas push` and CES import archives):
 
 ```bash
 cxas package --app-dir dist/profile_1/web --zip dist/profile_1_web.zip

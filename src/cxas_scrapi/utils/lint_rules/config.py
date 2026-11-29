@@ -958,12 +958,12 @@ class AppVariableDefaultsAndEnvVars(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in ("app.json", "app.yaml", "app.yml"):
             return []
 
         rel = _rel_or_str(file_path, context.project_root)
         try:
-            if file_path.suffix == ".yaml":
+            if file_path.suffix in (".yaml", ".yml"):
                 data = yaml.safe_load(content)
             else:
                 data = json.loads(content)
@@ -1173,7 +1173,7 @@ class ToolAndToolsetEnvVars(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in ("app.json", "app.yaml", "app.yml"):
             return []
 
         app_root = file_path.parent

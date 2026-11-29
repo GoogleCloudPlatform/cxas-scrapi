@@ -1157,3 +1157,117 @@ def test_lint_context_model_resolution(tmp_path: typing.Any) -> None:
     assert ctx.get_model_for_agent("agent_b") == "gemini-composite-v1"
     assert ctx.get_model_for_file(agent_a_file) == "gemini-2.5-flash"
     assert ctx.get_model_for_file(agent_b_file) == "gemini-composite-v1"
+
+
+def test_app_yml_discovery_metadata_non_path_and_push_valid_roots(
+    tmp_path: typing.Any,
+) -> None:
+    import inspect  # noqa: PLC0415
+
+    from cxas_scrapi.cli.app import _app_push  # noqa: PLC0415
+    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
+        _resolve_paths,
+    )
+
+    # Direct app.yml layout
+    direct_dir = tmp_path / "direct_app"
+    direct_dir.mkdir()
+    direct_cfg = direct_dir / "app.yml"
+    direct_cfg.write_text("displayName: Direct YML\n", encoding="utf-8")
+    disc_direct = Discovery(direct_dir, direct_dir / "evals")
+    assert disc_direct.app_root == direct_dir
+    assert disc_direct.discover_app_config() == direct_cfg
+
+    # Nested app.yml layout
+    nested_parent = tmp_path / "nested_parent"
+    nested_app = nested_parent / "my_agent"
+    nested_app.mkdir(parents=True)
+    nested_cfg = nested_app / "app.yml"
+    nested_cfg.write_text("displayName: Nested YML\n", encoding="utf-8")
+    disc_nested = Discovery(nested_parent, nested_parent / "evals")
+    assert disc_nested.app_root == nested_app
+    assert disc_nested.discover_app_config() == nested_cfg
+
+    # metadata values like filename: report.json are never resolved as file paths
+    resolved = _resolve_paths(
+        {"metadata": {"filename": "report.json"}},
+        base_path=direct_dir,
+        confine_to_base=True,
+    )
+    assert resolved == {"metadata": {"filename": "report.json"}}
+
+    # cli/app.py _app_push stages app.yml alongside app.yaml and app.json
+    assert '"app.yml"' in inspect.getsource(_app_push)
+
+
+def test_app_yml_lint_v001_and_a017_parity(tmp_path: typing.Any) -> None:
+    registry = build_registry()
+    cfg = LintConfig(app_dir=".")
+
+    # 1. Valid app.yml produces 0 V001 errors (no false Missing config error).
+    valid_dir = tmp_path / "valid_yml_app"
+    valid_dir.mkdir()
+    (valid_dir / "app.yml").write_text(
+        "displayName: Valid YML App\n", encoding="utf-8"
+    )
+    valid_disc = Discovery(valid_dir, valid_dir / "evals")
+    valid_ctx = build_context(valid_dir, cfg, valid_disc)
+    valid_report = LintReport()
+    run_rules(
+        registry,
+        cfg,
+        valid_ctx,
+        valid_disc,
+        valid_report,
+        specific_rules={"V001"},
+    )
+    assert valid_report.results == []
+
+    # 2. app.yml with unresolved $env_var variable default triggers A017
+    # identically to app.yaml.
+    app_yaml_text = (
+        "displayName: Env Var App\n"
+        "variableDeclarations:\n"
+        "  - name: api_host\n"
+        "    schema:\n"
+        "      type: STRING\n"
+        '      default: "$env_var"\n'
+    )
+    env_json_text = json.dumps({"app": {"variableDeclarations": []}})
+    yml_dir = tmp_path / "env_yml_app"
+    yml_dir.mkdir()
+    (yml_dir / "app.yml").write_text(app_yaml_text, encoding="utf-8")
+    (yml_dir / "environment.json").write_text(env_json_text, encoding="utf-8")
+
+    yaml_dir = tmp_path / "env_yaml_app"
+    yaml_dir.mkdir()
+    (yaml_dir / "app.yaml").write_text(app_yaml_text, encoding="utf-8")
+    (yaml_dir / "environment.json").write_text(env_json_text, encoding="utf-8")
+
+    yml_disc = Discovery(yml_dir, yml_dir / "evals")
+    yml_report = LintReport()
+    run_rules(
+        registry,
+        cfg,
+        build_context(yml_dir, cfg, yml_disc),
+        yml_disc,
+        yml_report,
+        specific_rules={"A017"},
+    )
+
+    yaml_disc = Discovery(yaml_dir, yaml_dir / "evals")
+    yaml_report = LintReport()
+    run_rules(
+        registry,
+        cfg,
+        build_context(yaml_dir, cfg, yaml_disc),
+        yaml_disc,
+        yaml_report,
+        specific_rules={"A017"},
+    )
+
+    assert len(yml_report.results) == len(yaml_report.results) >= 1
+    assert [r.rule_id for r in yml_report.results] == ["A017"] * len(
+        yml_report.results
+    )
+    assert any("api_host" in r.message for r in yml_report.results)

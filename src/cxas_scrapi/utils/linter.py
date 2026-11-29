@@ -510,22 +510,25 @@ class Discovery:
         self.limit_tools = limit_tools
         self.app_root = self._find_app_root()
 
+    _APP_CONFIG_NAMES = ("app.json", "app.yaml", "app.yml")
+
     def _find_app_root(self) -> Path | None:
         """Find the actual app root directory.
 
         Handles two layouts:
-        - Direct: ``app_dir`` itself contains ``app.json``/``app.yaml``
+        - Direct: ``app_dir`` itself contains ``app.json``, ``app.yaml``,
+          or ``app.yml``
         - Nested: ``app_dir/<name>/`` contains the app (gecx-skills convention)
         """
         if not self.app_dir.exists():
             return None
-        if (self.app_dir / "app.json").exists() or (
-            self.app_dir / "app.yaml"
-        ).exists():
+        if any(
+            (self.app_dir / name).exists() for name in self._APP_CONFIG_NAMES
+        ):
             return self.app_dir
         for d in self.app_dir.iterdir():
             if d.is_dir() and not d.name.startswith("."):  # noqa: SIM102
-                if (d / "app.json").exists() or (d / "app.yaml").exists():
+                if any((d / name).exists() for name in self._APP_CONFIG_NAMES):
                     return d
         return None
 
@@ -643,10 +646,10 @@ class Discovery:
         return result
 
     def discover_app_config(self) -> Path | None:
-        """Return path to ``app.json`` or ``app.yaml``."""
+        """Return path to ``app.json``, ``app.yaml``, or ``app.yml``."""
         if not self.app_root:
             return None
-        for name in ("app.json", "app.yaml"):
+        for name in self._APP_CONFIG_NAMES:
             p = self.app_root / name
             if p.exists():
                 return p

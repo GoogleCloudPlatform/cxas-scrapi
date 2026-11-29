@@ -119,7 +119,9 @@ def app_package(args: argparse.Namespace) -> None:
     )
 
     try:
-        out = package_app_archive(raw_app_dir, zip_path, raw_env_file)
+        out = package_app_archive(
+            raw_app_dir, zip_path, raw_env_file, wrapper_dir="agent"
+        )
         print(f"Packaged app to {out}")
     except (OSError, ValueError) as exc:
         print(f"Package Error: {exc}", file=sys.stderr)

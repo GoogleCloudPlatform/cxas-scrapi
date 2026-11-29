@@ -132,6 +132,36 @@ def _stage_archive_dir(
         shutil.copy2(env_file, temp_dir / "environment.json")
 
 
+def _validate_output_zip_target(
+    output_zip: Path,
+    resolved_app_dir: Path,
+    resolved_env_file: Path | None,
+) -> None:
+    if output_zip == resolved_app_dir or (
+        resolved_env_file is not None and output_zip == resolved_env_file
+    ):
+        raise ValueError(
+            f"output_zip '{output_zip}' cannot alias app_dir or env_file."
+        )
+    if not output_zip.is_relative_to(resolved_app_dir):
+        return
+    rel = output_zip.relative_to(resolved_app_dir)
+    rel_posix = rel.as_posix()
+    if (
+        rel.parts[0] in VALID_ARCHIVE_ROOTS
+        or rel_posix in VALID_ARCHIVE_ROOTS
+        or any(
+            rel_posix.startswith(f"{root_name}/")
+            or root_name.startswith(f"{rel_posix}/")
+            for root_name in VALID_ARCHIVE_ROOTS
+        )
+    ):
+        raise ValueError(
+            f"output_zip '{output_zip}' cannot be placed inside an archived "
+            f"input path ('{rel_posix}')."
+        )
+
+
 def _resolve_staged_env(
     temp_dir: Path,
     resolved_env_vars: list[str] | None,
@@ -147,15 +177,21 @@ def _resolve_staged_env(
         resolve_tool_and_toolset_env_vars_in_dir,
     )
     from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
+        has_bool_env_var_placeholders,
         resolve_env_booleans_in_dir,
     )
 
-    resolved = resolve_app_env_variables_in_dir(temp_dir)
+    resolved = resolve_app_env_variables_in_dir(temp_dir, yaml12=True)
     if resolved_env_vars is not None:
         resolved_env_vars.extend(resolved)
-    resolve_env_booleans_in_dir(str(temp_dir))
+    resolve_env_booleans_in_dir(str(temp_dir), yaml12=True)
+    if has_bool_env_var_placeholders(str(temp_dir), yaml12=True):
+        raise ValueError(
+            "Unresolved boolean '$env_var' placeholder(s) remain in app "
+            "config after applying environment.json."
+        )
     resolved_tools = resolve_tool_and_toolset_env_vars_in_dir(
-        temp_dir, source_app_dir=source_app_dir
+        temp_dir, source_app_dir=source_app_dir, yaml12=True
     )
     if resolved_tool_env_vars is not None:
         resolved_tool_env_vars.extend(resolved_tools)
@@ -239,6 +275,8 @@ def package_app_archive(
             raise FileNotFoundError(
                 f"Environment file not found: {resolved_env_file}"
             )
+
+    _validate_output_zip_target(output_zip, resolved_app_dir, resolved_env_file)
 
     wrapper_prefix = (
         _validate_wrapper_dir(wrapper_dir) if wrapper_dir is not None else None

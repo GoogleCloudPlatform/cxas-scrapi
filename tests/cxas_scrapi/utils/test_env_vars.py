@@ -1095,3 +1095,71 @@ def test_openapi_url_and_schema_both_resolved_when_both_use_env_var(
     assert (
         ENV_VAR_PLACEHOLDER not in inline_after["openApiTool"]["openApiSchema"]
     )
+
+
+def test_resolve_app_env_variables_yaml11_default_vs_yaml12_opt_in(
+    tmp_path: Path,
+) -> None:
+    # Default (yaml12=False) keeps YAML 1.1 compatibility for legacy cxas push
+    # where unquoted `on` parses as boolean True.
+    app_v11 = tmp_path / "app_yaml11"
+    app_v11.mkdir()
+    (app_v11 / "app.yaml").write_text(
+        "displayName: Legacy YAML 1.1 App\n"
+        "pinned: on\n"
+        "variableDeclarations:\n"
+        "  - name: api_host\n"
+        "    schema:\n"
+        "      type: STRING\n"
+        '      default: "$env_var"\n',
+        encoding="utf-8",
+    )
+    (app_v11 / "environment.json").write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {"name": "api_host", "schema": {"default": "prod.host"}}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert resolve_app_env_variables_in_dir(app_v11) == ["api_host"]
+    parsed_v11 = yaml.safe_load((app_v11 / "app.yaml").read_text("utf-8"))
+    assert parsed_v11["pinned"] is True
+
+    # Opt-in yaml12=True (used by packaging/build) preserves unquoted NO / no
+    # as strings rather than booleans.
+    app_v12 = tmp_path / "app_yaml12"
+    app_v12.mkdir()
+    (app_v12 / "app.yaml").write_text(
+        "displayName: YAML 1.2 App\n"
+        "country: NO\n"
+        "locale: no\n"
+        "variableDeclarations:\n"
+        "  - name: api_host\n"
+        "    schema:\n"
+        "      type: STRING\n"
+        '      default: "$env_var"\n',
+        encoding="utf-8",
+    )
+    (app_v12 / "environment.json").write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {"name": "api_host", "schema": {"default": "prod.host"}}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert resolve_app_env_variables_in_dir(app_v12, yaml12=True) == [
+        "api_host"
+    ]
+    parsed_v12 = yaml.safe_load((app_v12 / "app.yaml").read_text("utf-8"))
+    assert parsed_v12["country"] == "NO"
+    assert parsed_v12["locale"] == "no"

@@ -242,10 +242,14 @@ def _find_app_config_file(app_dir: Path) -> Path | None:
     return None
 
 
-def _load_config_file(path: Path) -> Any:
+def _load_config_file(path: Path, *, yaml12: bool = False) -> Any:
     text = path.read_text(encoding="utf-8")
     if path.suffix in (".yaml", ".yml"):
-        return yaml.load(text, Loader=Yaml12SafeLoader)
+        return (
+            yaml.load(text, Loader=Yaml12SafeLoader)
+            if yaml12
+            else yaml.safe_load(text)
+        )
     return json.loads(text)
 
 
@@ -302,7 +306,9 @@ def collect_env_var_declaration_names(app_dir: str | Path) -> set[str]:
     return names
 
 
-def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
+def resolve_app_env_variables_in_dir(
+    app_dir: str | Path, *, yaml12: bool = False
+) -> list[str]:
     """Resolve ``"$env_var"`` defaults in staged ``app.json`` / ``app.yaml``.
 
     Reads ``environment.json`` in ``app_dir``, validates structure and schema
@@ -318,7 +324,7 @@ def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
     app_data: Any = None
     if app_cfg is not None:
         try:
-            app_data = _load_config_file(app_cfg)
+            app_data = _load_config_file(app_cfg, yaml12=yaml12)
         except (json.JSONDecodeError, yaml.YAMLError) as e:
             raise ValueError(f"Invalid {app_cfg.name}: {e}") from e
         if isinstance(app_data, dict):
@@ -994,6 +1000,7 @@ def collect_tool_and_toolset_env_var_placeholders(
     *,
     strict_schema_paths: bool = False,
     source_app_dir: str | Path | None = None,
+    yaml12: bool = False,
 ) -> list[ResourceEnvPlaceholder]:
     """Return all non-boolean ``"$env_var"`` placeholders across ``tools/``
     and ``toolsets/`` manifests (including OpenAPI schemas with ``$env_var``).
@@ -1007,7 +1014,7 @@ def collect_tool_and_toolset_env_var_placeholders(
         cat_desc = descriptors.get(category)
         for entry, mpath in _iter_category_manifests(root, category):
             try:
-                data = _load_config_file(mpath)
+                data = _load_config_file(mpath, yaml12=yaml12)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):
                 continue
             if not isinstance(data, dict):
@@ -1204,6 +1211,8 @@ def validate_tool_and_toolset_env_vars(
     app_dir: str | Path,
     env_data: Any,
     env_label: str = "environment.json",
+    *,
+    yaml12: bool = False,
 ) -> tuple[
     list[tuple[ResourceEnvPlaceholder, Any]],
     list[str],
@@ -1216,7 +1225,7 @@ def validate_tool_and_toolset_env_vars(
     """
     try:
         placeholders = collect_tool_and_toolset_env_var_placeholders(
-            app_dir, strict_schema_paths=True
+            app_dir, strict_schema_paths=True, yaml12=yaml12
         )
     except ValueError as exc:
         return (
@@ -1366,13 +1375,17 @@ def resolve_tool_and_toolset_env_vars_in_dir(
     app_dir: str | Path,
     *,
     source_app_dir: str | Path | None = None,
+    yaml12: bool = False,
 ) -> list[str]:
     """Resolve ``"$env_var"`` placeholders across staged ``tools/`` and
     ``toolsets/`` manifests (and OpenAPI schemas) from ``environment.json``.
     """
     root = Path(app_dir)
     placeholders = collect_tool_and_toolset_env_var_placeholders(
-        root, strict_schema_paths=True, source_app_dir=source_app_dir
+        root,
+        strict_schema_paths=True,
+        source_app_dir=source_app_dir,
+        yaml12=yaml12,
     )
     if not placeholders:
         return []
@@ -1399,7 +1412,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         raise ValueError(f"Invalid JSON in environment.json: {e}") from e
 
     resolutions, resolved_labels, issues = validate_tool_and_toolset_env_vars(
-        root, env_data
+        root, env_data, yaml12=yaml12
     )
     if issues:
         raise ValueError("; ".join(i.message for i in issues))
@@ -1416,7 +1429,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
             by_manifest.setdefault(ph.manifest_path, []).append((ph, val))
 
     for mpath, items in by_manifest.items():
-        data = _load_config_file(mpath)
+        data = _load_config_file(mpath, yaml12=yaml12)
         for ph, val in items:
             if ph.openapi_schema_inline:
                 oa_dict = data.get(ph.field_path[0])

@@ -452,6 +452,7 @@ def _app_push(
 
     valid_roots = [
         "app.yaml",
+        "app.yml",
         "app.json",
         "global_instruction.txt",
         "environment.json",

@@ -355,7 +355,8 @@ def test_cli_e2e_build_all_zip_and_package_env_resolution(
     assert r3.returncode == 0, r3.stderr
     assert "Packaged app to" in r3.stdout
     with zipfile.ZipFile(out_zip, "r") as zf:
-        staged = json.loads(zf.read("app.json"))
+        assert "agent/app.json" in zf.namelist()
+        staged = json.loads(zf.read("agent/app.json"))
     assert (
         staged["variableDeclarations"][0]["schema"]["default"]
         == "api.prod.example.com"

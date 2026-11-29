@@ -805,7 +805,7 @@ def _collect_python_edits(
 ) -> list[tuple[int, int, str]]:
     line_offsets = list(
         itertools.accumulate(
-            (len(ln) for ln in text.splitlines(keepends=True)), initial=0
+            (len(ln) for ln in io.StringIO(text).readlines()), initial=0
         )
     )
     try:
@@ -957,18 +957,42 @@ def _read_yaml_with_renderer(path: Path, renderer: _BuildRenderer) -> JsonValue:
     )
 
 
-def _render_optional_field(
-    data: Mapping[str, JsonValue],
-    key: str,
+def _resolve_identity_key(
+    raw_key: JsonValue,
     cfg_path: Path,
     renderer: _BuildRenderer,
-) -> str:
-    raw = data.get(key)
-    if not isinstance(raw, str) or not raw:
-        return ""
-    return _wrap_path_error(
-        cfg_path, functools.partial(renderer.render_string, raw)
+) -> str | None:
+    if raw_key in _IDENTITY_KEYS:
+        return str(raw_key)
+    if not isinstance(raw_key, str) or (
+        "@@" not in raw_key and "{@" not in raw_key
+    ):
+        return None
+    rendered_key = _wrap_path_error(
+        cfg_path, functools.partial(renderer.render_string, raw_key)
     )
+    return rendered_key if rendered_key in _IDENTITY_KEYS else None
+
+
+def _add_identity_value(
+    identity_key: str,
+    raw_val: str,
+    cfg_path: Path,
+    renderer: _BuildRenderer,
+    ids: set[str],
+) -> None:
+    rendered = _wrap_path_error(
+        cfg_path, functools.partial(renderer.render_string, raw_val)
+    )
+    if not rendered:
+        return
+    ids.add(rendered)
+    if (
+        identity_key == "name"
+        and "/" in rendered
+        and (tail := rendered.rsplit("/", 1)[-1])
+    ):
+        ids.add(tail)
 
 
 def _add_config_identifiers(
@@ -977,16 +1001,12 @@ def _add_config_identifiers(
     renderer: _BuildRenderer,
     ids: set[str],
 ) -> None:
-    if display_name := _render_optional_field(
-        data, "displayName", cfg_path, renderer
-    ):
-        ids.add(display_name)
-    if resource_name := _render_optional_field(
-        data, "name", cfg_path, renderer
-    ):
-        ids.add(resource_name)
-        if "/" in resource_name and (tail := resource_name.rsplit("/", 1)[-1]):
-            ids.add(tail)
+    for raw_key, raw_val in data.items():
+        if not isinstance(raw_val, str) or not raw_val:
+            continue
+        identity_key = _resolve_identity_key(raw_key, cfg_path, renderer)
+        if identity_key is not None:
+            _add_identity_value(identity_key, raw_val, cfg_path, renderer, ids)
 
 
 def _read_resource_identifiers(
@@ -1599,6 +1619,56 @@ def _collect_pruned_mentions(
     return warnings
 
 
+def _env_key_matches_disabled(
+    key: JsonValue,
+    disabled: frozenset[str],
+    collection: str,
+    path: Path,
+    renderer: _BuildRenderer,
+) -> bool:
+    if _matches_resource_ref(key, disabled, collection):
+        return True
+    if not isinstance(key, str):
+        return False
+    rendered_key = _wrap_path_error(
+        path, functools.partial(renderer.render_string, key)
+    )
+    return _matches_resource_ref(rendered_key, disabled, collection)
+
+
+def _prune_env_json_before_render(
+    data: ConfigMap, path: Path, renderer: _BuildRenderer
+) -> None:
+    sections = (
+        ("agents", renderer.disabled_agents, "agents"),
+        ("tools", renderer.disabled_tools, "tools"),
+    )
+    for section_key, disabled, collection in sections:
+        section = data.get(section_key)
+        if not disabled or not isinstance(section, dict):
+            continue
+        data[section_key] = {
+            k: v
+            for k, v in section.items()
+            if not _env_key_matches_disabled(
+                k, disabled, collection, path, renderer
+            )
+        }
+
+
+def _prepare_env_json(
+    data: JsonValue,
+    env_overrides: Mapping[str, JsonValue],
+    path: Path,
+    renderer: _BuildRenderer,
+) -> JsonValue:
+    if not isinstance(data, dict):
+        return data
+    prepared = deep_merge(data, env_overrides) if env_overrides else data
+    _prune_env_json_before_render(prepared, path, renderer)
+    return prepared
+
+
 def _prune_env_json(data: ConfigMap, renderer: _BuildRenderer) -> None:
     _prune_mapping_key(
         data, "agents", renderer.disabled_agents, "agents", allow_dict=True
@@ -1622,8 +1692,8 @@ def _render_json_file(
     rel_path = path.relative_to(out_dir)
     is_env_json = rel_path == Path("environment.json")
     data = _read_json_strict(path)
-    if is_env_json and isinstance(data, dict) and env_overrides:
-        data = deep_merge(data, env_overrides)
+    if is_env_json:
+        data = _prepare_env_json(data, env_overrides, path, renderer)
 
     rendered = _wrap_path_error(path, lambda: renderer.render_data(data))
     if is_env_json and isinstance(rendered, dict):
@@ -2127,7 +2197,10 @@ def _build_in_staging(
         staged_zip = staging_dir / f"{profile.profile_id}_{slug}.zip"
         try:
             package_app_archive(
-                staging_dir, staged_zip, source_app_dir=core_dir
+                staging_dir,
+                staged_zip,
+                wrapper_dir="agent",
+                source_app_dir=core_dir,
             )
         except (OSError, ValueError) as exc:
             raise BuildError(f"Failed to package {staged_zip}: {exc}") from exc

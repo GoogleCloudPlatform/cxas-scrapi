@@ -555,3 +555,62 @@ def test_package_app_archive_resolves_both_openapi_url_and_schema_and_rejects_ex
     with pytest.raises(ValueError, match="escapes app"):
         package_app_archive(app_dir, tmp_path / "bad.zip", env_file)
     assert external.read_text(encoding="utf-8") == external_orig
+
+
+def test_package_app_archive_rejects_unresolved_bool_env_var(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Bool App",
+                "languageSettings": {
+                    "defaultLanguageCode": "en",
+                    "enableMultilingualSupport": "$env_var",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_zip = tmp_path / "unresolved_bool.zip"
+    with pytest.raises(ValueError, match=r"Unresolved boolean '\$env_var'"):
+        package_app_archive(app_dir, out_zip)
+    assert not out_zip.exists()
+
+
+def test_package_app_archive_rejects_output_zip_aliasing_inputs(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "tools" / "t1").mkdir(parents=True)
+    (app_dir / ".github" / "workflows").mkdir(parents=True)
+    app_json = app_dir / "app.json"
+    app_orig = json.dumps({"displayName": "Safe App"})
+    app_json.write_text(app_orig, encoding="utf-8")
+    env_file = tmp_path / "env.json"
+    env_orig = json.dumps({"app": {}})
+    env_file.write_text(env_orig, encoding="utf-8")
+
+    bad_targets = [
+        app_dir,
+        app_json,
+        app_dir / "tools" / "out.zip",
+        app_dir / ".github" / "workflows" / "out.zip",
+        env_file,
+    ]
+    for target in bad_targets:
+        with pytest.raises(ValueError, match="output_zip"):
+            package_app_archive(app_dir, target, env_file)
+
+    assert app_json.read_text(encoding="utf-8") == app_orig
+    assert env_file.read_text(encoding="utf-8") == env_orig
+    assert not (app_dir / "tools" / "out.zip").exists()
+    assert not (app_dir / ".github" / "workflows" / "out.zip").exists()
+
+    # Top-level non-archived filename inside app_dir (used by cxas build --zip) stays allowed.
+    allowed_zip = package_app_archive(
+        app_dir, app_dir / "profile_1_web.zip", env_file
+    )
+    assert allowed_zip.is_file()

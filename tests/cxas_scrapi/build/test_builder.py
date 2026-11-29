@@ -307,8 +307,8 @@ def test_build_all_pruning_tokens_deployments_and_determinism(
     assert r_voice.zip_path is not None
     assert r_voice.zip_path.is_file()
     with zipfile.ZipFile(r_voice.zip_path, "r") as zf:
-        assert "app.json" in zf.namelist()
-        assert "deployments/voice-telephony.yaml" not in zf.namelist()
+        assert "agent/app.json" in zf.namelist()
+        assert "agent/deployments/voice-telephony.yaml" not in zf.namelist()
 
     # Determinism across two independent builds (files and ZIP hashes)
     out_root2 = tmp_path / "out2"
@@ -1074,8 +1074,8 @@ def test_app_yml_end_to_end_build_and_zip(tmp_path: Path) -> None:
     )
     assert report.zip_path is not None
     with zipfile.ZipFile(report.zip_path, "r") as zf:
-        assert "app.yml" in zf.namelist()
-        staged_app = yaml.safe_load(zf.read("app.yml").decode("utf-8"))
+        assert "agent/app.yml" in zf.namelist()
+        staged_app = yaml.safe_load(zf.read("agent/app.yml").decode("utf-8"))
     assert staged_app["displayName"] == "Profile One"
     assert staged_app["rootAgent"] == "custom_entry"
     assert staged_app["languageSettings"]["supportedLanguageCodes"] == [
@@ -1617,7 +1617,9 @@ def test_refuses_to_overwrite_unrelated_non_empty_out_dir(
     assert (empty_out / ".cxas-build-output").is_file()
     assert rep1.zip_path is not None
     with zipfile.ZipFile(rep1.zip_path, "r") as zf:
+        assert "agent/app.json" in zf.namelist()
         assert ".cxas-build-output" not in zf.namelist()
+        assert "agent/.cxas-build-output" not in zf.namelist()
 
     # Subsequent rebuild into the same directory succeeds.
     build_app(
@@ -3816,3 +3818,124 @@ def test_mutually_exclusive_dynamic_blocks_sharing_nested_name_and_null_top_leve
             "prod",
             tmp_path / "out_null_top_level_name",
         )
+
+
+def test_disabled_env_json_entry_pruned_before_value_substitution(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests_dir = _setup_sample_workspace(tmp_path)
+    (core_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "active_tool": {"url": "@@routing.core_api@@"},
+                    "secret_tool_disabled": {
+                        "url": "@@profile.urls.nonexistent_video@@"
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_pruned_env_val"
+    build_app(
+        core_dir, manifests_dir, "profile_1", "VOICE_TELEPHONY", "prod", out_dir
+    )
+    rendered_env = json.loads(
+        (out_dir / "environment.json").read_text(encoding="utf-8")
+    )
+    assert "secret_tool_disabled" not in rendered_env["tools"]
+    assert (
+        rendered_env["tools"]["active_tool"]["url"]
+        == "https://core.profile1.example.com"
+    )
+
+
+def test_templated_identity_key_resolves_for_entry_agent(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests_dir = _setup_sample_workspace(tmp_path)
+    identity_path = manifests_dir / "profiles" / "profile_1" / "identity.yaml"
+    identity_data = yaml.safe_load(identity_path.read_text(encoding="utf-8"))
+    identity_data["lexicon"]["display_key"] = "displayName"
+    identity_path.write_text(
+        yaml.safe_dump(identity_data, sort_keys=False), encoding="utf-8"
+    )
+
+    # Give custom_entry a templated identity key that renders to "displayName".
+    entry_cfg = core_dir / "agents" / "custom_entry" / "custom_entry.json"
+    entry_cfg.write_text(
+        json.dumps(
+            {
+                "@@profile.lexicon.display_key@@": "Voice Entry Display",
+                "childAgents": [],
+                "tools": ["active_tool"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    policy_path = (
+        manifests_dir / "profiles" / "profile_1" / "channel_policy.yaml"
+    )
+    policy_data = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+    policy_data["channels"]["VOICE_TELEPHONY"]["entry_agent"] = (
+        "Voice Entry Display"
+    )
+    policy_path.write_text(
+        yaml.safe_dump(policy_data, sort_keys=False), encoding="utf-8"
+    )
+
+    out_dir = tmp_path / "out_templated_id_key"
+    build_app(
+        core_dir, manifests_dir, "profile_1", "VOICE_TELEPHONY", "prod", out_dir
+    )
+    rendered_agent = json.loads(
+        (out_dir / "agents" / "custom_entry" / "custom_entry.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert rendered_agent["displayName"] == "Voice Entry Display"
+    rendered_app = json.loads(
+        (out_dir / "app.json").read_text(encoding="utf-8")
+    )
+    assert rendered_app["rootAgent"] == "Voice Entry Display"
+
+
+def test_python_file_with_unicode_line_separator_renders_valid_python(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests_dir = _setup_sample_workspace(tmp_path)
+    py_file = core_dir / "tools" / "active_tool" / "active_tool.py"
+    py_file.write_text(
+        'SEP = "a\u2028b"\nTITLE = "@@profile.display_name@@"\n',
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_u2028"
+    build_app(
+        core_dir, manifests_dir, "profile_1", "VOICE_TELEPHONY", "prod", out_dir
+    )
+    rendered = (out_dir / "tools" / "active_tool" / "active_tool.py").read_text(
+        encoding="utf-8"
+    )
+    ast.parse(rendered)
+    assert 'TITLE = "Profile One"' in rendered
+    assert 'SEP = "a\u2028b"' in rendered
+
+
+def test_metadata_filename_field_not_treated_as_file_reference(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests_dir = _setup_sample_workspace(tmp_path)
+    app_cfg = core_dir / "app.json"
+    app_data = json.loads(app_cfg.read_text(encoding="utf-8"))
+    app_data["metadata"] = {"filename": "report.json"}
+    app_cfg.write_text(json.dumps(app_data), encoding="utf-8")
+
+    out_dir = tmp_path / "out_metadata_filename"
+    build_app(
+        core_dir, manifests_dir, "profile_1", "VOICE_TELEPHONY", "prod", out_dir
+    )
+    rendered = json.loads((out_dir / "app.json").read_text(encoding="utf-8"))
+    assert rendered["metadata"] == {"filename": "report.json"}

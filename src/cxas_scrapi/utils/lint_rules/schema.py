@@ -45,20 +45,24 @@ from cxas_scrapi.utils.linter import (
 
 
 def _load_json_or_yaml(directory: Path, file_name: str) -> typing.Any:
-    """Load config from ``<file_name>.yaml`` or ``<file_name>.json``."""
+    """Load config from ``.yaml``, ``.yml``, or ``.json``."""
     yaml_path = directory / f"{file_name}.yaml"
+    yml_path = directory / f"{file_name}.yml"
     json_path = directory / f"{file_name}.json"
 
     if yaml_path.exists():
         with open(yaml_path) as f:
             return yaml.safe_load(f)
-    elif json_path.exists():
+    if yml_path.exists():
+        with open(yml_path) as f:
+            return yaml.safe_load(f)
+    if json_path.exists():
         with open(json_path) as f:
             return json.load(f)
-    else:
-        raise FileNotFoundError(
-            f"Missing {file_name}.yaml or {file_name}.json in {directory}"
-        )
+    raise FileNotFoundError(
+        f"Missing {file_name}.yaml, {file_name}.yml, or "
+        f"{file_name}.json in {directory}"
+    )
 
 
 _NON_PATH_KEYS: frozenset[str] = frozenset(
@@ -67,6 +71,7 @@ _NON_PATH_KEYS: frozenset[str] = frozenset(
         "description",
         "displayName",
         "display_name",
+        "metadata",
         "name",
         "prompt",
         "text",
