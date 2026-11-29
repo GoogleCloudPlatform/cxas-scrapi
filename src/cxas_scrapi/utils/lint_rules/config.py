@@ -40,6 +40,34 @@ from cxas_scrapi.utils.linter import (
 )
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
+_YAML_CONFIG_SUFFIXES = (".yaml", ".yml")
+
+
+def _is_yaml_app_config(file_path: Path) -> bool:
+    return (
+        file_path.name in APP_CONFIG_FILENAMES
+        and file_path.suffix in _YAML_CONFIG_SUFFIXES
+    )
+
+
+def _load_config(file_path: Path, content: str) -> Any:
+    """Parse a JSON config, or a YAML app config (``app.yaml``/``app.yml``).
+
+    Raises ``json.JSONDecodeError`` or ``yaml.YAMLError`` on invalid input.
+    """
+    if _is_yaml_app_config(file_path):
+        return yaml.safe_load(content)
+    return json.loads(content)
+
+
+def _load_json_dict(content: str) -> dict[str, Any] | None:
+    """Parse JSON content, returning a dict only for top-level objects."""
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
 
 @rule("config")
 class InvalidJson(Rule):
@@ -53,7 +81,7 @@ class InvalidJson(Rule):
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
         try:
-            json.loads(content)
+            _load_config(file_path, content)
         except json.JSONDecodeError as e:
             return [
                 self.make_result(
@@ -61,6 +89,8 @@ class InvalidJson(Rule):
                     message=f"Invalid JSON: {e}",
                 )
             ]
+        except yaml.YAMLError as e:
+            return [self.make_result(file=rel, message=f"Invalid YAML: {e}")]
         return []
 
 
@@ -76,12 +106,12 @@ class MissingRequiredFields(Rule):
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
         try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+            data = _load_config(file_path, content)
+        except (json.JSONDecodeError, yaml.YAMLError):
             return []
 
         results = []
-        if file_path.name == "app.json":
+        if file_path.name in APP_CONFIG_FILENAMES and isinstance(data, dict):
             for field_name in ["name", "displayName"]:
                 if field_name not in data:
                     results.append(
@@ -105,12 +135,10 @@ class AgentToolNotExists(Rule):
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
 
-        if file_path.name == "app.json":
+        if file_path.name in APP_CONFIG_FILENAMES:
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := _load_json_dict(content)) is None:
             return []
 
         results = []
@@ -193,7 +221,7 @@ class AgentMissingInstruction(Rule):
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
 
-        if file_path.name == "app.json":
+        if file_path.name in APP_CONFIG_FILENAMES:
             return []
 
         try:
@@ -239,9 +267,7 @@ class RootAgentMissingEndSession(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := _load_json_dict(content)) is None:
             return []
 
         root_agent_name = data.get("rootAgent")
@@ -263,6 +289,8 @@ class RootAgentMissingEndSession(Rule):
         try:
             agent_data = json.loads(agent_json.read_text())
         except (json.JSONDecodeError, OSError):
+            return []
+        if not isinstance(agent_data, dict):
             return []
 
         tools = agent_data.get("tools", [])
@@ -309,9 +337,7 @@ class AppRootAgentValidation(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := _load_json_dict(content)) is None:
             return []
 
         results = []
@@ -524,9 +550,7 @@ class CompositeAudioProfile(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := _load_json_dict(content)) is None:
             return []
 
         results = []
@@ -670,9 +694,7 @@ class CompositeAccentSpecification(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := _load_json_dict(content)) is None:
             return []
 
         audio_cfg = (
@@ -744,9 +766,7 @@ class CompositeMultilangCoverage(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := _load_json_dict(content)) is None:
             return []
 
         lang_settings = (
@@ -897,9 +917,7 @@ class CompositeSamplingTemperature(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := _load_json_dict(content)) is None:
             return []
 
         model_settings = (

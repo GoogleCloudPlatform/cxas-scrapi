@@ -566,3 +566,56 @@ def test_a018_validates_tool_and_toolset_env_vars(tmp_path: Path) -> None:
         env_file=valid_env,
     )
     assert a018.check(app_json, app_json.read_text(), ctx_ext) == []
+
+
+@pytest.mark.parametrize("cfg_name", ["app.yaml", "app.yml"])
+def test_non_string_top_level_yaml_keys_return_structured_validation_and_v001_errors(
+    tmp_path: Path, cfg_name: str
+) -> None:
+    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
+        validate_app_config_data,
+    )
+
+    errors = validate_app_config_data({200: "bad"}, tmp_path)
+    assert len(errors) == 1
+    assert "Top-level keys must be strings" in errors[0]
+    assert "200" in errors[0]
+
+    app_dir = tmp_path / f"non_str_{cfg_name.replace('.', '_')}"
+    app_dir.mkdir()
+    (app_dir / cfg_name).write_text("200: bad\n", encoding="utf-8")
+
+    rule = build_registry().get("V001")
+    ctx = LintContext(
+        project_root=app_dir, app_dir=app_dir, evals_dir=app_dir / "evals"
+    )
+    results = rule.check(app_dir, "", ctx)
+    assert len(results) == 1
+    assert results[0].rule_id == "V001"
+    assert "Top-level keys must be strings" in results[0].message
+    assert "200" in results[0].message
+
+
+def test_v003_resolve_paths_catches_missing_yml_openapi_schema(
+    tmp_path: Path,
+) -> None:
+    tool_dir = tmp_path / "tools" / "orders_api"
+    tool_dir.mkdir(parents=True)
+    (tool_dir / "orders_api.json").write_text(
+        json.dumps(
+            {
+                "displayName": "orders_api",
+                "openApiTool": {"openApiSchema": "schemas/missing.yml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rule = build_registry().get("V003")
+    ctx = LintContext(
+        project_root=tmp_path, app_dir=tmp_path, evals_dir=tmp_path / "evals"
+    )
+    results = rule.check(tool_dir, "", ctx)
+    assert len(results) == 1
+    assert results[0].rule_id == "V003"
+    assert "schemas/missing.yml" in results[0].message

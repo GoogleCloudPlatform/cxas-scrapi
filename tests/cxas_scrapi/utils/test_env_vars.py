@@ -972,3 +972,125 @@ def test_openapi_url_and_schema_both_resolved_when_both_use_env_var(
     )
     assert url in schema_after
     assert ENV_VAR_PLACEHOLDER not in schema_after
+
+
+def test_shared_openapi_schema_rejects_conflicting_urls_and_allows_matching(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    schema_rel = "schemas/shared.yaml"
+    schema_path = app_dir / schema_rel
+    schema_path.parent.mkdir(parents=True)
+    orig_schema = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
+    schema_path.write_text(orig_schema, encoding="utf-8")
+
+    for name in ("tool_a", "tool_b"):
+        tdir = app_dir / "tools" / name
+        tdir.mkdir(parents=True)
+        (tdir / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    "displayName": name,
+                    "openApiTool": {"openApiSchema": schema_rel},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Conflicting URLs must raise ValueError without mutating the shared schema.
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "tool_a": {"openApiTool": {"url": "https://a.example.com"}},
+                    "tool_b": {"openApiTool": {"url": "https://b.example.com"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"shared\.yaml.*tool_a.*tool_b.*a\.example\.com.*b\.example\.com",
+    ):
+        resolve_tool_and_toolset_env_vars_in_dir(app_dir)
+    assert schema_path.read_text(encoding="utf-8") == orig_schema
+
+    # Matching URLs succeed and update the shared schema once.
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "tool_a": {
+                        "openApiTool": {"url": "https://same.example.com"}
+                    },
+                    "tool_b": {
+                        "openApiTool": {"url": "https://same.example.com"}
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    resolve_tool_and_toolset_env_vars_in_dir(app_dir)
+    assert "https://same.example.com" in schema_path.read_text(encoding="utf-8")
+    assert ENV_VAR_PLACEHOLDER not in schema_path.read_text(encoding="utf-8")
+
+
+def test_validate_reports_shared_schema_conflict_and_ignores_non_utf8_schema(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    schema_rel = "schemas/shared.yaml"
+    schema_path = app_dir / schema_rel
+    schema_path.parent.mkdir(parents=True)
+    schema_path.write_text(
+        "openapi: 3.0.0\nservers:\n  - url: $env_var\n", encoding="utf-8"
+    )
+
+    for name in ("tool_a", "tool_b"):
+        tdir = app_dir / "tools" / name
+        tdir.mkdir(parents=True)
+        (tdir / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    "displayName": name,
+                    "openApiTool": {"openApiSchema": schema_rel},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    env_data = {
+        "tools": {
+            "tool_a": {"openApiTool": {"url": "https://a.example.com"}},
+            "tool_b": {"openApiTool": {"url": "https://b.example.com"}},
+        }
+    }
+    _, _, issues = validate_tool_and_toolset_env_vars(app_dir, env_data)
+    conflict_issues = [
+        i for i in issues if "Conflicting '$env_var' values" in i.message
+    ]
+    assert len(conflict_issues) == 1
+    assert conflict_issues[0].is_env_file_issue is True
+    assert conflict_issues[0].manifest_path is None
+    assert "schemas/shared.yaml" in conflict_issues[0].message
+    assert "tool_a" in conflict_issues[0].message
+    assert "tool_b" in conflict_issues[0].message
+
+    # Non-UTF-8 schema file must not crash placeholder collection
+    binary_app = tmp_path / "binary_schema_app"
+    bin_tool_dir = binary_app / "tools/bin_tool"
+    bin_tool_dir.mkdir(parents=True)
+    (binary_app / "schemas").mkdir(parents=True)
+    (binary_app / "schemas/binary.yaml").write_bytes(b"\xff\xfe\x80$env_var")
+    (bin_tool_dir / "bin_tool.json").write_text(
+        json.dumps(
+            {
+                "displayName": "bin_tool",
+                "openApiTool": {"openApiSchema": "schemas/binary.yaml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert collect_tool_and_toolset_env_var_placeholders(binary_app) == []

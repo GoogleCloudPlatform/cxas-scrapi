@@ -14,6 +14,7 @@
 
 """Environment variable resolution for app variables, tools, and toolsets."""
 
+import contextlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -724,7 +725,7 @@ def _get_field_validator(
     return None
 
 
-def _iter_category_manifests(
+def iter_category_manifests(
     app_dir: Path, category: str
 ) -> list[tuple[str, Path]]:
     """Yield ``(entry_stem, manifest_path)`` under ``<app_dir>/<category>``."""
@@ -746,6 +747,9 @@ def _iter_category_manifests(
         ):
             manifests.append((child.stem, child))
     return manifests
+
+
+_iter_category_manifests = iter_category_manifests
 
 
 def _get_resource_candidate_keys(
@@ -868,8 +872,30 @@ def _collect_placeholders_from_dict(
                         )
 
 
+def _find_confined_schema_file(
+    root: Path, ref: str, manifest_dir: Path | None
+) -> Path | None:
+    """Resolve an OpenAPI schema file ref app-root-first, then
+    manifest-relative; both lookups reject traversal and symlinks."""
+    rels = [ref]
+    if manifest_dir is not None:
+        with contextlib.suppress(ValueError):
+            rels.append((manifest_dir.relative_to(root) / ref).as_posix())
+    for rel in rels:
+        try:
+            candidate = resolve_confined_path(root, rel)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _inspect_openapi_schema_value(
-    root: Path, oa_key: str, schema_val: str
+    root: Path,
+    oa_key: str,
+    schema_val: str,
+    manifest_dir: Path | None = None,
 ) -> tuple[tuple[str, str], Path | None, bool] | None:
     if schema_val == ENV_VAR_PLACEHOLDER:
         return None
@@ -878,15 +904,12 @@ def _inspect_openapi_schema_value(
     stripped = schema_val.strip()
     if not stripped or "\n" in schema_val or stripped.startswith(("{", "[")):
         return None
-    try:
-        candidate_path = resolve_confined_path(root, stripped)
-    except ValueError:
-        return None
-    if not candidate_path.is_file():
+    candidate_path = _find_confined_schema_file(root, stripped, manifest_dir)
+    if candidate_path is None:
         return None
     try:
         raw = candidate_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if ENV_VAR_PLACEHOLDER in raw:
         return (oa_key, "url"), candidate_path, False
@@ -894,7 +917,10 @@ def _inspect_openapi_schema_value(
 
 
 def _detect_openapi_schema_placeholder(
-    root: Path, category: str, data: dict[str, Any]
+    root: Path,
+    category: str,
+    data: dict[str, Any],
+    manifest_dir: Path | None = None,
 ) -> tuple[tuple[str, str], Path | None, bool] | None:
     """Return ``((oa_key, 'url'), schema_path, is_inline)`` if OpenAPI schema
     contains ``$env_var``.
@@ -912,7 +938,9 @@ def _detect_openapi_schema_placeholder(
         schema_val = oa.get(schema_key) if schema_key is not None else None
         if not isinstance(schema_val, str) or not schema_val.strip():
             continue
-        return _inspect_openapi_schema_value(root, oa_key, schema_val)
+        return _inspect_openapi_schema_value(
+            root, oa_key, schema_val, manifest_dir
+        )
     return None
 
 
@@ -954,7 +982,9 @@ def collect_tool_and_toolset_env_var_placeholders(
                     )
                 )
 
-            oa_hit = _detect_openapi_schema_placeholder(root, category, data)
+            oa_hit = _detect_openapi_schema_placeholder(
+                root, category, data, mpath.parent
+            )
             if oa_hit is not None:
                 oa_url_path, schema_path, is_inline = oa_hit
                 found.append(
@@ -1239,11 +1269,65 @@ def validate_tool_and_toolset_env_vars(
         resolutions.append((ph, raw_val))
         resolved_labels.append(f"{ph.label}.{field_dotted}")
 
+    issues.extend(
+        _shared_schema_conflict_issues(Path(app_dir), resolutions, env_label)
+    )
     return (
         resolutions,
         list(dict.fromkeys(resolved_labels)),
         _dedupe_resource_issues(issues),
     )
+
+
+def _group_schema_resolutions(
+    resolutions: list[tuple[ResourceEnvPlaceholder, Any]],
+) -> dict[Path, list[tuple[ResourceEnvPlaceholder, str]]]:
+    by_schema: dict[Path, list[tuple[ResourceEnvPlaceholder, str]]] = {}
+    for ph, val in resolutions:
+        if ph.openapi_schema_path is not None:
+            by_schema.setdefault(ph.openapi_schema_path.resolve(), []).append(
+                (ph, str(val))
+            )
+    return by_schema
+
+
+def _shared_schema_conflict_issues(
+    root: Path,
+    resolutions: list[tuple[ResourceEnvPlaceholder, Any]],
+    env_label: str,
+) -> list[ResourceEnvIssue]:
+    """Report shared OpenAPI schema files resolved to conflicting values."""
+    resolved_root = root.resolve()
+    issues: list[ResourceEnvIssue] = []
+    for schema_path, items in sorted(
+        _group_schema_resolutions(resolutions).items()
+    ):
+        unique_vals = sorted({val for _, val in items})
+        if len(unique_vals) <= 1:
+            continue
+        labels = ", ".join(sorted({ph.label for ph, _ in items}))
+        schema_label = (
+            schema_path.relative_to(resolved_root).as_posix()
+            if schema_path.is_relative_to(resolved_root)
+            else schema_path.name
+        )
+        issues.append(
+            ResourceEnvIssue(
+                is_env_file_issue=True,
+                manifest_path=None,
+                message=(
+                    f"Conflicting '{ENV_VAR_PLACEHOLDER}' values for shared "
+                    f"OpenAPI schema '{schema_label}' ({labels}): "
+                    f"{unique_vals}"
+                ),
+                fix=(
+                    f"Use the same value for every tool sharing "
+                    f"'{schema_label}' in {env_label}, or give each tool its "
+                    "own schema file"
+                ),
+            )
+        )
+    return issues
 
 
 def resolve_tool_and_toolset_env_vars_in_dir(
@@ -1284,15 +1368,19 @@ def resolve_tool_and_toolset_env_vars_in_dir(
     if issues:
         raise ValueError("; ".join(i.message for i in issues))
 
+    # Shared-schema conflicts are reported as issues by
+    # ``validate_tool_and_toolset_env_vars`` above.
+    by_schema = _group_schema_resolutions(resolutions)
     by_manifest: dict[Path, list[tuple[ResourceEnvPlaceholder, Any]]] = {}
     for ph, val in resolutions:
-        if ph.openapi_schema_path is not None:
-            raw = ph.openapi_schema_path.read_text(encoding="utf-8")
-            ph.openapi_schema_path.write_text(
-                raw.replace(ENV_VAR_PLACEHOLDER, str(val)), encoding="utf-8"
-            )
-        else:
+        if ph.openapi_schema_path is None:
             by_manifest.setdefault(ph.manifest_path, []).append((ph, val))
+
+    for schema_path, items in by_schema.items():
+        raw = schema_path.read_text(encoding="utf-8")
+        schema_path.write_text(
+            raw.replace(ENV_VAR_PLACEHOLDER, items[0][1]), encoding="utf-8"
+        )
 
     for mpath, items in by_manifest.items():
         data = _load_config_file(mpath)

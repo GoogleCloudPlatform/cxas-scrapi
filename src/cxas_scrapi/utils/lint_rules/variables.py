@@ -103,10 +103,18 @@ def _load_app_config(app_root: Path) -> dict:
             continue
         try:
             text = p.read_text()
-            if name.endswith((".yaml", ".yml")):
-                return yaml.safe_load(text) or {}
-            return json.loads(text)
-        except (json.JSONDecodeError, yaml.YAMLError, OSError):
+            loaded = (
+                yaml.safe_load(text)
+                if name.endswith((".yaml", ".yml"))
+                else json.loads(text)
+            )
+            return loaded if isinstance(loaded, dict) else {}
+        except (
+            json.JSONDecodeError,
+            yaml.YAMLError,
+            OSError,
+            UnicodeDecodeError,
+        ):
             return {}
     return {}
 

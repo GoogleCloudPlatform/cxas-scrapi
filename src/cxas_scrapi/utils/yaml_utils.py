@@ -109,41 +109,38 @@ for _bool_lead in "tTfF":
 class UniqueKeyYaml12SafeLoader(Yaml12SafeLoader):
     """YAML 1.2 SafeLoader rejecting duplicate explicit mapping keys.
 
-    Supports ``<<: *anchor`` merge-key overrides while failing fast on explicit
-    duplicate keys (including inside merged mappings).
+    Allows standard ``<<: *anchor`` merge-key overrides and nested anchors
+    while failing fast on explicit duplicate keys (including inside inline
+    merge targets).
     """
 
-    def _apply_merge(
-        self,
-        merged: dict[Any, Any],
-        val_node: yaml.Node,
-        node: yaml.MappingNode,
-    ) -> None:
-        target = self.construct_object(val_node, deep=True)
-        entries = target if isinstance(target, list) else [target]
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    "expected a mapping for merging",
-                    val_node.start_mark,
-                )
-            for mk, mv in entry.items():
-                merged.setdefault(mk, mv)
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._checked_nodes: set[int] = set()
 
-    def construct_mapping(
-        self, node: yaml.MappingNode, deep: bool = False
-    ) -> dict[Any, Any]:
-        merged: dict[Any, Any] = {}
-        explicit: dict[Any, Any] = {}
+    def _check_merge_target(self, val_node: yaml.Node, *, deep: bool) -> None:
+        if isinstance(val_node, yaml.MappingNode):
+            self._check_mapping_node(val_node, deep=deep)
+        elif isinstance(val_node, yaml.SequenceNode):
+            for sub_node in val_node.value:
+                if isinstance(sub_node, yaml.MappingNode):
+                    self._check_mapping_node(sub_node, deep=deep)
+
+    def _check_mapping_node(
+        self, node: yaml.MappingNode, *, deep: bool
+    ) -> None:
+        node_id = id(node)
+        if node_id in self._checked_nodes:
+            return
+        self._checked_nodes.add(node_id)
+        seen: set[Any] = set()
         for key_node, val_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
-                self._apply_merge(merged, val_node, node)
+                self._check_merge_target(val_node, deep=deep)
                 continue
             key = self.construct_object(key_node, deep=deep)
             try:
-                duplicate = key in explicit
+                duplicate = key in seen
             except TypeError as exc:
                 raise yaml.constructor.ConstructorError(
                     "while constructing a mapping",
@@ -158,5 +155,10 @@ class UniqueKeyYaml12SafeLoader(Yaml12SafeLoader):
                     f"Duplicate mapping key '{key}'",
                     key_node.start_mark,
                 )
-            explicit[key] = self.construct_object(val_node, deep=deep)
-        return {**merged, **explicit}
+            seen.add(key)
+
+    def construct_mapping(
+        self, node: yaml.MappingNode, deep: bool = False
+    ) -> dict[Any, Any]:
+        self._check_mapping_node(node, deep=deep)
+        return super().construct_mapping(node, deep=deep)

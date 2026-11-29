@@ -37,6 +37,7 @@ from cxas_scrapi.build.builder import (
     merge_app_config,
 )
 from cxas_scrapi.build.manifests import ManifestError
+from cxas_scrapi.utils.yaml_utils import UniqueKeyYaml12SafeLoader
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1492,6 +1493,75 @@ def test_yaml_anchor_merge_overrides_allowed(tmp_path: Path) -> None:
     }
 
 
+def test_yaml_nested_and_list_anchor_merges_and_nested_duplicates(
+    tmp_path: Path,
+) -> None:
+    nested_doc = (
+        "defaults:\n"
+        "  api: &base\n"
+        "    retries: 3\n"
+        "operation:\n"
+        "  <<: *base\n"
+        "  title: x\n"
+    )
+    list_doc = (
+        "defaults:\n"
+        "  - &base\n"
+        "      retries: 3\n"
+        "operation:\n"
+        "  <<: *base\n"
+        "  title: x\n"
+    )
+    dup_nested_doc = (
+        "defaults:\n"
+        "  api: &base\n"
+        "    retries: 3\n"
+        "    retries: 5\n"
+        "operation:\n"
+        "  <<: *base\n"
+        "  title: x\n"
+    )
+
+    # Direct UniqueKeyYaml12SafeLoader checks
+    assert yaml.load(nested_doc, Loader=UniqueKeyYaml12SafeLoader)[
+        "operation"
+    ] == {"retries": 3, "title": "x"}
+    assert yaml.load(list_doc, Loader=UniqueKeyYaml12SafeLoader)[
+        "operation"
+    ] == {"retries": 3, "title": "x"}
+    with pytest.raises(
+        yaml.constructor.ConstructorError,
+        match="Duplicate mapping key 'retries'",
+    ):
+        yaml.load(dup_nested_doc, Loader=UniqueKeyYaml12SafeLoader)
+
+    # End-to-end build_app checks
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/active_tool/open_api_tool/nested_anchor.yaml",
+        nested_doc.replace("title: x", 'title: "@@profile.display_name@@"'),
+    )
+    ws.w(
+        "tools/active_tool/open_api_tool/list_anchor.yaml",
+        list_doc.replace("title: x", 'title: "@@profile.display_name@@"'),
+    )
+    ws.build("out")
+    assert _ry(
+        tmp_path / "out/tools/active_tool/open_api_tool/nested_anchor.yaml"
+    )["operation"] == {"retries": 3, "title": "Profile One"}
+    assert _ry(
+        tmp_path / "out/tools/active_tool/open_api_tool/list_anchor.yaml"
+    )["operation"] == {"retries": 3, "title": "Profile One"}
+
+    ws_dup = _ws(tmp_path / "dup")
+    ws_dup.w(
+        "tools/active_tool/open_api_tool/dup_nested.yaml",
+        dup_nested_doc.replace("title: x", 'title: "@@profile.display_name@@"'),
+    )
+    with pytest.raises(BuildError, match="Duplicate mapping key 'retries'"):
+        ws_dup.build("out_dup")
+
+
 @pytest.mark.parametrize(
     ("yaml_body", "match"),
     [
@@ -2046,3 +2116,411 @@ def test_build_zip_preserves_yaml12_strings_when_resolving_env_vars(
         zip_app["variableDeclarations"][0]["schema"]["default"]
         == "https://nordic.example.com"
     )
+
+
+def test_python_non_utf8_bytes_literal_preserves_raw_bytes_and_checks_dangling(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/active_tool/raw_bytes.py",
+        'DATA = b"\\xff@@profile.profile_id@@"\n',
+    )
+    ws.build("out_bytes")
+    rendered = (
+        tmp_path / "out_bytes/tools/active_tool/raw_bytes.py"
+    ).read_text("utf-8")
+    ns: dict[str, Any] = {}
+    exec(compile(rendered, "raw_bytes.py", "exec"), ns)
+    assert ns["DATA"] == b"\xffprofile_1"
+
+    ws.w("tools/active_tool/raw_bytes.py", 'DATA = b"\\xff@@profile.missing"\n')
+    with pytest.raises(BuildError, match="Unresolved or unclosed placeholders"):
+        ws.build("out_bytes_bad")
+
+
+@pytest.mark.parametrize(
+    ("py_source", "injected_value"),
+    [
+        (
+            'MSG = rf"""say ""@@profile.display_name@@"""\n',
+            '" + str(1337) # ',
+        ),
+        (
+            'MSG = rf"""prefix @@profile.display_name@@"""\n',
+            "trailing_slash\\",
+        ),
+    ],
+)
+def test_raw_triple_quoted_fstring_quote_breakout_rejected(
+    tmp_path: Path, py_source: str, injected_value: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d.__setitem__("display_name", injected_value),
+    )
+    ws.w("tools/active_tool/python_function/python_code.py", py_source)
+    with pytest.raises(
+        BuildError,
+        match="Cannot safely substitute value into a raw Python f-string",
+    ):
+        ws.build("out_raw_fstring_breakout")
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected_match"),
+    [
+        ("agents/default_agent/bad.json", "invalid JSON"),
+        ("agents/default_agent/instruction.txt", "cannot read UTF-8 text"),
+        ("tools/active_tool/bad.py", "cannot read UTF-8 text"),
+    ],
+)
+def test_non_utf8_core_files_raise_build_error_with_source_path(
+    tmp_path: Path, rel_path: str, expected_match: str
+) -> None:
+    ws = _ws(tmp_path)
+    bad_file = ws.core / rel_path
+    bad_file.parent.mkdir(parents=True, exist_ok=True)
+    bad_file.write_bytes(b"\xff\xfe\x80")
+
+    with pytest.raises(BuildError) as exc_info:
+        ws.build("out_non_utf8")
+    msg = str(exc_info.value)
+    assert expected_match in msg
+    assert str(ws.core) in msg
+    assert ".tmp-" not in msg
+
+
+def test_global_instruction_identity_block_and_verbatim_template_syntax(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    verbatim_tone = "Keep @@profile.internal and {@startChannel_WEB} literal."
+    verbatim_block = (
+        "Notice @@profile.internal and {@startChannel_WEB} verbatim."
+    )
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d.__setitem__("tone_guidelines", verbatim_tone),
+    )
+    ws.m(
+        "locales/content_blocks.yaml",
+        "blocks:\n  profile_1:\n    US:\n      en:\n"
+        f'        disclosure: "{verbatim_block}"\n',
+    )
+    ws.w(
+        "global_instruction.txt",
+        "{@startChannel_VOICE_TELEPHONY}\n"
+        "@@profile.identity_block@@\n"
+        "{@endChannel_VOICE_TELEPHONY}\n"
+        "Body for @@profile.display_name@@\n",
+    )
+    ws.w(
+        "agents/default_agent/global_instruction.txt",
+        "Nested body for @@profile.display_name@@\n",
+    )
+    ws.w(
+        "agents/default_agent/instruction.txt",
+        "Tone: @@profile.tone_guidelines@@\n",
+    )
+    ws.w(
+        "tools/active_tool/python_function/python_code.py",
+        'F_STR = f"v=@@profile.tone_guidelines@@"\n'
+        'RF_STR = rf"v=@@profile.tone_guidelines@@"\n'
+        'B_LIT = b"v=@@profile.tone_guidelines@@"\n',
+    )
+
+    ws.build("out_verbatim", ch="DIGITAL_APP")
+    out = tmp_path / "out_verbatim"
+
+    root_gi = (out / "global_instruction.txt").read_text("utf-8")
+    assert root_gi.startswith("# Profile: Profile One\n")
+    assert verbatim_tone in root_gi
+    assert verbatim_block in root_gi
+    assert "Body for Profile One" in root_gi
+
+    nested_gi = (out / "agents/default_agent/global_instruction.txt").read_text(
+        "utf-8"
+    )
+    assert nested_gi == "Nested body for Profile One\n"
+    assert "# Profile:" not in nested_gi
+
+    inst = (out / "agents/default_agent/instruction.txt").read_text("utf-8")
+    assert inst == f"Tone: {verbatim_tone}\n"
+
+    ns: dict[str, Any] = {}
+    rendered_py = (
+        out / "tools/active_tool/python_function/python_code.py"
+    ).read_text("utf-8")
+    exec(compile(rendered_py, "python_code.py", "exec"), ns)
+    assert ns["F_STR"] == f"v={verbatim_tone}"
+    assert ns["RF_STR"] == f"v={verbatim_tone}"
+    assert ns["B_LIT"] == f"v={verbatim_tone}".encode()
+
+
+def test_tool_subcontainer_identities_and_system_tool_non_collision(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/oa_standalone/oa_standalone.json",
+        {"openApiTool": {"name": "oa_only_disabled"}},
+    )
+    ws.w(
+        "tools/ds_standalone/ds_standalone.json",
+        {"dataStoreTool": {"name": "ds_only_disabled"}},
+    )
+    ws.w(
+        "tools/ds_with_display/ds_with_display.json",
+        {
+            "displayName": "unrelated_display",
+            "dataStoreTool": {"name": "ds_sub_disabled"},
+        },
+    )
+    ws.w(
+        "tools/oa_tokenized/oa_tokenized.yaml",
+        "openApiTool:\n"
+        '  name: "{@startChannel_VOICE_TELEPHONY}@@profile.profile_id@@_oa_dyn{@endChannel_VOICE_TELEPHONY}"\n',
+    )
+    ws.w(
+        "tools/sys_wrapped/sys_wrapped.json",
+        {
+            "displayName": "keep_wrapped_end",
+            "systemTool": {"name": "end_session"},
+        },
+    )
+    ws.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: d["channels"]["VOICE_TELEPHONY"]["disabled_tools"].extend(
+            [
+                "oa_only_disabled",
+                "ds_only_disabled",
+                "ds_sub_disabled",
+                "profile_1_oa_dyn",
+                "end_session",
+            ]
+        ),
+    )
+
+    ws.build("out_subcontainers", ch="VOICE_TELEPHONY")
+    out = tmp_path / "out_subcontainers"
+    assert not (out / "tools/oa_standalone").exists()
+    assert not (out / "tools/ds_standalone").exists()
+    assert not (out / "tools/ds_with_display").exists()
+    assert not (out / "tools/oa_tokenized").exists()
+    assert (out / "tools/sys_wrapped/sys_wrapped.json").is_file()
+
+
+def test_snake_case_transfer_rules_scoped_conditionals_mentions_and_nested_manifests(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d["lexicon"].update(
+            {
+                "disabled_tool_ref": "tools/secret_tool_dir",
+                "disabled_agent_ref": "agents/pruned_agent_dir",
+            }
+        ),
+    )
+    ws.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: d["channels"]["VOICE_TELEPHONY"]["disabled_agents"].append(
+            "snake_pruned_display"
+        ),
+    )
+    ws.w(
+        "agents/snake_pruned/snake_pruned.json",
+        {"display_name": "snake_pruned_display"},
+    )
+    ws.w(
+        "agents/snake_agent/snake_agent.json",
+        {
+            "display_name": "snake_agent_display",
+            "child_agents": [
+                "pruned_agent_display",
+                "snake_pruned_display",
+                "custom_entry",
+            ],
+            "transferRules": [
+                {"childAgent": "pruned_agent_display", "condition": "a"},
+                {"childAgent": "custom_entry", "condition": "b"},
+            ],
+            "transfer_rules": [
+                {"child_agent": "agents/pruned_agent_dir", "condition": "c"},
+                {"child_agent": "custom_entry", "condition": "d"},
+            ],
+        },
+    )
+    ws.w(
+        "agents/snake_agent/instruction.txt",
+        "{@startAgentEnabled_agents/pruned_agent_dir}HIDE_A{@endAgentEnabled_agents/pruned_agent_dir}\n"
+        "{@startAgentEnabled_agents/default_agent}KEEP_A{@endAgentEnabled_agents/default_agent}\n"
+        "{@startToolEnabled_tools/secret_tool_dir}HIDE_T{@endToolEnabled_tools/secret_tool_dir}\n"
+        "{@startToolEnabled_tools/active_tool}KEEP_T{@endToolEnabled_tools/active_tool}\n"
+        "Mention {@AGENT: @@profile.lexicon.disabled_agent_ref@@} and "
+        "{@TOOL: @@profile.lexicon.disabled_tool_ref@@}.\n",
+    )
+    ws.w("manifests/should_not_copy.txt", "root manifests ignored\n")
+    ws.w(
+        "tools/manifests/manifests.json",
+        {"displayName": "manifests_tool"},
+    )
+
+    report = ws.build("out_scoped", ch="VOICE_TELEPHONY")
+    out = tmp_path / "out_scoped"
+
+    snake_cfg = _rj(out / "agents/snake_agent/snake_agent.json")
+    assert snake_cfg["child_agents"] == ["custom_entry"]
+    assert snake_cfg["transferRules"] == [
+        {"childAgent": "custom_entry", "condition": "b"}
+    ]
+    assert snake_cfg["transfer_rules"] == [
+        {"child_agent": "custom_entry", "condition": "d"}
+    ]
+
+    snake_inst = (out / "agents/snake_agent/instruction.txt").read_text("utf-8")
+    assert "HIDE_A" not in snake_inst
+    assert "HIDE_T" not in snake_inst
+    assert "KEEP_A" in snake_inst
+    assert "KEEP_T" in snake_inst
+    assert any(
+        "mentions pruned agent agents/pruned_agent_dir" in w
+        for w in report.warnings
+    )
+    assert any(
+        "mentions pruned tool tools/secret_tool_dir" in w
+        for w in report.warnings
+    )
+
+    assert not (out / "agents/snake_pruned").exists()
+    assert not (out / "manifests").exists()
+    assert (out / "tools/manifests/manifests.json").is_file()
+
+
+def test_yaml_inline_static_conditionals_allowed_and_dynamic_or_duplicate_identity_rejected(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/static_inline/static_inline.yaml",
+        'displayName: "{@startChannel_DIGITAL_APP}static_ch{@endChannel_DIGITAL_APP}'
+        '{@startProfile_profile_1}_ok{@endProfile_profile_1}"\n',
+    )
+    ws.build("out_static_inline", ch="DIGITAL_APP")
+    assert (
+        _ry(
+            tmp_path
+            / "out_static_inline/tools/static_inline/static_inline.yaml"
+        )["displayName"]
+        == "static_ch_ok"
+    )
+
+    for case_name, yaml_body in (
+        (
+            "inline_agent_enabled",
+            'displayName: "{@startAgentEnabled_default_agent}bad{@endAgentEnabled_default_agent}"\n',
+        ),
+        (
+            "inline_tool_enabled",
+            'displayName: "{@startToolEnabled_active_tool}bad{@endToolEnabled_active_tool}"\n',
+        ),
+        (
+            "dup_display_name",
+            "displayName: first\n@@profile.lexicon.dn_key@@: second\n",
+        ),
+    ):
+        case_ws = _ws(tmp_path / case_name)
+        case_ws.edit_m(
+            "profiles/profile_1/identity.yaml",
+            lambda d: d["lexicon"].__setitem__("dn_key", "display_name"),
+        )
+        case_ws.w("tools/bad_tool/bad_tool.yaml", yaml_body)
+        with pytest.raises(BuildError):
+            case_ws.build("out_bad", ch="DIGITAL_APP")
+
+
+def test_build_all_atomic_on_second_target_failure_and_invalid_selection_leaves_no_dirs(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    out_root = tmp_path / "dist_atomic"
+    build_all(ws.core, ws.manifests, out_root, "prod")
+    v1_app = (
+        out_root / "profile_1/digital_app/global_instruction.txt"
+    ).read_text("utf-8")
+
+    # Modify v2 content and break only the second target (VOICE_TELEPHONY)
+    ws.w(
+        "global_instruction.txt",
+        "V2 marker for @@profile.display_name@@\n"
+        "{@startChannel_VOICE_TELEPHONY}@@env.missing:svc@@{@endChannel_VOICE_TELEPHONY}\n",
+    )
+    with pytest.raises(BuildError, match="Unresolved"):
+        build_all(ws.core, ws.manifests, out_root, "prod")
+
+    # Existing v1 target remains completely untouched and no staging dirs remain
+    assert (
+        out_root / "profile_1/digital_app/global_instruction.txt"
+    ).read_text("utf-8") == v1_app
+    assert not any(".tmp-" in p.name for p in out_root.rglob("*"))
+
+    # Fresh out_root leaves no partial dirty directories behind on failure
+    fresh_root = tmp_path / "fresh_atomic_fail"
+    with pytest.raises(BuildError, match="Unresolved"):
+        build_all(ws.core, ws.manifests, fresh_root, "prod")
+    assert not fresh_root.exists()
+
+    # Invalid channel / profile / env leaves no empty out_dir.parent directories
+    for idx, (pid, ch, env_name, exc_type) in enumerate(
+        (
+            ("profile_1", "NONEXISTENT_CHANNEL", "prod", BuildError),
+            ("no_such_profile", "DIGITAL_APP", "prod", ManifestError),
+            ("profile_1", "DIGITAL_APP", "no_such_env", ManifestError),
+        )
+    ):
+        nested_root = tmp_path / f"empty_parent_{idx}"
+        nested_out = nested_root / "a" / "b" / "out"
+        with pytest.raises(exc_type):
+            ws.build(nested_out, profile=pid, ch=ch, env=env_name)
+        assert not nested_root.exists()
+
+
+@pytest.mark.parametrize(
+    "raw_env_json", ['["not", "an", "object"]\n', "null\n"]
+)
+def test_build_rejects_non_object_environment_json(
+    tmp_path: Path, raw_env_json: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("environment.json", raw_env_json)
+    ws.edit_m(
+        "envs/prod.yaml",
+        lambda d: d.__setitem__(
+            "overrides", {"endpoint_region": "us-central1"}
+        ),
+    )
+    with pytest.raises(
+        BuildError, match=r"(?i)environment\.json.*object|mapping"
+    ):
+        ws.build("out_bad_env", ch="DIGITAL_APP")
+
+
+def test_yaml_dynamic_conditional_around_nameless_tool_container_allowed(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/cond_tool/cond_tool.yaml",
+        "displayName: Cond Tool\n"
+        "{@startAgentEnabled_default_agent}\n"
+        "openApiTool:\n"
+        "  url: https://example.com\n"
+        "{@endAgentEnabled_default_agent}\n",
+    )
+    out = ws.build("out_cond_tool", ch="DIGITAL_APP")
+    rendered = _ry(out.out_dir / "tools/cond_tool/cond_tool.yaml")
+    assert rendered["displayName"] == "Cond Tool"
+    assert rendered["openApiTool"]["url"] == "https://example.com"

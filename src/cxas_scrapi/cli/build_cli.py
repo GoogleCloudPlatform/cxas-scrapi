@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -115,7 +116,9 @@ def app_package(args: argparse.Namespace) -> None:
     require_profiles_enabled("package")
     raw_app_dir = Path(args.app_dir)
     raw_env_file = Path(args.env_file) if args.env_file else None
-    abs_app_dir = raw_app_dir.absolute()
+    # Collapse ``..`` lexically without following a symlinked ``--app-dir``
+    # (``package_app_archive`` must still see and reject the symlink).
+    abs_app_dir = Path(os.path.abspath(raw_app_dir))
     zip_path = (
         Path(args.zip)
         if args.zip

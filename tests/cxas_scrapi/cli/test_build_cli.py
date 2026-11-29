@@ -37,7 +37,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _run_cli(
-    args: list[str], *, env_override: str | None = "1"
+    args: list[str],
+    *,
+    env_override: str | None = "1",
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -51,6 +54,7 @@ def _run_cli(
         capture_output=True,
         text=True,
         env=env,
+        cwd=cwd,
         check=False,
     )
 
@@ -407,4 +411,86 @@ def test_cli_subprocess_e2e_flag_off_and_flag_on(tmp_path: Path) -> None:
     )
     assert res_pkg.returncode == 0, res_pkg.stderr
     with zipfile.ZipFile(pkg_zip, "r") as zf:
+        assert "agent/app.json" in zf.namelist()
+
+
+def test_cli_package_rejects_symlink_app_dir_and_env_file(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "real_app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text("{}", encoding="utf-8")
+
+    outside = tmp_path / "outside_secret.json"
+    outside.write_text('{"secret": "leaked"}', encoding="utf-8")
+
+    link_app = tmp_path / "link_app"
+    link_app.symlink_to(app_dir)
+    res_app = _run_cli(
+        [
+            "package",
+            "--app-dir",
+            str(link_app),
+            "--zip",
+            str(tmp_path / "from_link_app.zip"),
+        ]
+    )
+    assert res_app.returncode != 0
+    assert "Symlinks are not permitted" in res_app.stderr
+    assert "Traceback" not in res_app.stderr
+
+    link_env = tmp_path / "link_env.json"
+    link_env.symlink_to(outside)
+    res_env = _run_cli(
+        [
+            "package",
+            "--app-dir",
+            str(app_dir),
+            "--env-file",
+            str(link_env),
+            "--zip",
+            str(tmp_path / "from_link_env.zip"),
+        ]
+    )
+    assert res_env.returncode != 0
+    assert "Symlinks are not permitted" in res_env.stderr
+    assert "Traceback" not in res_env.stderr
+
+    # Symlinked --zip target must be rejected without modifying target
+    precious = tmp_path / "precious_zip_target.txt"
+    precious.write_text("keep intact", encoding="utf-8")
+    link_zip = tmp_path / "link_out.zip"
+    link_zip.symlink_to(precious)
+    res_zip = _run_cli(
+        [
+            "package",
+            "--app-dir",
+            str(app_dir),
+            "--zip",
+            str(link_zip),
+        ]
+    )
+    assert res_zip.returncode != 0
+    assert "Symlinks are not permitted" in res_zip.stderr
+    assert "Traceback" not in res_zip.stderr
+    assert precious.read_text("utf-8") == "keep intact"
+
+
+@pytest.mark.parametrize("subdir_name", ["subdir", "agents"])
+def test_cli_package_relative_parent_app_dir_uses_directory_name(
+    tmp_path: Path, subdir_name: str
+) -> None:
+    app_dir = tmp_path / "my_app"
+    work_dir = app_dir / subdir_name
+    work_dir.mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "My App"}), encoding="utf-8"
+    )
+
+    res = _run_cli(["package", "--app-dir", ".."], cwd=work_dir)
+    assert res.returncode == 0, res.stderr
+    expected_zip = tmp_path / "my_app.zip"
+    assert expected_zip.is_file()
+    assert not (tmp_path / "...zip").exists()
+    with zipfile.ZipFile(expected_zip, "r") as zf:
         assert "agent/app.json" in zf.namelist()

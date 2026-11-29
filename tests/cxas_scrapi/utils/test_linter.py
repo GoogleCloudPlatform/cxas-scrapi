@@ -1307,3 +1307,114 @@ def test_app_yml_lint_a014_parity(tmp_path: typing.Any) -> None:
     assert len(reports["yml"].results) == len(reports["yaml"].results) == 1
     assert reports["yml"].results[0].rule_id == "A014"
     assert "inactivityTimeout" in reports["yml"].results[0].message
+
+
+@pytest.mark.parametrize("cfg_name", ["app.yml", "app.yaml"])
+def test_full_lint_valid_and_malformed_yaml_app_configs(
+    tmp_path: typing.Any, cfg_name: str
+) -> None:
+    registry = build_registry()
+    cfg = LintConfig(app_dir=".")
+
+    # Valid YAML app config runs full lint with 0 errors (no false A001/A004)
+    valid_dir = tmp_path / f"valid_{cfg_name.replace('.', '_')}"
+    agent_dir = valid_dir / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (valid_dir / cfg_name).write_text(
+        "name: projects/p/locations/l/apps/a\n"
+        "displayName: Valid YAML App\n"
+        "rootAgent: root_agent\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "name": "root_agent",
+                "displayName": "root_agent",
+                "instruction": "agents/root_agent/instruction.txt",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (agent_dir / "instruction.txt").write_text(
+        "<role>Assistant</role>\n"
+        "<persona>Helpful</persona>\n"
+        "<constraints>Be concise.</constraints>\n"
+        "<taskflow>\n1. Help user and call {@TOOL: end_session}.\n</taskflow>\n",
+        encoding="utf-8",
+    )
+    valid_disc = Discovery(valid_dir, valid_dir / "evals")
+    valid_report = LintReport()
+    run_rules(
+        registry,
+        cfg,
+        build_context(valid_dir, cfg, valid_disc),
+        valid_disc,
+        valid_report,
+    )
+    assert valid_report.errors == []
+
+    # Malformed YAML app config cleanly emits A001 (Invalid YAML) and V001 (Invalid config)
+    bad_dir = tmp_path / f"malformed_{cfg_name.replace('.', '_')}"
+    bad_dir.mkdir()
+    (bad_dir / cfg_name).write_text(
+        "displayName: [unclosed\n", encoding="utf-8"
+    )
+    bad_disc = Discovery(bad_dir, bad_dir / "evals")
+    bad_report = LintReport()
+    run_rules(
+        registry,
+        cfg,
+        build_context(bad_dir, cfg, bad_disc),
+        bad_disc,
+        bad_report,
+    )
+    by_rule = {r.rule_id: r.message for r in bad_report.errors}
+    assert "A001" in by_rule
+    assert "Invalid YAML" in by_rule["A001"]
+    assert "V001" in by_rule
+    assert "Invalid config" in by_rule["V001"]
+
+
+@pytest.mark.parametrize(
+    ("cfg_name", "raw_body"),
+    [
+        ("app.yml", "- item1\n- item2\n"),
+        ("app.yaml", "- item1\n- item2\n"),
+        ("app.json", '["item1", "item2"]\n'),
+    ],
+)
+def test_full_lint_non_dict_app_config_reports_v001_without_crashing(
+    tmp_path: typing.Any, cfg_name: str, raw_body: str
+) -> None:
+    registry = build_registry()
+    cfg = LintConfig(app_dir=".")
+    app_dir = tmp_path / f"list_{cfg_name.replace('.', '_')}"
+    agent_dir = app_dir / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (app_dir / cfg_name).write_text(raw_body, encoding="utf-8")
+    (agent_dir / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "instruction": "agents/root_agent/instruction.txt",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (agent_dir / "instruction.txt").write_text(
+        "Greet {user_name}.\n", encoding="utf-8"
+    )
+
+    disc = Discovery(app_dir, app_dir / "evals")
+    report = LintReport()
+    run_rules(
+        registry,
+        cfg,
+        build_context(app_dir, cfg, disc),
+        disc,
+        report,
+    )
+    by_rule = {r.rule_id: r.message for r in report.errors}
+    assert "V001" in by_rule
+    assert "Expected a JSON/YAML object" in by_rule["V001"]

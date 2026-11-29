@@ -66,6 +66,18 @@ def _load_json_or_yaml(directory: Path, file_name: str) -> typing.Any:
     )
 
 
+def _load_resource_config(
+    directory: Path, file_name: str
+) -> tuple[typing.Any, str | None]:
+    """Return ``(data, error)``; malformed files become an error string."""
+    try:
+        return _load_json_or_yaml(directory, file_name), None
+    except FileNotFoundError as e:
+        return None, f"Missing config: {e}"
+    except (json.JSONDecodeError, yaml.YAMLError, UnicodeDecodeError) as e:
+        return None, f"Invalid config: {e}"
+
+
 _NON_PATH_KEYS: frozenset[str] = frozenset(
     {
         "default",
@@ -143,7 +155,7 @@ def _resolve_paths(
         isinstance(data, str)
         and "://" not in data
         and not any(c.isspace() for c in data)
-        and data.endswith((".txt", ".py", ".yaml", ".json"))
+        and data.endswith((".txt", ".py", ".yaml", ".yml", ".json"))
     ):
         target = (
             _resolve_confined_file(base_path, data)
@@ -152,6 +164,24 @@ def _resolve_paths(
         )
         return target.read_text(encoding="utf-8")
     return data
+
+
+def _non_string_key_error(
+    data: typing.Mapping[typing.Any, typing.Any],
+) -> str | None:
+    bad = sorted(repr(k) for k in data if not isinstance(k, str))
+    if not bad:
+        return None
+    return (
+        "Top-level keys must be strings; got non-string key(s): "
+        + ", ".join(bad)
+    )
+
+
+def _config_shape_error(data: typing.Any) -> str | None:
+    if not isinstance(data, dict):
+        return f"Expected a JSON/YAML object, got {type(data).__name__}"
+    return _non_string_key_error(data)
 
 
 def _to_camel_case(snake_str: str) -> str:
@@ -464,6 +494,8 @@ def validate_app_config_data(
         resolve_env_booleans_for_lint,
     )
 
+    if (key_err := _non_string_key_error(data)) is not None:
+        return [key_err]
     payload: dict[str, typing.Any] = copy.deepcopy(dict(data))
     try:
         payload = _resolve_paths(
@@ -619,18 +651,12 @@ class SchemaValid(Rule):
         config_name = self._config_name or resource_dir.name
         rel = str(resource_dir)
 
-        try:
-            data = _load_json_or_yaml(resource_dir, config_name)
-        except FileNotFoundError as e:
-            return [self.make_result(rel, f"Missing config: {e}")]
+        data, load_err = _load_resource_config(resource_dir, config_name)
+        if load_err is not None:
+            return [self.make_result(rel, load_err)]
 
-        if not isinstance(data, dict):
-            return [
-                self.make_result(
-                    rel,
-                    f"Expected a JSON/YAML object, got {type(data).__name__}",
-                )
-            ]
+        if (shape_err := _config_shape_error(data)) is not None:
+            return [self.make_result(rel, shape_err)]
 
         if self._do_resolve:
             try:

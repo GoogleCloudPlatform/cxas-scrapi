@@ -364,3 +364,55 @@ def test_env_manifest_rejects_duplicate_yaml_keys(tmp_path: Path) -> None:
         ManifestError, match=r"prod\.yaml:.*Duplicate mapping key 'description'"
     ):
         load_manifests(tmp_path)
+
+
+@pytest.mark.parametrize("section", ["app", "overrides"])
+@pytest.mark.parametrize(
+    ("entry_yaml", "expected_match"),
+    [
+        ("release_date: 2026-01-15\n", r"non-JSON type date"),
+        ("threshold: .nan\n", r"Non-finite number"),
+        ("limit: .inf\n", r"Non-finite number"),
+        ("nested:\n    200: bad\n", r"Non-string key '.*\.nested\.200'"),
+    ],
+)
+def test_env_manifest_rejects_non_json_values_and_nested_non_string_keys(
+    tmp_path: Path, section: str, entry_yaml: str, expected_match: str
+) -> None:
+    _write_minimal_profile(tmp_path)
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    (envs_dir / "prod.yaml").write_text(
+        f"environment: prod\n{section}:\n  {entry_yaml}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        ManifestError, match=rf"(?s)prod\.yaml:.*{expected_match}"
+    ):
+        load_manifests(tmp_path)
+
+
+def test_env_manifest_directory_and_bare_template_key_raise_manifest_error(
+    tmp_path: Path,
+) -> None:
+    _write_minimal_profile(tmp_path)
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    (envs_dir / "broken.yaml").mkdir()
+
+    with pytest.raises(
+        ManifestError, match=r"broken\.yaml: cannot read manifest"
+    ):
+        load_manifests(tmp_path)
+
+    (envs_dir / "broken.yaml").rmdir()
+    (envs_dir / "prod.yaml").write_text(
+        "environment: prod\n_template: https://api.example.com\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        ManifestError, match=r"(?s)prod\.yaml:.*Invalid key '_template'"
+    ):
+        load_manifests(tmp_path)

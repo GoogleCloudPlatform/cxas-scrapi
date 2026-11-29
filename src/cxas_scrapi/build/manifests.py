@@ -29,6 +29,7 @@ and platform owners the latter.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -51,6 +52,7 @@ _T = TypeVar("_T")
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 FIELD_ENV_APP: str = "app"
+FIELD_ENV_OVERRIDES: str = "overrides"
 FORBIDDEN_APP_KEYS: frozenset[str] = frozenset(
     {
         "name",
@@ -177,21 +179,35 @@ class ChannelPolicy(_StrictModel):
         return value
 
 
-def _validate_string_keys(value: Any, path: str) -> None:
+_JSON_SCALAR_TYPES = (str, bool, int, float, type(None))
+
+
+def _validate_json_compatible(value: Any, path: str, section: str) -> None:
+    """Reject values that cannot round-trip through strict RFC 8259 JSON."""
     if isinstance(value, list):
         for idx, item in enumerate(value):
-            _validate_string_keys(item, f"{path}[{idx}]")
+            _validate_json_compatible(item, f"{path}[{idx}]", section)
         return
-    if not isinstance(value, Mapping):
+    if isinstance(value, Mapping):
+        for key, nested in value.items():
+            if not isinstance(key, str):
+                raise ValueError(
+                    f"Non-string key '{path}.{key}' ({type(key).__name__}) "
+                    f"is not permitted in '{section}:' overrides; "
+                    "all keys must be strings."
+                )
+            _validate_json_compatible(nested, f"{path}.{key}", section)
         return
-    for key, nested in value.items():
-        if not isinstance(key, str):
-            raise ValueError(
-                f"Non-string key '{path}.{key}' ({type(key).__name__}) "
-                f"is not permitted in '{FIELD_ENV_APP}:' overrides; "
-                "all keys must be strings."
-            )
-        _validate_string_keys(nested, f"{path}.{key}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(
+            f"Non-finite number {value!r} at '{path}' is not permitted in "
+            f"'{section}:' overrides; JSON does not support NaN/Infinity."
+        )
+    if not isinstance(value, _JSON_SCALAR_TYPES):
+        raise ValueError(
+            f"Value at '{path}' has non-JSON type {type(value).__name__} "
+            f"in '{section}:' overrides; quote it as a string."
+        )
 
 
 def validate_app_overlay_mapping(
@@ -202,7 +218,7 @@ def validate_app_overlay_mapping(
         raise ValueError(
             f"'{prefix}' must be a mapping, got {type(mapping).__name__}"
         )
-    _validate_string_keys(mapping, prefix)
+    _validate_json_compatible(mapping, prefix, FIELD_ENV_APP)
     for key in mapping:
         if key in FORBIDDEN_APP_KEYS:
             raise ValueError(
@@ -234,8 +250,16 @@ class EnvManifest(_StrictModel):
     @model_validator(mode="before")
     @classmethod
     def _validate_raw_app_block(cls, data: Any) -> Any:
-        if isinstance(data, dict) and data.get(FIELD_ENV_APP) is not None:
+        if not isinstance(data, dict):
+            return data
+        if data.get(FIELD_ENV_APP) is not None:
             validate_app_overlay_mapping(data[FIELD_ENV_APP])
+        if isinstance(data.get(FIELD_ENV_OVERRIDES), Mapping):
+            _validate_json_compatible(
+                data[FIELD_ENV_OVERRIDES],
+                FIELD_ENV_OVERRIDES,
+                FIELD_ENV_OVERRIDES,
+            )
         return data
 
     @model_validator(mode="before")
@@ -251,9 +275,18 @@ class EnvManifest(_StrictModel):
 
         templates = dict(raw_templates or {})
         for k, v in list(out.items()):
-            if isinstance(k, str) and k.endswith("_template"):
-                templates[k.removesuffix("_template")] = v
-                del out[k]
+            if not (isinstance(k, str) and k.endswith("_template")):
+                continue
+            name = k.removesuffix("_template")
+            if not name:
+                raise ValueError(
+                    f"Invalid key '{k}': top-level '<name>_template' keys "
+                    "need a non-empty <name>."
+                )
+            # A root-level ``<name>_template`` intentionally overrides
+            # ``templates.<name>`` (see test_manifests happy-path test).
+            templates[name] = v
+            del out[k]
 
         if templates:
             out["templates"] = templates
@@ -329,9 +362,11 @@ class Manifests(BaseModel):
 
 def _read_yaml(path: Path) -> dict[str, Any]:
     try:
-        data = yaml.load(
-            path.read_text(encoding="utf-8"), Loader=UniqueKeyYaml12SafeLoader
-        )
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ManifestError(f"{path}: cannot read manifest: {exc}") from exc
+    try:
+        data = yaml.load(text, Loader=UniqueKeyYaml12SafeLoader)
     except yaml.YAMLError as exc:
         raise ManifestError(f"{path}: invalid YAML: {exc}") from exc
     if data is None:

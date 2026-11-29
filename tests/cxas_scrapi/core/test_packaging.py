@@ -418,3 +418,282 @@ def test_package_rejects_output_zip_aliases_and_stages_confined_schema(
     empty_env.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="search_api"):
         package_app_archive(app_dir, tmp_path / "missing_env.zip", empty_env)
+
+
+def test_package_app_archive_fails_fast_on_missing_openapi_schema_file(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "missing_schema_app",
+        files={
+            "tools/orders/orders.json": json.dumps(
+                {
+                    "displayName": "orders",
+                    "openApiTool": {"openApiSchema": "schemas/api.yaml"},
+                }
+            )
+        },
+    )
+    out_zip = tmp_path / "missing_schema.zip"
+    with pytest.raises(
+        ValueError,
+        match=r"schemas/api\.yaml.*tools/orders/orders\.json",
+    ):
+        package_app_archive(app_dir, out_zip)
+    assert not out_zip.exists()
+
+
+def test_package_app_archive_ignores_non_manifest_openapi_schema_refs(
+    tmp_path: Path,
+) -> None:
+    non_manifest = json.dumps(
+        {
+            "displayName": "example",
+            "openApiTool": {"openApiSchema": "samples/old.yaml"},
+        }
+    )
+    app_dir, _ = _make_app(
+        tmp_path,
+        "non_manifest_app",
+        files={
+            "tools/my_tool/my_tool.json": json.dumps(
+                {"displayName": "my_tool"}
+            ),
+            "tools/my_tool/example-request.json": non_manifest,
+            "samples/old.yaml": "openapi: 3.0.0\n",
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "non_manifest.zip")
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        assert "samples/old.yaml" not in zf.namelist()
+        assert "tools/my_tool/example-request.json" in zf.namelist()
+
+    # Absent target referenced only by a non-manifest file must not fail packaging
+    (app_dir / "samples/old.yaml").unlink()
+    out_zip_absent = package_app_archive(
+        app_dir, tmp_path / "non_manifest_absent.zip"
+    )
+    with zipfile.ZipFile(out_zip_absent, "r") as zf:
+        assert "samples/old.yaml" not in zf.namelist()
+
+
+def test_package_app_archive_protects_symlinked_outside_openapi_schema(
+    tmp_path: Path,
+) -> None:
+    real_shared = tmp_path / "real_shared.yaml"
+    real_orig = "openapi: 3.0.0\ninfo:\n  title: Shared\n"
+    real_shared.write_text(real_orig, encoding="utf-8")
+    link_shared = tmp_path / "link_shared.yaml"
+    link_shared.symlink_to(real_shared)
+
+    app_dir, _ = _make_app(
+        tmp_path,
+        "outside_symlink_app",
+        files={
+            "tools/ext/ext.json": json.dumps(
+                {
+                    "displayName": "ext",
+                    "openApiTool": {"openApiSchema": "../link_shared.yaml"},
+                }
+            )
+        },
+    )
+
+    with pytest.raises(ValueError, match="output_zip"):
+        package_app_archive(app_dir, real_shared)
+    assert real_shared.read_text("utf-8") == real_orig
+
+    out_zip = package_app_archive(app_dir, tmp_path / "safe_out.zip")
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = zf.namelist()
+        assert all("shared.yaml" not in name for name in names)
+    assert real_shared.read_text("utf-8") == real_orig
+
+
+def test_package_app_archive_stages_yaml12_unquoted_extensionless_schema(
+    tmp_path: Path,
+) -> None:
+    schema_body = "openapi: 3.0.0\ninfo:\n  title: Norway\n"
+    app_dir, _ = _make_app(
+        tmp_path,
+        "yaml12_no_schema_app",
+        files={
+            "tools/norway/norway.yaml": (
+                "displayName: norway\nopenApiTool:\n  openApiSchema: NO\n"
+            ),
+            "NO": schema_body,
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "yaml12_no.zip")
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        assert zf.read("NO").decode("utf-8") == schema_body
+
+    (app_dir / "NO").unlink()
+    missing_zip = tmp_path / "yaml12_no_missing.zip"
+    with pytest.raises(ValueError, match=r"NO.*tools/norway/norway\.yaml"):
+        package_app_archive(app_dir, missing_zip)
+    assert not missing_zip.exists()
+
+
+def test_package_app_archive_openapi_schema_with_spaces_staged_resolved_and_protected(
+    tmp_path: Path,
+) -> None:
+    schema_rel = "schemas/Order API.yaml"
+    schema_orig = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
+    app_dir, env_file = _make_app(
+        tmp_path,
+        "spaced_schema_app",
+        files={
+            "tools/orders/orders.json": json.dumps(
+                {
+                    "displayName": "orders",
+                    "openApiTool": {"openApiSchema": schema_rel},
+                }
+            ),
+            schema_rel: schema_orig,
+        },
+        env={
+            "tools": {
+                "orders": {
+                    "openApiTool": {"url": "https://orders.prod.example.com"}
+                }
+            }
+        },
+    )
+    schema_file = app_dir / schema_rel
+
+    with pytest.raises(ValueError, match="output_zip"):
+        package_app_archive(app_dir, schema_file, env_file)
+    assert schema_file.read_text("utf-8") == schema_orig
+
+    out_zip = package_app_archive(
+        app_dir, tmp_path / "spaced_schema.zip", env_file
+    )
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        staged = zf.read(schema_rel).decode("utf-8")
+    assert "https://orders.prod.example.com" in staged
+    assert "$env_var" not in staged
+    assert schema_file.read_text("utf-8") == schema_orig
+
+
+def test_package_app_archive_resolves_manifest_relative_openapi_schema(
+    tmp_path: Path,
+) -> None:
+    app_dir, env_file = _make_app(
+        tmp_path,
+        "manifest_rel_schema_app",
+        files={
+            "tools/orders_api/orders_api.json": json.dumps(
+                {
+                    "displayName": "orders_api",
+                    "openApiTool": {"openApiSchema": "schema.yaml"},
+                }
+            ),
+            "tools/orders_api/schema.yaml": (
+                "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
+            ),
+        },
+        env={
+            "tools": {
+                "orders_api": {
+                    "openApiTool": {"url": "https://rel.prod.example.com"}
+                }
+            }
+        },
+    )
+    out_zip = package_app_archive(
+        app_dir, tmp_path / "manifest_rel.zip", env_file
+    )
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        staged = zf.read("tools/orders_api/schema.yaml").decode("utf-8")
+    assert "https://rel.prod.example.com" in staged
+    assert "$env_var" not in staged
+
+
+def test_package_app_archive_resolve_env_false_skips_resolution_with_output_lists(
+    tmp_path: Path,
+) -> None:
+    app_dir, env_file = _make_app(
+        tmp_path,
+        "skip_resolve_app",
+        app_cfg={
+            "displayName": "Skip Resolve App",
+            "variableDeclarations": [
+                {
+                    "name": "api_host",
+                    "schema": {"type": "STRING", "default": "$env_var"},
+                }
+            ],
+        },
+        files={
+            "tools/orders/orders.json": json.dumps(
+                {
+                    "displayName": "orders",
+                    "openApiTool": {"url": "$env_var"},
+                }
+            )
+        },
+        env={
+            "app": {
+                "variableDeclarations": [
+                    {
+                        "name": "api_host",
+                        "schema": {"default": "https://app.prod.example.com"},
+                    }
+                ]
+            },
+            "tools": {
+                "orders": {
+                    "openApiTool": {"url": "https://orders.prod.example.com"}
+                }
+            },
+        },
+    )
+    resolved_app: list[str] = []
+    resolved_tools: list[str] = []
+    out_zip = package_app_archive(
+        app_dir,
+        tmp_path / "skip_resolve.zip",
+        env_file,
+        resolve_env=False,
+        resolved_env_vars=resolved_app,
+        resolved_tool_env_vars=resolved_tools,
+    )
+    assert resolved_app == []
+    assert resolved_tools == []
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        app_data = json.loads(zf.read("app.json").decode("utf-8"))
+        tool_data = json.loads(
+            zf.read("tools/orders/orders.json").decode("utf-8")
+        )
+    assert (
+        app_data["variableDeclarations"][0]["schema"]["default"] == "$env_var"
+    )
+    assert tool_data["openApiTool"]["url"] == "$env_var"
+
+
+@pytest.mark.parametrize(
+    ("label", "env_payload", "use_env_file"),
+    [
+        ("malformed_env_file", "{not valid json", True),
+        ("non_object_env_file", '["not", "an", "object"]\n', True),
+        ("malformed_in_dir_env", "{not valid json", False),
+        ("non_object_in_dir_env", '["not", "an", "object"]\n', False),
+    ],
+)
+def test_package_rejects_malformed_or_non_object_env_file_without_placeholders(
+    tmp_path: Path, label: str, env_payload: str, use_env_file: bool
+) -> None:
+    app_dir, _ = _make_app(tmp_path, f"app_{label}")
+    env_file: Path | None = None
+    if use_env_file:
+        env_file = tmp_path / f"{label}.json"
+        env_file.write_text(env_payload, encoding="utf-8")
+    else:
+        (app_dir / "environment.json").write_text(env_payload, encoding="utf-8")
+
+    out_zip = tmp_path / f"{label}.zip"
+    with pytest.raises(ValueError, match=r"(?i)environment\.json|json|object"):
+        package_app_archive(app_dir, out_zip, env_file, wrapper_dir="agent")
+    assert not out_zip.exists()
