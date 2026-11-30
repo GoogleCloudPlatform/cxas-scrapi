@@ -1535,6 +1535,84 @@ def test_resolve_app_root_prefers_file_path_over_sibling_app_in_multi_app_dir(
     assert ctx.resolve_app_root(app_b / "guardrails" / "safety") == app_b
 
 
+def test_discover_tools_a003_and_t013_support_yaml_and_flat_tools(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.yaml").write_text(
+        "name: demo\ndisplayName: Demo\nrootAgent: root_agent\n",
+        encoding="utf-8",
+    )
+    yaml_tool_dir = tmp_path / "tools" / "yaml_tool"
+    yaml_tool_dir.mkdir(parents=True)
+    (yaml_tool_dir / "yaml_tool.yaml").write_text(
+        "displayName: YAML Tool\n"
+        "description: Search via YAML tool\n"
+        "openApiTool:\n"
+        "  url: https://api.example.com\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tools" / "flat_tool.yml").write_text(
+        "displayName: Flat Tool\n"
+        "description: Flat YML tool\n"
+        "openApiTool:\n"
+        "  url: https://flat.example.com\n",
+        encoding="utf-8",
+    )
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "root_agent.yaml").write_text(
+        "displayName: root_agent\n"
+        "tools:\n"
+        "  - yaml_tool\n"
+        "  - YAML Tool\n"
+        "  - flat_tool\n"
+        "  - Flat Tool\n"
+        "  - end_session\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "instruction.txt").write_text("Help user.\n", encoding="utf-8")
+
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    discovered = disc.discover_tools()
+    assert set(discovered.keys()) == {"yaml_tool", "flat_tool"}
+    assert discovered["yaml_tool"] == yaml_tool_dir / "yaml_tool.yaml"
+    assert discovered["flat_tool"] == tmp_path / "tools" / "flat_tool.yml"
+
+    cfg = LintConfig(app_dir=".")
+    ctx = build_context(tmp_path, cfg, disc)
+    assert {"yaml_tool", "YAML Tool", "flat_tool", "Flat Tool"}.issubset(
+        ctx.all_known_tools
+    )
+
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        cfg,
+        ctx,
+        disc,
+        report,
+        specific_rules={"A003", "T008", "T012", "T013"},
+    )
+    assert report.results == []
+
+    # Invalid YAML tool reports T013 without falsely assuming .json
+    (tmp_path / "tools" / "flat_tool.yml").write_text(
+        "displayName: [unclosed\n", encoding="utf-8"
+    )
+    bad_report = LintReport()
+    run_rules(
+        build_registry(),
+        cfg,
+        ctx,
+        disc,
+        bad_report,
+        specific_rules={"T013"},
+    )
+    assert len(bad_report.results) == 1
+    assert bad_report.results[0].rule_id == "T013"
+    assert "YAML" in bad_report.results[0].message
+
+
 def test_resolve_app_root_infers_root_for_nested_tool_and_callback_files(
     tmp_path: Path,
 ) -> None:

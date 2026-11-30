@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import shutil
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import yaml
 
@@ -35,6 +37,7 @@ from cxas_scrapi.utils.env_vars import (
     resolve_tool_and_toolset_env_vars_in_dir,
 )
 from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
     load_config_text,
     resolve_confined_path,
@@ -115,7 +118,31 @@ def _copy_filtered_tree(src: Path, dst: Path, staged: _StagedInputs) -> None:
             shutil.copy2(src_f, dst_f)
 
 
-def _extract_openapi_schema_ref(path: Path, *, yaml12: bool) -> str | None:
+_CALLBACK_LIST_KEYS: tuple[str, ...] = (
+    "beforeAgentCallbacks",
+    "before_agent_callbacks",
+    "afterAgentCallbacks",
+    "after_agent_callbacks",
+    "beforeModelCallbacks",
+    "before_model_callbacks",
+    "afterModelCallbacks",
+    "after_model_callbacks",
+    "beforeToolCallbacks",
+    "before_tool_callbacks",
+    "afterToolCallbacks",
+    "after_tool_callbacks",
+)
+_FILE_REF_EXTENSIONS: tuple[str, ...] = (
+    ".py",
+    ".txt",
+    ".md",
+    ".yaml",
+    ".yml",
+    ".json",
+)
+
+
+def _load_manifest_dict(path: Path, *, yaml12: bool) -> dict[str, Any] | None:
     if path.suffix.lower() not in CONFIG_EXTENSIONS:
         return None
     try:
@@ -124,50 +151,79 @@ def _extract_openapi_schema_ref(path: Path, *, yaml12: bool) -> str | None:
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
         return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_file_path_ref(value: object) -> bool:
     return (
-        extract_openapi_schema_file_ref(data)
-        if isinstance(data, dict)
-        else None
+        isinstance(value, str)
+        and bool(value.strip())
+        and "://" not in value
+        and "\n" not in value
+        and not any(ch.isspace() for ch in value)
+        and value.lower().endswith(_FILE_REF_EXTENSIONS)
     )
 
 
-def _is_outside_app_ref(ref: str) -> bool:
+def _has_dot_segment(ref: str) -> bool:
+    parts = PurePosixPath(ref.replace("\\", "/")).parts
+    return any(p.startswith(".") and p not in (".", "..") for p in parts)
+
+
+def _normalize_manifest_rel(manifest_rel: Path, ref: str) -> str | None:
+    """Resolve relative ``ref`` against ``manifest_rel.parent`` if confined."""
     norm = ref.replace("\\", "/")
-    return (
-        Path(ref).is_absolute()
+    if not norm or Path(ref).is_absolute() or norm.startswith("/"):
+        return None
+    base = manifest_rel.parent.as_posix()
+    joined = posixpath.normpath(f"{base}/{norm}" if base != "." else norm)
+    if joined in ("", ".", "..") or joined.startswith("../"):
+        return None
+    return joined
+
+
+def _resolve_manifest_ref_path(
+    app_dir: Path,
+    manifest_rel: Path,
+    ref: str,
+    kind: str,
+    *,
+    required: bool,
+) -> Path | None:
+    rel_manifest = manifest_rel.as_posix()
+    norm = ref.replace("\\", "/")
+    is_direct_rel = not (
+        not norm
+        or Path(ref).is_absolute()
         or norm.startswith("/")
         or ".." in PurePosixPath(norm).parts
     )
-
-
-def _stage_manifest_openapi_schema(
-    app_dir: Path,
-    temp_dir: Path,
-    fpath: Path,
-    staged: _StagedInputs,
-    *,
-    yaml12: bool,
-) -> None:
-    ref = _extract_openapi_schema_ref(fpath, yaml12=yaml12)
-    if ref is None:
-        return
-    if _is_outside_app_ref(ref):
-        cand = app_dir / ref
-        try:
-            if cand.exists():
-                staged.schemas.append(cand.resolve())
-        except OSError:
-            pass
-        return
-    resolved = resolve_confined_path(app_dir, ref, label="archive source")
-    if not resolved.is_file():
-        if (fpath.parent / ref).is_file():
-            return
-        rel_manifest = fpath.relative_to(temp_dir).as_posix()
-        raise ValueError(
-            f"Referenced OpenAPI schema '{ref}' in '{rel_manifest}' "
-            "was not found."
+    if is_direct_rel:
+        direct = resolve_confined_path(app_dir, ref, label=rel_manifest)
+        if direct.is_file():
+            return direct
+    manifest_norm = _normalize_manifest_rel(manifest_rel, ref)
+    if manifest_norm is not None:
+        nested = resolve_confined_path(
+            app_dir, manifest_norm, label=rel_manifest
         )
+        if nested.is_file():
+            return nested
+    elif not is_direct_rel:
+        raise ValueError(
+            f"Referenced {kind} '{ref}' in '{rel_manifest}' escapes app "
+            "directory."
+        )
+    if required:
+        raise ValueError(
+            f"Referenced {kind} '{ref}' in '{rel_manifest}' was not found."
+        )
+    return None
+
+
+def _copy_staged_ref(
+    app_dir: Path, temp_dir: Path, resolved: Path, staged: _StagedInputs
+) -> None:
     staged.schemas.append(resolved)
     dst = temp_dir / resolved.relative_to(app_dir)
     if not dst.exists():
@@ -176,13 +232,130 @@ def _stage_manifest_openapi_schema(
         staged.files.append(resolved)
 
 
-def _stage_openapi_schemas(
+def _extract_agent_file_refs(
+    data: dict[str, Any],
+) -> list[tuple[str, str, bool]]:
+    refs: list[tuple[str, str, bool]] = []
+    inst = data.get("instruction")
+    if _is_file_path_ref(inst):
+        refs.append((inst, "file", _has_dot_segment(inst)))
+    for cb_key in _CALLBACK_LIST_KEYS:
+        cb_list = data.get(cb_key)
+        if not isinstance(cb_list, list):
+            continue
+        for cb in cb_list:
+            code = (
+                (cb.get("pythonCode") or cb.get("python_code"))
+                if isinstance(cb, dict)
+                else None
+            )
+            if _is_file_path_ref(code):
+                refs.append((code, "pythonCode file", True))
+    return refs
+
+
+_GUARDRAIL_CALLBACK_KEYS: tuple[str, ...] = (
+    "beforeAgentCallback",
+    "before_agent_callback",
+    "afterAgentCallback",
+    "after_agent_callback",
+    "beforeModelCallback",
+    "before_model_callback",
+    "afterModelCallback",
+    "after_model_callback",
+    "beforeToolCallback",
+    "before_tool_callback",
+    "afterToolCallback",
+    "after_tool_callback",
+)
+
+
+def _extract_guardrail_file_refs(
+    data: dict[str, Any],
+) -> list[tuple[str, str, bool]]:
+    cb_container = data.get("codeCallback") or data.get("code_callback")
+    if not isinstance(cb_container, dict):
+        return []
+    refs: list[tuple[str, str, bool]] = []
+    for cb_key in _GUARDRAIL_CALLBACK_KEYS:
+        cb = cb_container.get(cb_key)
+        code = (
+            (cb.get("pythonCode") or cb.get("python_code"))
+            if isinstance(cb, dict)
+            else None
+        )
+        if _is_file_path_ref(code):
+            refs.append((code, "pythonCode file", True))
+    return refs
+
+
+def _extract_non_openapi_refs(
+    category: str, data: dict[str, Any]
+) -> list[tuple[str, str, bool]]:
+    if category == "app":
+        val = data.get("globalInstruction") or data.get("global_instruction")
+        if _is_file_path_ref(val):
+            return [(val, "file", _has_dot_segment(val))]
+        return []
+    if category == "agents":
+        return _extract_agent_file_refs(data)
+    if category == "guardrails":
+        return _extract_guardrail_file_refs(data)
+    if category == "tools":
+        py_fn = data.get("pythonFunction") or data.get("python_function")
+        if isinstance(py_fn, dict):
+            code = py_fn.get("pythonCode") or py_fn.get("python_code")
+            if _is_file_path_ref(code):
+                return [(code, "pythonCode file", True)]
+    return []
+
+
+def _stage_single_manifest_refs(
+    app_dir: Path,
+    temp_dir: Path,
+    category: str,
+    fpath: Path,
+    staged: _StagedInputs,
+    *,
+    yaml12: bool,
+) -> None:
+    data = _load_manifest_dict(fpath, yaml12=yaml12)
+    if data is None:
+        return
+    manifest_rel = fpath.relative_to(temp_dir)
+    if category in ("tools", "toolsets"):
+        openapi_ref = extract_openapi_schema_file_ref(data)
+        if openapi_ref is not None:
+            resolved = _resolve_manifest_ref_path(
+                app_dir,
+                manifest_rel,
+                openapi_ref,
+                "OpenAPI schema",
+                required=True,
+            )
+            if resolved is not None:
+                _copy_staged_ref(app_dir, temp_dir, resolved, staged)
+    for ref, kind, required in _extract_non_openapi_refs(category, data):
+        resolved = _resolve_manifest_ref_path(
+            app_dir, manifest_rel, ref, kind, required=required
+        )
+        if resolved is not None:
+            _copy_staged_ref(app_dir, temp_dir, resolved, staged)
+
+
+def _stage_manifest_references(
     app_dir: Path, temp_dir: Path, staged: _StagedInputs, *, yaml12: bool
 ) -> None:
-    for cat in ("tools", "toolsets"):
+    for app_name in APP_CONFIG_FILENAMES:
+        app_cfg = temp_dir / app_name
+        if app_cfg.is_file():
+            _stage_single_manifest_refs(
+                app_dir, temp_dir, "app", app_cfg, staged, yaml12=yaml12
+            )
+    for cat in ("agents", "tools", "toolsets", "guardrails"):
         for _, fpath in iter_category_manifests(temp_dir, cat):
-            _stage_manifest_openapi_schema(
-                app_dir, temp_dir, fpath, staged, yaml12=yaml12
+            _stage_single_manifest_refs(
+                app_dir, temp_dir, cat, fpath, staged, yaml12=yaml12
             )
 
 
@@ -205,7 +378,7 @@ def _stage_archive_dir(
             shutil.copy2(cur, dst)
             staged.files.append(cur)
 
-    _stage_openapi_schemas(app_dir, temp_dir, staged, yaml12=yaml12)
+    _stage_manifest_references(app_dir, temp_dir, staged, yaml12=yaml12)
     if env_file is not None:
         shutil.copy2(env_file, temp_dir / "environment.json")
         staged.files.append(env_file)
@@ -334,6 +507,15 @@ def package_app_archive(
     output_zip = Path(output_zip).resolve()
     if not resolved_app_dir.is_dir():
         raise FileNotFoundError(f"App directory not found: {resolved_app_dir}")
+    for name in APP_CONFIG_FILENAMES:
+        _reject_symlink(resolved_app_dir / name, "archive source")
+    if not any(
+        (resolved_app_dir / name).is_file() for name in APP_CONFIG_FILENAMES
+    ):
+        names = ", ".join(APP_CONFIG_FILENAMES)
+        raise ValueError(
+            f"No recognized app manifest ({names}) found in {resolved_app_dir}."
+        )
 
     resolved_env_file: Path | None = None
     if env_file is not None:

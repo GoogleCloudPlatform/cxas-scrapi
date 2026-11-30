@@ -222,7 +222,7 @@ def test_package_rejects_symlinks_and_unresolved_bool(tmp_path: Path) -> None:
     assert not out_zip.exists()
 
 
-def test_package_resolves_tools_toolsets_and_ignores_external_schema(
+def test_package_resolves_tools_toolsets_and_rejects_external_schema(
     tmp_path: Path,
 ) -> None:
     external = tmp_path / "external_schema.yaml"
@@ -232,6 +232,18 @@ def test_package_resolves_tools_toolsets_and_ignores_external_schema(
     app_dir, env_file = _make_app(
         tmp_path,
         files={
+            "tools/shared.yaml": (
+                "openapi: 3.0.0\ninfo:\n  title: Shared In App\n"
+            ),
+            "tools/rel_api/rel_api.json": json.dumps(
+                {
+                    "displayName": "rel_api",
+                    "openApiTool": {
+                        "url": "https://rel.example.com",
+                        "openApiSchema": "../shared.yaml",
+                    },
+                }
+            ),
             "tools/crm_api/openapi.yaml": (
                 "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
             ),
@@ -241,15 +253,6 @@ def test_package_resolves_tools_toolsets_and_ignores_external_schema(
                     "openApiTool": {
                         "url": "$env_var",
                         "openApiSchema": "tools/crm_api/openapi.yaml",
-                    },
-                }
-            ),
-            "tools/ext_api/ext_api.json": json.dumps(
-                {
-                    "displayName": "ext_api",
-                    "openApiTool": {
-                        "url": "https://ext.example.com",
-                        "openApiSchema": "../external_schema.yaml",
                     },
                 }
             ),
@@ -294,21 +297,40 @@ def test_package_resolves_tools_toolsets_and_ignores_external_schema(
         tool = json.loads(zf.read("tools/crm_api/crm_api.json"))
         schema = zf.read("tools/crm_api/openapi.yaml").decode("utf-8")
         ts = json.loads(zf.read("toolsets/erp_conn/erp_conn.json"))
+        assert "tools/shared.yaml" in zf.namelist()
     assert tool["openApiTool"]["url"] == "https://crm.prod.example.com"
     assert "https://crm.prod.example.com" in schema
     assert "$env_var" not in schema
     assert ts["connectorToolset"]["connection"].endswith("connections/erp-prod")
-    # External schema is never read, modified, or packaged
+
+    # External OpenAPI schema reference outside app_dir is rejected
+    ext_dir = app_dir / "tools/ext_api"
+    ext_dir.mkdir(parents=True)
+    (ext_dir / "ext_api.json").write_text(
+        json.dumps(
+            {
+                "displayName": "ext_api",
+                "openApiTool": {
+                    "url": "https://ext.example.com",
+                    "openApiSchema": "../../external_schema.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ext_zip = tmp_path / "ext_fail.zip"
+    with pytest.raises(
+        ValueError,
+        match=r"\.\./\.\./external_schema\.yaml.*tools/ext_api/ext_api\.json",
+    ):
+        package_app_archive(app_dir, ext_zip, env_file)
+    assert not ext_zip.exists()
     assert external.read_text("utf-8") == ext_orig
 
 
 def test_package_rejects_output_zip_aliases_and_stages_confined_schema(
     tmp_path: Path,
 ) -> None:
-    shared_schema = tmp_path / "shared.yaml"
-    shared_orig = "openapi: 3.0.0\ninfo:\n  title: Shared\n"
-    shared_schema.write_text(shared_orig, encoding="utf-8")
-
     schema_orig = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
     app_dir, env_file = _make_app(
         tmp_path,
@@ -322,15 +344,6 @@ def test_package_rejects_output_zip_aliases_and_stages_confined_schema(
                     "openApiTool": {
                         "url": "$env_var",
                         "openApiSchema": "schemas/search.yaml",
-                    },
-                }
-            ),
-            "tools/ext_api/ext_api.json": json.dumps(
-                {
-                    "displayName": "ext_api",
-                    "openApiTool": {
-                        "url": "https://api.example.com",
-                        "openApiSchema": "../shared.yaml",
                     },
                 }
             ),
@@ -359,7 +372,6 @@ def test_package_rejects_output_zip_aliases_and_stages_confined_schema(
         app_dir / "APP.YAML",
         app_dir / "TOOLS/out.zip",
         hardlink_zip,
-        shared_schema,
         schema_file,
         app_dir / "SCHEMAS/SEARCH.YAML",
     ]
@@ -368,7 +380,6 @@ def test_package_rejects_output_zip_aliases_and_stages_confined_schema(
         with pytest.raises(ValueError, match="output_zip"):
             package_app_archive(app_dir, target, env_file)
     assert app_json.read_text("utf-8") == app_orig
-    assert shared_schema.read_text("utf-8") == shared_orig
     assert schema_file.read_text("utf-8") == schema_orig
 
     # Confined outside-root schema is staged & resolved, and top-level non-root zip is allowed
@@ -445,7 +456,7 @@ def test_package_app_archive_ignores_non_manifest_openapi_schema_refs(
         assert "samples/old.yaml" not in zf.namelist()
 
 
-def test_package_app_archive_protects_symlinked_outside_openapi_schema(
+def test_package_app_archive_rejects_symlinked_and_escaping_openapi_schema(
     tmp_path: Path,
 ) -> None:
     real_shared = tmp_path / "real_shared.yaml"
@@ -461,20 +472,35 @@ def test_package_app_archive_protects_symlinked_outside_openapi_schema(
             "tools/ext/ext.json": json.dumps(
                 {
                     "displayName": "ext",
-                    "openApiTool": {"openApiSchema": "../link_shared.yaml"},
+                    "openApiTool": {
+                        "openApiSchema": "../../../link_shared.yaml"
+                    },
                 }
             )
         },
     )
 
-    with pytest.raises(ValueError, match="output_zip"):
-        package_app_archive(app_dir, real_shared)
+    out_zip = tmp_path / "safe_out.zip"
+    with pytest.raises(ValueError, match=r"link_shared\.yaml.*escapes"):
+        package_app_archive(app_dir, out_zip)
+    assert not out_zip.exists()
     assert real_shared.read_text("utf-8") == real_orig
 
-    out_zip = package_app_archive(app_dir, tmp_path / "safe_out.zip")
-    with zipfile.ZipFile(out_zip, "r") as zf:
-        names = zf.namelist()
-        assert all("shared.yaml" not in name for name in names)
+    # In-app symlink referenced via OpenAPI schema is also rejected
+    (app_dir / "schemas").mkdir()
+    (app_dir / "schemas/link.yaml").symlink_to(real_shared)
+    (app_dir / "tools/ext/ext.json").write_text(
+        json.dumps(
+            {
+                "displayName": "ext",
+                "openApiTool": {"openApiSchema": "schemas/link.yaml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Symlinks are not permitted"):
+        package_app_archive(app_dir, out_zip)
+    assert not out_zip.exists()
     assert real_shared.read_text("utf-8") == real_orig
 
 
@@ -719,3 +745,119 @@ def test_package_app_archive_yaml12_flag_controls_yaml_boolean_coercion(
         parsed["variableDeclarations"][0]["schema"]["default"]
         == "https://api.example.com"
     )
+
+
+def test_package_app_archive_stages_referenced_dot_files_and_rejects_missing(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "dot_refs_app",
+        app_cfg={
+            "displayName": "Dot Refs App",
+            "globalInstruction": ".global.txt",
+        },
+        files={
+            ".global.txt": "Global prompt.\n",
+            ".DS_Store": "junk",
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "instruction": "agents/root/.prompt.txt",
+                    "beforeAgentCallbacks": [
+                        {"pythonCode": "agents/root/.cb.py"}
+                    ],
+                }
+            ),
+            "agents/root/.prompt.txt": "Agent prompt.\n",
+            "agents/root/.cb.py": "def before_agent_callback(ctx):\n    pass\n",
+            "tools/search/search.json": json.dumps(
+                {
+                    "displayName": "search",
+                    "pythonFunction": {
+                        "pythonCode": "tools/search/.generated.py"
+                    },
+                }
+            ),
+            "tools/search/.generated.py": "def search() -> dict:\n    return {}\n",
+            "tools/search/.unreferenced.py": "unused\n",
+            "tools/api/api.json": json.dumps(
+                {
+                    "displayName": "api",
+                    "openApiTool": {"openApiSchema": "tools/api/.schema.yaml"},
+                }
+            ),
+            "tools/api/.schema.yaml": "openapi: 3.0.0\npaths: {}\n",
+        },
+    )
+
+    out_zip = package_app_archive(app_dir, tmp_path / "dot_refs.zip")
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+    assert {
+        ".global.txt",
+        "agents/root/.prompt.txt",
+        "agents/root/.cb.py",
+        "tools/search/.generated.py",
+        "tools/api/.schema.yaml",
+    }.issubset(names)
+    assert ".DS_Store" not in names
+    assert "tools/search/.unreferenced.py" not in names
+
+    # Missing referenced dot-prefixed file fails fast
+    (app_dir / "tools/search/.generated.py").unlink()
+    missing_zip = tmp_path / "dot_missing.zip"
+    with pytest.raises(
+        ValueError,
+        match=r"tools/search/\.generated\.py.*tools/search/search\.json",
+    ):
+        package_app_archive(app_dir, missing_zip)
+    assert not missing_zip.exists()
+
+
+def test_package_app_archive_requires_recognized_app_manifest(
+    tmp_path: Path,
+) -> None:
+    empty_app = tmp_path / "no_manifest_app"
+    (empty_app / "agents/root").mkdir(parents=True)
+    (empty_app / "agents/root/root.json").write_text("{}", encoding="utf-8")
+    out_zip = tmp_path / "no_manifest.zip"
+    with pytest.raises(ValueError, match="No recognized app manifest"):
+        package_app_archive(empty_app, out_zip)
+    assert not out_zip.exists()
+
+
+def test_package_app_archive_preserves_guardrail_dot_callback_file(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "guardrail_dot_cb",
+        files={
+            "guardrails/g1/g1.json": json.dumps(
+                {
+                    "displayName": "g1",
+                    "enabled": True,
+                    "codeCallback": {
+                        "beforeAgentCallback": {
+                            "pythonCode": "guardrails/g1/.hidden_cb.py"
+                        }
+                    },
+                }
+            ),
+            "guardrails/g1/.hidden_cb.py": "def cb(ctx):\n    return None\n",
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "gr_dot.zip")
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+    assert "guardrails/g1/.hidden_cb.py" in names
+
+    (app_dir / "guardrails/g1/.hidden_cb.py").unlink()
+    missing_zip = tmp_path / "gr_dot_missing.zip"
+    with pytest.raises(
+        ValueError,
+        match=r"guardrails/g1/\.hidden_cb\.py.*guardrails/g1/g1\.json",
+    ):
+        package_app_archive(app_dir, missing_zip)
+    assert not missing_zip.exists()

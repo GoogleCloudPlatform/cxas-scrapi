@@ -26,12 +26,19 @@ import typing
 import warnings
 from pathlib import Path
 
+import yaml
+
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
     Rule,
     Severity,
     rule,
+)
+from cxas_scrapi.utils.yaml_utils import (
+    CONFIG_EXTENSIONS,
+    YAML_EXTENSIONS,
+    load_config_text,
 )
 
 FUNC_DEF_RE = re.compile(r"def\s+(\w+)\s*\(([^)]*)\)")
@@ -81,25 +88,31 @@ def _find_tool_ast_function(
     return fns[0]
 
 
+def _resolve_tool_config_path(file_path: Path) -> Path:
+    """Resolve the manifest path for a tool config or ``python_code.py``."""
+    if file_path.suffix.lower() in CONFIG_EXTENSIONS:
+        return file_path
+    tool_dir = file_path.parent.parent
+    return next(
+        (
+            cand
+            for ext in CONFIG_EXTENSIONS
+            if (cand := tool_dir / f"{tool_dir.name}{ext}").is_file()
+        ),
+        tool_dir / f"{tool_dir.name}.json",
+    )
+
+
 def _load_tool_config(file_path: Path) -> tuple[dict | None, Path | None]:
-    """Load the tool JSON config from the tool directory.
-
-    Tool layout: tools/<name>/python_function/python_code.py
-    JSON config: tools/<name>/<name>.json
-    """
-    if file_path.suffix == ".json":
-        json_path = file_path
-    else:
-        tool_dir = file_path.parent.parent
-        json_path = tool_dir / f"{tool_dir.name}.json"
-
-    if not json_path.exists():
-        return None, json_path
+    """Load the tool JSON/YAML config from the tool directory or flat file."""
+    cfg_path = _resolve_tool_config_path(file_path)
+    if not cfg_path.exists():
+        return None, cfg_path
     try:
-        data = json.loads(json_path.read_text())
-        return data if isinstance(data, dict) else None, json_path
-    except (json.JSONDecodeError, OSError):
-        return None, json_path
+        data = load_config_text(cfg_path, cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None, cfg_path
+    except (json.JSONDecodeError, yaml.YAMLError, OSError, UnicodeDecodeError):
+        return None, cfg_path
 
 
 @rule("tools")
@@ -455,29 +468,44 @@ class ToolDisplayNameUnreferenced(Rule):
         if not display_name:
             return []
 
-        # tools/<name>/python_function/python_code.py → 4 levels to app root
-        if file_path.suffix == ".json":
-            app_root = file_path.parent.parent.parent
+        # tools/<name>.{json,yaml} -> 2 levels; tools/<name>/<name>.* -> 3;
+        # tools/<name>/python_function/python_code.py -> 4 levels to app root.
+        if file_path.suffix.lower() in CONFIG_EXTENSIONS:
+            is_flat = file_path.parent.name == "tools"
+            app_root = (
+                file_path.parent.parent
+                if is_flat
+                else file_path.parent.parent.parent
+            )
+            tool_id = json_path.stem if is_flat else json_path.parent.name
+            own_dir = json_path if is_flat else json_path.parent
         else:
             app_root = file_path.parent.parent.parent.parent
+            tool_id = json_path.parent.name
+            own_dir = json_path.parent
         agents_dir = app_root / "agents"
         if not agents_dir.exists():
             return []
 
-        candidate_names = {display_name, json_path.parent.name}
+        candidate_names = {display_name, tool_id}
         referenced = any(
             bool(
                 candidate_names
-                & set(json.loads(agent_json.read_text()).get("tools", []))
+                & {
+                    t
+                    for t in (agent_cfg.get("tools") or [])
+                    if isinstance(t, str)
+                }
             )
-            for agent_dir in agents_dir.iterdir()
-            if agent_dir.is_dir()
-            for agent_json in [agent_dir / f"{agent_dir.name}.json"]
-            if agent_json.exists()
+            for _name, (_cfg_path, agent_cfg) in context.get_category_manifests(
+                "agents", file_path
+            ).items()
+            if isinstance(agent_cfg, dict)
+            and isinstance(agent_cfg.get("tools"), list)
         )
         if not referenced:
             referenced = _is_tool_referenced_in_code_or_guardrails(
-                app_root, candidate_names, json_path.parent
+                app_root, candidate_names, own_dir
             )
 
         if not referenced:
@@ -830,31 +858,29 @@ class ToolConfigInvalid(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.suffix == ".json":
-            json_path = file_path
-        else:
-            tool_dir = file_path.parent.parent
-            json_path = tool_dir / f"{tool_dir.name}.json"
-
-        if not json_path.exists():
+        cfg_path = _resolve_tool_config_path(file_path)
+        if not cfg_path.exists():
             return []
 
-        rel = str(json_path.relative_to(context.project_root))
+        rel = str(cfg_path.relative_to(context.project_root))
+        fmt = "YAML" if cfg_path.suffix.lower() in YAML_EXTENSIONS else "JSON"
 
         try:
-            data = json.loads(json_path.read_text())
-        except json.JSONDecodeError as e:
+            data = load_config_text(
+                cfg_path, cfg_path.read_text(encoding="utf-8")
+            )
+        except (json.JSONDecodeError, yaml.YAMLError) as e:
             return [
                 self.make_result(
                     file=rel,
-                    message=f"Tool JSON configuration has invalid syntax: {e}",
+                    message=f"Tool {fmt} configuration has invalid syntax: {e}",
                 )
             ]
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
             return [
                 self.make_result(
                     file=rel,
-                    message=f"Failed to read tool JSON configuration: {e}",
+                    message=f"Failed to read tool {fmt} configuration: {e}",
                 )
             ]
 
@@ -863,12 +889,12 @@ class ToolConfigInvalid(Rule):
                 self.make_result(
                     file=rel,
                     message=(
-                        "Tool JSON configuration must be a JSON "
+                        f"Tool {fmt} configuration must be a {fmt} "
                         f"dictionary/object, got {type(data).__name__}"
                     ),
                     fix=(
-                        "Ensure the configuration file starts with '{' "
-                        "and ends with '}'"
+                        "Ensure the configuration file defines a mapping/"
+                        "object at top level"
                     ),
                 )
             ]
@@ -933,10 +959,10 @@ class CompositeToolConversationalPacing(Rule):
                 return m.group(1), line
             return None, 1
 
-        if file_path.suffix == ".json":
+        if file_path.suffix.lower() in CONFIG_EXTENSIONS:
             try:
-                data = json.loads(content)
-            except json.JSONDecodeError:
+                data = load_config_text(file_path, content)
+            except (json.JSONDecodeError, yaml.YAMLError):
                 return None, 1
             if not isinstance(data, dict):
                 return None, 1
@@ -959,11 +985,15 @@ class CompositeToolConversationalPacing(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        # Determine tool name from directory layout (Python or JSON tool)
+        # Determine tool name from directory layout (Python or JSON/YAML tool)
         if file_path.suffix == ".py":
             tool_name = file_path.parent.parent.name
-        elif file_path.suffix == ".json":
-            tool_name = file_path.parent.name
+        elif file_path.suffix.lower() in CONFIG_EXTENSIONS:
+            tool_name = (
+                file_path.stem
+                if file_path.parent.name == "tools"
+                else file_path.parent.name
+            )
         else:
             return []
 

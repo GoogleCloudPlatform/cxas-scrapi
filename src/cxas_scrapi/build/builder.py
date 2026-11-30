@@ -49,6 +49,7 @@ from cxas_scrapi.build.manifests import (
     validate_app_overlay_mapping,
 )
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
@@ -85,8 +86,14 @@ _CORE_MANIFESTS_DIRNAME = "manifests"
 _BUILD_MARKER_FILE = ".cxas-build-output"
 _DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
 _ILLEGAL_COND_MARKERS = ("Conditional tag", "Unbalanced", "Unknown conditional")
+_IDENTITY_COND_ERR = (
+    "Conditional tag kind '{}' is not allowed inside resource identity fields "
+    "(displayName/name); use Channel or Profile conditionals instead."
+)
 _MISSING_IDENTITY = object()
+_MISSING_ID_PAIR: _IdPair = (_MISSING_IDENTITY, _MISSING_IDENTITY, ())
 _IDENTITY_KEYS = frozenset({"displayName", "display_name", "name"})
+_FSTRING_CONV_RE = re.compile(r"(!\s*[rsa]\s*)$")
 _DISPLAY_NAME_KEYS = ("displayName", "display_name")
 # CES tool sub-containers whose ``name`` identifies a tool that has no
 # top-level displayName (mirrors ``env_vars._TOOL_NAME_CONTAINERS``).
@@ -176,27 +183,21 @@ class _StagingContext:
     )
 
 
-def _merge_one(
-    target: ConfigMap, key: str, val: Any, *, delete_none: bool
-) -> None:
-    if delete_none and val is None:
-        target.pop(key, None)
-        return
-    existing = target.get(key)
-    if isinstance(val, Mapping) and (
-        delete_none or isinstance(existing, Mapping)
-    ):
-        nested: ConfigMap = existing if isinstance(existing, dict) else {}
-        target[key] = _merge_into(nested, val, delete_none=delete_none)
-        return
-    target[key] = copy.deepcopy(val)
-
-
 def _merge_into(
     target: ConfigMap, layer: Mapping[str, Any], *, delete_none: bool
 ) -> ConfigMap:
     for key, val in layer.items():
-        _merge_one(target, key, val, delete_none=delete_none)
+        if delete_none and val is None:
+            target.pop(key, None)
+            continue
+        existing = target.get(key)
+        if isinstance(val, Mapping) and (
+            delete_none or isinstance(existing, Mapping)
+        ):
+            nested: ConfigMap = existing if isinstance(existing, dict) else {}
+            target[key] = _merge_into(nested, val, delete_none=delete_none)
+        else:
+            target[key] = copy.deepcopy(val)
     return target
 
 
@@ -211,13 +212,6 @@ def merge_app_config(
         if layer is not None:
             _merge_into(merged, layer, delete_none=delete_none)
     return merged
-
-
-def deep_merge(
-    target: Mapping[str, Any], overrides: Mapping[str, Any]
-) -> ConfigMap:
-    """Recursively merge ``overrides`` into a deep copy of ``target``."""
-    return merge_app_config(target, overrides, delete_none=False)
 
 
 def _resolve_env_field(
@@ -256,14 +250,6 @@ def _render_env_template(
     return "".join(parts)
 
 
-def _raise_identity_cond_error(dyn_kind: str) -> None:
-    raise BuildError(
-        f"Conditional tag kind '{dyn_kind}' is not allowed inside resource "
-        "identity fields (displayName/name); use Channel or Profile "
-        "conditionals instead."
-    )
-
-
 def _try_resolve_key_tokens(
     raw_key: Any, renderer: _BuildRenderer | None
 ) -> Any:
@@ -272,10 +258,6 @@ def _try_resolve_key_tokens(
     with contextlib.suppress(BuildError):
         return renderer.substitute_tokens(raw_key)
     return raw_key
-
-
-def _canonical_identity_key(key: Any) -> Any:
-    return "displayName" if key == "display_name" else key
 
 
 def _tool_container_names(
@@ -289,9 +271,6 @@ def _tool_container_names(
     )
 
 
-_MISSING_ID_PAIR: _IdPair = (_MISSING_IDENTITY, _MISSING_IDENTITY, ())
-
-
 def _extract_identity_pair(
     data: Any, renderer: _BuildRenderer | None = None
 ) -> _IdPair:
@@ -302,7 +281,8 @@ def _extract_identity_pair(
         "displayName": _MISSING_IDENTITY,
     }
     for raw_k, val in data.items():
-        key = _canonical_identity_key(_try_resolve_key_tokens(raw_k, renderer))
+        rk = _try_resolve_key_tokens(raw_k, renderer)
+        key = "displayName" if rk == "display_name" else rk
         if isinstance(key, str) and key in pair:
             pair[key] = val
     return pair["name"], pair["displayName"], _tool_container_names(data)
@@ -316,14 +296,10 @@ def _has_duplicate_root_identity(
         if not isinstance(root, yaml.MappingNode):
             return False
         keys = [
-            resolved
+            "displayName" if rk == "display_name" else rk
             for key_node, _ in root.value
             if isinstance(key_node, yaml.ScalarNode)
-            and (
-                resolved := _canonical_identity_key(
-                    _try_resolve_key_tokens(key_node.value, renderer)
-                )
-            )
+            and (rk := _try_resolve_key_tokens(key_node.value, renderer))
             in _IDENTITY_KEYS
         ]
         return len(keys) != len(set(keys))
@@ -339,16 +315,16 @@ def _verify_branch_identity(
     ignore_yaml_error: bool = False,
 ) -> None:
     if _has_duplicate_root_identity(branch_text, renderer):
-        _raise_identity_cond_error(dyn_kind)
+        raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
     branch_data: Any = None
     with contextlib.suppress(yaml.YAMLError):
         branch_data = yaml.load(branch_text, Loader=Yaml12SafeLoader)
     if not isinstance(branch_data, dict):
         if not ignore_yaml_error:
-            _raise_identity_cond_error(dyn_kind)
+            raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
         return
     if _extract_identity_pair(branch_data, renderer) != base_ids:
-        _raise_identity_cond_error(dyn_kind)
+        raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
 
 
 def _assert_cond_stack_empty(
@@ -705,8 +681,184 @@ def _render_bytes_literal(val: bytes, substitute: Callable[[str], str]) -> str:
     return repr(out)
 
 
+def _skip_py_string_literal(body: str, start: int) -> int:
+    q = (
+        body[start : start + 3]
+        if body[start : start + 3] in ('"""', "'''")
+        else body[start]
+    )
+    i = start + len(q)
+    while i < len(body):
+        if body[i] == "\\":
+            i += 2
+            continue
+        if body.startswith(q, i):
+            return i + len(q)
+        i += 1
+    return len(body)
+
+
+def _scan_fstring_expr_end(body: str, start: int) -> tuple[int, int | None]:
+    depth = 0
+    colon_idx: int | None = None
+    i = start
+    while i < len(body):
+        ch = body[i]
+        if ch in ("'", '"'):
+            i = _skip_py_string_literal(body, i)
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if ch == "}" and depth == 0:
+                return i, colon_idx
+            depth = max(0, depth - 1)
+        elif depth == 0 and colon_idx is None and ch == ":":
+            if body[i : i + 2] == ":=":
+                i += 2
+                continue
+            colon_idx = i
+        i += 1
+    return -1, colon_idx
+
+
+def _split_expr_and_conversion(raw_expr: str) -> tuple[str, str]:
+    conv = ""
+    expr = raw_expr
+    if m := _FSTRING_CONV_RE.search(expr):
+        conv = m.group(1)
+        expr = expr[: m.start()]
+    stripped = expr.rstrip()
+    if stripped.endswith("=") and not stripped.endswith(
+        ("==", "!=", "<=", ">=")
+    ):
+        eq_idx = expr.rfind("=")
+        return expr[:eq_idx], f"{expr[eq_idx:]}{conv}"
+    return expr, conv
+
+
+def _pick_legacy_expr_quote(val: str, outer_quote: str) -> str | None:
+    alt = "'" if outer_quote[0] == '"' else '"'
+    for q in (alt, alt * 3):
+        if q in val or (len(q) == 1 and "\n" in val) or val.endswith(alt):
+            continue
+        cand = f"{q}{val}{q}"
+        with contextlib.suppress(SyntaxError, ValueError):
+            if ast.literal_eval(cand) == val:
+                return cand
+    return None
+
+
+def _format_legacy_expr_string(
+    val: str, outer_quote: str, path: Path, line_no: int
+) -> str:
+    if "\\" in val or "\r" in val:
+        raise BuildError(
+            f"{path}:{line_no}: Backslash is not permitted inside f-string "
+            "expression on Python < 3.12."
+        )
+    if outer_quote in val or (len(outer_quote) == 1 and "\n" in val):
+        raise BuildError(
+            f"{path}:{line_no}: Cannot safely substitute value containing "
+            "outer quote or newline into f-string expression on Python < 3.12."
+        )
+    if (cand := _pick_legacy_expr_quote(val, outer_quote)) is not None:
+        return cand
+    raise BuildError(
+        f"{path}:{line_no}: Cannot safely substitute value into f-string "
+        "expression on Python < 3.12 without backslash or conflicting quote."
+    )
+
+
+def _render_legacy_fstring_expr(
+    raw_expr: str,
+    outer_quote: str,
+    path: Path,
+    line_no: int,
+    substitute: Callable[[str], str],
+) -> str:
+    if "@@" not in raw_expr:
+        return raw_expr
+    expr_src, suffix = _split_expr_and_conversion(raw_expr)
+    edits = _collect_python_edits(
+        expr_src, path, substitute, legacy_expr_quote=outer_quote
+    )
+    rendered = expr_src
+    for start_off, end_off, repl in reversed(edits):
+        rendered = rendered[:start_off] + repl + rendered[end_off:]
+    if "\\" in rendered:
+        raise BuildError(
+            f"{path}:{line_no}: Backslash is not permitted inside f-string "
+            "expression on Python < 3.12."
+        )
+    return f"{rendered}{suffix}"
+
+
+def _render_legacy_fstring_body(
+    body: str,
+    quote: str,
+    path: Path,
+    line_no: int,
+    substitute: Callable[[str], str],
+    *,
+    is_raw: bool,
+) -> str:
+    parts: list[str] = []
+    lit_start = 0
+    i = 0
+    while i < len(body):
+        if body[i : i + 2] in ("{{", "}}"):
+            i += 2
+            continue
+        if body[i] != "{":
+            i += 1
+            continue
+        if i > lit_start:
+            parts.append(
+                _substitute_fstring_segment(
+                    body[lit_start:i], quote, substitute, is_raw=is_raw
+                )
+            )
+        close_idx, colon_idx = _scan_fstring_expr_end(body, i + 1)
+        if close_idx < 0:
+            raise BuildError(
+                f"{path}:{line_no}: invalid Python syntax: unmatched '{{' "
+                "in f-string."
+            )
+        raw_expr = body[
+            i + 1 : colon_idx if colon_idx is not None else close_idx
+        ]
+        rendered_expr = _render_legacy_fstring_expr(
+            raw_expr, quote, path, line_no, substitute
+        )
+        if colon_idx is not None:
+            spec = _render_legacy_fstring_body(
+                body[colon_idx + 1 : close_idx],
+                quote,
+                path,
+                line_no,
+                substitute,
+                is_raw=is_raw,
+            )
+            parts.append(f"{{{rendered_expr}:{spec}}}")
+        else:
+            parts.append(f"{{{rendered_expr}}}")
+        i = lit_start = close_idx + 1
+    if lit_start < len(body):
+        parts.append(
+            _substitute_fstring_segment(
+                body[lit_start:], quote, substitute, is_raw=is_raw
+            )
+        )
+    return "".join(parts)
+
+
 def _render_string_token(
-    tok: tokenize.TokenInfo, path: Path, substitute: Callable[[str], str]
+    tok: tokenize.TokenInfo,
+    path: Path,
+    substitute: Callable[[str], str],
+    *,
+    legacy_expr_quote: str | None = None,
 ) -> str:
     prefix, quote = _split_py_string_prefix(tok.string)
     if not quote:
@@ -715,10 +867,20 @@ def _render_string_token(
         val = ast.literal_eval(tok.string)
         if isinstance(val, bytes):
             return _render_bytes_literal(val, substitute)
-        return repr(substitute(val))
+        rendered_val = substitute(val)
+        if legacy_expr_quote is not None:
+            return _format_legacy_expr_string(
+                rendered_val, legacy_expr_quote, path, tok.start[0]
+            )
+        return repr(rendered_val)
     body = tok.string[len(prefix) + len(quote) : -len(quote)]
-    new_body = _substitute_fstring_segment(
-        body, quote, substitute, is_raw="r" in prefix.lower()
+    new_body = _render_legacy_fstring_body(
+        body,
+        quote,
+        path,
+        tok.start[0],
+        substitute,
+        is_raw="r" in prefix.lower(),
     )
     return f"{prefix}{quote}{new_body}{quote}"
 
@@ -746,11 +908,11 @@ def _render_non_string_token(
 def _advance_fstring_stack(
     tok: tokenize.TokenInfo, fstring_stack: list[tuple[str, str]]
 ) -> bool:
-    if tok.type == _FSTRING_START:
+    if _FSTRING_START is not None and tok.type == _FSTRING_START:
         prefix, quote = _split_py_string_prefix(tok.string)
         if quote:
             fstring_stack.append((prefix, quote))
-    elif tok.type == _FSTRING_END:
+    elif _FSTRING_END is not None and tok.type == _FSTRING_END:
         if fstring_stack:
             fstring_stack.pop()
     else:
@@ -759,7 +921,11 @@ def _advance_fstring_stack(
 
 
 def _collect_python_edits(
-    text: str, path: Path, substitute: Callable[[str], str]
+    text: str,
+    path: Path,
+    substitute: Callable[[str], str],
+    *,
+    legacy_expr_quote: str | None = None,
 ) -> list[tuple[int, int, str]]:
     offsets = list(itertools.accumulate(map(len, io.StringIO(text)), initial=0))
     try:
@@ -775,7 +941,9 @@ def _collect_python_edits(
         start_off = offsets[tok.start[0] - 1] + tok.start[1]
         end_off = offsets[tok.end[0] - 1] + tok.end[1]
         replacement = (
-            _render_string_token(tok, path, substitute)
+            _render_string_token(
+                tok, path, substitute, legacy_expr_quote=legacy_expr_quote
+            )
             if tok.type == tokenize.STRING
             else _render_non_string_token(tok, path, fstring_stack, substitute)
         )
@@ -953,7 +1121,7 @@ def _check_inline_dynamic_key(
         for f in (False, True)
     ]
     if any(_try_resolve_key_tokens(v, r) in _IDENTITY_KEYS for v in vals):
-        _wrap(cfg_path, _raise_identity_cond_error, dyn)
+        raise BuildError(f"{cfg_path}: {_IDENTITY_COND_ERR.format(dyn)}")
 
 
 def _resolve_identity_key(
@@ -1002,7 +1170,9 @@ def _extract_rendered_config_identities(
         if identity_key is None:
             continue
         rendered_val = _wrap(cfg_path, renderer.render_data, raw_val)
-        pair[_canonical_identity_key(identity_key)] = rendered_val
+        pair[
+            "displayName" if identity_key == "display_name" else identity_key
+        ] = rendered_val
         _record_identity_ids(identity_key, rendered_val, ids)
     containers = _tool_container_names(
         data, lambda v: _wrap(cfg_path, renderer.render_data, v)
@@ -1082,7 +1252,7 @@ def _validate_build_paths(
     _validate_output_target(out_dir, "directory", require_marker=True)
 
 
-def _swap_staging_dir(staging_dir: Path, out_dir: Path) -> None:
+def _swap_staging_dir(staging_dir: Path, out_dir: Path) -> Path | None:
     backup_dir: Path | None = None
     if out_dir.exists():
         backup_dir = Path(
@@ -1096,8 +1266,18 @@ def _swap_staging_dir(staging_dir: Path, out_dir: Path) -> None:
         if backup_dir and backup_dir.exists() and not out_dir.exists():
             backup_dir.rename(out_dir)
         raise
-    if backup_dir and backup_dir.exists():
-        shutil.rmtree(backup_dir)
+    return backup_dir
+
+
+def _rollback_swapped_targets(
+    swapped: list[tuple[Path, Path | None]],
+) -> None:
+    for out_dir, backup_dir in reversed(swapped):
+        if out_dir.exists():
+            shutil.rmtree(out_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists():
+            with contextlib.suppress(OSError):
+                backup_dir.rename(out_dir)
 
 
 def _matches_resource_ref(
@@ -1155,12 +1335,15 @@ def _collect_raw_identity_ids(
 
 
 def _is_resource_config_file(rel_path: Path, collection: str) -> bool:
-    return (
-        len(rel_path.parts) == 3
-        and rel_path.parts[0] == collection
-        and rel_path.stem == rel_path.parts[1]
-        and rel_path.suffix in CONFIG_EXTENSIONS
-    )
+    if (
+        rel_path.suffix not in CONFIG_EXTENSIONS
+        or not rel_path.parts
+        or rel_path.parts[0] != collection
+    ):
+        return False
+    if len(rel_path.parts) == 2:  # noqa: PLR2004
+        return bool(rel_path.stem)
+    return len(rel_path.parts) == 3 and rel_path.stem == rel_path.parts[1]  # noqa: PLR2004
 
 
 def _assert_rendered_resource_not_disabled(
@@ -1262,15 +1445,19 @@ def _inspect_resource_entry(
     col: str,
     renderer: _BuildRenderer,
 ) -> _InspectedResource:
-    cfg = next(
-        (
-            c
-            for s in CONFIG_EXTENSIONS
-            if (c := entry / f"{entry.name}{s}").is_file()
-        ),
-        None,
-    )
-    raw_ids: set[str] = {entry.name}
+    if entry.is_file():
+        entry_id, cfg = entry.stem, entry
+    else:
+        entry_id = entry.name
+        cfg = next(
+            (
+                c
+                for s in CONFIG_EXTENSIONS
+                if (c := entry / f"{entry.name}{s}").is_file()
+            ),
+            None,
+        )
+    raw_ids: set[str] = {entry_id}
     if cfg is None:
         m = _matches_any_disabled(frozenset(raw_ids), disabled_set, col)
         return _InspectedResource(entry, None, m, raw_ids, set(), None)
@@ -1281,9 +1468,7 @@ def _inspect_resource_entry(
     )
     all_ids = raw_ids | r_ids
     m = m_raw or _matches_any_disabled(frozenset(all_ids), disabled_set, col)
-    return _InspectedResource(
-        entry, cfg, m, all_ids, {entry.name} | r_ids, pair
-    )
+    return _InspectedResource(entry, cfg, m, all_ids, {entry_id} | r_ids, pair)
 
 
 def _register_unique_identifiers(
@@ -1311,7 +1496,10 @@ def _apply_resource_outcome(
 ) -> None:
     if info.matched:
         pruned.update(info.all_ids)
-        shutil.rmtree(info.entry)
+        if info.entry.is_dir():
+            shutil.rmtree(info.entry)
+        else:
+            info.entry.unlink()
     elif info.cfg_path is not None:
         surviving.update(info.surviving_ids)
         if info.expected_pair is not None:
@@ -1331,7 +1519,16 @@ def _prune_resource_dir(
     if not res_dir.exists():
         return frozenset(pruned), frozenset(surviving)
     dis_set, owners, inspected = frozenset(disabled), {}, []
-    for entry in sorted(p for p in res_dir.iterdir() if p.is_dir()):
+    candidates = sorted(
+        p
+        for p in res_dir.iterdir()
+        if not p.name.startswith(".")
+        and (
+            p.is_dir()
+            or (p.is_file() and p.suffix in CONFIG_EXTENSIONS and p.stem)
+        )
+    )
+    for entry in candidates:
         info = _inspect_resource_entry(entry, dis_set, col, renderer)
         _register_unique_identifiers(owners, entry.name, info.all_ids, col)
         inspected.append(info)
@@ -1651,7 +1848,7 @@ def _prepare_env_json(data: Any, path: Path, ctx: _StagingContext) -> Any:
             f"got {type(data).__name__}."
         )
     prepared = (
-        deep_merge(data, ctx.env_manifest.overrides)
+        merge_app_config(data, ctx.env_manifest.overrides, delete_none=False)
         if ctx.env_manifest.overrides
         else data
     )
@@ -1817,16 +2014,6 @@ def _render_single_file(path: Path, ctx: _StagingContext) -> list[str]:
     return []
 
 
-def _validate_app_schema(
-    data: Mapping[str, Any], staging_dir: Path
-) -> list[str]:
-    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
-        validate_app_config_data,
-    )
-
-    return validate_app_config_data(data, staging_dir)
-
-
 def _compute_base_app_errors(
     core_snapshot: ConfigMap, ctx: _StagingContext
 ) -> set[str]:
@@ -1835,7 +2022,7 @@ def _compute_base_app_errors(
         base_data[_KEY_ROOT_AGENT] = ctx.channel_caps.entry_agent
     with contextlib.suppress(BuildError):
         _apply_profile_sections(base_data, ctx.profile)
-    return set(_validate_app_schema(base_data, ctx.staging_dir))
+    return set(validate_app_config_data(base_data, ctx.staging_dir))
 
 
 def _format_app_validation_error(
@@ -1871,7 +2058,7 @@ def _validate_single_app_config(
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise BuildError(f"{app_cfg_path}: invalid YAML: {exc}") from exc
     errors = (
-        _validate_app_schema(data, ctx.staging_dir)
+        validate_app_config_data(data, ctx.staging_dir)
         if isinstance(data, Mapping)
         else [f"expected a mapping, got {type(data).__name__}"]
     )
@@ -1898,14 +2085,17 @@ def _validate_final_app_configs(ctx: _StagingContext) -> None:
         c for f in APP_CONFIG_FILENAMES if (c := ctx.staging_dir / f).is_file()
     ]
     if not paths:
+        names = ", ".join(APP_CONFIG_FILENAMES)
         if ctx.app_layers:
-            names = ", ".join(APP_CONFIG_FILENAMES)
             raise BuildError(
                 f"{ctx.env_source_label}: '{FIELD_ENV_APP}:' overrides "
                 f"configured, but no app config ({names}) found in core "
                 "directory."
             )
-        return
+        raise BuildError(
+            f"No recognized app manifest ({names}) found in core directory "
+            f"'{ctx.core_dir}'."
+        )
     for p in paths:
         _validate_single_app_config(p, ctx)
 
@@ -2115,6 +2305,7 @@ def _build_targets(
         _validate_build_paths(core_dir, manifests.root, out_dir)
     created: list[Path] = []
     staged: list[tuple[Path, BuildReport]] = []
+    swapped: list[tuple[Path, Path | None]] = []
     try:
         for target, out_dir in targets:
             _mkdirs_tracked(out_dir.parent, created)
@@ -2128,14 +2319,19 @@ def _build_targets(
                 )
             )
         for idx, (staging, report) in enumerate(staged):
-            _swap_staging_dir(staging, report.out_dir)
+            backup = _swap_staging_dir(staging, report.out_dir)
+            swapped.append((report.out_dir, backup))
             staged[idx] = (report.out_dir, report)
     except BaseException:
+        _rollback_swapped_targets(swapped)
         for staging, report in staged:
             if staging != report.out_dir:
                 shutil.rmtree(staging, ignore_errors=True)
         _remove_empty_dirs(created)
         raise
+    for _out_dir, backup in swapped:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
     return [report for _, report in staged]
 
 

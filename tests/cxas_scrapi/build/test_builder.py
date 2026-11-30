@@ -21,16 +21,19 @@ import filecmp
 import json
 import os
 import shutil
+import tokenize
 import zipfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 
+from cxas_scrapi.build import builder as builder_mod
 from cxas_scrapi.build.builder import (
     BuildError,
+    _render_python_source,
+    _render_string_token,
     build_all,
-    deep_merge,
     merge_app_config,
 )
 from cxas_scrapi.build.manifests import ManifestError
@@ -68,6 +71,7 @@ from tests.cxas_scrapi.build_fixtures import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -292,10 +296,10 @@ def test_malformed_tokens_conditionals_and_modalities_fail_fast(
         ws.build()
 
 
-def test_deep_merge_and_merge_app_config_semantics_and_immutability() -> None:
+def test_merge_app_config_semantics_and_immutability() -> None:
     tgt = {"keep": [1, 2], "n": {"k": {"a": [10]}, "r": ["old"]}}
     ovr = {"add": {"x": [100]}, "n": {"b": {"c": [20]}, "r": ["new"]}}
-    m = deep_merge(tgt, ovr)
+    m = merge_app_config(tgt, ovr, delete_none=False)
     assert m == {
         "keep": [1, 2],
         "add": {"x": [100]},
@@ -1868,7 +1872,7 @@ def test_validate_app_config_data_does_not_read_cwd_or_symlinks(
     )
 
 
-def test_build_zip_non_sibling_out_does_not_mutate_external_openapi_schema(
+def test_build_zip_rejects_external_openapi_schema_without_mutating_it(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -1883,7 +1887,7 @@ def test_build_zip_non_sibling_out_does_not_mutate_external_openapi_schema(
             "displayName": "ext_openapi",
             "openApiTool": {
                 "name": "ext_openapi",
-                "openApiSchema": "../shared_env.yaml",
+                "openApiSchema": "../../shared_env.yaml",
             },
         },
     )
@@ -1897,9 +1901,12 @@ def test_build_zip_non_sibling_out_does_not_mutate_external_openapi_schema(
             }
         },
     )
-    rep = ws.build(tmp_path / "dist/profile_1/digital_app", zip_=True)
-    assert rep.zip_path is not None
-    assert rep.zip_path.is_file()
+    out_dir = tmp_path / "dist/profile_1/digital_app"
+    with pytest.raises(
+        BuildError, match=r"shared_env\.yaml.*(?:escapes|not found)"
+    ):
+        ws.build(out_dir, zip_=True)
+    assert not out_dir.exists()
     assert ext_schema.read_text(encoding="utf-8") == original
 
 
@@ -2359,3 +2366,217 @@ def test_yaml_dynamic_conditional_around_nameless_tool_container_allowed(
     rendered = _ry(out.out_dir / "tools/cond_tool/cond_tool.yaml")
     assert rendered["displayName"] == "Cond Tool"
     assert rendered["openApiTool"]["url"] == "https://example.com"
+
+
+def test_build_prunes_flat_tool_manifests_and_detects_flat_collisions(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/disabled_flat.yaml",
+        "displayName: Disabled Flat Tool\n"
+        "openApiTool:\n  url: https://example.com\n",
+    )
+    ws.w(
+        "tools/kept_flat.yml",
+        'displayName: "@@profile.display_name@@ Flat"\n'
+        "openApiTool:\n  url: https://example.com\n",
+    )
+    ws.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: (
+            d["channels"]["DIGITAL_APP"]
+            .setdefault("disabled_tools", [])
+            .append("Disabled Flat Tool")
+        ),
+    )
+    ws.w(
+        "agents/default_agent/default_agent.json",
+        {
+            "displayName": "default_agent",
+            "tools": ["active_tool", "disabled_flat", "kept_flat"],
+        },
+    )
+
+    rep = ws.build("out_flat_prune", ch="DIGITAL_APP")
+    assert not (rep.out_dir / "tools/disabled_flat.yaml").exists()
+    assert (rep.out_dir / "tools/kept_flat.yml").is_file()
+    assert _ry(rep.out_dir / "tools/kept_flat.yml")["displayName"] == (
+        "Profile One Flat"
+    )
+    agent_cfg = _rj(rep.out_dir / "agents/default_agent/default_agent.json")
+    assert "disabled_flat" not in agent_cfg["tools"]
+    assert "kept_flat" in agent_cfg["tools"]
+
+    # Ambiguous flat + flat stem collision raises BuildError
+    ws.w("tools/kept_flat.json", {"displayName": "Duplicate Flat"})
+    with pytest.raises(BuildError, match="Ambiguous tools identifier"):
+        ws.build("out_flat_collision", ch="DIGITAL_APP")
+
+
+def test_build_requires_recognized_app_manifest_without_env_app(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    (ws.core / "app.json").unlink()
+    with pytest.raises(BuildError, match="No recognized app manifest"):
+        ws.build("out_no_app")
+
+
+def test_build_all_rolls_back_first_target_when_second_swap_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    out_root = tmp_path / "dist_atomic"
+    first_reports = build_all(ws.core, ws.manifests, out_root, "prod")
+    assert len(first_reports) >= 2
+    first_out = first_reports[0].out_dir
+    second_out = first_reports[1].out_dir
+    orig_first_gi = (first_out / "global_instruction.txt").read_text("utf-8")
+    orig_second_gi = (second_out / "global_instruction.txt").read_text("utf-8")
+
+    # Mutate core so v2 has visibly different content
+    ws.w("global_instruction.txt", "V2 CONTENT @@profile.display_name@@\n")
+
+    real_swap = builder_mod._swap_staging_dir
+    calls = 0
+
+    def _fail_on_second(staging_dir: Path, out_dir: Path) -> Path | None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated swap failure on second target")
+        return real_swap(staging_dir, out_dir)
+
+    monkeypatch.setattr(builder_mod, "_swap_staging_dir", _fail_on_second)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        build_all(ws.core, ws.manifests, out_root, "prod")
+
+    assert (first_out / "global_instruction.txt").read_text("utf-8") == (
+        orig_first_gi
+    )
+    assert (second_out / "global_instruction.txt").read_text("utf-8") == (
+        orig_second_gi
+    )
+    leftover = [
+        p.name
+        for p in out_root.rglob("*")
+        if ".bak-" in p.name or ".tmp-" in p.name
+    ]
+    assert leftover == []
+
+
+def test_legacy_fstring_expression_literal_substitution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dummy_path = tmp_path / "tool.py"
+
+    def _sub(value: str) -> Callable[[str], str]:
+        return lambda s: s.replace("@@profile.name@@", value)
+
+    # 1. Expression literal with {1 + 1} is NOT brace-doubled; literal text IS
+    tok_braces = tokenize.TokenInfo(
+        tokenize.STRING,
+        """f"{str('@@profile.name@@')} and @@profile.name@@" """,
+        (1, 0),
+        (1, 51),
+        "",
+    )
+    # Strip trailing space from token string for clean TokenInfo
+    tok_braces = tok_braces._replace(string=tok_braces.string.strip())
+    rendered_braces = _render_string_token(
+        tok_braces, dummy_path, _sub("{1 + 1}")
+    )
+    ns: dict[str, Any] = {}
+    exec(f"out = {rendered_braces}", ns)
+    assert ns["out"] == "{1 + 1} and {1 + 1}"
+
+    # 2. Inner quote value uses valid pre-PEP 701 quoting without backslash
+    tok_quote = tokenize.TokenInfo(
+        tokenize.STRING,
+        """f"{str('@@profile.name@@')}" """,
+        (1, 0),
+        (1, 29),
+        "",
+    )
+    tok_quote = tok_quote._replace(string=tok_quote.string.strip())
+    rendered_quote = _render_string_token(
+        tok_quote, dummy_path, _sub("O'Brien")
+    )
+    assert "\\" not in rendered_quote
+    ns_q: dict[str, Any] = {}
+    exec(f"out = {rendered_quote}", ns_q)
+    assert ns_q["out"] == "O'Brien"
+
+    # 3. Backslash inside substituted expression raises BuildError on Py < 3.12
+    with pytest.raises(BuildError, match=r"Backslash.*Python < 3\.12"):
+        _render_string_token(tok_quote, dummy_path, _sub(r"a\b"))
+
+    # 4. End-to-end _render_python_source with _FSTRING_START = None monkeypatched
+    monkeypatch.setattr(builder_mod, "_FSTRING_START", None)
+    monkeypatch.setattr(builder_mod, "_FSTRING_MIDDLE", None)
+    monkeypatch.setattr(builder_mod, "_FSTRING_END", None)
+    src = """MSG = f"{str('@@profile.name@@')} {{lit}} @@profile.name@@"\n"""
+    fake_tokens = [
+        tokenize.TokenInfo(tokenize.NAME, "MSG", (1, 0), (1, 3), src),
+        tokenize.TokenInfo(tokenize.OP, "=", (1, 4), (1, 5), src),
+        tokenize.TokenInfo(
+            tokenize.STRING,
+            """f"{str('@@profile.name@@')} {{lit}} @@profile.name@@" """,
+            (1, 6),
+            (1, len(src) - 1),
+            src,
+        )._replace(
+            string="""f"{str('@@profile.name@@')} {{lit}} @@profile.name@@" """.strip()
+        ),
+        tokenize.TokenInfo(
+            tokenize.NEWLINE, "\n", (1, len(src) - 1), (1, len(src)), src
+        ),
+        tokenize.TokenInfo(tokenize.ENDMARKER, "", (2, 0), (2, 0), ""),
+    ]
+    real_gen = tokenize.generate_tokens
+
+    def _legacy_gen(readline: Any) -> Any:
+        first_line = readline()
+        if first_line == src:
+            return iter(fake_tokens)
+        return real_gen(iter([first_line, *iter(readline, "")]).__next__)
+
+    monkeypatch.setattr(tokenize, "generate_tokens", _legacy_gen)
+
+    class _StubRenderer:
+        def process_conditional_blocks(self, text: str) -> str:
+            return text
+
+        def substitute_tokens(self, text: str) -> str:
+            return text.replace("@@profile.name@@", "{1 + 1}")
+
+    out_src = _render_python_source(src, dummy_path, _StubRenderer())
+    ns_e2e: dict[str, Any] = {}
+    exec(out_src, ns_e2e)
+    assert ns_e2e["MSG"] == "{1 + 1} {lit} {1 + 1}"
+
+
+def test_legacy_fstring_expr_rejects_outer_quote_and_single_line_newline(
+    tmp_path: Path,
+) -> None:
+    """Python < 3.12 f-string expressions cannot embed outer quote or newline."""
+    dummy_path = tmp_path / "cb.py"
+    tok_double = tokenize.TokenInfo(
+        tokenize.STRING,
+        """f"{'@@profile.name@@'}" """,
+        (1, 0),
+        (1, 24),
+        "",
+    )._replace(string="""f"{'@@profile.name@@'}" """.strip())
+
+    def _sub(val: str) -> Callable[[str], str]:
+        return lambda s: s.replace("@@profile.name@@", val)
+
+    # Outer quote delimiter `"` inside a double-quoted f-string breaks Py < 3.12
+    with pytest.raises(BuildError, match=r"Python < 3\.12"):
+        _render_string_token(tok_double, dummy_path, _sub('Say "Hi"'))
+
+    # Raw newline inside a single-quoted f-string breaks Py < 3.12
+    with pytest.raises(BuildError, match=r"Python < 3\.12"):
+        _render_string_token(tok_double, dummy_path, _sub("line1\nline2"))

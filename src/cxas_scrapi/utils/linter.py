@@ -795,28 +795,47 @@ class Discovery:
                         result[d.name] = cfg_file
         return result
 
+    @staticmethod
+    def _resolve_tool_dir_entry(tool_dir: Path) -> Path | None:
+        code = tool_dir / "python_function" / "python_code.py"
+        if code.exists():
+            return code
+        cfg = _find_resource_config_file(tool_dir)
+        if cfg is not None:
+            return cfg
+        for ext in CONFIG_EXTENSIONS:
+            matches = sorted(tool_dir.glob(f"*{ext}"))
+            if matches:
+                return matches[0]
+        return None
+
     def discover_tools(self) -> dict[str, Path]:
-        """Return ``{tool_name: code_path}`` for all tools."""
+        """Return ``{tool_name: code_or_manifest_path}`` for all tools."""
         if not self.app_root:
             return {}
         tools_dir = self.app_root / "tools"
         if not tools_dir.exists():
             return {}
-        result = {}
-        for d in sorted(tools_dir.iterdir()):
-            if d.is_dir():
+        result: dict[str, Path] = {}
+        for entry in sorted(tools_dir.iterdir()):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
                 if (
                     self.limit_tools is not None
-                    and d.name not in self.limit_tools
+                    and entry.name not in self.limit_tools
                 ):
                     continue
-                code = d / "python_function" / "python_code.py"
-                if code.exists():
-                    result[d.name] = code
-                else:
-                    json_files = list(d.glob("*.json"))
-                    if json_files:
-                        result[d.name] = json_files[0]
+                target = self._resolve_tool_dir_entry(entry)
+                if target is not None:
+                    result[entry.name] = target
+            elif (
+                entry.is_file()
+                and entry.suffix.lower() in CONFIG_EXTENSIONS
+                and entry.stem
+                and (self.limit_tools is None or entry.stem in self.limit_tools)
+            ):
+                result.setdefault(entry.stem, entry)
         return result
 
     def discover_callbacks(self) -> list[tuple[str, str, str, Path]]:
@@ -1114,6 +1133,32 @@ def _build_agent_graph(
     return agent_to_parents, agent_models
 
 
+def _collect_known_tool_names(
+    tools: dict[str, Path],
+    tool_manifests: dict[str, tuple[Path, dict[str, typing.Any] | None]],
+    toolsets: dict[str, Path],
+    app_root: Path | None,
+    limit_tools: set[str] | None,
+) -> tuple[set[str], set[str]]:
+    """Collect tool identifiers and bypass prefixes for ``LintContext``."""
+    all_tool_names = set(tools.keys())
+    for tool_name, (_cfg_path, tool_cfg) in tool_manifests.items():
+        if limit_tools is not None and tool_name not in limit_tools:
+            continue
+        _collect_identifiers_from_dict(tool_cfg, all_tool_names)
+
+    bypass_tool_prefixes: set[str] = set()
+    if app_root:
+        for ts_name in toolsets:
+            res = get_toolset_tools(app_root, ts_name)
+            if res.behavior == ToolsetValidationBehavior.BYPASS:
+                # MCP/Connector toolset -> bypass validation of operation suffix
+                bypass_tool_prefixes.add(f"{ts_name}_")
+            elif res.tools:
+                all_tool_names.update(res.tools)
+    return all_tool_names, bypass_tool_prefixes
+
+
 def build_context(
     project_root: Path,
     config: LintConfig,
@@ -1125,19 +1170,7 @@ def build_context(
     agents = discovery.discover_agents()
     tools = discovery.discover_tools()
     toolsets = discovery.discover_toolsets()
-
-    all_tool_names = set(tools.keys())
-    bypass_tool_prefixes = set()
     app_root = discovery.app_root
-
-    if app_root:
-        for ts_name in toolsets:
-            res = get_toolset_tools(app_root, ts_name)
-            if res.behavior == ToolsetValidationBehavior.BYPASS:
-                # MCP/Connector toolset -> bypass validation of operation suffix
-                bypass_tool_prefixes.add(f"{ts_name}_")
-            elif res.tools:
-                all_tool_names.update(res.tools)
 
     # Pre-populate parsed app config and category manifests once per lint run
     app_cfg_path = discovery.discover_app_config()
@@ -1155,6 +1188,14 @@ def build_context(
         }
         if app_root is not None
         else {}
+    )
+
+    all_tool_names, bypass_tool_prefixes = _collect_known_tool_names(
+        tools,
+        resource_manifests.get("tools", {}),
+        toolsets,
+        app_root,
+        discovery.limit_tools,
     )
 
     agent_to_parents, agent_models = _build_agent_graph(
