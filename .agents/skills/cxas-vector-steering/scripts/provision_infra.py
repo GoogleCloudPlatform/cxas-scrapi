@@ -15,6 +15,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
+
+import requests
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -23,11 +26,13 @@ if str(SCRIPT_DIR) not in sys.path:
 from config_loader import (  # noqa: E402
     RESOURCES_DIR,
     EnvironmentSpec,
+    VectorSteeringConfig,
     advise_vector_configuration,
     load_intents_catalog,
     load_vector_steering_config,
 )
 from embed_and_sync import (  # noqa: E402
+    _RestLroHandle,
     generate_embeddings_jsonl,
     get_access_token,
     get_credentials,
@@ -95,6 +100,137 @@ def ensure_bucket(env: EnvironmentSpec, *, dry_run: bool = False) -> None:
         ],
         dry_run=False,
     )
+
+
+def _vertex_headers(creds: Any, project_id: str) -> dict[str, str]:
+    token = get_access_token(creds)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    quota_proj = getattr(creds, "quota_project_id", None) or project_id
+    if quota_proj:
+        headers["x-goog-user-project"] = str(quota_proj)
+    return headers
+
+
+def _provision_vertex_index_and_endpoint_rest(
+    cfg: VectorSteeringConfig,
+    env: EnvironmentSpec,
+    gcs_delta_uri: str,
+    creds: Any,
+) -> tuple[str, str]:
+    """Provisions Vertex AI Vector Search Index + Endpoint via pure REST API."""
+    base = (
+        f"https://{env.location}-aiplatform.googleapis.com/v1/"
+        f"projects/{env.project_id}/locations/{env.location}"
+    )
+    headers = _vertex_headers(creds, env.project_id)
+
+    if env.resolved_index_name:
+        index_resource_name = env.resolved_index_name
+    else:
+        algo_cfg: dict[str, Any] = (
+            {"bruteForceConfig": {}}
+            if env.index_algorithm == "BRUTE_FORCE"
+            else {
+                "treeAhConfig": {
+                    "leafNodeEmbeddingCount": str(
+                        env.leaf_node_embedding_count
+                    ),
+                    "leafNodesToSearchPercent": env.leaf_nodes_to_search_percent,
+                }
+            }
+        )
+        index_body: dict[str, Any] = {
+            "displayName": env.index_display_name,
+            "description": f"Vector Steering {env.index_algorithm} Intent Index ({env.env_name})",
+            "indexUpdateMethod": env.index_update_method,
+            "metadata": {
+                "contentsDeltaUri": gcs_delta_uri,
+                "config": {
+                    "dimensions": cfg.embedding_dimensions,
+                    "approximateNeighborsCount": env.approximate_neighbors_count,
+                    "distanceMeasureType": env.distance_measure_type,
+                    "shardSize": env.shard_size,
+                    "algorithmConfig": algo_cfg,
+                },
+            },
+        }
+        resp = requests.post(
+            f"{base}/indexes", headers=headers, json=index_body, timeout=60
+        )
+        if resp.status_code not in (200, 201):
+            raise RuntimeError(
+                f"Failed to create Vertex AI Index ({resp.status_code}): {resp.text}"
+            )
+        op_name = resp.json().get("name", "")
+        print(f"  Waiting for Vertex AI Index creation LRO: {op_name}")
+        res = _RestLroHandle(op_name, env.location, headers).result()
+        index_resource_name = str(res.get("name", ""))
+
+    if env.index_endpoint_id:
+        endpoint_resource_name = (
+            env.index_endpoint_id
+            if env.index_endpoint_id.startswith("projects/")
+            else f"projects/{env.project_id}/locations/{env.location}/indexEndpoints/{env.index_endpoint_id}"
+        )
+    else:
+        ep_body = {
+            "displayName": env.endpoint_display_name,
+            "publicEndpointEnabled": True,
+        }
+        ep_resp = requests.post(
+            f"{base}/indexEndpoints", headers=headers, json=ep_body, timeout=60
+        )
+        if ep_resp.status_code not in (200, 201):
+            raise RuntimeError(
+                f"Failed to create IndexEndpoint ({ep_resp.status_code}): {ep_resp.text}"
+            )
+        ep_op = ep_resp.json().get("name", "")
+        print(f"  Waiting for Vertex AI IndexEndpoint creation LRO: {ep_op}")
+        ep_res = _RestLroHandle(ep_op, env.location, headers).result()
+        endpoint_resource_name = str(ep_res.get("name", ""))
+
+    ep_get = requests.get(
+        f"https://{env.location}-aiplatform.googleapis.com/v1/{endpoint_resource_name}",
+        headers=headers,
+        timeout=30,
+    )
+    ep_get.raise_for_status()
+    deployed = ep_get.json().get("deployedIndexes") or []
+    already_deployed = any(
+        d.get("id") == env.deployed_index_id for d in deployed
+    )
+    if not already_deployed:
+        deploy_body = {
+            "deployedIndex": {
+                "id": env.deployed_index_id,
+                "index": index_resource_name,
+                "displayName": env.deployed_index_id,
+                "dedicatedResources": {
+                    "machineSpec": {"machineType": env.machine_type},
+                    "minReplicaCount": env.min_replicas,
+                    "maxReplicaCount": env.max_replicas,
+                },
+            }
+        }
+        dep_resp = requests.post(
+            f"https://{env.location}-aiplatform.googleapis.com/v1/"
+            f"{endpoint_resource_name}:deployIndex",
+            headers=headers,
+            json=deploy_body,
+            timeout=60,
+        )
+        if dep_resp.status_code not in (200, 201):
+            raise RuntimeError(
+                f"Failed to deploy index ({dep_resp.status_code}): {dep_resp.text}"
+            )
+        dep_op = dep_resp.json().get("name", "")
+        print(f"  Waiting for Vertex AI Index deployment LRO: {dep_op}")
+        _RestLroHandle(dep_op, env.location, headers).result()
+
+    return index_resource_name, endpoint_resource_name
 
 
 def main() -> int:
@@ -210,66 +346,13 @@ def main() -> int:
         endpoint_resource_name = "<GENERATED_INDEX_ENDPOINT_RESOURCE_NAME>"
         index_resource_name = "<GENERATED_INDEX_RESOURCE_NAME>"
     else:
-        from google.cloud import aiplatform  # noqa: PLC0415
-
         creds = get_credentials(env.quota_project_id or env.project_id)
-        aiplatform.init(
-            project=env.project_id, location=env.location, credentials=creds
+        (
+            index_resource_name,
+            endpoint_resource_name,
+        ) = _provision_vertex_index_and_endpoint_rest(
+            cfg, env, gcs_delta_uri, creds
         )
-
-        if env.resolved_index_name:
-            index = aiplatform.MatchingEngineIndex(
-                index_name=env.resolved_index_name
-            )
-        elif env.index_algorithm == "BRUTE_FORCE":
-            index = aiplatform.MatchingEngineIndex.create_brute_force_index(
-                display_name=env.index_display_name,
-                contents_delta_uri=gcs_delta_uri,
-                dimensions=cfg.embedding_dimensions,
-                shard_size=env.shard_size,
-                distance_measure_type=env.distance_measure_type,
-                index_update_method=env.index_update_method,
-                description=f"Vector Steering Exact Intent Index ({env.env_name})",
-            )
-        else:
-            index = aiplatform.MatchingEngineIndex.create_tree_ah_index(
-                display_name=env.index_display_name,
-                contents_delta_uri=gcs_delta_uri,
-                dimensions=cfg.embedding_dimensions,
-                approximate_neighbors_count=env.approximate_neighbors_count,
-                leaf_node_embedding_count=env.leaf_node_embedding_count,
-                leaf_nodes_to_search_percent=env.leaf_nodes_to_search_percent,
-                shard_size=env.shard_size,
-                distance_measure_type=env.distance_measure_type,
-                index_update_method=env.index_update_method,
-                description=f"Vector Steering Tree-AH Intent Index ({env.env_name})",
-            )
-        index_resource_name = index.resource_name
-
-        if env.index_endpoint_id:
-            endpoint = aiplatform.MatchingEngineIndexEndpoint(
-                env.index_endpoint_id
-            )
-        else:
-            endpoint = aiplatform.MatchingEngineIndexEndpoint.create(
-                display_name=env.endpoint_display_name,
-                public_endpoint_enabled=True,
-            )
-
-        already_deployed = any(
-            d.id == env.deployed_index_id
-            for d in (endpoint.deployed_indexes or [])
-        )
-        if not already_deployed:
-            endpoint.deploy_index(
-                index=index,
-                deployed_index_id=env.deployed_index_id,
-                display_name=env.deployed_index_id,
-                machine_type=env.machine_type,
-                min_replica_count=env.min_replicas,
-                max_replica_count=env.max_replicas,
-            )
-        endpoint_resource_name = endpoint.resource_name
 
     if not args.skip_function:
         print(

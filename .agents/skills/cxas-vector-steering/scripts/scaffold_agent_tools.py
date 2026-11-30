@@ -535,7 +535,89 @@ def build_tool_tests_yaml(cfg: VectorSteeringConfig, sample_intent: str) -> str:
     return yaml.safe_dump(test_suite, sort_keys=False)
 
 
-ALLOWED_ROUTING_MODES = ("tool_call", "callback_inject", "callback_fast_route")
+ALLOWED_ROUTING_MODES = (
+    "auto",
+    "callback_fast_route",
+    "callback_inject",
+    "tool_call",
+)
+
+
+def resolve_routing_mode(
+    routing_mode: str, catalog: dict[str, IntentSpec]
+) -> str:
+    """Resolves `'auto'` to the lowest-latency callback mode for the catalog."""
+    if routing_mode not in ALLOWED_ROUTING_MODES:
+        raise ValueError(
+            f"Unsupported routing_mode '{routing_mode}'. "
+            f"Expected one of {ALLOWED_ROUTING_MODES}."
+        )
+    if routing_mode != "auto":
+        return routing_mode
+    has_targets = any(bool(spec.target_agent) for spec in catalog.values())
+    return "callback_fast_route" if has_targets else "callback_inject"
+
+
+def build_turn_evals_yaml(
+    cfg: VectorSteeringConfig,
+    catalog: dict[str, IntentSpec],
+    *,
+    max_cases: int = 25,
+) -> str:
+    """Builds a starter `cxas-scrapi` TurnEvals YAML suite from the intent catalog."""
+    intent_var = cfg.agent_integration["intent_variable"]
+    update_fn = cfg.agent_integration["update_intent_tool_name"]
+    sample_phrases: dict[str, str] = {}
+    if cfg.corpus_csv and os.path.exists(cfg.corpus_csv):
+        df = load_corpus_dataframe(cfg.corpus_csv).dropna(
+            subset=["intent", "phrase"]
+        )
+        for _, row in df.iterrows():
+            intent_id = str(row["intent"]).strip()
+            if intent_id not in sample_phrases:
+                sample_phrases[intent_id] = str(row["phrase"]).strip()
+
+    conversations: list[dict[str, Any]] = []
+    for intent_id, spec in list(sorted(catalog.items()))[:max_cases]:
+        utterance = sample_phrases.get(intent_id) or (
+            f"I need help with {intent_id.replace('_', ' ')}"
+        )
+        expectations: list[dict[str, Any]]
+        if spec.target_agent:
+            expectations = [
+                {"type": "agent_transfer", "value": spec.target_agent}
+            ]
+        else:
+            expectations = [
+                {"type": "tool_called", "value": update_fn},
+                {"type": "tool_input", "value": {intent_var: intent_id}},
+            ]
+        case: dict[str, Any] = {
+            "conversation": f"Route {intent_id}",
+            "user": utterance,
+            "expectations": expectations,
+        }
+        if spec.allowed_tenants:
+            case["variables"] = {
+                cfg.agent_integration["tenant_variable"]: spec.allowed_tenants[
+                    0
+                ]
+            }
+        conversations.append(case)
+
+    conversations.append(
+        {
+            "conversation": "Out-of-domain safe rejection",
+            "user": "What is the weather forecast on Mars tomorrow",
+            "expectations": [{"type": "no_tools_called", "value": None}],
+        }
+    )
+
+    payload = {
+        "config": {"modality": "TEXT"},
+        "conversations": conversations,
+    }
+    return yaml.safe_dump(payload, sort_keys=False)
 
 
 def render_steering_instruction(
@@ -703,10 +785,10 @@ def before_model_callback(
     cached_query = zd_state.get("last_callback_query")
     cached_result = zd_state.get("last_callback_result")
     if cached_query == user_text and isinstance(cached_result, dict):
-        # If update_intent just resolved a canonical intent during disambiguation,
-        # transfer deterministically without spending an extra steering LLM call!
+        # Once update_intent resolves a canonical intent (in either callback_fast_route
+        # or callback_inject), transfer deterministically to avoid an extra steering LLM call!
         current_intent = str(state.get("{intent_var}") or "").strip()
-        if FAST_ROUTE_ENABLED and current_intent and current_intent != "unknown":
+        if current_intent and current_intent != "unknown":
             target_agent = INTENT_TARGET_AGENTS.get(current_intent)
             if target_agent:
                 return LlmResponse.from_parts(
@@ -1002,16 +1084,13 @@ def scaffold_bundle(
     env_key: str = "dev",
     modality: str = "voice",
     target_platform: str = "gecx",
-    routing_mode: str = "tool_call",
+    routing_mode: str = "auto",
     merge_app_vars: bool = False,
     sync_env_json: bool = False,
     wire_steering_agent: str | None = None,
 ) -> dict[str, str]:
     """Generates GECX/CES or Google ADK integration files into `output_dir`."""
-    if routing_mode not in ALLOWED_ROUTING_MODES:
-        raise ValueError(
-            f"Unsupported routing_mode '{routing_mode}'. Expected one of {ALLOWED_ROUTING_MODES}."
-        )
+    effective_mode = resolve_routing_mode(routing_mode, catalog)
     out_root = Path(resolve_safe_path(output_dir))
 
     valid_intents = set(catalog.keys())
@@ -1150,7 +1229,7 @@ def scaffold_bundle(
     instr_path = meta_dir / f"steering_instruction_{modality}.txt"
     instr_path.write_text(
         render_steering_instruction(
-            cfg, modality=modality, routing_mode=routing_mode
+            cfg, modality=modality, routing_mode=effective_mode
         ),
         encoding="utf-8",
     )
@@ -1169,7 +1248,13 @@ def scaffold_bundle(
         build_tool_tests_yaml(cfg, sample_intent), encoding="utf-8"
     )
 
+    turn_evals_path = meta_dir / "vector_steering_turn_evals.yaml"
+    turn_evals_path.write_text(
+        build_turn_evals_yaml(cfg, catalog), encoding="utf-8"
+    )
+
     outputs: dict[str, str] = {
+        "routing_mode": effective_mode,
         "toolset_json": str(toolset_json_path),
         "openapi_schema": str(schema_path),
         "classifier_tool_json": str(cls_json_path),
@@ -1179,6 +1264,7 @@ def scaffold_bundle(
         "steering_instruction": str(instr_path),
         "variable_declarations": str(vars_path),
         "tool_tests": str(tests_path),
+        "turn_evals": str(turn_evals_path),
     }
 
     if merge_app_vars and app_json_path.is_file():
@@ -1205,8 +1291,8 @@ def scaffold_bundle(
 
     callback_rel_path: str | None = None
     callback_desc: str | None = None
-    if routing_mode in ("callback_inject", "callback_fast_route"):
-        fast_route = routing_mode == "callback_fast_route"
+    if effective_mode in ("callback_inject", "callback_fast_route"):
+        fast_route = effective_mode == "callback_fast_route"
         cb_code = build_before_model_callback_code(
             cfg, catalog, fast_route=fast_route
         )
@@ -1296,11 +1382,13 @@ def main() -> int:
     parser.add_argument(
         "--routing-mode",
         choices=list(ALLOWED_ROUTING_MODES),
-        default="tool_call",
+        default="auto",
         help=(
-            "Latency routing mode: 'tool_call' (classic 2-pass LLM tool), "
-            "'callback_inject' (1-pass before_model_callback Top-3 injection), or "
-            "'callback_fast_route' (0-LLM fast transfer on confident match + 1-pass disambiguation)"
+            "Latency routing mode: 'auto' (default: picks callback_fast_route when "
+            "target_agent mappings exist, else callback_inject), 'callback_fast_route' "
+            "(0-LLM fast transfer + 1-pass disambiguation), 'callback_inject' "
+            "(1-pass before_model_callback injection + deterministic post-update_intent "
+            "transfer), or 'tool_call' (classic 2-pass LLM tool)"
         ),
     )
     parser.add_argument(
