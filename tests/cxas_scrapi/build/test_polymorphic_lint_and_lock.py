@@ -30,7 +30,7 @@ from unittest.mock import MagicMock
 import pytest
 import yaml
 
-from cxas_scrapi.build.builder import build_app
+from cxas_scrapi.build.builder import BuildError, build_app
 from cxas_scrapi.build.manifests import ManifestError, ModelPins, load_manifests
 from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.cli.main import get_parser
@@ -1577,9 +1577,7 @@ def test_yaml_configs_enforced_by_p002_and_p005(
     p002 = [r for r in rep.results if r.rule_id == "P002"]
     p005 = [r for r in rep.results if r.rule_id == "P005"]
     assert len(p002) == 1, f"P002 ignored root_agent.yaml: {p002}"
-    assert len(p005) == 4, (
-        f"P005 ignored YAML model slots (expected 4): {p005}"
-    )
+    assert len(p005) == 4, f"P005 ignored YAML model slots (expected 4): {p005}"
 
 
 def test_governed_push_explicit_locked_false_unlocks_live_app(
@@ -1953,3 +1951,365 @@ def test_post_import_lock_failure_not_duplicated_in_finally(
         )
     assert exc.value.code == 1
     assert apps_client.update_app.call_count == 1
+
+
+def test_build_order_core_env_app_pins_lock_preserves_model_settings(
+    tmp_path: Path,
+) -> None:
+    """Build applies core -> env.app -> models pins -> locked -> V001, letting
+    env.app set sibling modelSettings fields while models.agent pins model."""
+    core_dir, manifests_dir = _make_poly_workspace(
+        tmp_path,
+        models={"agent": "gemini-3.5-flash"},
+        locked=True,
+    )
+    app_path = core_dir / "app.json"
+    core_app = json.loads(app_path.read_text("utf-8"))
+    core_app["description"] = "from core"
+    core_app["modelSettings"] = {
+        "model": "gemini-2.0-flash",
+        "temperature": 0.9,
+    }
+    app_path.write_text(json.dumps(core_app), encoding="utf-8")
+
+    env_path = manifests_dir / "envs" / "prod.yaml"
+    env_doc = yaml.safe_load(env_path.read_text("utf-8"))
+    env_doc["app"] = {
+        "description": "from env",
+        "modelSettings": {"temperature": 0.2},
+    }
+    env_path.write_text(yaml.safe_dump(env_doc, sort_keys=False), "utf-8")
+
+    out_dir = tmp_path / "built_order"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
+
+    built_app = json.loads((out_dir / "app.json").read_text("utf-8"))
+    assert built_app["description"] == "from env"
+    assert built_app["modelSettings"] == {
+        "model": "gemini-3.5-flash",
+        "temperature": 0.2,
+    }
+    assert built_app["locked"] is True
+
+    rep = collect_lint_report(out_dir, manifests_dir=manifests_dir)
+    assert not [r for r in rep.results if r.rule_id in {"V001", "P005"}]
+
+
+@pytest.mark.parametrize(
+    ("app_overlay", "expected_match"),
+    [
+        (
+            {"@@env.ms_key@@": {"model": "gemini-3.5-pro"}},
+            r"Conflicting key 'app\.modelSettings\.model'",
+        ),
+        (
+            {"modelSettings": {"@@env.m_key@@": "gemini-3.5-pro"}},
+            r"Conflicting key 'app\.modelSettings\.model'",
+        ),
+        (
+            {"@@env.ms_snake@@": None},
+            r"Conflicting key 'app\.model_settings: null'",
+        ),
+        (
+            {"@@env.lock_key@@": True},
+            r"Forbidden key 'app\.locked'",
+        ),
+    ],
+)
+def test_build_post_render_app_layers_rejects_smuggled_model_and_locked(
+    tmp_path: Path,
+    app_overlay: dict[str, object],
+    expected_match: str,
+) -> None:
+    """Post-render validation in _apply_app_layers blocks rendered
+    modelSettings.model / modelSettings: null / locked keys."""
+    core_dir, manifests_dir = _make_poly_workspace(
+        tmp_path, models={"agent": "gemini-3.5-flash"}
+    )
+    env_path = manifests_dir / "envs" / "prod.yaml"
+    env_doc = yaml.safe_load(env_path.read_text("utf-8"))
+    env_doc["templates"] = {
+        "ms_key": "modelSettings",
+        "ms_snake": "model_settings",
+        "m_key": "model",
+        "lock_key": "locked",
+    }
+    env_doc["app"] = app_overlay
+    env_path.write_text(yaml.safe_dump(env_doc, sort_keys=False), "utf-8")
+
+    with pytest.raises(BuildError, match=expected_match):
+        build_app(
+            core_dir,
+            manifests_dir,
+            "brand_1",
+            "WEB",
+            "prod",
+            tmp_path / "out_smuggled",
+        )
+
+
+def test_snake_case_yaml_model_pins_preserve_key_style_and_flat_configs(
+    tmp_path: Path,
+) -> None:
+    """_apply_model_pins updates snake_case model_settings in place (no
+    duplicate modelSettings key) and covers snake_case guardrails/tools and
+    flat YAML resource configs."""
+    core_dir = tmp_path / "core"
+    (core_dir / "agents" / "root_agent").mkdir(parents=True)
+    (core_dir / "guardrails" / "g1").mkdir(parents=True)
+    (core_dir / "tools").mkdir(parents=True)
+
+    (core_dir / "app.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "displayName": "@@profile.display_name@@",
+                "rootAgent": "root_agent",
+                "modelSettings": {"temperature": 0.3},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (core_dir / "agents" / "root_agent" / "root_agent.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "root_agent",
+                "model_settings": {
+                    "model": "gemini-2.0-flash",
+                    "temperature": 0.4,
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (core_dir / "agents" / "flat_agent.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "flat_agent",
+                "model_settings": {"model": "default"},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (core_dir / "guardrails" / "g1" / "g1.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "g1",
+                "llm_policy": {
+                    "prompt": "Guard.",
+                    "model_settings": {"temperature": 0.1},
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (core_dir / "guardrails" / "g2.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "g2",
+                "llm_prompt_security": {
+                    "custom_policy": {
+                        "prompt": "Sec.",
+                        "model_settings": None,
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (core_dir / "tools" / "kb.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "kb",
+                "data_store_tool": {
+                    "modality_configs": [
+                        {
+                            "modality_type": "TEXT",
+                            "rewriter_config": {
+                                "disabled": False,
+                                "model_settings": {"temperature": 0.1},
+                            },
+                            "summarization_config": {"disabled": False},
+                        }
+                    ]
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    _, manifests_dir = _make_poly_workspace(
+        tmp_path / "m",
+        models={
+            "agent": "gemini-3.5-flash",
+            "guardrail": "gemini-3.5-flash-lite",
+            "data_store": "gemini-3.5-flash-lite",
+        },
+        locked=True,
+    )
+    out_dir = tmp_path / "built_snake"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
+
+    root_doc = yaml.safe_load(
+        (out_dir / "agents" / "root_agent" / "root_agent.yaml").read_text(
+            "utf-8"
+        )
+    )
+    assert "modelSettings" not in root_doc
+    assert root_doc["model_settings"] == {
+        "model": "gemini-3.5-flash",
+        "temperature": 0.4,
+    }
+
+    flat_agent = yaml.safe_load(
+        (out_dir / "agents" / "flat_agent.yaml").read_text("utf-8")
+    )
+    assert "modelSettings" not in flat_agent
+    assert flat_agent["model_settings"] == {"model": "gemini-3.5-flash"}
+
+    g1_doc = yaml.safe_load(
+        (out_dir / "guardrails" / "g1" / "g1.yaml").read_text("utf-8")
+    )
+    assert "modelSettings" not in g1_doc["llm_policy"]
+    assert g1_doc["llm_policy"]["model_settings"] == {
+        "temperature": 0.1,
+        "model": "gemini-3.5-flash-lite",
+    }
+
+    g2_doc = yaml.safe_load(
+        (out_dir / "guardrails" / "g2.yaml").read_text("utf-8")
+    )
+    custom = g2_doc["llm_prompt_security"]["custom_policy"]
+    assert "modelSettings" not in custom
+    assert custom["model_settings"] == {"model": "gemini-3.5-flash-lite"}
+
+    kb_doc = yaml.safe_load((out_dir / "tools" / "kb.yaml").read_text("utf-8"))
+    mod = kb_doc["data_store_tool"]["modality_configs"][0]
+    assert "modelSettings" not in mod["rewriter_config"]
+    assert mod["rewriter_config"]["model_settings"] == {
+        "temperature": 0.1,
+        "model": "gemini-3.5-flash-lite",
+    }
+    assert mod["summarization_config"]["modelSettings"] == {
+        "model": "gemini-3.5-flash-lite"
+    }
+
+    rep = collect_lint_report(out_dir, manifests_dir=manifests_dir)
+    assert not [r for r in rep.results if r.rule_id == "P005"]
+
+
+def test_p004_and_p005_inspect_snake_case_yaml_and_flat_configs(
+    tmp_path: Path,
+) -> None:
+    """P004 and P005 enforce snake_case YAML keys and flat resource configs."""
+    app_dir = tmp_path / "snake_app"
+    (app_dir / "agents" / "root_agent").mkdir(parents=True)
+    (app_dir / "guardrails").mkdir(parents=True)
+    (app_dir / "tools").mkdir(parents=True)
+
+    (app_dir / "app.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "SnakeApp",
+                "root_agent": "web_only_agent",
+                "model_settings": {"model": "gemini-2.5-flash"},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "agents" / "root_agent" / "root_agent.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "root_agent",
+                "child_agents": [{"display_name": "web_only_agent"}],
+                "tools": [{"display_name": "disabled_tool"}],
+                "model_settings": {"model": "default"},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "agents" / "web_only_agent.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "web_only_agent",
+                "model_settings": {"model": "latest"},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "tools" / "disabled_tool.yaml").write_text(
+        yaml.safe_dump({"display_name": "disabled_tool"}, sort_keys=False),
+        encoding="utf-8",
+    )
+    (app_dir / "tools" / "kb.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "kb",
+                "data_store_tool": {
+                    "modality_configs": [
+                        {
+                            "modality_type": "TEXT",
+                            "rewriter_config": {
+                                "model_settings": {"model": "gemini-2.0-flash"}
+                            },
+                            "summarization_config": {
+                                "model_settings": {"model": "auto"}
+                            },
+                        }
+                    ]
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "guardrails" / "g1.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "display_name": "g1",
+                "llm_policy": {
+                    "model_settings": {"model": "gemini-1.5-pro"},
+                },
+                "llm_prompt_security": {
+                    "custom_policy": {
+                        "model_settings": {"model": "foo-latest"},
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "agents": {"web_only_agent": {"x": 1}},
+                "tools": {"disabled_tool": {"url": "https://example.com"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _, manifests_dir = _make_poly_workspace(tmp_path / "m")
+    rep = collect_lint_report(
+        app_dir,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="VOICE_TELEPHONY",
+    )
+    p004 = [r for r in rep.results if r.rule_id == "P004"]
+    p005 = [r for r in rep.results if r.rule_id == "P005"]
+    # P004: flat web_only_agent.yaml, flat disabled_tool.yaml, app root_agent,
+    # env agents, env tools, root_agent tools ref, root_agent child_agents ref = 7
+    assert len(p004) == 7
+    # P005: app.yaml, root_agent.yaml, web_only_agent.yaml, g1 llm_policy,
+    # g1 custom_policy, kb rewriter, kb summarizer = 7
+    assert len(p005) == 7

@@ -27,6 +27,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.core.packaging import package_app_archive
@@ -38,6 +40,11 @@ from cxas_scrapi.utils.env_vars import (
     has_bool_env_var_placeholders,
     preserve_env_var_placeholders_on_pull,
     preserve_tool_and_toolset_env_vars_on_pull,
+)
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    YAML_EXTENSIONS,
+    load_config_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -502,7 +509,7 @@ def _package_app_for_push(
 
 def _find_app_config_file(app_dir: Path) -> Path | None:
     """Return the app's root config file (app.json, app.yaml, or app.yml)."""
-    for name in ("app.json", "app.yaml", "app.yml"):
+    for name in APP_CONFIG_FILENAMES:
         candidate = app_dir / name
         if candidate.is_file():
             return candidate
@@ -515,28 +522,15 @@ def _bundle_lock_policy(app_dir: str) -> bool | None:
     if cfg is None:
         return None
     try:
-        text = cfg.read_text(encoding="utf-8")
-        if cfg.suffix.lower() in (".yaml", ".yml"):
-            import yaml  # noqa: PLC0415
-
-            from cxas_scrapi.utils.yaml_utils import (  # noqa: PLC0415
-                Yaml12SafeLoader,
-            )
-
-            data = yaml.load(text, Loader=Yaml12SafeLoader)
-        else:
-            data = json.loads(text)
-    except Exception:  # noqa: BLE001
+        data = load_config_text(
+            cfg, cfg.read_text(encoding="utf-8"), yaml12=True
+        )
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
         return None
     if not isinstance(data, dict):
         return None
     raw_locked = data.get("locked")
     return raw_locked if isinstance(raw_locked, bool) else None
-
-
-def _bundle_declares_lock(app_dir: str) -> bool:
-    """True when the local app config declares ``locked: true``."""
-    return _bundle_lock_policy(app_dir) is True
 
 
 def _clear_staged_app_lock(staged_dir: Path) -> None:
@@ -545,30 +539,20 @@ def _clear_staged_app_lock(staged_dir: Path) -> None:
     if cfg is None:
         return
     text = cfg.read_text(encoding="utf-8")
-    if cfg.suffix.lower() in (".yaml", ".yml"):
-        import yaml  # noqa: PLC0415
-
-        from cxas_scrapi.utils.yaml_utils import (  # noqa: PLC0415
-            Yaml12SafeLoader,
+    staged_data = load_config_text(cfg, text, yaml12=True)
+    if not isinstance(staged_data, dict):
+        return
+    staged_data["locked"] = False
+    if cfg.suffix.lower() in YAML_EXTENSIONS:
+        cfg.write_text(
+            yaml.safe_dump(staged_data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
         )
-
-        staged_data = yaml.load(text, Loader=Yaml12SafeLoader)
-        if isinstance(staged_data, dict):
-            staged_data["locked"] = False
-            cfg.write_text(
-                yaml.safe_dump(
-                    staged_data, sort_keys=False, allow_unicode=True
-                ),
-                encoding="utf-8",
-            )
     else:
-        staged_data = json.loads(text)
-        if isinstance(staged_data, dict):
-            staged_data["locked"] = False
-            cfg.write_text(
-                json.dumps(staged_data, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+        cfg.write_text(
+            json.dumps(staged_data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
 
 def _is_app_locked(apps_client: Apps | None, app_name: str) -> bool:
@@ -580,6 +564,48 @@ def _is_app_locked(apps_client: Apps | None, app_name: str) -> bool:
     except Exception as e:  # noqa: BLE001
         print(f"Warning: could not read lock state of {app_name}: {e}")
         return False
+
+
+def _prepare_push_lock(
+    apps_client: Apps,
+    target_app_name: str | None,
+    desired_lock: bool | None,
+    was_locked: bool,
+) -> tuple[str | None, Any]:
+    relock_target: str | None = None
+    if was_locked and target_app_name:
+        reason = (
+            "unlocking it (bundle declares locked=false)..."
+            if desired_lock is False
+            else "unlocking it for import (it will be re-locked afterwards)..."
+        )
+        print(f"Target app {target_app_name} is locked; {reason}")
+        apps_client.update_app(target_app_name, locked=False)
+        relock_target = target_app_name
+
+    post_stage_hook = None
+    if desired_lock is True:
+        post_stage_hook = _clear_staged_app_lock
+        print(
+            "Bundle declares locked=true (governed lock): importing with "
+            "locked=false and applying the lock after import."
+        )
+    return relock_target, post_stage_hook
+
+
+def _restore_push_lock(
+    apps_client: Apps | None, relock_target: str | None
+) -> None:
+    if not (relock_target and apps_client is not None):
+        return
+    print(f"Push did not complete; restoring lock on {relock_target}...")
+    try:
+        apps_client.update_app(relock_target, locked=True)
+    except Exception as relock_err:  # noqa: BLE001
+        print(
+            f"ERROR: failed to restore lock on {relock_target}: {relock_err}",
+            file=sys.stderr,
+        )
 
 
 def _app_push(
@@ -599,28 +625,9 @@ def _app_push(
     relock_target: str | None = None
 
     try:
-        if was_locked:
-            if desired_lock is False:
-                print(
-                    f"Target app {target_app_name} is locked; unlocking it "
-                    "(bundle declares locked=false)..."
-                )
-            else:
-                print(
-                    f"Target app {target_app_name} is locked; unlocking it for "
-                    "import (it will be re-locked afterwards)..."
-                )
-            apps_client.update_app(target_app_name, locked=False)
-            relock_target = target_app_name
-
-        post_stage_hook = None
-        if desired_lock is True:
-            post_stage_hook = _clear_staged_app_lock
-            print(
-                "Bundle declares locked=true (governed lock): importing with "
-                "locked=false and applying the lock after import."
-            )
-
+        relock_target, post_stage_hook = _prepare_push_lock(
+            apps_client, target_app_name, desired_lock, was_locked
+        )
         app_content = _package_app_for_push(
             app_dir,
             env_file,
@@ -691,18 +698,7 @@ def _app_push(
         print(f"Failed to push app: {e}")
         sys.exit(1)
     finally:
-        if relock_target and apps_client is not None:
-            print(
-                f"Push did not complete; restoring lock on {relock_target}..."
-            )
-            try:
-                apps_client.update_app(relock_target, locked=True)
-            except Exception as relock_err:  # noqa: BLE001
-                print(
-                    f"ERROR: failed to restore lock on {relock_target}: "
-                    f"{relock_err}",
-                    file=sys.stderr,
-                )
+        _restore_push_lock(apps_client, relock_target)
 
 
 def app_create(args: argparse.Namespace) -> None:
@@ -856,6 +852,74 @@ def apps_get(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _check_manifests_context_error(
+    manifests_dir: Path,
+    profile_id: str | None,
+    channel: str | None,
+    app_root: Path,
+) -> str | None:
+    from cxas_scrapi.build.manifests import (  # noqa: PLC0415
+        ManifestError,
+        load_manifests,
+    )
+
+    if not manifests_dir.is_dir():
+        return f"Manifests directory not found: {manifests_dir}"
+    try:
+        loaded = load_manifests(manifests_dir)
+    except ManifestError as exc:
+        return f"Failed to load manifests from '{manifests_dir}': {exc}"
+    if profile_id and profile_id not in loaded.profiles:
+        return (
+            f"Unknown profile '{profile_id}'. Known profiles: "
+            f"{sorted(loaded.profiles)}"
+        )
+    if not channel:
+        return None
+    eff_profile = profile_id
+    if not eff_profile:
+        from cxas_scrapi.utils.lint_rules.polymorphic import (  # noqa: PLC0415
+            _deployment_metadata,
+        )
+
+        eff_profile, _ = _deployment_metadata(app_root)
+    policy = loaded.policies.get(eff_profile) if eff_profile else None
+    if policy is not None and channel not in policy.channels:
+        return (
+            f"Unknown channel '{channel}' for profile '{eff_profile}'. "
+            f"Known channels: {sorted(policy.channels)}"
+        )
+    return None
+
+
+def _validate_lint_manifests_context(
+    context: Any, app_root: Path, *, json_output: bool
+) -> None:
+    if context.manifests_dir is None:
+        return
+    manifests_err = _check_manifests_context_error(
+        context.manifests_dir, context.profile_id, context.channel, app_root
+    )
+    if not manifests_err:
+        return
+    if json_output:
+        print(
+            json.dumps(
+                [
+                    {
+                        "file": str(context.manifests_dir),
+                        "severity": "error",
+                        "rule_id": "SETUP",
+                        "message": manifests_err,
+                    }
+                ]
+            )
+        )
+    else:
+        print(f"ERROR: {manifests_err}", file=sys.stderr)
+    sys.exit(1)
+
+
 def app_lint(args: argparse.Namespace) -> None:
     """Handles the 'lint' command."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
@@ -969,72 +1033,9 @@ def app_lint(args: argparse.Namespace) -> None:
     )
     context.profile_id = getattr(args, "profile", None)
     context.channel = getattr(args, "channel", None)
-
-    if manifests_arg is not None:
-        from cxas_scrapi.build.manifests import (  # noqa: PLC0415
-            ManifestError,
-            load_manifests,
-        )
-
-        manifests_err: str | None = None
-        if not context.manifests_dir.is_dir():
-            manifests_err = (
-                f"Manifests directory not found: {context.manifests_dir}"
-            )
-        else:
-            try:
-                loaded_manifests = load_manifests(context.manifests_dir)
-                if (
-                    context.profile_id
-                    and context.profile_id not in loaded_manifests.profiles
-                ):
-                    manifests_err = (
-                        f"Unknown profile '{context.profile_id}'. Known "
-                        f"profiles: {sorted(loaded_manifests.profiles)}"
-                    )
-                elif context.channel:
-                    eff_profile = context.profile_id
-                    if not eff_profile:
-                        from cxas_scrapi.utils.lint_rules.polymorphic import (  # noqa: PLC0415
-                            _deployment_metadata,
-                        )
-
-                        eff_profile, _ = _deployment_metadata(
-                            discovery.app_root
-                        )
-                    if eff_profile and eff_profile in loaded_manifests.policies:
-                        known_ch = loaded_manifests.policies[
-                            eff_profile
-                        ].channels
-                        if context.channel not in known_ch:
-                            manifests_err = (
-                                f"Unknown channel '{context.channel}' for "
-                                f"profile '{eff_profile}'. Known channels: "
-                                f"{sorted(known_ch)}"
-                            )
-            except ManifestError as exc:
-                manifests_err = (
-                    f"Failed to load manifests from "
-                    f"'{context.manifests_dir}': {exc}"
-                )
-
-        if manifests_err:
-            if json_output:
-                print(
-                    json.dumps(
-                        [
-                            {
-                                "file": str(context.manifests_dir),
-                                "severity": "error",
-                                "rule_id": "SETUP",
-                                "message": manifests_err,
-                            }
-                        ]
-                    )
-                )
-            else:
-                print(f"ERROR: {manifests_err}", file=sys.stderr)
-            sys.exit(1)
+    _validate_lint_manifests_context(
+        context, discovery.app_root, json_output=json_output
+    )
 
     if not json_output:
         print(f"Linting app: {discovery.app_root.name}")
