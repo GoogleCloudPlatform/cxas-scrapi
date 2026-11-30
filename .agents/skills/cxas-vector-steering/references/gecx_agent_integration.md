@@ -44,9 +44,17 @@ Pass `--merge-app-vars` to `scaffold_agent_tools.py` to merge missing variable d
 
 ---
 
-## 4. Optional Single-Pass `before_model_callback` Optimization
+## 4. Latency-Optimized Routing Modes (`--routing-mode`)
 
-In ultra-latency-sensitive Turn-1 voice deployments, you can eliminate the tool-call LLM round-trip by invoking the OpenAPI/vector lookup inside a `before_model_callback` when `Intent` is empty, injecting only the Top-3 contrastive candidates into a dynamic instruction turn variable so Gemini resolves or clarifies in a **single model pass**.
+Calling `intent_classifier` as a standard LLM tool adds an extra model round-trip (`LLM Pass 1 → Vector Search → LLM Pass 2`), which increases end-to-end turn latency compared to a single-pass prompt when intent count is moderate (`50–200`). `scaffold_agent_tools.py` ships three explicit routing modes so you can choose the exact latency vs. flexibility trade-off for your deployment (see empirical `50/100/150/200` scaling data in [benchmarks.md](benchmarks.md)):
+
+| `--routing-mode` | Execution Path | Steering LLM Passes | Best For |
+| :--- | :--- | :---: | :--- |
+| **`callback_fast_route`** *(Recommended for Voice)* | `before_model_callback` invokes `tools.intent_classifier` directly, hides vector tools from the LLM, and returns `Part.from_agent_transfer(agent=target_agent)` immediately on confident matches (`INTENT_SET`). Falls through to 1-pass candidate injection on ties/`NO_MATCH` (and triggers deterministic transfer right after `update_intent`). | **0** on confident match; **1** on tie/OOD | Voice telephony & ultra-low-latency multi-agent routing (`target_agent` set in `intents_catalog.yaml`). |
+| **`callback_inject`** | `before_model_callback` invokes `tools.intent_classifier`, hides vector tools, and injects `<vector_steering_candidates>` (Top-3 contrastive descriptions) into `system_instruction` before Gemini executes. | **1** | Eliminating tool-call round-trip overhead while keeping Gemini in the loop on every turn (or single-agent setups). |
+| **`tool_call`** *(Default)* | Gemini invokes `intent_classifier(query=...)` as a standard tool, then inspects `top_matches` on Pass 2 to call `update_intent` or clarify. | **2** | Multi-turn conversational fragment rewriting where LLM query formulation before vector search is prioritized over turn latency. |
+
+> **Important CES Callback Hygiene**: In `callback_inject` and `callback_fast_route` modes, the scaffolded `before_model_callback` automatically hides **both** the Python wrapper (`intent_classifier`) **and** the raw OpenAPI toolset operation (`vector_intent_router_classify_intent`) via `llm_request.config.hide_tool(...)`, and deduplicates follow-up model calls within the same turn using `_vector_steering_state.last_callback_query`.
 
 ---
 
