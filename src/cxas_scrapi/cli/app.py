@@ -411,38 +411,77 @@ def _app_pull(
         sys.exit(1)
 
 
+_APP_RESOURCE_PATH_RE = re.compile(
+    r"^projects/[^/]+/locations/([^/]+)/apps/([^/]+)$"
+)
 _VERSION_RESOURCE_PATH_RE = re.compile(
-    r"^projects/[^/]+/locations/[^/]+/apps/[^/]+/versions/([^/]+)$"
+    r"^projects/[^/]+/locations/([^/]+)/apps/([^/]+)/versions/([^/]+)$"
+)
+_PUSH_NON_BLANK_FLAGS: tuple[tuple[str, str], ...] = (
+    ("live_dir", "--live-dir"),
+    ("lockfile", "--lockfile"),
+    ("conflicts_dir", "--conflicts-dir"),
+    ("to", "--to"),
+    ("app_name", "--app-name"),
 )
 
 
-def _normalize_version_identifier(version_id: str) -> str:
+def _normalize_version_identifier(
+    version_id: str, *, target_app_name: str | None = None
+) -> str:
     """Normalize a version UUID, display name, or full resource path.
 
     Extracts the trailing version ID from full resource names so project-number
-    vs. project-ID differences never break ``Versions.resolve_version_name``.
+    vs. project-ID differences never break ``Versions.resolve_version_name``,
+    while rejecting cross-location or cross-app version paths.
     """
     stripped = version_id.strip()
     if not stripped:
         raise BuildGateError("Version identifier must not be empty.")
-    if stripped.startswith("projects/") or "/versions/" in stripped:
-        match = _VERSION_RESOURCE_PATH_RE.fullmatch(stripped)
-        if match is None:
+    if not (stripped.startswith("projects/") or "/versions/" in stripped):
+        return stripped
+    match = _VERSION_RESOURCE_PATH_RE.fullmatch(stripped)
+    if match is None:
+        raise BuildGateError(f"Invalid version resource name {version_id!r}.")
+    ver_loc, ver_app, ver_uuid = match.groups()
+    if target_app_name:
+        app_match = _APP_RESOURCE_PATH_RE.fullmatch(target_app_name.strip())
+        if app_match is not None and (ver_loc, ver_app) != app_match.groups():
             raise BuildGateError(
-                f"Invalid version resource name {version_id!r}."
+                f"Version resource {version_id!r} targets location "
+                f"{ver_loc!r} / app {ver_app!r}, which does not match target "
+                f"app {target_app_name!r}."
             )
-        return match.group(1)
-    return stripped
+    return ver_uuid
+
+
+def _extract_client_creds(apps_client: Apps | None) -> Any:
+    if apps_client is None:
+        return None
+    if "creds" in vars(apps_client) or isinstance(
+        getattr(type(apps_client), "creds", None), property
+    ):
+        return apps_client.creds
+    return None
 
 
 def _resolve_live_export_version(
-    target_app_name: str, version_id: str | None
+    target_app_name: str,
+    version_id: str | None,
+    *,
+    apps_client: Apps | None = None,
 ) -> str | None:
     if version_id is None:
         return None
-    normalized_id = _normalize_version_identifier(version_id)
+    normalized_id = _normalize_version_identifier(
+        version_id, target_app_name=target_app_name
+    )
+    creds = _extract_client_creds(apps_client)
+    versions_kwargs: dict[str, Any] = {"app_name": target_app_name}
+    if creds is not None:
+        versions_kwargs["creds"] = creds
     try:
-        return Versions(app_name=target_app_name).resolve_version_name(
+        resolved = Versions(**versions_kwargs).resolve_version_name(
             normalized_id
         )
     except Exception as exc:
@@ -450,6 +489,12 @@ def _resolve_live_export_version(
             f"Failed to resolve version {version_id!r} for app "
             f"{target_app_name!r}: {exc}"
         ) from exc
+    if not isinstance(resolved, str) or not resolved.strip():
+        raise BuildGateError(
+            f"Failed to resolve version {version_id!r} for app "
+            f"{target_app_name!r}: version resolver returned an empty value."
+        )
+    return resolved.strip()
 
 
 def resolve_live_app_target(
@@ -600,7 +645,9 @@ def _export_live_app_to_dir(
     version_id: str | None = None,
 ) -> Path:
     """Exports an existing remote CES app as JSON and unwraps root wrapper."""
-    resolved_version = _resolve_live_export_version(target_app_name, version_id)
+    resolved_version = _resolve_live_export_version(
+        target_app_name, version_id, apps_client=apps_client
+    )
     tmp_zip = temp_root / "live_export.zip"
     extract_dir = temp_root / "live_extracted"
     extract_dir.mkdir(parents=True, exist_ok=True)
@@ -623,21 +670,37 @@ def _drift_gate_requested(args: argparse.Namespace | None) -> bool:
         or getattr(args, "live_dir", None) is not None
         or getattr(args, "lockfile", None) is not None
         or getattr(args, "drift_version_id", None) is not None
+        or getattr(args, "conflicts_dir", None) is not None
+        or getattr(args, "force_ours", None)
     )
 
 
+def _require_non_blank_flag(value: Any, flag: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise BuildGateError(f"{flag} must not be empty.")
+    return value
+
+
 def _validate_push_drift_args(args: argparse.Namespace) -> None:
+    # scbc boundary: CLI flag cross-validation boundary
+    for attr, flag in _PUSH_NON_BLANK_FLAGS:
+        _require_non_blank_flag(getattr(args, attr, None), flag)
+    check_drift = bool(getattr(args, "check_drift", False))
     drift_version_id = getattr(args, "drift_version_id", None)
-    if drift_version_id is None:
-        return
-    if not getattr(args, "check_drift", False):
-        raise BuildGateError("--drift-version-id requires --check-drift.")
-    if getattr(args, "live_dir", None) is not None:
-        raise BuildGateError(
-            "--drift-version-id cannot be combined with --live-dir."
-        )
-    if not isinstance(drift_version_id, str) or not drift_version_id.strip():
-        raise BuildGateError("--drift-version-id must not be empty.")
+    if drift_version_id is not None:
+        if not check_drift:
+            raise BuildGateError("--drift-version-id requires --check-drift.")
+        if getattr(args, "live_dir", None) is not None:
+            raise BuildGateError(
+                "--drift-version-id cannot be combined with --live-dir."
+            )
+        _require_non_blank_flag(drift_version_id, "--drift-version-id")
+    if getattr(args, "conflicts_dir", None) is not None and not check_drift:
+        raise BuildGateError("--conflicts-dir requires --check-drift.")
+    if getattr(args, "force_ours", None) and not check_drift:
+        raise BuildGateError("--force-ours requires --check-drift.")
 
 
 def _execute_pre_push_drift_gate(
@@ -739,6 +802,13 @@ def _prepare_push_drift_gate(
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
     if getattr(args, "patch", False):
+        if _drift_gate_requested(args):
+            print(
+                "Pre-push gate failed: --patch cannot be combined with "
+                "pre-push drift gate flags.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         from cxas_scrapi.cli.hot_patch_cli import run_hot_patch_cli
 
         return run_hot_patch_cli(args)
@@ -769,7 +839,7 @@ def app_push(args: argparse.Namespace) -> str | None:
     return _app_push(
         app_dir=app_dir,
         apps_client=apps_client,
-        target_app_name=getattr(args, "app_name", None) or app_name,
+        target_app_name=app_name or getattr(args, "app_name", None),
         identifier=getattr(args, "to", None) or getattr(args, "app_name", None),
         display_name=getattr(args, "display_name", None) or display_name,
         env_file=getattr(args, "env_file", None),
