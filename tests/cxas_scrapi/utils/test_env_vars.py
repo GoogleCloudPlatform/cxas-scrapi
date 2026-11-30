@@ -1175,3 +1175,76 @@ def test_non_utf8_manifest_files_do_not_crash_env_var_collectors(
     placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
     assert len(placeholders) == 1
     assert placeholders[0].entry == "good_tool"
+
+
+def test_collect_and_resolve_parent_relative_confined_openapi_schema(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.yaml"
+    outside_orig = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
+    outside.write_text(outside_orig, encoding="utf-8")
+
+    app_dir = tmp_path / "parent_rel_app"
+    (app_dir / "schemas").mkdir(parents=True)
+    (app_dir / "tools" / "search").mkdir(parents=True)
+    (app_dir / "tools" / "esc").mkdir(parents=True)
+    (app_dir / "tools" / "sym").mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Demo"}), encoding="utf-8"
+    )
+    schema_file = app_dir / "schemas" / "api.yaml"
+    schema_file.write_text(
+        "openapi: 3.0.0\nservers:\n  - url: $env_var\n", encoding="utf-8"
+    )
+    (app_dir / "schemas" / "link.yaml").symlink_to(outside)
+
+    (app_dir / "tools" / "search" / "search.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search",
+                "openApiTool": {"openApiSchema": "../../schemas/api.yaml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "tools" / "esc" / "esc.json").write_text(
+        json.dumps(
+            {
+                "displayName": "esc",
+                "openApiTool": {"openApiSchema": "../../../outside.yaml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "tools" / "sym" / "sym.json").write_text(
+        json.dumps(
+            {
+                "displayName": "sym",
+                "openApiTool": {"openApiSchema": "../../schemas/link.yaml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "search": {
+                        "openApiTool": {"url": "https://api.prod.example.com"}
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
+    assert len(placeholders) == 1
+    assert placeholders[0].entry == "search"
+    assert placeholders[0].openapi_schema_path == schema_file.resolve()
+
+    resolved = resolve_tool_and_toolset_env_vars_in_dir(app_dir)
+    assert resolved == ["search.openApiTool.url"]
+    assert "https://api.prod.example.com" in schema_file.read_text("utf-8")
+    assert "$env_var" not in schema_file.read_text("utf-8")
+    assert outside.read_text("utf-8") == outside_orig

@@ -714,9 +714,6 @@ def _scan_fstring_expr_end(body: str, start: int) -> tuple[int, int | None]:
                 return i, colon_idx
             depth = max(0, depth - 1)
         elif depth == 0 and colon_idx is None and ch == ":":
-            if body[i : i + 2] == ":=":
-                i += 2
-                continue
             colon_idx = i
         i += 1
     return -1, colon_idx

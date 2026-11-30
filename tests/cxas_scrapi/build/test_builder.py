@@ -2580,3 +2580,37 @@ def test_legacy_fstring_expr_rejects_outer_quote_and_single_line_newline(
     # Raw newline inside a single-quoted f-string breaks Py < 3.12
     with pytest.raises(BuildError, match=r"Python < 3\.12"):
         _render_string_token(tok_double, dummy_path, _sub("line1\nline2"))
+
+
+def test_legacy_fstring_equals_aligned_format_spec_and_walrus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python < 3.12 f-strings handle ``:=`` alignment specs and ``(x := ...)``."""
+    dummy_path = tmp_path / "fmt.py"
+    monkeypatch.setattr(builder_mod, "_FSTRING_START", None)
+    monkeypatch.setattr(builder_mod, "_FSTRING_MIDDLE", None)
+    monkeypatch.setattr(builder_mod, "_FSTRING_END", None)
+
+    def _sub(text: str) -> str:
+        return text.replace("@@profile.lexicon.width@@", "06").replace(
+            "@@profile.num@@", "-42"
+        )
+
+    raw_align = 'f"{value:=@@profile.lexicon.width@@}"'
+    tok_align = tokenize.TokenInfo(
+        tokenize.STRING, raw_align, (1, 0), (1, len(raw_align)), raw_align
+    )
+    rendered_align = _render_string_token(tok_align, dummy_path, _sub)
+    ns_align: dict[str, Any] = {"value": -42}
+    exec(f"out = {rendered_align}", ns_align)
+    assert ns_align["out"] == "-00042"
+
+    raw_walrus = """f"{(x := int('@@profile.num@@')):=@@profile.lexicon.width@@}" """.strip()
+    tok_walrus = tokenize.TokenInfo(
+        tokenize.STRING, raw_walrus, (1, 0), (1, len(raw_walrus)), raw_walrus
+    )
+    rendered_walrus = _render_string_token(tok_walrus, dummy_path, _sub)
+    ns_walrus: dict[str, Any] = {}
+    exec(f"out = {rendered_walrus}", ns_walrus)
+    assert ns_walrus["x"] == -42
+    assert ns_walrus["out"] == "-00042"

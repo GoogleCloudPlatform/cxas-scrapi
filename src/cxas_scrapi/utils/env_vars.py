@@ -18,9 +18,10 @@ import contextlib
 import copy
 import json
 import logging
+import posixpath
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -925,23 +926,77 @@ def _collect_placeholders_from_dict(
                         )
 
 
+def _is_direct_confined_rel(ref: str) -> bool:
+    norm = ref.replace("\\", "/")
+    return bool(norm) and not (
+        Path(ref).is_absolute()
+        or norm.startswith("/")
+        or ".." in PurePosixPath(norm).parts
+    )
+
+
+def _normalize_manifest_rel(manifest_rel_dir: Path, ref: str) -> str | None:
+    """Resolve relative ``ref`` against ``manifest_rel_dir`` if confined."""
+    norm = ref.replace("\\", "/")
+    if not norm or Path(ref).is_absolute() or norm.startswith("/"):
+        return None
+    base = manifest_rel_dir.as_posix()
+    joined = posixpath.normpath(f"{base}/{norm}" if base != "." else norm)
+    if joined in ("", ".", "..") or joined.startswith("../"):
+        return None
+    return joined
+
+
+def resolve_confined_manifest_ref(
+    root: Path,
+    ref: str,
+    manifest_dir: Path | None = None,
+    *,
+    label: str = "",
+    kind: str = "file",
+    required: bool = False,
+    reject_escape: bool = False,
+) -> Path | None:
+    """Resolve a manifest file ref app-root-first, then manifest-relative.
+
+    Normalizes ``..`` segments relative to ``manifest_dir`` while enforcing
+    strict confinement inside ``root`` and rejecting symlinks along the path.
+    """
+    is_direct = _is_direct_confined_rel(ref)
+    if is_direct:
+        direct = resolve_confined_path(root, ref, label=label)
+        if direct.is_file():
+            return direct
+    manifest_norm: str | None = None
+    if manifest_dir is not None:
+        with contextlib.suppress(ValueError):
+            manifest_norm = _normalize_manifest_rel(
+                manifest_dir.relative_to(root), ref
+            )
+    if manifest_norm is not None:
+        nested = resolve_confined_path(root, manifest_norm, label=label)
+        if nested.is_file():
+            return nested
+    elif reject_escape and not is_direct:
+        ctx = f" in '{label}'" if label else ""
+        raise ValueError(
+            f"Referenced {kind} '{ref}'{ctx} escapes app directory."
+        )
+    if required:
+        ctx = f" in '{label}'" if label else ""
+        raise ValueError(f"Referenced {kind} '{ref}'{ctx} was not found.")
+    return None
+
+
 def _find_confined_schema_file(
     root: Path, ref: str, manifest_dir: Path | None
 ) -> Path | None:
     """Resolve an OpenAPI schema file ref app-root-first, then
     manifest-relative; both lookups reject traversal and symlinks."""
-    rels = [ref]
-    if manifest_dir is not None:
-        with contextlib.suppress(ValueError):
-            rels.append((manifest_dir.relative_to(root) / ref).as_posix())
-    for rel in rels:
-        try:
-            candidate = resolve_confined_path(root, rel)
-        except ValueError:
-            continue
-        if candidate.is_file():
-            return candidate
-    return None
+    try:
+        return resolve_confined_manifest_ref(root, ref, manifest_dir)
+    except ValueError:
+        return None
 
 
 _OPENAPI_SECTIONS: tuple[str, ...] = (

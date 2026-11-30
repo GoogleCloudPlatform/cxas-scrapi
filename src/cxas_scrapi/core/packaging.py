@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import posixpath
 import shutil
 import tempfile
 import zipfile
@@ -33,6 +32,7 @@ from cxas_scrapi.utils.env_vars import (
     has_bool_env_var_placeholders,
     iter_category_manifests,
     resolve_app_env_variables_in_dir,
+    resolve_confined_manifest_ref,
     resolve_env_booleans_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
 )
@@ -40,7 +40,6 @@ from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
     load_config_text,
-    resolve_confined_path,
 )
 
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
@@ -170,57 +169,6 @@ def _has_dot_segment(ref: str) -> bool:
     return any(p.startswith(".") and p not in (".", "..") for p in parts)
 
 
-def _normalize_manifest_rel(manifest_rel: Path, ref: str) -> str | None:
-    """Resolve relative ``ref`` against ``manifest_rel.parent`` if confined."""
-    norm = ref.replace("\\", "/")
-    if not norm or Path(ref).is_absolute() or norm.startswith("/"):
-        return None
-    base = manifest_rel.parent.as_posix()
-    joined = posixpath.normpath(f"{base}/{norm}" if base != "." else norm)
-    if joined in ("", ".", "..") or joined.startswith("../"):
-        return None
-    return joined
-
-
-def _resolve_manifest_ref_path(
-    app_dir: Path,
-    manifest_rel: Path,
-    ref: str,
-    kind: str,
-    *,
-    required: bool,
-) -> Path | None:
-    rel_manifest = manifest_rel.as_posix()
-    norm = ref.replace("\\", "/")
-    is_direct_rel = not (
-        not norm
-        or Path(ref).is_absolute()
-        or norm.startswith("/")
-        or ".." in PurePosixPath(norm).parts
-    )
-    if is_direct_rel:
-        direct = resolve_confined_path(app_dir, ref, label=rel_manifest)
-        if direct.is_file():
-            return direct
-    manifest_norm = _normalize_manifest_rel(manifest_rel, ref)
-    if manifest_norm is not None:
-        nested = resolve_confined_path(
-            app_dir, manifest_norm, label=rel_manifest
-        )
-        if nested.is_file():
-            return nested
-    elif not is_direct_rel:
-        raise ValueError(
-            f"Referenced {kind} '{ref}' in '{rel_manifest}' escapes app "
-            "directory."
-        )
-    if required:
-        raise ValueError(
-            f"Referenced {kind} '{ref}' in '{rel_manifest}' was not found."
-        )
-    return None
-
-
 def _copy_staged_ref(
     app_dir: Path, temp_dir: Path, resolved: Path, staged: _StagedInputs
 ) -> None:
@@ -323,21 +271,31 @@ def _stage_single_manifest_refs(
     if data is None:
         return
     manifest_rel = fpath.relative_to(temp_dir)
+    src_manifest_dir = app_dir / manifest_rel.parent
+    rel_label = manifest_rel.as_posix()
     if category in ("tools", "toolsets"):
         openapi_ref = extract_openapi_schema_file_ref(data)
         if openapi_ref is not None:
-            resolved = _resolve_manifest_ref_path(
+            resolved = resolve_confined_manifest_ref(
                 app_dir,
-                manifest_rel,
                 openapi_ref,
-                "OpenAPI schema",
+                src_manifest_dir,
+                label=rel_label,
+                kind="OpenAPI schema",
                 required=True,
+                reject_escape=True,
             )
             if resolved is not None:
                 _copy_staged_ref(app_dir, temp_dir, resolved, staged)
     for ref, kind, required in _extract_non_openapi_refs(category, data):
-        resolved = _resolve_manifest_ref_path(
-            app_dir, manifest_rel, ref, kind, required=required
+        resolved = resolve_confined_manifest_ref(
+            app_dir,
+            ref,
+            src_manifest_dir,
+            label=rel_label,
+            kind=kind,
+            required=required,
+            reject_escape=True,
         )
         if resolved is not None:
             _copy_staged_ref(app_dir, temp_dir, resolved, staged)

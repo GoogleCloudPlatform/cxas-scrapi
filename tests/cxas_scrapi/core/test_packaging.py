@@ -861,3 +861,80 @@ def test_package_app_archive_preserves_guardrail_dot_callback_file(
     ):
         package_app_archive(app_dir, missing_zip)
     assert not missing_zip.exists()
+
+
+def test_package_stages_and_resolves_parent_relative_confined_openapi_schema(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.yaml"
+    outside_orig = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
+    outside.write_text(outside_orig, encoding="utf-8")
+
+    app_dir, env_file = _make_app(
+        tmp_path,
+        "parent_rel_openapi",
+        files={
+            "schemas/api.yaml": "openapi: 3.0.0\nservers:\n  - url: $env_var\n",
+            "tools/search/search.json": json.dumps(
+                {
+                    "displayName": "search",
+                    "openApiTool": {
+                        "openApiSchema": "../../schemas/api.yaml",
+                    },
+                }
+            ),
+        },
+        env={
+            "tools": {
+                "search": {
+                    "openApiTool": {"url": "https://search.prod.example.com"}
+                }
+            }
+        },
+    )
+
+    resolved_tools: list[str] = []
+    out_zip = package_app_archive(
+        app_dir,
+        tmp_path / "parent_rel.zip",
+        env_file,
+        resolved_tool_env_vars=resolved_tools,
+    )
+    assert resolved_tools == ["search.openApiTool.url"]
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        staged_schema = zf.read("schemas/api.yaml").decode("utf-8")
+    assert "https://search.prod.example.com" in staged_schema
+    assert "$env_var" not in staged_schema
+
+    # Escaping ref (../../../outside.yaml) is still rejected
+    (app_dir / "tools/search/search.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search",
+                "openApiTool": {"openApiSchema": "../../../outside.yaml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    esc_zip = tmp_path / "esc.zip"
+    with pytest.raises(ValueError, match=r"outside\.yaml.*escapes"):
+        package_app_archive(app_dir, esc_zip, env_file)
+    assert not esc_zip.exists()
+    assert outside.read_text("utf-8") == outside_orig
+
+    # Symlinked ref (../../schemas/link.yaml -> outside.yaml) is still rejected
+    (app_dir / "schemas/link.yaml").symlink_to(outside)
+    (app_dir / "tools/search/search.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search",
+                "openApiTool": {"openApiSchema": "../../schemas/link.yaml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sym_zip = tmp_path / "sym.zip"
+    with pytest.raises(ValueError, match="Symlinks are not permitted"):
+        package_app_archive(app_dir, sym_zip, env_file)
+    assert not sym_zip.exists()
+    assert outside.read_text("utf-8") == outside_orig
