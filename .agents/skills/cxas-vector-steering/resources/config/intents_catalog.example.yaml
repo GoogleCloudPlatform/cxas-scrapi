@@ -11,6 +11,8 @@ version: "1.0"
 intents:
   order_status:
     description: "Tracking an active order or shipment, checking estimated delivery dates, carrier tracking numbers, or current fulfillment progress."
+    # Optional target_agent enables zero-LLM fast transfer with --routing-mode callback_fast_route:
+    target_agent: "Order_Status"
 
   cancel_order:
     description: "Cancelling an entire order or stopping all items in an unshipped purchase before fulfillment."

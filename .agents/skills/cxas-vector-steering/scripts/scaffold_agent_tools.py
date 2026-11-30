@@ -502,6 +502,8 @@ def build_variable_declarations(
                         "items": {"type": "STRING"},
                     },
                     "no_match_count": {"type": "NUMBER"},
+                    "last_callback_query": {"type": "STRING"},
+                    "last_callback_result": {"type": "OBJECT"},
                 },
             },
         },
@@ -533,8 +535,13 @@ def build_tool_tests_yaml(cfg: VectorSteeringConfig, sample_intent: str) -> str:
     return yaml.safe_dump(test_suite, sort_keys=False)
 
 
+ALLOWED_ROUTING_MODES = ("tool_call", "callback_inject", "callback_fast_route")
+
+
 def render_steering_instruction(
-    cfg: VectorSteeringConfig, modality: str = "voice"
+    cfg: VectorSteeringConfig,
+    modality: str = "voice",
+    routing_mode: str = "tool_call",
 ) -> str:
     templates_dir = RESOURCES_DIR / "templates"
     env = Environment(
@@ -542,20 +549,211 @@ def render_steering_instruction(
         autoescape=False,
         keep_trailing_newline=True,
     )
-    template_name = (
-        "steering_agent_voice.xml.j2"
-        if modality == "voice"
-        else "steering_agent_chat.xml.j2"
-    )
+    if routing_mode in ("callback_inject", "callback_fast_route"):
+        template_name = "steering_agent_callback.xml.j2"
+    else:
+        template_name = (
+            "steering_agent_voice.xml.j2"
+            if modality == "voice"
+            else "steering_agent_chat.xml.j2"
+        )
     template = env.get_template(template_name)
     return template.render(
         project_name=cfg.project_name,
+        modality=modality,
         classifier_tool_name=cfg.agent_integration["classifier_tool_name"],
         update_intent_tool_name=cfg.agent_integration[
             "update_intent_tool_name"
         ],
         intent_variable=cfg.agent_integration["intent_variable"],
     )
+
+
+def build_before_model_callback_code(
+    cfg: VectorSteeringConfig,
+    catalog: dict[str, IntentSpec],
+    *,
+    fast_route: bool = False,
+) -> str:
+    """Generates a CES `before_model_callback` for single-pass or zero-LLM fast routing."""
+    cls_tool_name = cfg.agent_integration["classifier_tool_name"]
+    toolset_name = cfg.agent_integration["toolset_name"]
+    op_id = cfg.agent_integration["operation_id"]
+    raw_openapi_tool_name = f"{toolset_name}_{op_id}"
+    intent_var = cfg.agent_integration["intent_variable"]
+    target_agents = {
+        k: v.target_agent for k, v in sorted(catalog.items()) if v.target_agent
+    }
+    mode_label = (
+        "callback_fast_route (0-LLM fast transfer + 1-LLM disambiguation)"
+        if fast_route
+        else "callback_inject (single-pass Top-3 candidate injection)"
+    )
+
+    return f'''"""Auto-generated CXAS Vector Steering before_model_callback ({mode_label}).
+
+Eliminates the extra LLM tool-call round-trip by invoking `{cls_tool_name}`
+directly inside `before_model_callback`, hiding `{cls_tool_name}` and the raw
+OpenAPI toolset operation `{raw_openapi_tool_name}` from the model, and either
+transferring immediately via `Part.from_agent_transfer` (when
+`FAST_ROUTE_ENABLED` is True and a confident match maps to a target sub-agent)
+or injecting only the Top-3 contrastive candidates into `system_instruction`.
+"""
+
+from typing import Optional
+
+FAST_ROUTE_ENABLED: bool = {fast_route!r}
+INTENT_TARGET_AGENTS: dict[str, str] = {pprint.pformat(target_agents, width=88, sort_dicts=True)}
+_HIDDEN_TOOL_NAMES: tuple[str, ...] = ("{cls_tool_name}", "{raw_openapi_tool_name}")
+
+_SKIP_EVENTS = ("<event>session start</event>",)
+
+
+def _extract_latest_user_text(callback_context: CallbackContext) -> str:
+    """Reads the latest user text or ASR transcript from CES callback_context."""
+    try:
+        parts = callback_context.get_last_user_input() or []
+    except Exception:
+        parts = []
+    chunks: list[str] = []
+    for part in parts:
+        text = None
+        if hasattr(part, "text_or_transcript"):
+            text = part.text_or_transcript()
+        elif hasattr(part, "text"):
+            text = part.text
+        if text:
+            chunks.append(str(text).strip())
+    return " ".join(c for c in chunks if c).strip()
+
+
+def _hide_classifier_tools(llm_request: LlmRequest) -> None:
+    """Hides vector retrieval tools from Gemini so the model never wastes a turn calling them."""
+    config = getattr(llm_request, "config", None)
+    if not config or not getattr(config, "tools", None) or not hasattr(config, "hide_tool"):
+        return
+    excluded = set(getattr(config, "excluded_tools", None) or [])
+    for tool_name in _HIDDEN_TOOL_NAMES:
+        if tool_name not in excluded:
+            config.hide_tool(tool_name)
+    for tool_group in config.tools:
+        for func_decl in getattr(tool_group, "function_declarations", None) or []:
+            f_name = getattr(func_decl, "name", "") or ""
+            if f_name and f_name not in excluded and (
+                f_name in _HIDDEN_TOOL_NAMES
+                or f_name.startswith("{toolset_name}")
+            ):
+                config.hide_tool(f_name)
+
+
+def _append_candidates_to_instruction(
+    llm_request: LlmRequest, result: dict
+) -> None:
+    """Injects compact Top-3 vector candidates directly into `system_instruction`."""
+    config = getattr(llm_request, "config", None)
+    sys_instr = getattr(config, "system_instruction", None)
+    parts = getattr(sys_instr, "parts", None)
+    if not parts:
+        return
+
+    action = str(result.get("processed_action") or "NO_MATCH")
+    resolved = str(result.get("intent") or "unknown")
+    top_matches = result.get("top_matches") or []
+
+    lines = [
+        "",
+        "<vector_steering_candidates>",
+        f"processed_action: {{action}}",
+        f"resolved_intent: {{resolved}}",
+    ]
+    for item in top_matches[:3]:
+        i_name = item.get("intent", "")
+        conf = item.get("confidence", 0.0)
+        desc = item.get("intent_description", "")
+        target_ag = INTENT_TARGET_AGENTS.get(i_name, "")
+        target_suffix = f" | target_agent={{target_ag}}" if target_ag else ""
+        lines.append(f"- {{i_name}} (confidence={{conf}}{{target_suffix}}): {{desc}}")
+    lines.append("</vector_steering_candidates>")
+    block = "\\n".join(lines)
+
+    current_text = str(getattr(parts[0], "text", "") or "")
+    if "<vector_steering_candidates>" in current_text:
+        current_text = current_text.split("<vector_steering_candidates>")[0].rstrip()
+    parts[0].text = current_text + block
+
+
+def before_model_callback(
+    callback_context: CallbackContext, llm_request: LlmRequest
+) -> Optional[LlmResponse]:
+    """Runs vector retrieval pre-model to eliminate extra tool-call round-trips."""
+    _hide_classifier_tools(llm_request)
+
+    user_text = _extract_latest_user_text(callback_context)
+    if not user_text or user_text.lower() in _SKIP_EVENTS:
+        return None
+    if user_text.startswith("<context>") and user_text.endswith("</context>"):
+        return None
+
+    state = callback_context.state
+    zd_state = state.get("_vector_steering_state")
+    if not isinstance(zd_state, dict):
+        zd_state = {{}}
+
+    # Avoid duplicate vector calls on follow-up model turns within the same utterance
+    cached_query = zd_state.get("last_callback_query")
+    cached_result = zd_state.get("last_callback_result")
+    if cached_query == user_text and isinstance(cached_result, dict):
+        # If update_intent just resolved a canonical intent during disambiguation,
+        # transfer deterministically without spending an extra steering LLM call!
+        current_intent = str(state.get("{intent_var}") or "").strip()
+        if FAST_ROUTE_ENABLED and current_intent and current_intent != "unknown":
+            target_agent = INTENT_TARGET_AGENTS.get(current_intent)
+            if target_agent:
+                return LlmResponse.from_parts(
+                    parts=[Part.from_agent_transfer(agent=target_agent)]
+                )
+        _append_candidates_to_instruction(llm_request, cached_result)
+        return None
+
+    try:
+        raw_res = tools.{cls_tool_name}({{"query": user_text}})
+        try:
+            parsed = raw_res.json()
+        except AttributeError:
+            parsed = raw_res
+        if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict):
+            result = parsed["result"]
+        elif isinstance(parsed, dict):
+            result = parsed
+        else:
+            result = {{}}
+    except Exception as exc:
+        print(f"Vector Steering callback error: {{exc}}")
+        return None
+
+    zd_state["last_callback_query"] = user_text
+    zd_state["last_callback_result"] = {{
+        "processed_action": result.get("processed_action", "NO_MATCH"),
+        "intent": result.get("intent", "unknown"),
+        "top_matches": (result.get("top_matches") or [])[:3],
+    }}
+    state["_vector_steering_state"] = zd_state
+
+    action = str(result.get("processed_action") or "")
+    resolved_intent = str(result.get("intent") or "unknown").strip()
+
+    if action == "INTENT_SET" and resolved_intent and resolved_intent != "unknown":
+        state["{intent_var}"] = resolved_intent
+        if FAST_ROUTE_ENABLED:
+            target_agent = INTENT_TARGET_AGENTS.get(resolved_intent)
+            if target_agent:
+                return LlmResponse.from_parts(
+                    parts=[Part.from_agent_transfer(agent=target_agent)]
+                )
+
+    _append_candidates_to_instruction(llm_request, result)
+    return None
+'''
 
 
 def build_adk_tools_module(
@@ -757,8 +955,10 @@ def _wire_steering_agent_json(
     upd_tool_name: str,
     toolset_name: str,
     op_id: str,
+    callback_rel_path: str | None = None,
+    callback_description: str | None = None,
 ) -> str | None:
-    """Registers Vector Steering tools and toolset on an existing CXAS sub-agent JSON."""
+    """Registers Vector Steering tools, toolset, and optional callback on a CXAS sub-agent JSON."""
     agent_json_path = out_root / "agents" / agent_name / f"{agent_name}.json"
     if not agent_json_path.is_file():
         return None
@@ -774,6 +974,20 @@ def _wire_steering_agent_json(
         toolsets_list.append({"toolset": toolset_name, "toolIds": [op_id]})
     agent_data["toolsets"] = toolsets_list
 
+    if callback_rel_path:
+        cb_list: list[dict[str, Any]] = list(
+            agent_data.get("beforeModelCallbacks") or []
+        )
+        if not any(cb.get("pythonCode") == callback_rel_path for cb in cb_list):
+            cb_list.append(
+                {
+                    "pythonCode": callback_rel_path,
+                    "description": callback_description
+                    or "Vector Steering pre-model semantic retrieval callback.",
+                }
+            )
+        agent_data["beforeModelCallbacks"] = cb_list
+
     agent_json_path.write_text(
         json.dumps(agent_data, indent=2) + "\n", encoding="utf-8"
     )
@@ -788,11 +1002,16 @@ def scaffold_bundle(
     env_key: str = "dev",
     modality: str = "voice",
     target_platform: str = "gecx",
+    routing_mode: str = "tool_call",
     merge_app_vars: bool = False,
     sync_env_json: bool = False,
     wire_steering_agent: str | None = None,
 ) -> dict[str, str]:
     """Generates GECX/CES or Google ADK integration files into `output_dir`."""
+    if routing_mode not in ALLOWED_ROUTING_MODES:
+        raise ValueError(
+            f"Unsupported routing_mode '{routing_mode}'. Expected one of {ALLOWED_ROUTING_MODES}."
+        )
     out_root = Path(resolve_safe_path(output_dir))
 
     valid_intents = set(catalog.keys())
@@ -930,7 +1149,10 @@ def scaffold_bundle(
 
     instr_path = meta_dir / f"steering_instruction_{modality}.txt"
     instr_path.write_text(
-        render_steering_instruction(cfg, modality=modality), encoding="utf-8"
+        render_steering_instruction(
+            cfg, modality=modality, routing_mode=routing_mode
+        ),
+        encoding="utf-8",
     )
 
     vars_decls = build_variable_declarations(cfg)
@@ -981,6 +1203,39 @@ def scaffold_bundle(
             out_root, toolset_name, configured_url
         )
 
+    callback_rel_path: str | None = None
+    callback_desc: str | None = None
+    if routing_mode in ("callback_inject", "callback_fast_route"):
+        fast_route = routing_mode == "callback_fast_route"
+        cb_code = build_before_model_callback_code(
+            cfg, catalog, fast_route=fast_route
+        )
+        callback_desc = (
+            "Vector Steering zero-LLM fast transfer + single-pass disambiguation callback."
+            if fast_route
+            else "Vector Steering single-pass Top-3 candidate injection callback."
+        )
+        if wire_steering_agent:
+            cb_dir = (
+                out_root
+                / "agents"
+                / wire_steering_agent
+                / "before_model_callbacks"
+                / "before_model_callbacks_01"
+            )
+            cb_dir.mkdir(parents=True, exist_ok=True)
+            cb_path = cb_dir / "python_code.py"
+            cb_path.write_text(cb_code, encoding="utf-8")
+            callback_rel_path = (
+                f"agents/{wire_steering_agent}/before_model_callbacks/"
+                "before_model_callbacks_01/python_code.py"
+            )
+            outputs["before_model_callback"] = str(cb_path)
+        else:
+            cb_path = meta_dir / f"before_model_callback_{routing_mode}.py"
+            cb_path.write_text(cb_code, encoding="utf-8")
+            outputs["before_model_callback"] = str(cb_path)
+
     if wire_steering_agent:
         wired = _wire_steering_agent_json(
             out_root,
@@ -989,6 +1244,8 @@ def scaffold_bundle(
             upd_tool_name,
             toolset_name,
             op_id,
+            callback_rel_path=callback_rel_path,
+            callback_description=callback_desc,
         )
         if wired:
             outputs["wired_agent_json"] = wired
@@ -1037,6 +1294,16 @@ def main() -> int:
         help="Target platform: 'gecx' (CXAS SCRAPI) or 'adk' (Google ADK)",
     )
     parser.add_argument(
+        "--routing-mode",
+        choices=list(ALLOWED_ROUTING_MODES),
+        default="tool_call",
+        help=(
+            "Latency routing mode: 'tool_call' (classic 2-pass LLM tool), "
+            "'callback_inject' (1-pass before_model_callback Top-3 injection), or "
+            "'callback_fast_route' (0-LLM fast transfer on confident match + 1-pass disambiguation)"
+        ),
+    )
+    parser.add_argument(
         "--merge-app-vars",
         action="store_true",
         help="Merge missing variableDeclarations into <app-dir>/app.json",
@@ -1077,6 +1344,7 @@ def main() -> int:
         env_key=args.env,
         modality=modality,
         target_platform=args.target,
+        routing_mode=args.routing_mode,
         merge_app_vars=args.merge_app_vars,
         sync_env_json=args.sync_env_json,
         wire_steering_agent=args.wire_steering_agent,

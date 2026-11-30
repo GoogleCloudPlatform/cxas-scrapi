@@ -23,6 +23,7 @@ from typing import Any
 
 import pandas as pd
 import requests
+from google.auth.transport.requests import Request as GoogleAuthRequest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -187,16 +188,10 @@ def generate_embeddings_jsonl(
     task_type: str = "SEMANTIC_SIMILARITY",
     output_dimensionality: int | None = None,
     normalize_l2: bool = True,
-    batch_size: int = 200,
+    batch_size: int = 100,
     catalog: dict[str, IntentSpec] | None = None,
 ) -> int:
-    """Embeds all training phrases in batches via Vertex AI Embeddings."""
-    import vertexai  # noqa: PLC0415
-    from vertexai.language_models import (  # noqa: PLC0415
-        TextEmbeddingInput,
-        TextEmbeddingModel,
-    )
-
+    """Embeds all training phrases in batches via Vertex AI Embeddings REST API."""
     resolved_csv = resolve_safe_path(csv_path)
     resolved_out = resolve_safe_path(out_jsonl_path)
     os.makedirs(os.path.dirname(resolved_out), exist_ok=True)
@@ -214,8 +209,23 @@ def generate_embeddings_jsonl(
         else [None] * len(phrases)
     )
 
-    vertexai.init(project=project_id, location=location, credentials=creds)
-    model = TextEmbeddingModel.from_pretrained(model_name)
+    token = getattr(creds, "token", None)
+    if not token:
+        creds.refresh(GoogleAuthRequest())
+        token = creds.token
+
+    predict_url = (
+        f"https://{location}-aiplatform.googleapis.com/v1/"
+        f"projects/{project_id}/locations/{location}/"
+        f"publishers/google/models/{model_name}:predict"
+    )
+    req_headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    quota_proj = getattr(creds, "quota_project_id", None) or project_id
+    if quota_proj:
+        req_headers["x-goog-user-project"] = str(quota_proj)
 
     print(
         f"Generating '{model_name}' ({task_type}) vectors for {len(phrases)} phrases..."
@@ -227,22 +237,31 @@ def generate_embeddings_jsonl(
             batch_intents = intents[start : start + batch_size]
             batch_tenants = tenants[start : start + batch_size]
 
-            inputs = [
-                TextEmbeddingInput(text, task_type) for text in batch_phrases
-            ]
-            embeddings = None
+            payload: dict[str, Any] = {
+                "instances": [
+                    {"content": text, "task_type": task_type}
+                    for text in batch_phrases
+                ]
+            }
+            if output_dimensionality:
+                payload["parameters"] = {
+                    "outputDimensionality": int(output_dimensionality)
+                }
+
+            predictions: list[dict[str, Any]] = []
             for attempt in range(3):
                 try:
-                    if output_dimensionality:
-                        try:
-                            embeddings = model.get_embeddings(
-                                inputs,
-                                output_dimensionality=output_dimensionality,
-                            )
-                        except TypeError:
-                            embeddings = model.get_embeddings(inputs)
-                    else:
-                        embeddings = model.get_embeddings(inputs)
+                    resp = requests.post(
+                        predict_url,
+                        headers=req_headers,
+                        json=payload,
+                        timeout=60,
+                    )
+                    if resp.status_code != 200:
+                        raise RuntimeError(
+                            f"HTTP {resp.status_code}: {resp.text[:300]}"
+                        )
+                    predictions = resp.json().get("predictions") or []
                     break
                 except Exception as exc:
                     if attempt < 2:
@@ -252,7 +271,7 @@ def generate_embeddings_jsonl(
                             f"Failed embedding generation at batch {start}: {exc}"
                         ) from exc
 
-            for offset, emb in enumerate(embeddings or []):
+            for offset, pred in enumerate(predictions):
                 intent_id = batch_intents[offset]
                 raw_tenant = batch_tenants[offset]
                 tenant_str = (
@@ -260,7 +279,7 @@ def generate_embeddings_jsonl(
                     if (raw_tenant is None or pd.isna(raw_tenant))
                     else str(raw_tenant)
                 )
-                vec_vals = list(emb.values)
+                vec_vals = list(pred["embeddings"]["values"])
                 if (
                     output_dimensionality
                     and len(vec_vals) > output_dimensionality
@@ -365,6 +384,40 @@ def clean_gcs_directory_marker(
     requests.delete(url, headers=headers, timeout=30)
 
 
+class _RestOperationInfo:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _RestLroHandle:
+    """Lightweight Vertex AI LRO wrapper over REST polling."""
+
+    def __init__(
+        self, operation_name: str, location: str, headers: dict[str, str]
+    ) -> None:
+        self.operation = _RestOperationInfo(operation_name)
+        self._location = location
+        self._headers = headers
+
+    def result(
+        self, poll_seconds: int = 30, timeout_seconds: int = 2400
+    ) -> Any:
+        deadline = time.time() + timeout_seconds
+        poll_url = f"https://{self._location}-aiplatform.googleapis.com/v1/{self.operation.name}"
+        while time.time() < deadline:
+            resp = requests.get(poll_url, headers=self._headers, timeout=30)
+            resp.raise_for_status()
+            body = resp.json()
+            if body.get("done"):
+                if "error" in body:
+                    raise RuntimeError(f"Index update failed: {body['error']}")
+                return body.get("response", body)
+            time.sleep(poll_seconds)
+        raise TimeoutError(
+            f"Timed out waiting for operation {self.operation.name}"
+        )
+
+
 def trigger_matching_engine_overwrite(
     *,
     project_id: str,
@@ -372,28 +425,39 @@ def trigger_matching_engine_overwrite(
     index_resource_name: str,
     gcs_delta_uri: str,
     creds: Any,
-) -> Any:
-    """Triggers an asynchronous overwrite update on Vertex AI Vector Search."""
-    from google.cloud import aiplatform  # noqa: PLC0415
-    from google.cloud.aiplatform.compat.types import (  # noqa: PLC0415
-        matching_engine_index as gca_matching_engine_index,
+) -> _RestLroHandle:
+    """Triggers an asynchronous overwrite update on Vertex AI Vector Search via REST."""
+    token = getattr(creds, "token", None)
+    if not token:
+        creds.refresh(GoogleAuthRequest())
+        token = creds.token
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    quota_proj = getattr(creds, "quota_project_id", None) or project_id
+    if quota_proj:
+        headers["x-goog-user-project"] = str(quota_proj)
+
+    patch_url = (
+        f"https://{location}-aiplatform.googleapis.com/v1/"
+        f"{index_resource_name}?updateMask=metadata"
     )
-    from google.protobuf import field_mask_pb2  # noqa: PLC0415
-
-    aiplatform.init(project=project_id, location=location, credentials=creds)
-    index = aiplatform.MatchingEngineIndex(index_name=index_resource_name)
-
-    gapic_index = gca_matching_engine_index.Index(
-        name=index.resource_name,
-        metadata={
+    payload = {
+        "metadata": {
             "contentsDeltaUri": gcs_delta_uri,
             "isCompleteOverwrite": True,
-        },
-    )
-    update_mask = field_mask_pb2.FieldMask(paths=["metadata"])
-    return index.api_client.update_index(
-        index=gapic_index, update_mask=update_mask
-    )
+        }
+    }
+    resp = requests.patch(patch_url, headers=headers, json=payload, timeout=60)
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(
+            f"Vertex AI index update failed ({resp.status_code}): {resp.text}"
+        )
+    op_name = resp.json().get("name", "")
+    print(f"Triggered Vertex AI Index update LRO: {op_name}")
+    return _RestLroHandle(op_name, location, headers)
 
 
 def resolve_target_environments(

@@ -32,7 +32,8 @@ All scripts and starter templates live inside `.agents/skills/cxas-vector-steeri
 - [scripts/config_loader.py](scripts/config_loader.py): Strict regex security validators, `gecx-config.json` workspace locator, and proactive ML/Vector DB config advisor (`advise_vector_configuration`).
 - [scripts/provision_infra.py](scripts/provision_infra.py): End-to-end GCP provisioner (`--dry-run` supported) for GCS, `BRUTE_FORCE` / `TREE_AH` Index, Index Endpoint, and OIDC-authenticated Gen2 Cloud Function ([resources/cloud_function/main.py](resources/cloud_function/main.py)).
 - [scripts/embed_and_sync.py](scripts/embed_and_sync.py): Multi-environment embedder, timestamped GCS backup archiver, resumable uploader, and Vertex AI index updater (`--skip-upload`, `--upload-and-trigger`).
-- [scripts/scaffold_agent_tools.py](scripts/scaffold_agent_tools.py): Compiles CES-compliant `toolsets/` (`url: $env_var` + `environment.json`), `tools/`, `app.json` variable declarations, sub-agent wiring, tool unit tests, and steering XML instructions for CXAS (`--target gecx`) and Google ADK (`--target adk`).
+- [scripts/scaffold_agent_tools.py](scripts/scaffold_agent_tools.py): Compiles CES-compliant `toolsets/` (`url: $env_var` + `environment.json`), `tools/`, optional `before_model_callbacks/` (`--routing-mode {tool_call,callback_inject,callback_fast_route}`), `app.json` variable declarations, sub-agent wiring, tool unit tests, and steering XML instructions for CXAS (`--target gecx`) and Google ADK (`--target adk`).
+- [scripts/benchmark_scaling.py](scripts/benchmark_scaling.py): Reproducible `50 / 100 / 150 / 200` intent scaling benchmark comparing monolithic prompt routing against all three Vector Steering latency modes (and optional live CXAS CES `runSession` span telemetry). See empirical results in [references/benchmarks.md](references/benchmarks.md).
 
 ______________________________________________________________________
 
@@ -48,13 +49,16 @@ ______________________________________________________________________
 
 Follow these phases in order when deploying Vector Steering to any new or existing CXAS SCRAPI or Google ADK agent.
 
-### Phase 0: Architectural Fit & Proactive Vector DB / Model Advisory
+### Phase 0: Architectural Fit, Latency Mode Selection & Proactive Vector DB Advisory
 
-Read [references/vector_db_and_embedding_tuning.md](references/vector_db_and_embedding_tuning.md) first so you proactively guide the user toward optimal model and index settings:
+Read [references/vector_db_and_embedding_tuning.md](references/vector_db_and_embedding_tuning.md) and [references/benchmarks.md](references/benchmarks.md) first so you proactively guide the user toward optimal model, index, and latency routing settings:
 
-1. **Evaluate Fit**:
+1. **Evaluate Fit & Choose the Right Latency Routing Mode**:
    - `< 15` completely distinct intents in a low-traffic chat bot: Note that simple prompt routing or [cxas-self-steering-agent](../cxas-self-steering-agent/SKILL.md) playbooks may suffice unless deterministic cutoffs or strict anti-hallucination guarantees are required.
-   - `20–500+` intents, overlapping domain vocabulary, voice telephony latency constraints, or multi-tenant/regulated workflows: Proceed with Vector Steering.
+   - `50–500+` intents, overlapping domain vocabulary, voice telephony latency constraints, or multi-tenant/regulated workflows: Proceed with Vector Steering and pick the optimal `--routing-mode`:
+     - **`callback_fast_route` (Recommended for Voice & Lowest Latency)**: Calls `intent_classifier` inside `before_model_callback`, hides vector tools from Gemini, and transfers directly via `Part.from_agent_transfer` on confident matches (**0 steering LLM passes**, **2.25x faster** end-to-end on live CES than a 200-intent monolithic prompt), falling through to 1 LLM pass only on ambiguous ties or `NO_MATCH`.
+     - **`callback_inject` (Single-Pass Pre-Model Injection)**: Calls `intent_classifier` inside `before_model_callback` and injects Top-3 contrastive candidates into `system_instruction`—eliminating the extra LLM tool-call round-trip while keeping Gemini in the loop on every turn (`-79%` to `-94%` fewer prompt tokens).
+     - **`tool_call` (Classic Tool-Calling / Multi-Intent Query Reformulation)**: Exposes `intent_classifier` as an LLM tool so Gemini can reformulate multi-turn fragments before querying. Best when conversational query rewriting matters more than the ~1s extra tool-call LLM round-trip.
 1. **Proactively Recommend the Optimal Vector Configuration**:
    - **Embedding Model**: `text-embedding-005` (new English builds), `text-embedding-004` (existing calibrated baselines), `text-multilingual-embedding-002` (100+ languages / bilingual callers), or `gemini-embedding-001` (multi-clause triage with MRL `768`/`1536` + `normalize_l2: true`). Always lock symmetric `SEMANTIC_SIMILARITY`.
    - **Index Algorithm**: `BRUTE_FORCE` for `< 30,000` phrases (`100.0%` exact recall in `5–15ms`, zero leaf-partition misses) vs. `TREE_AH` for `>= 30,000` vectors.
@@ -113,17 +117,18 @@ Read [references/gcp_provisioning_and_cicd.md](references/gcp_provisioning_and_c
 
 Read [references/gecx_agent_integration.md](references/gecx_agent_integration.md) for SCRAPI `environment.json` `$env_var` resolution, steering sub-agent wiring, and `before_model_callback` single-pass patterns.
 
-1. **Scaffold Tools, OpenAPI Toolset, `environment.json`, & Steering Prompt**:
+1. **Scaffold Tools, OpenAPI Toolset, Optional Callback, `environment.json`, & Steering Prompt**:
    ```bash
    uv run python .agents/skills/cxas-vector-steering/scripts/scaffold_agent_tools.py \
      --config vector_steering/vector_steering.yaml \
      --app-dir cxas_app/<YourAgentDir> \
      --env dev \
+     --routing-mode callback_fast_route \
      --merge-app-vars \
      --sync-env-json \
      --wire-steering-agent <SteeringAgentName>
    ```
-   *(For standalone Google ADK Python agents, pass `--target adk`.)*
+   *(Choose `--routing-mode callback_fast_route` for lowest latency, `callback_inject` for 1-pass LLM injection, or `tool_call` for classic LLM-invoked query reformulation. For standalone Google ADK Python agents, pass `--target adk`.)*
 1. **Merge Steering Instructions & Transfer Rules**:
    - Merge the generated `steering_instruction_<modality>.txt` into `agents/<SteeringAgentName>/instruction.txt` non-destructively, preserving existing business/compliance rules.
    - Configure deterministic `transferRules` on child sub-agents keyed on `Intent == '<canonical_intent>'`.

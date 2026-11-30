@@ -381,6 +381,210 @@ def test_scaffolded_cxas_app_executes_and_passes_cxas_lint(
     )
 
 
+def test_callback_inject_and_fast_route_modes_execute_and_pass_lint(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "Callback_CXAS_App"
+    (app_dir / "agents" / "Steering_Agent").mkdir(parents=True)
+    (app_dir / "agents" / "Order_Status").mkdir(parents=True)
+
+    app_json = {
+        "name": "00000000-0000-4000-8000-000000000011",
+        "displayName": "Callback_CXAS_App",
+        "rootAgent": "Steering_Agent",
+        "timeZoneSettings": {"timeZone": "America/New_York"},
+        "languageSettings": {
+            "defaultLanguageCode": "en-US",
+            "supportedLanguageCodes": ["en-US"],
+        },
+        "modelSettings": {"model": "gemini-3.5-flash"},
+        "variableDeclarations": [],
+    }
+    (app_dir / "app.json").write_text(
+        json.dumps(app_json, indent=2), encoding="utf-8"
+    )
+    steering_json = {
+        "name": "00000000-0000-4000-8000-000000000012",
+        "displayName": "Steering_Agent",
+        "instruction": "agents/Steering_Agent/instruction.txt",
+        "childAgents": ["Order_Status"],
+        "tools": ["end_session"],
+    }
+    (app_dir / "agents" / "Steering_Agent" / "Steering_Agent.json").write_text(
+        json.dumps(steering_json, indent=2), encoding="utf-8"
+    )
+    order_json = {
+        "name": "00000000-0000-4000-8000-000000000013",
+        "displayName": "Order_Status",
+        "description": "Tracks customer order delivery status.",
+        "instruction": "agents/Order_Status/instruction.txt",
+    }
+    (app_dir / "agents" / "Order_Status" / "Order_Status.json").write_text(
+        json.dumps(order_json, indent=2), encoding="utf-8"
+    )
+    (app_dir / "agents" / "Order_Status" / "instruction.txt").write_text(
+        "<role>Help the customer check order delivery status.</role>\n",
+        encoding="utf-8",
+    )
+
+    cfg = config_loader.load_vector_steering_config(
+        str(
+            SKILL_DIR / "resources" / "config" / "vector_steering.example.yaml"
+        ),
+        base_dir=str(REPO_ROOT),
+    )
+    catalog = config_loader.load_intents_catalog(
+        str(
+            SKILL_DIR / "resources" / "config" / "intents_catalog.example.yaml"
+        ),
+        base_dir=str(REPO_ROOT),
+    )
+    catalog["order_status"].target_agent = "Order_Status"
+
+    outputs = scaffold_tools.scaffold_bundle(
+        cfg=cfg,
+        catalog=catalog,
+        output_dir=str(app_dir),
+        env_key="dev",
+        modality="voice",
+        target_platform="gecx",
+        routing_mode="callback_fast_route",
+        merge_app_vars=True,
+        sync_env_json=True,
+        wire_steering_agent="Steering_Agent",
+    )
+    assert "before_model_callback" in outputs
+    (app_dir / "agents" / "Steering_Agent" / "instruction.txt").write_text(
+        Path(outputs["steering_instruction"]).read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    # Simulate CES callback globals & test both fast-route and tie injection
+    hidden: list[str] = []
+
+    class _MockPart:
+        def __init__(self, text: str = "", agent: str = "") -> None:
+            self.text = text
+            self.agent = agent
+
+        def text_or_transcript(self) -> str:
+            return self.text
+
+        @classmethod
+        def from_agent_transfer(cls, agent: str) -> _MockPart:
+            return cls(agent=agent)
+
+    class _MockLlmResponse:
+        def __init__(self, parts: list[Any]) -> None:
+            self.parts = parts
+
+        @classmethod
+        def from_parts(cls, parts: list[Any]) -> _MockLlmResponse:
+            return cls(parts=parts)
+
+    class _MockConfig:
+        def __init__(self, sys_text: str) -> None:
+            self.tools = [SimpleNamespace(function_declarations=[])]
+            self.excluded_tools: list[str] = []
+            self.system_instruction = SimpleNamespace(
+                parts=[SimpleNamespace(text=sys_text)]
+            )
+
+        def hide_tool(self, name: str) -> None:
+            hidden.append(name)
+
+    state: dict[str, Any] = {}
+    mock_cb_ctx = SimpleNamespace(
+        state=state,
+        get_last_user_input=lambda: [_MockPart(text="Where is my order")],
+    )
+    mock_tools = SimpleNamespace(
+        intent_classifier=lambda payload: {  # noqa: ARG005
+            "processed_action": "INTENT_SET",
+            "intent": "order_status",
+            "top_matches": [
+                {
+                    "intent": "order_status",
+                    "confidence": 0.94,
+                    "intent_description": "Tracks delivery ETA.",
+                }
+            ],
+        }
+    )
+    cb_ns: dict[str, Any] = {
+        "CallbackContext": Any,
+        "LlmRequest": Any,
+        "LlmResponse": _MockLlmResponse,
+        "Part": _MockPart,
+        "tools": mock_tools,
+    }
+    exec(  # noqa: S102
+        Path(outputs["before_model_callback"]).read_text(encoding="utf-8"),
+        cb_ns,
+    )
+    req = SimpleNamespace(config=_MockConfig("<role>Steering</role>"))
+    fast_resp = cb_ns["before_model_callback"](mock_cb_ctx, req)
+    assert fast_resp is not None
+    assert fast_resp.parts[0].agent == "Order_Status"
+    assert state["Intent"] == "order_status"
+    assert "intent_classifier" in hidden
+
+    # Test ambiguous tie falls through to 1-pass LLM injection
+    state.clear()
+    cb_ns["tools"] = SimpleNamespace(
+        intent_classifier=lambda payload: {  # noqa: ARG005
+            "processed_action": "DISAMBIGUATION_REQUIRED",
+            "intent": "unknown",
+            "top_matches": [
+                {
+                    "intent": "check_credit_balance",
+                    "confidence": 0.78,
+                    "intent_description": "Credit card balance.",
+                },
+                {
+                    "intent": "check_gift_card_balance",
+                    "confidence": 0.76,
+                    "intent_description": "Gift card balance.",
+                },
+            ],
+        }
+    )
+    tie_ctx = SimpleNamespace(
+        state=state,
+        get_last_user_input=lambda: [_MockPart(text="Check my card balance")],
+    )
+    tie_req = SimpleNamespace(config=_MockConfig("<role>Steering</role>"))
+    tie_resp = cb_ns["before_model_callback"](tie_ctx, tie_req)
+    assert tie_resp is None
+    assert (
+        "<vector_steering_candidates>"
+        in tie_req.config.system_instruction.parts[0].text
+    )
+    assert (
+        "check_gift_card_balance"
+        in tie_req.config.system_instruction.parts[0].text
+    )
+
+    lint_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cxas_scrapi.cli.main",
+            "lint",
+            "--validate-only",
+            "--app-dir",
+            str(app_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lint_proc.returncode == 0, (
+        f"cxas lint failed for callback_fast_route:\n"
+        f"STDOUT:\n{lint_proc.stdout}\nSTDERR:\n{lint_proc.stderr}"
+    )
+
+
 def test_skill_markdown_links_resolve() -> None:
     link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     md_files = list(SKILL_DIR.rglob("*.md"))

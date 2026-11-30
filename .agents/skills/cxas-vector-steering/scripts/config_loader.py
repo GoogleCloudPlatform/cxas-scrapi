@@ -149,6 +149,7 @@ class IntentSpec:
     allowed_tenants: list[str] = field(default_factory=list)
     excluded_tenants: list[str] = field(default_factory=list)
     suppress_in_agents: list[str] = field(default_factory=list)
+    target_agent: str = ""
     vector_indexed: bool = True
 
 
@@ -569,6 +570,7 @@ def load_intents_catalog(
                 for a in (meta.get("suppress_in_agents") or [])
                 if str(a).strip()
             ],
+            target_agent=str(meta.get("target_agent", "")).strip(),
             vector_indexed=bool(meta.get("vector_indexed", True)),
         )
     return catalog
