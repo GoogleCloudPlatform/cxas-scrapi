@@ -1020,3 +1020,290 @@ def test_direct_app_push_conflict_blocks_and_force_ours_allows_import(
         args=args_force,
     )
     apps_client.import_app.assert_called_once()
+
+
+def test_push_check_drift_rejects_blank_live_dir_instead_of_resolving_cwd(
+    tmp_path: Path,
+    mock_apps_client: Any,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blank --live-dir '' must fail fast rather than comparing cwd against itself."""
+    dist_dir = tmp_path / "dist"
+    _build_bundle(dist_dir, write_locks=True)
+    bundle_dir = dist_dir / "cymbal_retail-digital"
+    lock_path = dist_dir / "cymbal_retail-digital.lock.json"
+    monkeypatch.chdir(bundle_dir)
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        _invoke_cxas_push(
+            [
+                "--app-dir",
+                ".",
+                "--to",
+                "cymbal_retail-digital",
+                "--project-id",
+                "test-proj",
+                "--location",
+                "us",
+                "--check-drift",
+                "--live-dir",
+                "",
+                "--lockfile",
+                str(lock_path),
+            ]
+        )
+    assert exc.value.code == 1
+    assert "--live-dir must not be empty" in capsys.readouterr().err
+    mock_apps_client.import_app.assert_not_called()
+
+
+def test_push_drift_version_id_rejects_empty_resolution_and_cross_app_resource_paths(
+    tmp_path: Path,
+    mock_apps_client: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Version targeting must fail if resolution returns empty/None or targets another app."""
+    dist_dir = tmp_path / "dist"
+    _build_bundle(dist_dir, write_locks=True)
+    bundle_dir = dist_dir / "cymbal_retail-digital"
+
+    # (a) resolve_version_name returning None or "" must never fall back to live HEAD.
+    for empty_resolution in (None, "", "   "):
+        with mock.patch("cxas_scrapi.cli.app.Versions") as mock_versions_cls:
+            mock_versions_cls.return_value.resolve_version_name.return_value = (
+                empty_resolution
+            )
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as exc:
+                _invoke_cxas_push(
+                    [
+                        "--app-dir",
+                        str(bundle_dir),
+                        "--to",
+                        "cymbal_retail-digital",
+                        "--project-id",
+                        "test-proj",
+                        "--location",
+                        "us",
+                        "--check-drift",
+                        "--drift-version-id",
+                        "3947e789-0000-4000-8000-000000000001",
+                    ]
+                )
+            assert exc.value.code == 1
+            mock_apps_client.export_app.assert_not_called()
+            mock_apps_client.import_app.assert_not_called()
+
+    # (b) Full version resource name for a different app/location must be rejected.
+    cross_app_version = (
+        "projects/555355609568/locations/eu/apps/other-app/versions/"
+        "3947e789-0000-4000-8000-000000000001"
+    )
+    with mock.patch("cxas_scrapi.cli.app.Versions") as mock_versions_cls:
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as exc_cross:
+            _invoke_cxas_push(
+                [
+                    "--app-dir",
+                    str(bundle_dir),
+                    "--to",
+                    "cymbal_retail-digital",
+                    "--project-id",
+                    "test-proj",
+                    "--location",
+                    "us",
+                    "--check-drift",
+                    "--drift-version-id",
+                    cross_app_version,
+                ]
+            )
+        assert exc_cross.value.code == 1
+        mock_versions_cls.assert_not_called()
+        mock_apps_client.export_app.assert_not_called()
+        mock_apps_client.import_app.assert_not_called()
+
+
+def test_push_app_name_display_name_and_version_creds_forwarded_during_drift_gate(
+    tmp_path: Path,
+    mock_apps_client: Any,
+) -> None:
+    """--app-name display names resolve to full resource names and forward creds to Versions."""
+    dist_dir = tmp_path / "dist"
+    _build_bundle(dist_dir, write_locks=True)
+    bundle_dir = dist_dir / "cymbal_retail-digital"
+    lock_path = dist_dir / "cymbal_retail-digital.lock.json"
+
+    live_clean = _materialize_live_snapshot(
+        bundle_dir,
+        tmp_path / "live_clean" / "cymbal_retail-digital",
+        FIXTURES_DIR / "live_volatile_overlay",
+    )
+    exported_bytes = package_app_archive(
+        live_clean, tmp_path / "live_clean.zip"
+    ).read_bytes()
+    mock_apps_client.creds = object()
+    mock_apps_client.get_app.return_value = mock.MagicMock(locked=False)
+    mock_apps_client.export_app.return_value = mock.MagicMock(
+        app_content=exported_bytes
+    )
+
+    resolved_ver = (
+        f"{TARGET_APP_NAME}/versions/3947e789-0000-4000-8000-000000000001"
+    )
+    with mock.patch("cxas_scrapi.cli.app.Versions") as mock_versions_cls:
+        mock_versions_cls.return_value.resolve_version_name.return_value = (
+            resolved_ver
+        )
+        _invoke_cxas_push(
+            [
+                "--app-dir",
+                str(bundle_dir),
+                "--app-name",
+                "cymbal_retail-digital",
+                "--project-id",
+                "test-proj",
+                "--location",
+                "us",
+                "--check-drift",
+                "--drift-version-id",
+                "3947e789-0000-4000-8000-000000000001",
+                "--lockfile",
+                str(lock_path),
+            ]
+        )
+
+    mock_versions_cls.assert_called_once_with(
+        app_name=TARGET_APP_NAME, creds=mock_apps_client.creds
+    )
+    mock_apps_client.import_app.assert_called_once()
+
+
+def test_push_check_drift_never_unlocks_locked_remote_app_on_gate_failure(
+    tmp_path: Path,
+    mock_apps_client: Any,
+) -> None:
+    """A locked remote CES app must receive 0 update_app calls whenever drift check fails."""
+    dist_dir = tmp_path / "dist"
+    _build_bundle(dist_dir, write_locks=True)
+    bundle_dir = dist_dir / "cymbal_retail-digital"
+    lock_path = dist_dir / "cymbal_retail-digital.lock.json"
+
+    live_drift = _materialize_live_snapshot(
+        bundle_dir,
+        tmp_path / "live_drift" / "cymbal_retail-digital",
+        FIXTURES_DIR / "live_cymbal_retail_digital_drift",
+    )
+    drifted_bytes = package_app_archive(
+        live_drift, tmp_path / "drifted.zip"
+    ).read_bytes()
+
+    mock_apps_client.get_app.return_value = mock.MagicMock(locked=True)
+
+    # (a) Unresolved live DRIFT
+    mock_apps_client.export_app.return_value = mock.MagicMock(
+        app_content=drifted_bytes
+    )
+    with pytest.raises(SystemExit) as exc_drift:
+        _invoke_cxas_push(
+            [
+                "--app-dir",
+                str(bundle_dir),
+                "--to",
+                "cymbal_retail-digital",
+                "--project-id",
+                "test-proj",
+                "--location",
+                "us",
+                "--check-drift",
+                "--lockfile",
+                str(lock_path),
+            ]
+        )
+    assert exc_drift.value.code == 1
+    mock_apps_client.update_app.assert_not_called()
+    mock_apps_client.import_app.assert_not_called()
+
+    # (b) Export RPC failure
+    mock_apps_client.export_app.side_effect = RuntimeError("503 Unavailable")
+    with pytest.raises(SystemExit) as exc_rpc:
+        _invoke_cxas_push(
+            [
+                "--app-dir",
+                str(bundle_dir),
+                "--to",
+                "cymbal_retail-digital",
+                "--project-id",
+                "test-proj",
+                "--location",
+                "us",
+                "--check-drift",
+                "--lockfile",
+                str(lock_path),
+            ]
+        )
+    assert exc_rpc.value.code == 1
+    mock_apps_client.update_app.assert_not_called()
+    mock_apps_client.import_app.assert_not_called()
+
+    # (c) Version resolution failure
+    mock_apps_client.export_app.side_effect = None
+    with mock.patch("cxas_scrapi.cli.app.Versions") as mock_versions_cls:
+        mock_versions_cls.return_value.resolve_version_name.side_effect = (
+            ValueError("Version 'missing' not found")
+        )
+        with pytest.raises(SystemExit) as exc_ver:
+            _invoke_cxas_push(
+                [
+                    "--app-dir",
+                    str(bundle_dir),
+                    "--to",
+                    "cymbal_retail-digital",
+                    "--project-id",
+                    "test-proj",
+                    "--location",
+                    "us",
+                    "--check-drift",
+                    "--drift-version-id",
+                    "missing",
+                    "--lockfile",
+                    str(lock_path),
+                ]
+            )
+    assert exc_ver.value.code == 1
+    mock_apps_client.update_app.assert_not_called()
+    mock_apps_client.import_app.assert_not_called()
+
+    # (d) Clean remote export DOES unlock, import, and re-lock the governed app.
+    live_clean = _materialize_live_snapshot(
+        bundle_dir,
+        tmp_path / "live_clean" / "cymbal_retail-digital",
+        FIXTURES_DIR / "live_volatile_overlay",
+    )
+    clean_bytes = package_app_archive(
+        live_clean, tmp_path / "clean.zip"
+    ).read_bytes()
+    mock_apps_client.export_app.return_value = mock.MagicMock(
+        app_content=clean_bytes
+    )
+    _invoke_cxas_push(
+        [
+            "--app-dir",
+            str(bundle_dir),
+            "--to",
+            "cymbal_retail-digital",
+            "--project-id",
+            "test-proj",
+            "--location",
+            "us",
+            "--check-drift",
+            "--lockfile",
+            str(lock_path),
+        ]
+    )
+    assert mock_apps_client.update_app.call_args_list == [
+        mock.call(TARGET_APP_NAME, locked=False),
+        mock.call(TARGET_APP_NAME, locked=True),
+    ]
+    mock_apps_client.import_app.assert_called_once()

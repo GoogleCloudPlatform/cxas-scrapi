@@ -125,17 +125,29 @@ def app_build(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+_DRIFT_OPTIONAL_PATH_FLAGS: tuple[tuple[str, str], ...] = (
+    ("lockfile", "--lockfile"),
+    ("conflicts_dir", "--conflicts-dir"),
+    ("git_mirror", "--git-mirror"),
+)
+
+
 def app_lock(args: argparse.Namespace) -> None:
     """Writes a normalized SHA-256 `<app>.lock.json` for a built bundle."""
     require_profiles_enabled("lock")
     try:
-        out_lock = write_lockfile(
-            Path(args.bundle), lockfile_path=getattr(args, "lockfile", None)
+        bundle_arg = _require_non_blank(
+            getattr(args, "bundle", None), "--bundle"
         )
+        lockfile_arg = _require_non_blank(
+            getattr(args, "lockfile", None), "--lockfile"
+        )
+        assert bundle_arg is not None
+        out_lock = write_lockfile(Path(bundle_arg), lockfile_path=lockfile_arg)
     except (BuildGateError, PythonBundlerError) as exc:
         print(f"Lock Error: {exc}", file=sys.stderr)
         sys.exit(1)
-    print(f"LOCKED {Path(args.bundle).resolve().name} -> {out_lock}")
+    print(f"LOCKED {Path(bundle_arg).resolve().name} -> {out_lock}")
 
 
 def _require_non_blank(value: str | None, flag: str) -> str | None:
@@ -153,6 +165,8 @@ def _validate_drift_source_args(
     version_id = _require_non_blank(
         getattr(args, "version_id", None), "--version-id"
     )
+    for attr, flag in _DRIFT_OPTIONAL_PATH_FLAGS:
+        _require_non_blank(getattr(args, attr, None), flag)
     if (live_dir is None) == (to_app is None):
         msg = (
             "Must specify either --live <dir> or --to <app>."

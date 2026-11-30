@@ -16,11 +16,14 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
+
+from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS, Yaml12SafeLoader
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -175,14 +178,38 @@ def load_json_dict_strict(
     return data
 
 
+def _sanitize_yaml_value(value: Any, path: Path, context: str) -> Any:
+    """Convert YAML dates to ISO strings and reject non-string keys."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return [_sanitize_yaml_value(item, path, context) for item in value]
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise BuildGateError(
+                    f"Non-string YAML key {key!r} in {context} {path}: "
+                    "config mapping keys must be strings."
+                )
+            cleaned[key] = _sanitize_yaml_value(item, path, context)
+        return cleaned
+    raise BuildGateError(
+        f"Unsupported YAML scalar type {type(value).__name__} in {context} "
+        f"{path}."
+    )
+
+
 def load_mapping_strict(
     path: Path, *, context: str = "config file"
 ) -> dict[str, Any]:
-    """Reads a JSON or YAML mapping dict from disk or raises BuildGateError."""
-    if path.suffix.lower() in {".yaml", ".yml"}:
+    """Reads a JSON or YAML 1.2 mapping dict or raises BuildGateError."""
+    if path.suffix.lower() in YAML_EXTENSIONS:
         raw_text = read_utf8_strict(path, context=context)
         try:
-            data = yaml.safe_load(raw_text)
+            data = yaml.load(raw_text, Loader=Yaml12SafeLoader)
         except yaml.YAMLError as exc:
             raise BuildGateError(
                 f"Corrupt YAML in {context} {path}: {exc}"
@@ -192,32 +219,43 @@ def load_mapping_strict(
                 f"Expected mapping object at root of {context} {path}, "
                 f"got {type(data).__name__}."
             )
-        return data
+        return _sanitize_yaml_value(data, path, context)
     return load_json_dict_strict(path, context=context)
+
+
+def _assert_writable_file_target(path: Path) -> None:
+    if path.is_symlink():
+        raise BuildGateError(f"Refusing to write through symlink: {path}")
+    if path.is_dir():
+        raise BuildGateError(f"Refusing to write file over directory: {path}")
 
 
 def write_canonical_json(path: Path, payload: dict[str, Any]) -> None:
     """Writes sorted, indented, newline-terminated UTF-8 JSON."""
-    if path.is_symlink():
-        raise BuildGateError(f"Refusing to write through symlink: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
-        + "\n",
-        encoding="utf-8",
-    )
+    _assert_writable_file_target(path)
+    try:
+        rendered = (
+            json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+            + "\n"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rendered, encoding="utf-8")
+    except (OSError, TypeError) as exc:
+        raise BuildGateError(f"Failed to write JSON {path}: {exc}") from exc
 
 
 def write_canonical_mapping(path: Path, payload: dict[str, Any]) -> None:
     """Writes canonical JSON or YAML depending on ``path.suffix``."""
-    if path.suffix.lower() in {".yaml", ".yml"}:
-        if path.is_symlink():
-            raise BuildGateError(f"Refusing to write through symlink: {path}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            yaml.safe_dump(payload, sort_keys=True, allow_unicode=True),
-            encoding="utf-8",
-        )
+    if path.suffix.lower() in YAML_EXTENSIONS:
+        _assert_writable_file_target(path)
+        try:
+            rendered = yaml.safe_dump(
+                payload, sort_keys=True, allow_unicode=True
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(rendered, encoding="utf-8")
+        except (OSError, yaml.YAMLError) as exc:
+            raise BuildGateError(f"Failed to write YAML {path}: {exc}") from exc
         return
     write_canonical_json(path, payload)
 

@@ -36,6 +36,7 @@ from cxas_scrapi.build import (
     build_app,
     check_drift,
     compute_bundle_sha256,
+    enforce_pre_push_gate,
     extract_normalized_resources,
     read_lockfile,
     write_lockfile,
@@ -1603,3 +1604,434 @@ def test_experimental_profiles_flag_gates_lock_drift_and_build_write_locks(
         )
         assert r_bad.returncode != 0
         assert "Traceback" not in r_bad.stderr
+
+
+# --------------------------------------------------------------------------
+# Cross-format normalization, OpenAPI env URLs, bundle resolution & rollback
+# --------------------------------------------------------------------------
+
+
+def test_snake_case_yaml_ours_vs_camel_case_ces_json_live_is_clean(
+    tmp_path: Path,
+) -> None:
+    """Built snake_case YAML resources match CES camelCase JSON exports."""
+    ours = tmp_path / "ours"
+    live = tmp_path / "live"
+    tool_py = (
+        "def fetch_rate(code: str) -> str:\n"
+        '    """Look up rate.\n\n    Args:\n        code: Product code.\n    """\n'
+        "    return code\n"
+    )
+    _write_text(
+        ours / "app.yaml",
+        (
+            "displayName: LocalYamlApp\n"
+            "rootAgent: root_agent\n"
+            "languageSettings:\n"
+            "  defaultLanguageCode: en-US\n"
+        ),
+    )
+    _write_json(
+        live / "app.json",
+        {
+            "name": "00000000-0000-4000-8000-000000000001",
+            "displayName": "RemoteJsonApp",
+            "rootAgent": "root_agent",
+            "languageSettings": {"defaultLanguageCode": "en-US"},
+            "dataStoreSettings": {},
+            "loggingSettings": {
+                "conversationLoggingSettings": {"retentionWindow": "31536000s"}
+            },
+        },
+    )
+    for d in (ours, live):
+        _write_text(d / "agents/root_agent/instruction.txt", "Route user.\n")
+        _write_text(d / "tools/py_tool/python_function/python_code.py", tool_py)
+
+    _write_text(
+        ours / "agents/root_agent/root_agent.yaml",
+        (
+            "display_name: root_agent\n"
+            "instruction: agents/root_agent/instruction.txt\n"
+            "child_agents:\n  - z_agent\n  - a_agent\n"
+            "model_settings:\n  model: gemini-2.5-flash\n"
+        ),
+    )
+    _write_json(
+        live / "agents/root_agent/root_agent.json",
+        {
+            "name": "11111111-1111-4111-8111-111111111111",
+            "displayName": "root_agent",
+            "instruction": "agents/root_agent/instruction.txt",
+            "childAgents": ["a_agent", "z_agent"],
+            "modelSettings": {"model": "gemini-2.5-flash"},
+        },
+    )
+    _write_text(
+        ours / "tools/py_tool/py_tool.yaml",
+        (
+            "display_name: py_tool\n"
+            "python_function:\n"
+            "  name: fetch_rate\n"
+            "  python_code: tools/py_tool/python_function/python_code.py\n"
+            "  description: Look up rate.\n"
+        ),
+    )
+    _write_json(
+        live / "tools/py_tool/py_tool.json",
+        {
+            "name": "22222222-2222-4222-8222-222222222222",
+            "displayName": "py_tool",
+            "pythonFunction": {
+                "name": "fetch_rate",
+                "pythonCode": "tools/py_tool/python_function/python_code.py",
+                "description": "Look up rate.\n\nArgs:\n  code: Product code.",
+            },
+        },
+    )
+    _write_text(
+        ours / "guardrails/g1/g1.yaml",
+        (
+            "display_name: g1\n"
+            "content_filter:\n"
+            "  match_type: SIMPLE_STRING_MATCH\n"
+            "  banned_phrases:\n    - secret\n"
+        ),
+    )
+    _write_json(
+        live / "guardrails/g1/g1.json",
+        {
+            "name": "33333333-3333-4333-8333-333333333333",
+            "displayName": "g1",
+            "contentFilter": {
+                "matchType": "SIMPLE_STRING_MATCH",
+                "bannedPhrases": ["secret"],
+            },
+        },
+    )
+
+    lock = write_lockfile(ours, tmp_path / "cross_case.lock.json")
+    report = check_drift("cross_case", ours, live, lockfile_path=lock)
+    assert report.is_clean, [
+        (r.resource_id, r.status) for r in report.resources
+    ]
+
+
+def test_openapi_env_var_placeholder_url_detects_drift_and_matches_concrete_url(
+    tmp_path: Path,
+) -> None:
+    """$env_var OpenAPI URLs resolve from environment.json for tools and toolsets."""
+    # (a) Divergent environment.json URLs behind url="$env_var" must report DRIFT.
+    o1 = tmp_path / "env_drift_ours"
+    l1 = tmp_path / "env_drift_live"
+    for d, url in (
+        (o1, "https://good.example.com/v1"),
+        (l1, "https://evil.example.com/v1"),
+    ):
+        _write_json(d / "app.json", {"displayName": "App"})
+        _write_json(
+            d / "tools/t1/t1.json",
+            {
+                "displayName": "t1",
+                "openApiTool": {
+                    "openApiSchema": "tools/t1/open_api_tool/open_api_schema.yaml",
+                    "url": "$env_var",
+                },
+            },
+        )
+        _write_text(
+            d / "tools/t1/open_api_tool/open_api_schema.yaml",
+            "openapi: 3.0.0\nservers:\n  - url: $env_var\npaths: {}\n",
+        )
+        _write_json(
+            d / "environment.json",
+            {"tools": {"t1": {"openApiTool": {"url": url}}}},
+        )
+    lock1 = write_lockfile(o1, tmp_path / "env_drift.lock.json")
+    rep1 = check_drift("env_drift", o1, l1, lockfile_path=lock1)
+    assert rep1.by_id["tools/t1"].status == "DRIFT"
+
+    # (b) Concrete URL in ours matches url="$env_var" + environment.json in live.
+    o2 = tmp_path / "concrete_ours"
+    l2 = tmp_path / "placeholder_live"
+    for d in (o2, l2):
+        _write_json(d / "app.json", {"displayName": "App"})
+    _write_json(
+        o2 / "tools/t1/t1.json",
+        {
+            "displayName": "t1",
+            "openApiTool": {
+                "openApiSchema": "tools/t1/open_api_tool/open_api_schema.yaml",
+                "url": "https://same.example.com/v1",
+            },
+        },
+    )
+    _write_text(
+        o2 / "tools/t1/open_api_tool/open_api_schema.yaml",
+        "openapi: 3.0.0\nservers:\n  - url: https://same.example.com/v1\npaths: {}\n",
+    )
+    _write_json(
+        l2 / "tools/t1/t1.json",
+        {
+            "displayName": "t1",
+            "openApiTool": {
+                "openApiSchema": "tools/t1/open_api_tool/open_api_schema.yaml",
+                "url": "$env_var",
+            },
+        },
+    )
+    _write_text(
+        l2 / "tools/t1/open_api_tool/open_api_schema.yaml",
+        "openapi: 3.0.0\nservers:\n  - url: $env_var\npaths: {}\n",
+    )
+    _write_json(
+        l2 / "environment.json",
+        {
+            "tools": {
+                "t1": {"openApiTool": {"url": "https://same.example.com/v1"}}
+            }
+        },
+    )
+    lock2 = write_lockfile(o2, tmp_path / "concrete.lock.json")
+    assert check_drift("concrete", o2, l2, lockfile_path=lock2).is_clean
+
+    # (c) OpenAPI toolsets resolve environment.json toolsets.<name>.openApiToolset.url.
+    ts_o = tmp_path / "ts_ours"
+    ts_l = tmp_path / "ts_live"
+    for d in (ts_o, ts_l):
+        _write_json(d / "app.json", {"displayName": "App"})
+    _write_json(
+        ts_o / "toolsets/ts1/ts1.json",
+        {
+            "displayName": "ts1",
+            "openApiToolset": {
+                "openApiSchema": "toolsets/ts1/open_api_toolset/open_api_schema.yaml",
+                "url": "https://ts.example.com",
+            },
+        },
+    )
+    _write_text(
+        ts_o / "toolsets/ts1/open_api_toolset/open_api_schema.yaml",
+        "openapi: 3.0.0\nservers:\n  - url: https://ts.example.com\npaths: {}\n",
+    )
+    _write_json(
+        ts_l / "toolsets/ts1/ts1.json",
+        {
+            "displayName": "ts1",
+            "openApiToolset": {
+                "openApiSchema": "toolsets/ts1/open_api_toolset/open_api_schema.yaml",
+            },
+        },
+    )
+    _write_text(
+        ts_l / "toolsets/ts1/open_api_toolset/open_api_schema.yaml",
+        "openapi: 3.0.0\nservers:\n  - url: $env_var\npaths: {}\n",
+    )
+    _write_json(
+        ts_l / "environment.json",
+        {
+            "toolsets": {
+                "ts1": {"openApiToolset": {"url": "https://ts.example.com"}}
+            }
+        },
+    )
+    lock_ts = write_lockfile(ts_o, tmp_path / "ts.lock.json")
+    assert check_drift("ts", ts_o, ts_l, lockfile_path=lock_ts).is_clean
+
+
+def test_accept_live_openapi_tool_preserves_environment_url_and_converges_clean(
+    tmp_path: Path,
+) -> None:
+    """Accepting a CES-exported OpenAPI tool propagates its environment.json URL."""
+    ours_dir = tmp_path / "ours"
+    live_dir = tmp_path / "live"
+    shutil.copytree(ROUNDTRIP_DIR / "ours", ours_dir)
+    shutil.copytree(ROUNDTRIP_DIR / "live", live_dir)
+    lock_path = write_lockfile(ours_dir, tmp_path / "rt.lock.json")
+
+    vp_path = live_dir / "tools/verify_pin/verify_pin.json"
+    vp_live = _read_json(vp_path)
+    vp_live["openApiTool"]["description"] = "Updated Console PIN verifier."
+    _write_json(vp_path, vp_live)
+
+    env_path = live_dir / "environment.json"
+    env_live = _read_json(env_path)
+    new_url = "https://bfa-v2.cymbal.example.com/v2/auth/verify-pin"
+    env_live["tools"]["verify_pin"]["openApiTool"]["url"] = new_url
+    _write_json(env_path, env_live)
+
+    accepted = check_drift(
+        "rt",
+        ours_dir,
+        live_dir,
+        lockfile_path=lock_path,
+        accept_live=["tools/verify_pin"],
+    )
+    assert accepted.by_id["tools/verify_pin"].resolved_by == "accept-live"
+
+    after = check_drift("rt", ours_dir, live_dir, lockfile_path=lock_path)
+    assert after.is_clean, [(r.resource_id, r.status) for r in after.resources]
+    adopted_cfg = _read_json(ours_dir / "tools/verify_pin/verify_pin.json")
+    assert adopted_cfg["openApiTool"].get("url") == new_url
+
+
+def test_bundle_dir_named_after_ces_category_resolves_app_root(
+    tmp_path: Path,
+) -> None:
+    """An app directory named 'agents' or 'tools' must not descend into its own subfolder."""
+    for folder_name in ("agents", "tools"):
+        app_dir = _make_simple_app(
+            tmp_path / f"repo_{folder_name}" / folder_name
+        )
+        _write_json(app_dir / "tools/t1/t1.json", {"displayName": "t1"})
+        lock_path = write_lockfile(app_dir)
+        report = enforce_pre_push_gate(
+            app_dir, live_dir=app_dir, lockfile_path=lock_path
+        )
+        assert report is not None
+        assert report.is_clean
+        assert "app" in report.by_id
+        assert "agents/root_agent" in report.by_id
+
+
+def test_build_all_rolls_back_written_lockfiles_on_later_lockfile_error(
+    tmp_path: Path,
+) -> None:
+    """A mid-batch lockfile failure must restore previously overwritten sibling lockfiles."""
+    core, man = _make_sample_source(tmp_path / "src")
+    _write_text(
+        man / "profiles/cymbal_retail/channel_policy.yaml",
+        (
+            "profile_id: cymbal_retail\n"
+            "channels:\n"
+            "  VOICE_TELEPHONY: {}\n"
+            "  WEB: {}\n"
+        ),
+    )
+    out_root = tmp_path / "dist"
+    build_all(core, man, out_root, "dev", write_locks=True)
+
+    voice_lock = out_root / "cymbal_retail/voice_telephony.lock.json"
+    web_lock = out_root / "cymbal_retail/web.lock.json"
+    v1_voice_lock_text = voice_lock.read_text(encoding="utf-8")
+
+    _write_text(
+        core / "agents/root_agent/instruction.txt",
+        "Updated v2 route to {@AGENT: guide_agent}.\n",
+    )
+    web_lock.unlink()
+    os.symlink(tmp_path / "outside.lock.json", web_lock)
+
+    with pytest.raises(BuildGateError, match="Symlinks"):
+        build_all(core, man, out_root, "dev", write_locks=True)
+
+    voice_res = extract_normalized_resources(
+        out_root / "cymbal_retail/voice_telephony"
+    )
+    voice_bundle_sha = compute_bundle_sha256(
+        {rid: r.sha256 for rid, r in voice_res.items()}
+    )
+    assert voice_lock.read_text(encoding="utf-8") == v1_voice_lock_text
+    assert read_lockfile(voice_lock).bundle_sha256 == voice_bundle_sha
+
+
+def test_yaml_date_scalars_mixed_keys_and_lock_directory_target_handle_errors_cleanly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """YAML dates, mixed int/str keys, and directory --lockfile targets never crash raw."""
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+
+    yaml_date_app = tmp_path / "yaml_date"
+    _write_text(
+        yaml_date_app / "app.yaml",
+        "displayName: DateApp\nreleaseDate: 2026-01-15\n",
+    )
+    try:
+        res_date = extract_normalized_resources(yaml_date_app)
+    except BuildGateError:
+        pass
+    else:
+        assert "app" in res_date
+
+    yaml_mixed_app = tmp_path / "yaml_mixed"
+    _write_text(
+        yaml_mixed_app / "app.yaml",
+        "displayName: MixedApp\nmetadata:\n  200: ok\n  default: err\n",
+    )
+    try:
+        res_mixed = extract_normalized_resources(yaml_mixed_app)
+    except BuildGateError:
+        pass
+    else:
+        assert "app" in res_mixed
+
+    valid_app = _make_simple_app(tmp_path / "valid_app")
+    existing_dir = tmp_path / "lock_dir"
+    existing_dir.mkdir()
+    for bad_target in (str(existing_dir), ""):
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as exc:
+            app_lock(
+                argparse.Namespace(bundle=str(valid_app), lockfile=bad_target)
+            )
+        assert exc.value.code == 1
+        assert "Lock Error:" in capsys.readouterr().err
+
+
+def test_directory_and_json_config_take_precedence_over_flat_yaml_duplicates(
+    tmp_path: Path,
+) -> None:
+    """Directory resources and .json configs must not be overwritten by flat .yaml/.yml."""
+    app_dir = _make_simple_app(tmp_path / "dup_prec")
+    _write_json(
+        app_dir / "tools/t1/t1.json",
+        {"displayName": "t1", "description": "from_dir"},
+    )
+    _write_json(
+        app_dir / "tools/t1.json",
+        {"displayName": "t1", "description": "from_flat_json"},
+    )
+    _write_text(
+        app_dir / "tools/t1.yaml",
+        "displayName: t1\ndescription: from_flat_yaml\n",
+    )
+    res = extract_normalized_resources(app_dir)
+    assert json.loads(res["tools/t1"].normalized)["description"] == "from_dir"
+
+
+def test_drift_cli_rejects_blank_conflicts_dir_and_git_mirror(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blank --conflicts-dir and --git-mirror must fail instead of resolving to cwd."""
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    ours = _make_simple_app(tmp_path / "dist/my_app")
+    empty_cwd = tmp_path / "empty_cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+
+    for flag in ("--conflicts-dir", "--git-mirror"):
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as exc:
+            _run_cli(
+                [
+                    "drift",
+                    "--app",
+                    "my_app",
+                    "--dist",
+                    str(ours),
+                    "--live",
+                    str(ours),
+                    flag,
+                    "",
+                    "--json",
+                ]
+            )
+        assert exc.value.code == 1
+        err_payload = json.loads(capsys.readouterr().out)
+        assert err_payload["passed"] is False
+        assert f"{flag} must not be empty" in err_payload["error"]
+    assert not (empty_cwd / ".git").exists()

@@ -31,6 +31,7 @@ from typing import Any, TypeAlias
 import yaml
 from pydantic import BaseModel, Field
 
+from cxas_scrapi.build.bundle_io import BuildGateError
 from cxas_scrapi.build.drift import (
     compute_bundle_sha256,
     extract_normalized_resources,
@@ -1077,8 +1078,40 @@ def _stage_target(
     return staging, report
 
 
+def _prevalidate_lockfile_targets(
+    targets: list[tuple[tuple[str, str, str], Path]],
+) -> None:
+    """Reject symlinked or directory sibling lockfile targets before swap."""
+    for _target, out_dir in targets:
+        lock_path = out_dir.parent / f"{out_dir.name}.lock.json"
+        if lock_path.is_symlink():
+            raise BuildGateError(
+                f"Symlinks are not permitted as lockfile path: {lock_path}"
+            )
+        if lock_path.is_dir():
+            raise BuildGateError(
+                f"Lockfile path is a directory, expected a file path: "
+                f"{lock_path}"
+            )
+
+
+def _rollback_written_lockfiles(
+    lock_backups: list[tuple[Path, bytes | None]],
+) -> None:
+    for lock_path, prior_bytes in reversed(lock_backups):
+        with contextlib.suppress(OSError):
+            if prior_bytes is None:
+                if lock_path.is_file() and not lock_path.is_symlink():
+                    lock_path.unlink()
+            elif not lock_path.is_symlink():
+                lock_path.write_bytes(prior_bytes)
+
+
 def _finalize_swapped_reports(
-    staged: list[tuple[Path, BuildReport]], *, write_lock: bool
+    staged: list[tuple[Path, BuildReport]],
+    *,
+    write_lock: bool,
+    lock_backups: list[tuple[Path, bytes | None]],
 ) -> list[BuildReport]:
     """Compute per-member ``bundle_sha256`` and optionally emit lockfiles."""
     reports: list[BuildReport] = []
@@ -1089,7 +1122,14 @@ def _finalize_swapped_reports(
         )
         updates: dict[str, Any] = {"bundle_sha256": bundle_sha}
         if write_lock:
+            lock_target = out_path.parent / f"{out_path.name}.lock.json"
+            prior_bytes = (
+                lock_target.read_bytes()
+                if lock_target.is_file() and not lock_target.is_symlink()
+                else None
+            )
             updates["lockfile_path"] = write_lockfile(out_path)
+            lock_backups.append((lock_target, prior_bytes))
         reports.append(report.model_copy(update=updates))
     return reports
 
@@ -1098,7 +1138,9 @@ def _cleanup_failed_build(
     swapped: list[tuple[Path, Path | None]],
     staging_dirs: list[Path],
     created: list[Path],
+    lock_backups: list[tuple[Path, bytes | None]],
 ) -> None:
+    _rollback_written_lockfiles(lock_backups)
     _rollback_swapped_targets(swapped)
     for staging_dir in staging_dirs:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1132,10 +1174,13 @@ def _build_targets(
         _validate_build_paths(core_dir, manifests.root, out_dir)
     if not targets:
         return []
+    if write_lock:
+        _prevalidate_lockfile_targets(targets)
     created: list[Path] = []
     staging_dirs: list[Path] = []
     staged: list[tuple[Path, BuildReport]] = []
     swapped: list[tuple[Path, Path | None]] = []
+    lock_backups: list[tuple[Path, bytes | None]] = []
     try:
         for target, out_dir in targets:
             # Stage as a sibling of out_dir so the final swap is a
@@ -1162,9 +1207,11 @@ def _build_targets(
             backup = _swap_staging_dir(staging, report.out_dir)
             swapped.append((report.out_dir, backup))
             staged[idx] = (report.out_dir, report)
-        finalized = _finalize_swapped_reports(staged, write_lock=write_lock)
+        finalized = _finalize_swapped_reports(
+            staged, write_lock=write_lock, lock_backups=lock_backups
+        )
     except BaseException:
-        _cleanup_failed_build(swapped, staging_dirs, created)
+        _cleanup_failed_build(swapped, staging_dirs, created, lock_backups)
         raise
     _cleanup_swap_backups(swapped)
     return finalized

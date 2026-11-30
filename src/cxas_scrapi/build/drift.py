@@ -29,6 +29,9 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
+from google.cloud.ces_v1beta import types as ces_types
+from google.protobuf.descriptor import Descriptor, FieldDescriptor
+
 from cxas_scrapi.build.bundle_io import (
     BuildGateError,
     DriftGateError,
@@ -74,8 +77,29 @@ _CONVERSATION_LOGGING_KEYS = (
 _RETENTION_WINDOW_KEYS = ("retentionWindow", "retention_window")
 _DATA_STORE_SETTINGS_KEYS = ("dataStoreSettings", "data_store_settings")
 _OPEN_API_TOOL_KEYS = ("openApiTool", "open_api_tool")
+_OPEN_API_TOOLSET_KEYS = ("openApiToolset", "open_api_toolset")
+_OPEN_API_SCHEMA_FIELD_KEYS = ("openApiSchema", "open_api_schema")
 _PYTHON_FUNCTION_KEYS = ("pythonFunction", "python_function")
 _DEFAULT_RETENTION_WINDOW = "31536000s"
+
+_CATEGORY_OPENAPI_SPEC: dict[str, tuple[tuple[str, ...], str]] = {
+    "tools": (_OPEN_API_TOOL_KEYS, "open_api_tool"),
+    "toolsets": (_OPEN_API_TOOLSET_KEYS, "open_api_toolset"),
+}
+_RESOURCE_DESCRIPTORS: dict[str, Descriptor] = {
+    "app": ces_types.App.pb().DESCRIPTOR,
+    "agents": ces_types.Agent.pb().DESCRIPTOR,
+    "tools": ces_types.Tool.pb().DESCRIPTOR,
+    "toolsets": ces_types.Toolset.pb().DESCRIPTOR,
+    "guardrails": ces_types.Guardrail.pb().DESCRIPTOR,
+}
+_ARBITRARY_KEY_PROTOS: frozenset[str] = frozenset(
+    {
+        "google.protobuf.Struct",
+        "google.protobuf.Value",
+        "google.protobuf.ListValue",
+    }
+)
 
 # Lockfile JSON field constants.
 LOCKFILE_SCHEMA_VERSION = "1.0"
@@ -125,6 +149,7 @@ CES_SERVER_DEFAULT_APP_VALUES: dict[str, Any] = {
 # moves the concrete URL into environment.json (`tools.<name>.openApiTool.url`).
 CES_ENV_VAR_PLACEHOLDER = "$env_var"
 _OPENAPI_SERVER_URL_RE = re.compile(r"^(\s*-\s*url:\s*)\S.*$")
+_OPENAPI_SERVER_BLOCK_URL_RE = re.compile(r"^(\s*(?:-\s*)?url:\s*)\S.*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _CONFIG_EXTS = (".json", ".yaml", ".yml")
 _YAML_EXTS = frozenset({".yaml", ".yml"})
@@ -320,43 +345,132 @@ def _should_strip_name_key(
     )
 
 
-def _normalize_dict_obj(
-    obj: dict[str, Any], *, is_root: bool
+def _lookup_proto_field(
+    descriptor: Descriptor | None, key: str
+) -> FieldDescriptor | None:
+    if descriptor is None or descriptor.full_name in _ARBITRARY_KEY_PROTOS:
+        return None
+    return descriptor.fields_by_name.get(
+        key
+    ) or descriptor.fields_by_camelcase_name.get(key)
+
+
+def _child_message_info(
+    field: FieldDescriptor | None,
+) -> tuple[Descriptor | None, bool]:
+    """Return ``(child_descriptor, is_map_field)`` for a protobuf field."""
+    if field is None or field.type != FieldDescriptor.TYPE_MESSAGE:
+        return None, False
+    msg_desc = field.message_type
+    if msg_desc is None:
+        return None, False
+    if not msg_desc.GetOptions().map_entry:
+        return msg_desc, False
+    val_field = msg_desc.fields_by_name.get("value")
+    val_desc = (
+        val_field.message_type
+        if val_field is not None
+        and val_field.type == FieldDescriptor.TYPE_MESSAGE
+        else None
+    )
+    return val_desc, True
+
+
+def _normalize_map_obj(
+    obj: dict[str, Any], value_desc: Descriptor | None
 ) -> dict[str, Any]:
-    has_display_name = any(k in obj for k in _DISPLAY_NAME_KEYS)
     cleaned: dict[str, Any] = {}
     for k, v in obj.items():
-        if k in VOLATILE_JSON_KEYS:
-            continue
-        if k == "name" and _should_strip_name_key(
-            v, is_root=is_root, has_display_name=has_display_name
-        ):
-            continue
-        norm_v = normalize_json_obj(v, is_root=False, _parent_key=k)
+        norm_v = normalize_json_obj(v, is_root=False, _descriptor=value_desc)
         if _is_proto3_default(norm_v):
             continue
         cleaned[k] = norm_v
     return cleaned
 
 
+def _snake_to_lower_camel(key: str) -> str:
+    parts = [p for p in key.split("_") if p]
+    if len(parts) <= 1:
+        return key
+    return parts[0] + "".join(p[0].upper() + p[1:] for p in parts[1:])
+
+
+def _canonical_proto_key(
+    descriptor: Descriptor | None, field: FieldDescriptor | None, key: str
+) -> str:
+    if field is not None:
+        return field.json_name
+    if (
+        descriptor is not None
+        and descriptor.full_name not in _ARBITRARY_KEY_PROTOS
+        and "_" in key
+        and not key.startswith("_")
+        and key.islower()
+    ):
+        return _snake_to_lower_camel(key)
+    return key
+
+
+def _normalize_dict_obj(
+    obj: dict[str, Any],
+    *,
+    is_root: bool,
+    descriptor: Descriptor | None = None,
+) -> dict[str, Any]:
+    has_display_name = any(k in obj for k in _DISPLAY_NAME_KEYS)
+    cleaned: dict[str, Any] = {}
+    for k, v in obj.items():
+        field = _lookup_proto_field(descriptor, k)
+        canon_k = _canonical_proto_key(descriptor, field, k)
+        if canon_k in VOLATILE_JSON_KEYS:
+            continue
+        if canon_k == "name" and _should_strip_name_key(
+            v, is_root=is_root, has_display_name=has_display_name
+        ):
+            continue
+        child_desc, is_map = _child_message_info(field)
+        norm_v = (
+            _normalize_map_obj(v, child_desc)
+            if is_map and isinstance(v, dict)
+            else normalize_json_obj(
+                v,
+                is_root=False,
+                _parent_key=canon_k,
+                _descriptor=child_desc,
+            )
+        )
+        if _is_proto3_default(norm_v):
+            continue
+        cleaned[canon_k] = norm_v
+    return cleaned
+
+
 def normalize_json_obj(
-    obj: Any, *, is_root: bool = True, _parent_key: str | None = None
+    obj: Any,
+    *,
+    is_root: bool = True,
+    _parent_key: str | None = None,
+    _descriptor: Descriptor | None = None,
 ) -> Any:
     """Canonicalizes a CES resource JSON so a CES round trip reads as CLEAN.
 
-    Strips volatile control-plane envelope fields, drops proto3 default values
-    that CES omits on export (`false`, `null`, `[]`, `{}`), sorts reference
+    Strips volatile control-plane envelope fields, canonicalizes protobuf
+    ``snake_case`` field names to ``lowerCamelCase`` (preserving user map keys),
+    drops proto3 default values (`false`, `null`, `[]`, `{}`), sorts reference
     lists CES returns alphabetically, and orders name-keyed declarations.
     """
     if isinstance(obj, dict):
-        return _normalize_dict_obj(obj, is_root=is_root)
+        return _normalize_dict_obj(obj, is_root=is_root, descriptor=_descriptor)
     if isinstance(obj, list):
         raw_items = (
             _sort_name_keyed(obj)
             if _parent_key in NAME_KEYED_LIST_KEYS
             else obj
         )
-        items = [normalize_json_obj(item, is_root=False) for item in raw_items]
+        items = [
+            normalize_json_obj(item, is_root=False, _descriptor=_descriptor)
+            for item in raw_items
+        ]
         if _parent_key in ORDER_INSENSITIVE_STRING_LIST_KEYS and all(
             isinstance(i, str) for i in items
         ):
@@ -378,7 +492,9 @@ def _is_default_logging_settings(value: Any) -> bool:
 
 
 def _normalize_app_obj(raw_app: dict[str, Any]) -> dict[str, Any]:
-    norm_app = normalize_json_obj(raw_app, is_root=True)
+    norm_app = normalize_json_obj(
+        raw_app, is_root=True, _descriptor=_RESOURCE_DESCRIPTORS["app"]
+    )
     for key in APP_CONTROL_PLANE_KEYS:
         norm_app.pop(key, None)
     for key in _LOGGING_SETTINGS_KEYS:
@@ -395,34 +511,56 @@ def _normalize_app_obj(raw_app: dict[str, Any]) -> dict[str, Any]:
     return norm_app
 
 
-def _load_environment_tool_urls(root: Path) -> dict[str, str]:
-    """Reads `tools.<name>.openApiTool.url` from environment.json."""
-    env_path = root / "environment.json"
-    _reject_symlink(env_path, label="environment.json")
-    if not env_path.is_file():
-        return {}
-    assert_safe_subpath(env_path, root, label="app bundle")
-    env = load_json_dict_strict(env_path, context="environment.json")
-    tools = env.get("tools")
-    if not isinstance(tools, dict):
+def _extract_env_category_urls(
+    section: Any, oa_keys: tuple[str, ...]
+) -> dict[str, str]:
+    if not isinstance(section, dict):
         return {}
     urls: dict[str, str] = {}
-    for t_name, t_cfg in tools.items():
+    for item_name, item_cfg in section.items():
         oa = (
-            _get_field(t_cfg, _OPEN_API_TOOL_KEYS)
-            if isinstance(t_cfg, dict)
+            _get_field(item_cfg, oa_keys)
+            if isinstance(item_cfg, dict)
             else None
         )
         if isinstance(oa, dict) and isinstance(oa.get("url"), str):
-            urls[str(t_name)] = oa["url"]
+            urls[str(item_name)] = oa["url"]
     return urls
 
 
+def _load_environment_openapi_urls(root: Path) -> dict[str, dict[str, str]]:
+    """Reads OpenAPI tool & toolset URLs from environment.json."""
+    env_path = root / "environment.json"
+    _reject_symlink(env_path, label="environment.json")
+    if not env_path.is_file():
+        return {"tools": {}, "toolsets": {}}
+    assert_safe_subpath(env_path, root, label="app bundle")
+    env = load_json_dict_strict(env_path, context="environment.json")
+    return {
+        cat: _extract_env_category_urls(env.get(cat), oa_keys)
+        for cat, (oa_keys, _) in _CATEGORY_OPENAPI_SPEC.items()
+    }
+
+
 def _canonical_openapi_schema_lines(text: str) -> list[str]:
-    return [
-        _OPENAPI_SERVER_URL_RE.sub(rf"\g<1>{CES_ENV_VAR_PLACEHOLDER}", line)
-        for line in text.replace("\r\n", "\n").splitlines()
-    ]
+    in_servers = False
+    out: list[str] = []
+    for line in text.replace("\r\n", "\n").splitlines():
+        stripped = line.strip()
+        if line and not line[0].isspace() and not stripped.startswith("#"):
+            in_servers = stripped.startswith("servers:")
+        pattern = (
+            _OPENAPI_SERVER_BLOCK_URL_RE
+            if in_servers
+            else _OPENAPI_SERVER_URL_RE
+        )
+        out.append(pattern.sub(rf"\g<1>{CES_ENV_VAR_PLACEHOLDER}", line))
+    return out
+
+
+def _docstring_summary(doc: str) -> str:
+    cleaned = inspect.cleandoc(doc).replace("\r\n", "\n").strip()
+    return next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "")
 
 
 def _index_docstring(doc: str, mapping: dict[str, str]) -> None:
@@ -465,6 +603,36 @@ def _extract_python_docstrings(code: str) -> dict[str, str]:
     return mapping
 
 
+def _extract_function_doc_summaries(code: str) -> dict[str, str]:
+    """Return ``{func_name: first_line_summary}`` for functions in ``code``."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return {}
+    summaries: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            doc = ast.get_docstring(node, clean=True)
+            summary = _docstring_summary(doc) if doc else ""
+            if summary:
+                summaries[node.name] = summary
+    return summaries
+
+
+def _resolve_omitted_py_description(
+    pf_cfg: dict[str, Any], py_sources: Mapping[str, str]
+) -> str | None:
+    fn_summaries: dict[str, str] = {}
+    for code in py_sources.values():
+        fn_summaries.update(_extract_function_doc_summaries(code))
+    fn_name = pf_cfg.get("name")
+    if isinstance(fn_name, str) and fn_name in fn_summaries:
+        return fn_summaries[fn_name]
+    if len(fn_summaries) == 1:
+        return next(iter(fn_summaries.values()))
+    return None
+
+
 def _normalize_python_tool_description(
     norm_obj: dict[str, Any], py_sources: Mapping[str, str]
 ) -> None:
@@ -473,7 +641,12 @@ def _normalize_python_tool_description(
     if not isinstance(pf_cfg, dict) or not py_sources:
         return
     desc = pf_cfg.get("description")
-    if not isinstance(desc, str) or not desc.strip():
+    if desc is None or (isinstance(desc, str) and not desc.strip()):
+        inferred = _resolve_omitted_py_description(pf_cfg, py_sources)
+        if inferred is not None:
+            pf_cfg["description"] = inferred
+        return
+    if not isinstance(desc, str):
         return
     doc_map: dict[str, str] = {}
     for code in py_sources.values():
@@ -495,10 +668,17 @@ def _normalize_python_tool_description(
 def _make_normalized_resource(
     resource_id: str, canonical_obj: dict[str, Any]
 ) -> NormalizedResource:
-    normalized = (
-        json.dumps(canonical_obj, indent=2, sort_keys=True, ensure_ascii=False)
-        + "\n"
-    )
+    try:
+        normalized = (
+            json.dumps(
+                canonical_obj, indent=2, sort_keys=True, ensure_ascii=False
+            )
+            + "\n"
+        )
+    except TypeError as exc:
+        raise BuildGateError(
+            f"Failed to serialize normalized resource {resource_id!r}: {exc}"
+        ) from exc
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     return NormalizedResource(
         resource_id=resource_id,
@@ -561,20 +741,48 @@ def _find_openapi_schema_file(
     return None
 
 
+def _inject_openapi_env_url(
+    norm_obj: dict[str, Any],
+    category: str,
+    item_name: str,
+    env_urls: Mapping[str, Mapping[str, str]],
+    *,
+    normalize_schema_ext: bool = True,
+) -> dict[str, Any] | None:
+    spec = _CATEGORY_OPENAPI_SPEC.get(category)
+    if spec is None:
+        return None
+    oa_keys, _ = spec
+    oa_cfg = _get_field(norm_obj, oa_keys)
+    if not isinstance(oa_cfg, dict):
+        return None
+    display_name = _get_field(norm_obj, _DISPLAY_NAME_KEYS)
+    cat_urls = env_urls.get(category, {})
+    env_key = str(display_name) if display_name is not None else item_name
+    env_url = cat_urls.get(env_key, cat_urls.get(item_name))
+    if env_url is not None and (
+        "url" not in oa_cfg or oa_cfg.get("url") == CES_ENV_VAR_PLACEHOLDER
+    ):
+        oa_cfg["url"] = env_url
+    if normalize_schema_ext:
+        for sk in _OPEN_API_SCHEMA_FIELD_KEYS:
+            val = oa_cfg.get(sk)
+            if isinstance(val, str) and val.endswith("open_api_schema.yml"):
+                oa_cfg[sk] = val[:-4] + ".yaml"
+    return oa_cfg
+
+
 def _extract_tool_openapi_extras(
+    category: str,
     entry: Path,
     root: Path,
     res_id: str,
     norm_obj: dict[str, Any],
-    env_tool_urls: Mapping[str, str],
+    env_urls: Mapping[str, Mapping[str, str]],
 ) -> None:
-    oa_cfg = _get_field(norm_obj, _OPEN_API_TOOL_KEYS)
-    display_name = _get_field(norm_obj, _DISPLAY_NAME_KEYS)
-    env_key = str(display_name) if display_name is not None else entry.name
-    env_url = env_tool_urls.get(env_key, env_tool_urls.get(entry.name))
-    if isinstance(oa_cfg, dict) and "url" not in oa_cfg and env_url is not None:
-        oa_cfg["url"] = env_url
-    oa_file = _find_openapi_schema_file(entry / "open_api_tool", root, res_id)
+    oa_cfg = _inject_openapi_env_url(norm_obj, category, entry.name, env_urls)
+    _, subdir_name = _CATEGORY_OPENAPI_SPEC[category]
+    oa_file = _find_openapi_schema_file(entry / subdir_name, root, res_id)
     if oa_file is None:
         return
     oa_raw = read_utf8_strict(oa_file, context=f"{res_id} OpenAPI schema")
@@ -620,7 +828,7 @@ def _extract_directory_resource(
     category: str,
     entry: Path,
     root: Path,
-    env_tool_urls: Mapping[str, str],
+    env_urls: Mapping[str, Mapping[str, str]],
 ) -> tuple[str, NormalizedResource]:
     dir_name = entry.name
     res_id = f"{category}/{dir_name}"
@@ -637,23 +845,50 @@ def _extract_directory_resource(
         if primary_cfg is not None
         else {}
     )
-    norm_obj = normalize_json_obj(raw_obj, is_root=True)
+    norm_obj = normalize_json_obj(
+        raw_obj, is_root=True, _descriptor=_RESOURCE_DESCRIPTORS.get(category)
+    )
     if category == "agents":
         _extract_agent_instruction(entry, root, res_id, norm_obj)
-    if category in ("tools", "toolsets"):
+    if category in _CATEGORY_OPENAPI_SPEC:
         _extract_tool_openapi_extras(
-            entry, root, res_id, norm_obj, env_tool_urls
+            category, entry, root, res_id, norm_obj, env_urls
         )
     py_sources = _extract_python_extras(entry, root, res_id, norm_obj)
-    if category in ("tools", "toolsets"):
+    if category in _CATEGORY_OPENAPI_SPEC:
         _normalize_python_tool_description(norm_obj, py_sources)
     return res_id, _make_normalized_resource(res_id, norm_obj)
+
+
+def _extract_flat_category_resources(
+    category: str,
+    entries: Sequence[Path],
+    env_urls: Mapping[str, Mapping[str, str]],
+    out: dict[str, NormalizedResource],
+) -> None:
+    desc = _RESOURCE_DESCRIPTORS.get(category)
+    for ext in _CONFIG_EXTS:
+        for entry in entries:
+            if not entry.is_file() or entry.suffix.lower() != ext:
+                continue
+            res_id = f"{category}/{entry.stem}"
+            if res_id in out:
+                continue
+            raw_obj = load_mapping_strict(entry, context=f"{res_id} config")
+            norm_obj = normalize_json_obj(
+                raw_obj, is_root=True, _descriptor=desc
+            )
+            if category in _CATEGORY_OPENAPI_SPEC:
+                _inject_openapi_env_url(
+                    norm_obj, category, entry.stem, env_urls
+                )
+            out[res_id] = _make_normalized_resource(res_id, norm_obj)
 
 
 def _extract_category_resources(
     category: str,
     root: Path,
-    env_tool_urls: Mapping[str, str],
+    env_urls: Mapping[str, Mapping[str, str]],
     out: dict[str, NormalizedResource],
 ) -> None:
     cat_dir = root / category
@@ -661,18 +896,16 @@ def _extract_category_resources(
     if not cat_dir.is_dir():
         return
     assert_safe_subpath(cat_dir, root, label="app bundle")
-    for entry in sorted(cat_dir.iterdir()):
+    entries = sorted(cat_dir.iterdir())
+    for entry in entries:
         assert_safe_subpath(entry, root, label="app bundle")
+    for entry in entries:
         if entry.is_dir():
             res_id, norm_res = _extract_directory_resource(
-                category, entry, root, env_tool_urls
+                category, entry, root, env_urls
             )
             out[res_id] = norm_res
-        elif entry.is_file() and entry.suffix.lower() in _CONFIG_EXTS:
-            res_id = f"{category}/{entry.stem}"
-            raw_obj = load_mapping_strict(entry, context=f"{res_id} config")
-            norm_obj = normalize_json_obj(raw_obj, is_root=True)
-            out[res_id] = _make_normalized_resource(res_id, norm_obj)
+    _extract_flat_category_resources(category, entries, env_urls, out)
 
 
 def extract_normalized_resources(
@@ -693,9 +926,9 @@ def extract_normalized_resources(
     if app_res is not None:
         resources["app"] = app_res
 
-    env_tool_urls = _load_environment_tool_urls(root)
+    env_urls = _load_environment_openapi_urls(root)
     for category in _RESOURCE_CATEGORIES:
-        _extract_category_resources(category, root, env_tool_urls, resources)
+        _extract_category_resources(category, root, env_urls, resources)
 
     return dict(sorted(resources.items()))
 
@@ -732,6 +965,31 @@ def _build_lockfile_payload(
     }
 
 
+def _resolve_target_lockfile_path(
+    bundle_dir: Path, lockfile_path: Path | str | None
+) -> Path:
+    if lockfile_path is not None:
+        if isinstance(lockfile_path, str) and not lockfile_path.strip():
+            raise BuildGateError("--lockfile must not be empty.")
+        raw_lock = Path(lockfile_path)
+        if raw_lock.is_symlink():
+            raise BuildGateError(
+                f"Symlinks are not permitted as lockfile path: {raw_lock}"
+            )
+        target_lock = raw_lock.resolve()
+    else:
+        target_lock = bundle_dir.parent / f"{bundle_dir.name}.lock.json"
+        if target_lock.is_symlink():
+            raise BuildGateError(
+                f"Symlinks are not permitted as lockfile path: {target_lock}"
+            )
+    if target_lock.is_dir():
+        raise BuildGateError(
+            f"Lockfile path is a directory, expected a file path: {target_lock}"
+        )
+    return target_lock
+
+
 def write_lockfile(
     app_dir: Path | str,
     lockfile_path: Path | str | None = None,
@@ -745,19 +1003,7 @@ def write_lockfile(
             f"Symlinks are not permitted as bundle directory: {raw_dir}"
         )
     bundle_dir = raw_dir.resolve()
-    if lockfile_path is not None:
-        raw_lock = Path(lockfile_path)
-        if raw_lock.is_symlink():
-            raise BuildGateError(
-                f"Symlinks are not permitted as lockfile path: {raw_lock}"
-            )
-        target_lock = raw_lock.resolve()
-    else:
-        target_lock = bundle_dir.parent / f"{bundle_dir.name}.lock.json"
-        if target_lock.is_symlink():
-            raise BuildGateError(
-                f"Symlinks are not permitted as lockfile path: {target_lock}"
-            )
+    target_lock = _resolve_target_lockfile_path(bundle_dir, lockfile_path)
     eff_app_id = app_id if app_id is not None else bundle_dir.name
     _validate_safe_identifier(eff_app_id, label="app_id")
 
@@ -787,11 +1033,17 @@ def _parse_lockfile_entry(
             f"Invalid lockfile {lockfile_path}: resource {res_id!r} "
             "'normalized' field must be a string."
         )
+    raw_accepted = entry.get(_KEY_ACCEPTED_FROM_LIVE, False)
+    if not isinstance(raw_accepted, bool):
+        raise BuildGateError(
+            f"Invalid lockfile {lockfile_path}: resource {res_id!r} "
+            f"'{_KEY_ACCEPTED_FROM_LIVE}' field must be a boolean."
+        )
     return NormalizedResource(
         resource_id=res_id,
         sha256=entry[_KEY_SHA256],
         normalized=raw_norm,
-        accepted_from_live=bool(entry.get(_KEY_ACCEPTED_FROM_LIVE, False)),
+        accepted_from_live=raw_accepted,
     )
 
 
@@ -882,13 +1134,12 @@ def _load_lockfile_resources(
     return read_lockfile(lockfile_path).resources
 
 
+def _has_app_config_file(directory: Path) -> bool:
+    return any((directory / f"app{ext}").is_file() for ext in _CONFIG_EXTS)
+
+
 def _has_app_marker(directory: Path) -> bool:
-    return (
-        (directory / "app.json").is_file()
-        or (directory / "app.yaml").is_file()
-        or (directory / "app.yml").is_file()
-        or (directory / "agents").is_dir()
-    )
+    return _has_app_config_file(directory) or (directory / "agents").is_dir()
 
 
 def _iter_two_level_candidates(app_id: str) -> list[tuple[str, str]]:
@@ -930,12 +1181,14 @@ def _find_two_level_bundle_dir(
 
 def _resolve_app_bundle_dir(base_or_bundle: Path, app_id: str) -> Path:
     _validate_safe_identifier(app_id, label="app_id")
+    if _has_app_config_file(base_or_bundle):
+        return base_or_bundle
     candidate = base_or_bundle / app_id
     if candidate.is_symlink():
         raise BuildGateError(
             f"Symlinks are not permitted as bundle directory: {candidate}"
         )
-    if candidate.is_dir():
+    if candidate.is_dir() and _has_app_marker(candidate):
         assert_safe_subpath(candidate, base_or_bundle, label="bundle root")
         return candidate
     two_level = _find_two_level_bundle_dir(base_or_bundle, app_id)
@@ -1251,7 +1504,9 @@ def _adopt_live_app_resource(live_bundle: Path, ours_bundle: Path) -> None:
         raw_app = load_mapping_strict(
             live_app_cfg, context=f"live {live_app_cfg.name}"
         )
-        norm_app = normalize_json_obj(raw_app, is_root=True)
+        norm_app = normalize_json_obj(
+            raw_app, is_root=True, _descriptor=_RESOURCE_DESCRIPTORS["app"]
+        )
         norm_app.update(ours_preserved_cp)
         target_ext = (
             ours_existing_ext
@@ -1263,7 +1518,14 @@ def _adopt_live_app_resource(live_bundle: Path, ours_bundle: Path) -> None:
 
 
 def _adopt_live_json_file(
-    src_file: Path, dst_file: Path, *, is_root_json: bool, res_id: str
+    src_file: Path,
+    dst_file: Path,
+    *,
+    is_root_json: bool,
+    res_id: str,
+    category: str,
+    item_name: str,
+    live_env_urls: Mapping[str, Mapping[str, str]],
 ) -> None:
     if is_root_json:
         raw_obj: Any = load_json_dict_strict(
@@ -1276,8 +1538,20 @@ def _adopt_live_json_file(
             )
         except ValueError as exc:
             raise BuildGateError(f"Corrupt JSON in {src_file}: {exc}") from exc
-    norm_obj = normalize_json_obj(raw_obj, is_root=is_root_json)
-    if isinstance(norm_obj, dict):
+    desc = _RESOURCE_DESCRIPTORS.get(category) if is_root_json else None
+    norm_obj = normalize_json_obj(
+        raw_obj, is_root=is_root_json, _descriptor=desc
+    )
+    if is_root_json and isinstance(norm_obj, dict):
+        _inject_openapi_env_url(
+            norm_obj,
+            category,
+            item_name,
+            live_env_urls,
+            normalize_schema_ext=False,
+        )
+        write_canonical_json(dst_file, norm_obj)
+    elif isinstance(norm_obj, dict):
         write_canonical_json(dst_file, norm_obj)
     else:
         dst_file.write_text(
@@ -1332,11 +1606,20 @@ def _adopt_live_dir_file(
     live_bundle: Path,
     ours_bundle: Path,
     res_id: str,
+    category: str,
+    item_name: str,
+    live_env_urls: Mapping[str, Mapping[str, str]],
 ) -> None:
     suffix = src_file.suffix.lower()
     if suffix == ".json":
         _adopt_live_json_file(
-            src_file, dst_file, is_root_json=len(rel.parts) == 1, res_id=res_id
+            src_file,
+            dst_file,
+            is_root_json=len(rel.parts) == 1,
+            res_id=res_id,
+            category=category,
+            item_name=item_name,
+            live_env_urls=live_env_urls,
         )
     elif (
         len(rel.parts) == 1
@@ -1344,9 +1627,19 @@ def _adopt_live_dir_file(
         and src_file.name not in _OPENAPI_SCHEMA_FILENAMES
     ):
         raw_yaml = load_mapping_strict(src_file, context=f"live {res_id} YAML")
-        write_canonical_mapping(
-            dst_file, normalize_json_obj(raw_yaml, is_root=True)
+        norm_yaml = normalize_json_obj(
+            raw_yaml,
+            is_root=True,
+            _descriptor=_RESOURCE_DESCRIPTORS.get(category),
         )
+        _inject_openapi_env_url(
+            norm_yaml,
+            category,
+            item_name,
+            live_env_urls,
+            normalize_schema_ext=False,
+        )
+        write_canonical_mapping(dst_file, norm_yaml)
     elif suffix == ".py":
         _adopt_live_python_file(
             src_file,
@@ -1366,6 +1659,9 @@ def _adopt_live_item_dir(
     live_bundle: Path,
     ours_bundle: Path,
     res_id: str,
+    category: str,
+    item_name: str,
+    live_env_urls: Mapping[str, Mapping[str, str]],
 ) -> None:
     assert_safe_subpath(live_item_dir, live_bundle, label="live bundle")
     ours_item_dir.mkdir(parents=True, exist_ok=True)
@@ -1393,6 +1689,9 @@ def _adopt_live_item_dir(
                 live_bundle=live_bundle,
                 ours_bundle=ours_bundle,
                 res_id=res_id,
+                category=category,
+                item_name=item_name,
+                live_env_urls=live_env_urls,
             )
 
 
@@ -1419,6 +1718,8 @@ def _adopt_live_flat_item(
     live_bundle: Path,
     ours_bundle: Path,
     res_id: str,
+    category: str,
+    live_env_urls: Mapping[str, Mapping[str, str]],
 ) -> None:
     live_flat_cfg = _find_config_file(
         live_cat_dir, item_name, live_bundle, label="live bundle"
@@ -1428,7 +1729,16 @@ def _adopt_live_flat_item(
     raw_obj = load_mapping_strict(
         live_flat_cfg, context=f"live {res_id} config"
     )
-    norm_obj = normalize_json_obj(raw_obj, is_root=True)
+    norm_obj = normalize_json_obj(
+        raw_obj, is_root=True, _descriptor=_RESOURCE_DESCRIPTORS.get(category)
+    )
+    _inject_openapi_env_url(
+        norm_obj,
+        category,
+        item_name,
+        live_env_urls,
+        normalize_schema_ext=False,
+    )
     target_ext = (
         ours_flat_ext
         if ours_flat_ext is not None
@@ -1452,6 +1762,11 @@ def _adopt_live_resource_into_ours(
         return
 
     category, item_name = res_id.split("/", 1)
+    live_env_urls = (
+        _load_environment_openapi_urls(live_bundle)
+        if category in _CATEGORY_OPENAPI_SPEC
+        else {}
+    )
     ours_cat_dir = ours_bundle / category
     live_cat_dir = live_bundle / category
     ours_item_dir = ours_cat_dir / item_name
@@ -1471,6 +1786,9 @@ def _adopt_live_resource_into_ours(
             live_bundle=live_bundle,
             ours_bundle=ours_bundle,
             res_id=res_id,
+            category=category,
+            item_name=item_name,
+            live_env_urls=live_env_urls,
         )
         return
     _reject_symlink(live_cat_dir, label="live bundle")
@@ -1483,6 +1801,8 @@ def _adopt_live_resource_into_ours(
             live_bundle=live_bundle,
             ours_bundle=ours_bundle,
             res_id=res_id,
+            category=category,
+            live_env_urls=live_env_urls,
         )
 
 
@@ -1887,6 +2207,73 @@ def _resolve_drift_inputs(
     )
 
 
+def _resolve_drift_selectors(
+    accept_live: Sequence[str],
+    force_ours: Sequence[str],
+    all_ids: Sequence[str],
+) -> tuple[set[str], set[str]]:
+    accept_resolved = _resolve_resource_selectors(
+        accept_live, all_ids, "--accept-live"
+    )
+    force_resolved = _resolve_resource_selectors(
+        force_ours, all_ids, "--force-ours"
+    )
+    overlap = sorted(accept_resolved & force_resolved)
+    if overlap:
+        raise BuildGateError(
+            f"Resource(s) {overlap} cannot specify both --accept-live and "
+            "--force-ours."
+        )
+    return accept_resolved, force_resolved
+
+
+def _run_transactional_drift(
+    all_ids: Sequence[str],
+    *,
+    app_id: str,
+    base_map: dict[str, NormalizedResource],
+    ours_map: dict[str, NormalizedResource],
+    live_map: Mapping[str, NormalizedResource],
+    ours_bundle: Path,
+    live_bundle: Path,
+    resolved_lock: Path,
+    eff_conflicts_dir: Path,
+    accept_resolved: set[str],
+    force_resolved: set[str],
+    had_prior_lockfile: bool,
+) -> list[ResourceDrift]:
+    with tempfile.TemporaryDirectory() as tmp_backup_root:
+        backup_bundle = Path(tmp_backup_root) / "ours_backup"
+        if accept_resolved and ours_bundle.is_dir():
+            shutil.copytree(ours_bundle, backup_bundle)
+        try:
+            drifts, accepted_ids = _evaluate_drift_resources(
+                all_ids,
+                base_map=base_map,
+                ours_map=ours_map,
+                live_map=live_map,
+                ours_bundle=ours_bundle,
+                live_bundle=live_bundle,
+                eff_conflicts_dir=eff_conflicts_dir,
+                accept_resolved=accept_resolved,
+                force_resolved=force_resolved,
+            )
+            if accepted_ids:
+                _persist_accepted_lockfile(
+                    resolved_lock,
+                    app_id,
+                    ours_bundle,
+                    accepted_ids,
+                    base_map,
+                    had_prior_lockfile=had_prior_lockfile,
+                )
+        except Exception:
+            if accept_resolved and backup_bundle.is_dir():
+                _restore_bundle_backup(backup_bundle, ours_bundle)
+            raise
+    return drifts
+
+
 def check_drift(
     app_id: str,
     dist_dir: Path | str,
@@ -1921,49 +2308,23 @@ def check_drift(
     live_map = extract_normalized_resources(live_bundle)
 
     all_ids = sorted(set(base_map) | set(ours_map) | set(live_map))
-    accept_resolved = _resolve_resource_selectors(
-        accept_live, all_ids, "--accept-live"
+    accept_resolved, force_resolved = _resolve_drift_selectors(
+        accept_live, force_ours, all_ids
     )
-    force_resolved = _resolve_resource_selectors(
-        force_ours, all_ids, "--force-ours"
+    drifts = _run_transactional_drift(
+        all_ids,
+        app_id=app_id,
+        base_map=base_map,
+        ours_map=ours_map,
+        live_map=live_map,
+        ours_bundle=ours_bundle,
+        live_bundle=live_bundle,
+        resolved_lock=resolved_lock,
+        eff_conflicts_dir=eff_conflicts_dir,
+        accept_resolved=accept_resolved,
+        force_resolved=force_resolved,
+        had_prior_lockfile=had_prior_lockfile,
     )
-    overlap = sorted(accept_resolved & force_resolved)
-    if overlap:
-        raise BuildGateError(
-            f"Resource(s) {overlap} cannot specify both --accept-live and "
-            "--force-ours."
-        )
-
-    with tempfile.TemporaryDirectory() as tmp_backup_root:
-        backup_bundle = Path(tmp_backup_root) / "ours_backup"
-        if accept_resolved and ours_bundle.is_dir():
-            shutil.copytree(ours_bundle, backup_bundle)
-        try:
-            drifts, accepted_ids = _evaluate_drift_resources(
-                all_ids,
-                base_map=base_map,
-                ours_map=ours_map,
-                live_map=live_map,
-                ours_bundle=ours_bundle,
-                live_bundle=live_bundle,
-                eff_conflicts_dir=eff_conflicts_dir,
-                accept_resolved=accept_resolved,
-                force_resolved=force_resolved,
-            )
-            if accepted_ids:
-                _persist_accepted_lockfile(
-                    resolved_lock,
-                    app_id,
-                    ours_bundle,
-                    accepted_ids,
-                    base_map,
-                    had_prior_lockfile=had_prior_lockfile,
-                )
-        except Exception:
-            if accept_resolved and backup_bundle.is_dir():
-                _restore_bundle_backup(backup_bundle, ours_bundle)
-            raise
-
     mirror_commit = (
         _commit_live_git_mirror(resolved_mirror, app_id, live_map)
         if resolved_mirror is not None
