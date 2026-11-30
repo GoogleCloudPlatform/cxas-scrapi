@@ -78,3 +78,17 @@ To validate real-world CX Agent Studio runtime overhead (including CES orchestra
    - Even when a turn hits an ambiguous tie, `callback_fast_route` injects Top-3 contrastive candidates into a single steering LLM pass and triggers `Part.from_agent_transfer` deterministically right after `update_intent`—saving another ~600 ms transfer LLM round-trip.
 3. **Ambiguous-sibling safety degrades rapidly in monolithic prompts (`80% → 50%`)**: As intent count grows from 50 to 200, monolithic `gemini-3.5-flash` increasingly blind-guesses ambiguous utterances instead of asking a clarification question (`80% → 60% → 60% → 50%`). Mathematical `disambiguation_delta` (`0.08`) gating in Vector Steering holds **`90–100%`** safe clarification at every scale.
 4. **Token cost & CES quota protection (`-94%` to `-97%` tokens)**: Monolithic prompt tokens scale linearly (`1,821 → 6,567` tokens/turn; `200`-intent burst traffic quickly exhausts CES `run_session_llm_token_consumption` quota). Vector Steering stays flat at **`389` tokens** (`callback_inject`) or **`159–198` tokens** (`callback_fast_route`), eliminating prompt bloat and quota throttling.
+
+---
+
+## 5. Production Considerations & FAQ
+
+- **When should I NOT use `cxas-vector-steering`?**
+  If your agent has fewer than `~30–40` distinct tasks and does not need multi-tenant hardware isolation or mathematical ambiguity gating, [cxas-self-steering-agent](../../cxas-self-steering-agent/SKILL.md) or standard `cxas-agent-foundry` routing is simpler and avoids maintaining a managed Vertex AI Vector Search endpoint.
+- **Why Cloud Run Functions + managed Vertex AI Vector Search (instead of in-memory search)?**
+  The Gen2 Cloud Function stays completely stateless and horizontally scalable with zero ephemeral state risk across cold starts or autoscaling bursts, while Vertex AI Vector Search handles managed index replication, namespace filtering (`restricts`), and zero-downtime batch/stream index rollouts.
+- **What happens after the root steering agent transfers to a specialist sub-agent?**
+  In CES multi-agent deployments, the root steering `before_model_callback` only executes while the root steering agent is active. Once `Part.from_agent_transfer` hands control to a specialist sub-agent (e.g., `Orders_Specialist`), follow-up slot-filling turns run natively inside the specialist without re-invoking the vector classifier.
+- **Does installing this skill affect existing `cxas-scrapi` workflows or dependencies?**
+  No. The skill is 100% opt-in and self-contained under `.agents/skills/cxas-vector-steering/`, adds zero new Python package dependencies to `pyproject.toml` (all GCP scripts use pure REST over `requests` + `google.auth`), and makes zero modifications to `src/cxas_scrapi/`.
+

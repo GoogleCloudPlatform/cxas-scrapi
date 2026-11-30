@@ -1,25 +1,38 @@
 ---
 name: cxas-vector-steering
 description: >-
-  Deploy, configure, audit, and maintain CXAS Vector Steering — the Two-Tower Hybrid
-  Vector Intent Classification and Routing Engine for CX Agent Studio (CXAS /
-  GECX / CES) and Google ADK combining Vertex AI Vector Search with
-  conversational Gemini disambiguation. Use this skill whenever a user wants to
-  add vector-based intent routing to an agent, eliminate LLM intent
-  hallucination or 20k-token prompt bloat, reduce voice/chat turn latency,
-  derive domain-specific intent taxonomies and 7-axis training corpora,
-  provision Vertex AI Vector Search and Gen2 Cloud Function middleware, or
-  scaffold intent_classifier and update_intent tools into a CXAS SCRAPI
-  workspace.
+  Opt-in Two-Tower Hybrid Vector Intent Classification and Routing skill for
+  large-catalog CX Agent Studio (CXAS / GECX / CES) and Google ADK agents
+  (50-500+ intents, overlapping sibling domains, multi-tenant isolation, or
+  strict Turn-1 voice latency) using stateless Cloud Run Functions and managed
+  Vertex AI Vector Search. Use when adding vector-based intent routing,
+  scaffolding intent_classifier/update_intent tools or fast-route callbacks,
+  calibrating similarity/disambiguation thresholds, or auditing intent corpora.
+  Do NOT use for small-to-medium agents (<40 tasks) where
+  cxas-self-steering-agent or cxas-agent-foundry is simpler with zero external
+  GCP infrastructure, or for voice synthesis tuning
+  (cxas-composite-voice-agent-optimizer).
 ---
 
 # CXAS Vector Steering — Two-Tower Hybrid Vector Intent Routing
 
-Vector Steering replaces monolithic, error-prone 20,000-token LLM routing prompts with a **Two-Tower Hybrid Cognitive Architecture** built natively for CX Agent Studio (`cxas-scrapi`) and Google ADK:
+`cxas-vector-steering` is an **opt-in, additive routing skill** for large-scale CX Agent Studio (`cxas-scrapi`) and Google ADK agents (`50–500+` intents) built on a **100% stateless, horizontally scalable serverless stack** (Gen2 Cloud Run Functions + managed Vertex AI Vector Search):
 
-1. **Tower 1 (Deterministic Semantic Retrieval)**: Vertex AI Embeddings (`text-embedding-005` / `text-embedding-004` / `text-multilingual-embedding-002` with symmetric `SEMANTIC_SIMILARITY` + L2 normalization) + Vertex AI Vector Search (`BRUTE_FORCE` for `<30k` exact recall in `5–15ms`, or `TREE_AH` for `>=30k` scale) retrieves nearest-neighbor intents in `<40ms`.
+1. **Tower 1 (Deterministic Semantic Retrieval)**: Vertex AI Embeddings (`text-embedding-005` / `text-embedding-004` / `text-multilingual-embedding-002` with symmetric `SEMANTIC_SIMILARITY` + L2 normalization) + managed Vertex AI Vector Search (`BRUTE_FORCE` for `<30k` exact recall, or `TREE_AH` for `>=30k` scale) retrieves nearest-neighbor intents in `~20 ms` ANN (`~120 ms` server p50 including embedding).
 1. **Mathematical Gating Middleware**: Evaluates `similarity_threshold` (`0.75`), `disambiguation_delta` (`0.08`), and deterministic multi-tenant/agent-scope filters.
-1. **Tower 2 (Conversational Gemini Resolution)**: Injects only the top `1–3` candidate intents (with contrastive semantic descriptions) into the steering agent to route silently, auto-resolve in context, or ask one concise clarification question—protected by a strict `update_intent` allowlist (`0.0%` intent hallucination).
+1. **Tower 2 (Fast-Route Transfer & Focused Gemini Disambiguation)**: On confident matches, `before_model_callback` (`--routing-mode auto` / `callback_fast_route`) transfers directly via `Part.from_agent_transfer` with **0 steering LLM passes** (`2.25x` faster on live CES). On ambiguous ties or out-of-domain turns, it injects only the top `1–3` contrastive candidates into a single Gemini pass—protected by a strict `update_intent` allowlist (`0.0%` intent hallucination).
+
+## How `cxas-vector-steering` Complements Other SCRAPI Skills
+
+This skill is designed to **coexist cleanly** with the rest of `cxas-scrapi` without replacing simpler patterns:
+
+| Scenario                                                                                             | Recommended Skill                                                                        | Why                                                                                                                                                                           |
+| :--------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Small-to-medium agent (`5–40` tasks), zero extra GCP infra**                                       | [cxas-self-steering-agent](../cxas-self-steering-agent/SKILL.md)                         | Single root agent with Jinja progressive disclosure (`open_playbook` / `load_task`), natural single-agent continuity, and zero external cloud resources.                      |
+| **End-to-end PRD → build → eval → debug lifecycle**                                                  | [cxas-agent-foundry](../cxas-agent-foundry/SKILL.md)                                     | Core agent lifecycle skill; pair with `cxas-vector-steering` only when intent routing scale justifies a dedicated vector tier.                                                |
+| **Large catalog (`50–500+` intents), sibling clashes, multi-tenant, or strict Turn-1 voice latency** | **`cxas-vector-steering`** *(this skill)*                                                | Flat `O(1)` retrieval, `-94%` to `-97%` fewer routing tokens, `90–100%` safe ambiguous-tie clarification (vs. `50%` monolithic at `N=200`), and `1.29 s` live CES Turn-1 p50. |
+| **Migrating large DFCX intent catalogs**                                                             | [cxas-dfcx-migration](../cxas-dfcx-migration/SKILL.md) + **`cxas-vector-steering`**      | Migrate structure first, then optionally offload 50–500+ intents to vector steering.                                                                                          |
+| **Voice persona, audio tags, & Chirp 3 HD tuning**                                                   | [cxas-composite-voice-agent-optimizer](../cxas-composite-voice-agent-optimizer/SKILL.md) | Orthogonal—run alongside `cxas-vector-steering` on the same voice app.                                                                                                        |
 
 ______________________________________________________________________
 
@@ -55,7 +68,7 @@ Follow these phases in order when deploying Vector Steering to any new or existi
 Read [references/vector_db_and_embedding_tuning.md](references/vector_db_and_embedding_tuning.md) and [references/benchmarks.md](references/benchmarks.md) first so you proactively guide the user toward optimal model, index, and latency routing settings:
 
 1. **Evaluate Fit & Choose the Right Latency Routing Mode**:
-   - `< 15` completely distinct intents in a low-traffic chat bot: Note that simple prompt routing or [cxas-self-steering-agent](../cxas-self-steering-agent/SKILL.md) playbooks may suffice unless deterministic cutoffs or strict anti-hallucination guarantees are required.
+   - `< 40` distinct tasks with no strict multi-tenant or mathematical-cutoff requirements: Prefer [cxas-self-steering-agent](../cxas-self-steering-agent/SKILL.md) (zero external GCP infrastructure, natural single-agent history).
    - `50–500+` intents, overlapping domain vocabulary, voice telephony latency constraints, or multi-tenant/regulated workflows: Proceed with Vector Steering and pick the optimal `--routing-mode`:
      - **`callback_fast_route` (Recommended for Voice & Lowest Latency)**: Calls `intent_classifier` inside `before_model_callback`, hides vector tools from Gemini, and transfers directly via `Part.from_agent_transfer` on confident matches (**0 steering LLM passes**, **2.25x faster** end-to-end on live CES than a 200-intent monolithic prompt), falling through to 1 LLM pass only on ambiguous ties or `NO_MATCH`.
      - **`callback_inject` (Single-Pass Pre-Model Injection)**: Calls `intent_classifier` inside `before_model_callback` and injects Top-3 contrastive candidates into `system_instruction`—eliminating the extra LLM tool-call round-trip while keeping Gemini in the loop on every turn (`-79%` to `-94%` fewer prompt tokens).
