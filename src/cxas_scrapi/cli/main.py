@@ -29,10 +29,6 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.cli.arc_cli import register as register_arc_subparser
-from cxas_scrapi.cli.build_cli import (
-    EXPERIMENTAL_PROFILE_COMMANDS,
-    require_profiles_enabled,
-)
 from cxas_scrapi.cli.build_cli import register as register_build_subparsers
 from cxas_scrapi.cli.hot_patch_cli import (
     attach_hot_patch_args,
@@ -3493,27 +3489,7 @@ def get_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _first_subcommand(argv: list[str]) -> str | None:
-    skip_next = False
-    for tok in argv:
-        if skip_next:
-            skip_next = False
-            continue
-        if tok in ("-h", "--help"):
-            return None
-        if tok == "--oauth-token":
-            skip_next = True
-            continue
-        if not tok.startswith("-"):
-            return tok
-    return None
-
-
 def main() -> None:
-    if not is_profiles_enabled():
-        cmd = _first_subcommand(sys.argv[1:])
-        if cmd in EXPERIMENTAL_PROFILE_COMMANDS:
-            require_profiles_enabled(cmd)
     parser = get_parser()
     args = parser.parse_args()
 

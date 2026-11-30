@@ -24,7 +24,10 @@ import yaml
 
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
 from cxas_scrapi.utils.gemini import GeminiGenerate
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    load_config_text,
+)
 
 
 def discover_agent_callbacks(agent_dir: Path) -> list[tuple[str, Path]]:
@@ -100,12 +103,7 @@ def extract_dynamic_instructions(file_path: Path) -> dict[str, str]:
 def _load_structured_file(path: Path) -> dict | None:
     """Load a JSON or YAML file as a dictionary, or return None on error."""
     try:
-        raw = path.read_text(encoding="utf-8")
-        data = (
-            yaml.safe_load(raw)
-            if path.suffix in (".yaml", ".yml")
-            else json.loads(raw)
-        )
+        data = load_config_text(path, path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
     except (json.JSONDecodeError, yaml.YAMLError, OSError):
         return None

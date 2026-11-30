@@ -27,39 +27,12 @@ from cxas_scrapi.build.manifests import (
     ManifestError,
     load_manifests,
 )
-from cxas_scrapi.core.deployments import Deployments
+from tests.cxas_scrapi.build_fixtures import (
+    write_minimal_profile as _write_minimal_profile,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-def _write_minimal_profile(root: Path, profile_id: str = "profile_1") -> Path:
-    profile_dir = root / "profiles" / profile_id
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    (profile_dir / "identity.yaml").write_text(
-        f"profile_id: {profile_id}\n"
-        "display_name: Profile One\n"
-        "tts_voices:\n"
-        "  en:\n"
-        "    voice: en-US-Standard-A\n"
-        "    speaking_rate: 1.0\n"
-        "  fr:\n"
-        "    voice: fr-FR-Standard-A\n",
-        encoding="utf-8",
-    )
-    (profile_dir / "channel_policy.yaml").write_text(
-        f"profile_id: {profile_id}\n"
-        "supported_countries: ['US', 'CA']\n"
-        "channels:\n"
-        "  WEB:\n"
-        "    supported_modalities: ['TEXT']\n"
-        "  WHATSAPP:\n"
-        "    supported_modalities: ['TEXT']\n"
-        "  INSTAGRAM:\n"
-        "    supported_modalities: ['TEXT']\n",
-        encoding="utf-8",
-    )
-    return profile_dir
 
 
 def test_load_manifests_happy_path_and_template_shorthand(
@@ -105,11 +78,14 @@ def test_load_manifests_happy_path_and_template_shorthand(
     ]
 
 
-def test_deployments_channel_types_include_whatsapp_and_instagram() -> None:
-    assert Deployments.ChannelType.WHATSAPP.value == "WHATSAPP"
-    assert Deployments.ChannelType.INSTAGRAM.value == "INSTAGRAM"
-    assert CHANNEL_PROFILE_TYPES["WHATSAPP"] == "WHATSAPP"
-    assert CHANNEL_PROFILE_TYPES["INSTAGRAM"] == "INSTAGRAM"
+def test_channel_profile_types_match_supported_ces_channels() -> None:
+    assert set(CHANNEL_PROFILE_TYPES) == {
+        "VOICE_TELEPHONY",
+        "CONTACT_CENTER",
+        "DIGITAL_APP",
+        "WEB",
+        "API",
+    }
 
 
 @pytest.mark.parametrize(

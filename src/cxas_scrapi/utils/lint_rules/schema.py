@@ -40,26 +40,21 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import resolve_confined_path
+from cxas_scrapi.utils.yaml_utils import (
+    YAML_EXTENSIONS,
+    load_config_text,
+    resolve_confined_path,
+)
 
 # ── Shared helpers (ported from Validator) ───────────────────────────────
 
 
 def _load_json_or_yaml(directory: Path, file_name: str) -> typing.Any:
     """Load config from ``.yaml``, ``.yml``, or ``.json``."""
-    yaml_path = directory / f"{file_name}.yaml"
-    yml_path = directory / f"{file_name}.yml"
-    json_path = directory / f"{file_name}.json"
-
-    if yaml_path.exists():
-        with open(yaml_path) as f:
-            return yaml.safe_load(f)
-    if yml_path.exists():
-        with open(yml_path) as f:
-            return yaml.safe_load(f)
-    if json_path.exists():
-        with open(json_path) as f:
-            return json.load(f)
+    for ext in (*YAML_EXTENSIONS, ".json"):
+        path = directory / f"{file_name}{ext}"
+        if path.exists():
+            return load_config_text(path, path.read_text(encoding="utf-8"))
     raise FileNotFoundError(
         f"Missing {file_name}.yaml, {file_name}.yml, or "
         f"{file_name}.json in {directory}"

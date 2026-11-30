@@ -35,7 +35,10 @@ from pathlib import Path
 
 import yaml
 
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    load_config_text,
+)
 
 # ── Severity ─────────────────────────────────────────────────────────────
 
@@ -664,10 +667,7 @@ class Discovery:
             return None
         try:
             content = app_cfg.read_text()
-            if app_cfg.suffix == ".json":
-                data = json.loads(content)
-            else:
-                data = yaml.safe_load(content) or {}
+            data = load_config_text(app_cfg, content) or {}
             model_settings = (
                 data.get("modelSettings") or data.get("model_settings") or {}
             )

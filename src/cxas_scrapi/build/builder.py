@@ -51,6 +51,8 @@ from cxas_scrapi.build.manifests import (
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
+    CONFIG_EXTENSIONS,
+    YAML_EXTENSIONS,
     UniqueKeyYaml12SafeLoader,
     Yaml12SafeLoader,
 )
@@ -80,7 +82,6 @@ _FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", None)
 _FSTRING_END = getattr(tokenize, "FSTRING_END", None)
 _STAGE_IGNORE_PATTERNS = ("__pycache__", "*.pyc", ".DS_Store")
 _CORE_MANIFESTS_DIRNAME = "manifests"
-_RESOURCE_CONFIG_SUFFIXES = (".json", ".yaml", ".yml")
 _BUILD_MARKER_FILE = ".cxas-build-output"
 _DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
 _ILLEGAL_COND_MARKERS = ("Conditional tag", "Unbalanced", "Unknown conditional")
@@ -1158,7 +1159,7 @@ def _is_resource_config_file(rel_path: Path, collection: str) -> bool:
         len(rel_path.parts) == 3
         and rel_path.parts[0] == collection
         and rel_path.stem == rel_path.parts[1]
-        and rel_path.suffix in _RESOURCE_CONFIG_SUFFIXES
+        and rel_path.suffix in CONFIG_EXTENSIONS
     )
 
 
@@ -1264,7 +1265,7 @@ def _inspect_resource_entry(
     cfg = next(
         (
             c
-            for s in _RESOURCE_CONFIG_SUFFIXES
+            for s in CONFIG_EXTENSIONS
             if (c := entry / f"{entry.name}{s}").is_file()
         ),
         None,
@@ -1809,7 +1810,7 @@ def _render_single_file(path: Path, ctx: _StagingContext) -> list[str]:
         _render_json_file(path, ctx)
     elif suffix == ".txt":
         return _render_text_file(path, ctx)
-    elif suffix in (".yaml", ".yml"):
+    elif suffix in YAML_EXTENSIONS:
         _render_yaml_file(path, ctx)
     elif suffix == ".py":
         _render_python_file(path, ctx.renderer)

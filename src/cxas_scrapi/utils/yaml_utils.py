@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
 import re
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -27,8 +28,12 @@ import yaml
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-# Supported CES app-level configuration filenames in precedence order.
-APP_CONFIG_FILENAMES: tuple[str, ...] = ("app.json", "app.yaml", "app.yml")
+# Supported CES config file extensions and app filenames (in precedence order).
+CONFIG_EXTENSIONS: tuple[str, ...] = (".json", ".yaml", ".yml")
+YAML_EXTENSIONS: tuple[str, ...] = (".yaml", ".yml")
+APP_CONFIG_FILENAMES: tuple[str, ...] = tuple(
+    f"app{ext}" for ext in CONFIG_EXTENSIONS
+)
 
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 _USE_YAML12: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -50,6 +55,13 @@ def load_yaml_compat(text: str) -> Any:
     """Parse YAML using YAML 1.2 inside ``yaml12_context()``, else YAML 1.1."""
     loader = Yaml12SafeLoader if _USE_YAML12.get() else yaml.SafeLoader
     return yaml.load(text, Loader=loader)
+
+
+def load_config_text(path: Path | str, text: str) -> Any:
+    """Parse ``text`` as YAML for ``.yaml``/``.yml`` paths, else JSON."""
+    if Path(path).suffix.lower() in YAML_EXTENSIONS:
+        return load_yaml_compat(text)
+    return json.loads(text)
 
 
 def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:

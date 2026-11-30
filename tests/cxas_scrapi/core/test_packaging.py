@@ -20,50 +20,16 @@ import hashlib
 import json
 import os
 import zipfile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 
 from cxas_scrapi.core.packaging import package_app_archive
+from tests.cxas_scrapi.build_fixtures import make_app_dir as _make_app
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-def _make_app(
-    tmp_path: Path,
-    name: str = "app",
-    *,
-    app_cfg: dict[str, Any] | str = "{}",
-    cfg_name: str = "app.json",
-    files: dict[str, str | bytes] | None = None,
-    env: dict[str, Any] | None = None,
-) -> tuple[Path, Path | None]:
-    app_dir = tmp_path / name
-    app_dir.mkdir(parents=True, exist_ok=True)
-    cfg_text = (
-        app_cfg
-        if isinstance(app_cfg, str)
-        else (
-            yaml.safe_dump(app_cfg, sort_keys=False)
-            if cfg_name.endswith((".yaml", ".yml"))
-            else json.dumps(app_cfg)
-        )
-    )
-    (app_dir / cfg_name).write_text(cfg_text, encoding="utf-8")
-    for rel, content in (files or {}).items():
-        target = app_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(content, bytes):
-            target.write_bytes(content)
-        else:
-            target.write_text(content, encoding="utf-8")
-    env_file: Path | None = None
-    if env is not None:
-        env_file = tmp_path / f"{name}_env.json"
-        env_file.write_text(json.dumps(env), encoding="utf-8")
-    return app_dir, env_file
 
 
 def test_package_app_archive_roots_and_env_file(tmp_path: Path) -> None:

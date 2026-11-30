@@ -27,6 +27,7 @@ from cxas_scrapi.utils.lint_rules.config import (
     RootAgentMissingEndSession,
     ToolAndToolsetEnvVars,
 )
+from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.linter import LintContext, build_registry
 
 
@@ -572,10 +573,6 @@ def test_a018_validates_tool_and_toolset_env_vars(tmp_path: Path) -> None:
 def test_non_string_top_level_yaml_keys_return_structured_validation_and_v001_errors(
     tmp_path: Path, cfg_name: str
 ) -> None:
-    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
-        validate_app_config_data,
-    )
-
     errors = validate_app_config_data({200: "bad"}, tmp_path)
     assert len(errors) == 1
     assert "Top-level keys must be strings" in errors[0]

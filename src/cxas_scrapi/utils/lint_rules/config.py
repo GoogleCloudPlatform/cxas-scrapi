@@ -38,33 +38,29 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
-
-_YAML_CONFIG_SUFFIXES = (".yaml", ".yml")
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    YAML_EXTENSIONS,
+    load_config_text,
+)
 
 
 def _is_yaml_app_config(file_path: Path) -> bool:
     return (
         file_path.name in APP_CONFIG_FILENAMES
-        and file_path.suffix in _YAML_CONFIG_SUFFIXES
+        and file_path.suffix in YAML_EXTENSIONS
     )
 
 
-def _load_config(file_path: Path, content: str) -> Any:
-    """Parse a JSON config, or a YAML app config (``app.yaml``/``app.yml``).
-
-    Raises ``json.JSONDecodeError`` or ``yaml.YAMLError`` on invalid input.
-    """
-    if _is_yaml_app_config(file_path):
-        return yaml.safe_load(content)
-    return json.loads(content)
-
-
-def _load_json_dict(content: str) -> dict[str, Any] | None:
-    """Parse JSON content, returning a dict only for top-level objects."""
+def _load_config_dict(file_path: Path, content: str) -> dict[str, Any] | None:
+    """Parse a JSON/YAML config, returning a dict only for top-level objects."""
     try:
-        data = json.loads(content)
-    except json.JSONDecodeError:
+        data = (
+            load_config_text(file_path, content)
+            if _is_yaml_app_config(file_path)
+            else json.loads(content)
+        )
+    except (json.JSONDecodeError, yaml.YAMLError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -81,7 +77,10 @@ class InvalidJson(Rule):
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
         try:
-            _load_config(file_path, content)
+            if _is_yaml_app_config(file_path):
+                load_config_text(file_path, content)
+            else:
+                json.loads(content)
         except json.JSONDecodeError as e:
             return [
                 self.make_result(
@@ -105,21 +104,21 @@ class MissingRequiredFields(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
-        try:
-            data = _load_config(file_path, content)
-        except (json.JSONDecodeError, yaml.YAMLError):
+        if (
+            file_path.name not in APP_CONFIG_FILENAMES
+            or (data := _load_config_dict(file_path, content)) is None
+        ):
             return []
 
         results = []
-        if file_path.name in APP_CONFIG_FILENAMES and isinstance(data, dict):
-            for field_name in ["name", "displayName"]:
-                if field_name not in data:
-                    results.append(
-                        self.make_result(
-                            file=rel,
-                            message=f"Missing required field: '{field_name}'",
-                        )
+        for field_name in ["name", "displayName"]:
+            if field_name not in data:
+                results.append(
+                    self.make_result(
+                        file=rel,
+                        message=f"Missing required field: '{field_name}'",
                     )
+                )
         return results
 
 
@@ -138,7 +137,7 @@ class AgentToolNotExists(Rule):
         if file_path.name in APP_CONFIG_FILENAMES:
             return []
 
-        if (data := _load_json_dict(content)) is None:
+        if (data := _load_config_dict(file_path, content)) is None:
             return []
 
         results = []
@@ -267,7 +266,7 @@ class RootAgentMissingEndSession(Rule):
         if file_path.name != "app.json":
             return []
 
-        if (data := _load_json_dict(content)) is None:
+        if (data := _load_config_dict(file_path, content)) is None:
             return []
 
         root_agent_name = data.get("rootAgent")
@@ -287,10 +286,10 @@ class RootAgentMissingEndSession(Rule):
             return []
 
         try:
-            agent_data = json.loads(agent_json.read_text())
-        except (json.JSONDecodeError, OSError):
+            agent_content = agent_json.read_text()
+        except OSError:
             return []
-        if not isinstance(agent_data, dict):
+        if (agent_data := _load_config_dict(agent_json, agent_content)) is None:
             return []
 
         tools = agent_data.get("tools", [])
@@ -337,7 +336,7 @@ class AppRootAgentValidation(Rule):
         if file_path.name != "app.json":
             return []
 
-        if (data := _load_json_dict(content)) is None:
+        if (data := _load_config_dict(file_path, content)) is None:
             return []
 
         results = []
@@ -550,7 +549,7 @@ class CompositeAudioProfile(Rule):
         if file_path.name != "app.json":
             return []
 
-        if (data := _load_json_dict(content)) is None:
+        if (data := _load_config_dict(file_path, content)) is None:
             return []
 
         results = []
@@ -694,7 +693,7 @@ class CompositeAccentSpecification(Rule):
         if file_path.name != "app.json":
             return []
 
-        if (data := _load_json_dict(content)) is None:
+        if (data := _load_config_dict(file_path, content)) is None:
             return []
 
         audio_cfg = (
@@ -766,7 +765,7 @@ class CompositeMultilangCoverage(Rule):
         if file_path.name != "app.json":
             return []
 
-        if (data := _load_json_dict(content)) is None:
+        if (data := _load_config_dict(file_path, content)) is None:
             return []
 
         lang_settings = (
@@ -917,7 +916,7 @@ class CompositeSamplingTemperature(Rule):
         if file_path.name != "app.json":
             return []
 
-        if (data := _load_json_dict(content)) is None:
+        if (data := _load_config_dict(file_path, content)) is None:
             return []
 
         model_settings = (
@@ -982,10 +981,7 @@ class AppVariableDefaultsAndEnvVars(Rule):
 
         rel = _rel_or_str(file_path, context.project_root)
         try:
-            if file_path.suffix in (".yaml", ".yml"):
-                data = yaml.safe_load(content)
-            else:
-                data = json.loads(content)
+            data = load_config_text(file_path, content)
         except (json.JSONDecodeError, yaml.YAMLError):
             return []
 

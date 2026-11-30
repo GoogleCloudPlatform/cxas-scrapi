@@ -30,13 +30,13 @@ and platform owners the latter.
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Annotated, Any, TypeVar
 
 import yaml
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -46,13 +46,41 @@ from pydantic import (
 
 from cxas_scrapi.utils.yaml_utils import UniqueKeyYaml12SafeLoader
 
-PROFILE_ID_PATTERN = r"^[a-z0-9_-]{2,64}$"
-_PROFILE_ID_RE = re.compile(PROFILE_ID_PATTERN)
+_SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_JSON_SCALAR_TYPES = (str, bool, int, float, type(None))
 _T = TypeVar("_T")
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
+
+def _validate_slug(value: str, min_len: int, max_len: int, label: str) -> str:
+    if not (min_len <= len(value) <= max_len) or any(
+        ch not in _SLUG_CHARS for ch in value
+    ):
+        raise ValueError(
+            f"{label} '{value}' must be {min_len}..{max_len} lowercase "
+            "alphanumeric characters, '-' or '_'."
+        )
+    return value
+
+
+ProfileId = Annotated[
+    str, AfterValidator(lambda v: _validate_slug(v, 2, 64, "profile_id"))
+]
+EnvironmentId = Annotated[
+    str, AfterValidator(lambda v: _validate_slug(v, 1, 32, "environment"))
+]
+
+PROFILES_DIR_NAME: str = "profiles"
+ENVS_DIR_NAME: str = "envs"
+LOCALES_DIR_NAME: str = "locales"
+IDENTITY_FILENAME: str = "identity.yaml"
+CHANNEL_POLICY_FILENAME: str = "channel_policy.yaml"
+CONTENT_BLOCKS_FILENAME: str = "content_blocks.yaml"
+
 FIELD_ENV_APP: str = "app"
 FIELD_ENV_OVERRIDES: str = "overrides"
+FIELD_ENV_TEMPLATES: str = "templates"
+TEMPLATE_KEY_SUFFIX: str = "_template"
 FORBIDDEN_APP_KEYS: frozenset[str] = frozenset(
     {
         "name",
@@ -80,8 +108,6 @@ CHANNEL_PROFILE_TYPES: dict[str, str] = {
     "DIGITAL_APP": "WEB_UI",
     "WEB": "WEB_UI",
     "API": "API",
-    "WHATSAPP": "WHATSAPP",
-    "INSTAGRAM": "INSTAGRAM",
 }
 
 
@@ -110,7 +136,7 @@ class ProfileIdentity(_StrictModel):
     ``@@profile.*@@`` placeholders across app files.
     """
 
-    profile_id: str = Field(pattern=PROFILE_ID_PATTERN)
+    profile_id: ProfileId
     display_name: str = Field(min_length=1)
     assistant_title: str | None = None
     legal_entity: str | None = None
@@ -147,7 +173,7 @@ class ChannelCapabilities(_StrictModel):
 class ChannelPolicy(_StrictModel):
     """Platform-owned policy: channels, routing and countries for a profile."""
 
-    profile_id: str = Field(pattern=PROFILE_ID_PATTERN)
+    profile_id: ProfileId
     channels: dict[str, ChannelCapabilities]
     api_routing: dict[str, str] = Field(default_factory=dict)
     supported_countries: list[str] = Field(default_factory=list)
@@ -170,16 +196,17 @@ class ChannelPolicy(_StrictModel):
     @field_validator("supported_countries")
     @classmethod
     def _iso_countries(cls, value: list[str]) -> list[str]:
-        bad = [c for c in value if not re.fullmatch(r"[A-Z]{2}", c)]
+        bad = [
+            c
+            for c in value
+            if not (len(c) == 2 and c.isascii() and c.isalpha() and c.isupper())
+        ]
         if bad:
             msg = (
                 f"supported_countries must be ISO-3166 alpha-2 codes, got {bad}"
             )
             raise ValueError(msg)
         return value
-
-
-_JSON_SCALAR_TYPES = (str, bool, int, float, type(None))
 
 
 def _validate_json_compatible(value: Any, path: str, section: str) -> None:
@@ -242,7 +269,7 @@ class EnvManifest(_StrictModel):
     ``App`` schema.
     """
 
-    environment: str = Field(pattern=r"^[a-z0-9_-]{1,32}$")
+    environment: EnvironmentId
     templates: dict[str, str] = Field(default_factory=dict)
     overrides: dict[str, Any] = Field(default_factory=dict)
     app: dict[str, Any] | None = None
@@ -269,18 +296,19 @@ class EnvManifest(_StrictModel):
             return data
 
         out = dict(data)
-        raw_templates = out.get("templates")
+        raw_templates = out.get(FIELD_ENV_TEMPLATES)
         if raw_templates is not None and not isinstance(raw_templates, dict):
             return out
 
         templates = dict(raw_templates or {})
         for k, v in list(out.items()):
-            if not (isinstance(k, str) and k.endswith("_template")):
+            if not (isinstance(k, str) and k.endswith(TEMPLATE_KEY_SUFFIX)):
                 continue
-            name = k.removesuffix("_template")
+            name = k.removesuffix(TEMPLATE_KEY_SUFFIX)
             if not name:
                 raise ValueError(
-                    f"Invalid key '{k}': top-level '<name>_template' keys "
+                    f"Invalid key '{k}': top-level "
+                    f"'<name>{TEMPLATE_KEY_SUFFIX}' keys "
                     "need a non-empty <name>."
                 )
             # A root-level ``<name>_template`` intentionally overrides
@@ -289,7 +317,7 @@ class EnvManifest(_StrictModel):
             del out[k]
 
         if templates:
-            out["templates"] = templates
+            out[FIELD_ENV_TEMPLATES] = templates
         return out
 
 
@@ -352,7 +380,7 @@ class Manifests(BaseModel):
     def policy(self, profile_id: str) -> ChannelPolicy:
         if profile_id not in self.policies:
             raise ManifestError(
-                f"Profile '{profile_id}' has no channel_policy.yaml."
+                f"Profile '{profile_id}' has no {CHANNEL_POLICY_FILENAME}."
             )
         return self.policies[profile_id]
 
@@ -396,12 +424,11 @@ def _assert_matching_id(
 def _load_profile_dir(
     profile_dir: Path,
 ) -> tuple[ProfileIdentity, ChannelPolicy | None]:
-    if not _PROFILE_ID_RE.fullmatch(profile_dir.name):
-        raise ManifestError(
-            f"Profile directory '{profile_dir.name}' must match "
-            f"{PROFILE_ID_PATTERN}"
-        )
-    identity_path = profile_dir / "identity.yaml"
+    try:
+        _validate_slug(profile_dir.name, 2, 64, "Profile directory")
+    except ValueError as exc:
+        raise ManifestError(str(exc)) from exc
+    identity_path = profile_dir / IDENTITY_FILENAME
     if not identity_path.is_file():
         raise ManifestError(f"Missing '{identity_path}'")
     identity = _load_model(ProfileIdentity, identity_path)
@@ -413,7 +440,7 @@ def _load_profile_dir(
         "directory name",
     )
 
-    policy_path = profile_dir / "channel_policy.yaml"
+    policy_path = profile_dir / CHANNEL_POLICY_FILENAME
     if not policy_path.is_file():
         return identity, None
     policy = _load_model(ChannelPolicy, policy_path)
@@ -445,7 +472,7 @@ def load_manifests(root: str | Path) -> Manifests:
     root_path = Path(root)
     if not root_path.is_dir():
         raise ManifestError(f"Manifests root '{root_path}' is not a directory")
-    profiles_dir = root_path / "profiles"
+    profiles_dir = root_path / PROFILES_DIR_NAME
     if not profiles_dir.is_dir():
         raise ManifestError(f"Missing '{profiles_dir}' directory")
 
@@ -457,7 +484,7 @@ def load_manifests(root: str | Path) -> Manifests:
         if policy is not None:
             policies[policy.profile_id] = policy
 
-    blocks_path = root_path / "locales" / "content_blocks.yaml"
+    blocks_path = root_path / LOCALES_DIR_NAME / CONTENT_BLOCKS_FILENAME
     content_blocks = (
         _load_model(ContentBlockCatalog, blocks_path)
         if blocks_path.is_file()
@@ -467,6 +494,6 @@ def load_manifests(root: str | Path) -> Manifests:
         root=root_path,
         profiles=profiles,
         policies=policies,
-        envs=_load_env_manifests(root_path / "envs"),
+        envs=_load_env_manifests(root_path / ENVS_DIR_NAME),
         content_blocks=content_blocks,
     )

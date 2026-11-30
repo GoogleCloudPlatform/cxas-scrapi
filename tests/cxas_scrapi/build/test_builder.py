@@ -22,7 +22,6 @@ import json
 import os
 import shutil
 import zipfile
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -30,194 +29,46 @@ import yaml
 
 from cxas_scrapi.build.builder import (
     BuildError,
-    BuildReport,
     build_all,
-    build_app,
     deep_merge,
     merge_app_config,
 )
 from cxas_scrapi.build.manifests import ManifestError
-from cxas_scrapi.utils.yaml_utils import UniqueKeyYaml12SafeLoader
+from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
+from cxas_scrapi.utils.linter import (
+    Discovery,
+    LintConfig,
+    LintReport,
+    Severity,
+    build_context,
+    build_registry,
+    run_rules,
+)
+from cxas_scrapi.utils.yaml_utils import (
+    UniqueKeyYaml12SafeLoader,
+    Yaml12SafeLoader,
+)
+from tests.cxas_scrapi.build_fixtures import (
+    API_TEMPLATE as _API_TPL,
+)
+from tests.cxas_scrapi.build_fixtures import (
+    BuildWorkspace as _WS,
+)
+from tests.cxas_scrapi.build_fixtures import (
+    make_build_workspace as _ws,
+)
+from tests.cxas_scrapi.build_fixtures import (
+    read_json as _rj,
+)
+from tests.cxas_scrapi.build_fixtures import (
+    read_yaml as _ry,
+)
+from tests.cxas_scrapi.build_fixtures import (
+    write_file as _write,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
-
-_API_TPL = "https://api.example.com/{profile_slug}/{env}/{service}"
-
-
-def _write(path: Path, body: str | dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(body, dict):
-        text = (
-            json.dumps(body)
-            if path.suffix == ".json"
-            else yaml.safe_dump(body, sort_keys=False, allow_unicode=True)
-        )
-    else:
-        text = body
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
-def _rj(path: Path) -> Any:
-    return json.loads(path.read_text("utf-8"))
-
-
-def _ry(path: Path) -> Any:
-    return yaml.safe_load(path.read_text("utf-8"))
-
-
-@dataclass
-class _WS:
-    tmp: Path
-    core: Path
-    manifests: Path
-
-    def w(self, rel: str, body: str | dict[str, Any]) -> Path:
-        return _write(self.core / rel, body)
-
-    def m(self, rel: str, body: str | dict[str, Any]) -> Path:
-        return _write(self.manifests / rel, body)
-
-    def edit_m(self, rel: str, fn: Callable[[dict[str, Any]], Any]) -> None:
-        p = self.manifests / rel
-        data = _ry(p)
-        fn(data)
-        _write(p, data)
-
-    def env_prod(
-        self,
-        *,
-        app: dict[str, Any] | str | None = None,
-        overrides: dict[str, Any] | None = None,
-        templates: dict[str, str] | None = None,
-        raw: str | None = None,
-    ) -> Path:
-        if raw is not None:
-            return self.m("envs/prod.yaml", raw)
-        if isinstance(app, str):
-            return self.m(
-                "envs/prod.yaml",
-                f"environment: prod\ntemplates:\n  api: {_API_TPL}\napp:\n{app}",
-            )
-        data: dict[str, Any] = {
-            "environment": "prod",
-            "templates": {"api": _API_TPL} if templates is None else templates,
-        }
-        if overrides is not None:
-            data["overrides"] = overrides
-        if app is not None:
-            data["app"] = app
-        return self.m("envs/prod.yaml", data)
-
-    def build(
-        self,
-        out: str | Path = "out",
-        *,
-        profile: str = "profile_1",
-        ch: str = "DIGITAL_APP",
-        env: str = "prod",
-        zip_: bool = False,
-        core: Path | None = None,
-        manifests: Path | None = None,
-    ) -> BuildReport:
-        out_p = self.tmp / out if isinstance(out, str) else out
-        return build_app(
-            self.core if core is None else core,
-            self.manifests if manifests is None else manifests,
-            profile,
-            ch,
-            env,
-            out_p,
-            package_zip=zip_,
-        )
-
-
-def _ws(tmp_path: Path) -> _WS:
-    ws = _WS(tmp_path, tmp_path / "core", tmp_path / "manifests")
-    core_files: dict[str, str | dict[str, Any]] = {
-        "app.json": {
-            "displayName": "Sample App",
-            "rootAgent": "default_agent",
-            "variableDeclarations": [
-                {"name": "var1", "schema": {"type": "STRING"}}
-            ],
-        },
-        "environment.json": {
-            "some_key": "val1",
-            "nested": {"keep": 1, "replace": 0},
-        },
-        "global_instruction.txt": (
-            "Instruction for @@profile.display_name@@ (@@build.channel@@/"
-            "@@build.environment@@). URL: @@env.api:auth@@ "
-            "Support: @@profile.urls.support@@ Routing: @@routing.core_api@@\n"
-        ),
-        "agents/default_agent/instruction.txt": "Call {@TOOL: secret_tool_disabled}.\n",
-        "agents/default_agent/default_agent.json": {
-            "displayName": "default_agent",
-            "childAgents": [
-                "pruned_agent_display",
-                {"displayName": "pruned_agent_display"},
-            ],
-            "tools": ["secret_tool_disabled", "active_tool"],
-        },
-        "agents/pruned_agent_dir/pruned_agent_dir.json": {
-            "displayName": "pruned_agent_display"
-        },
-        "agents/custom_entry/custom_entry.json": {
-            "displayName": "custom_entry"
-        },
-        "tools/secret_tool_dir/secret_tool_dir.json": {
-            "displayName": "secret_tool_disabled"
-        },
-        "tools/active_tool/active_tool.json": {"displayName": "active_tool"},
-        "tools/active_tool/python_function/python_code.py": (
-            'def active_tool() -> str:\n    return "Welcome to @@profile.display_name@@"\n'
-        ),
-        "guardrails/profile_guardrail/profile_guardrail.json": {
-            "llmPolicy": {
-                "prompt": "Guardrail for @@profile.display_name@@ (@@profile.lexicon.account@@)."
-            }
-        },
-    }
-    for rel, body in core_files.items():
-        ws.w(rel, body)
-    manifest_files = {
-        "profiles/profile_1/identity.yaml": (
-            "profile_id: profile_1\ndisplay_name: Profile One\n"
-            "assistant_title: Profile One Assistant\nlegal_entity: Profile One Corp\n"
-            "tone_guidelines: Helpful and concise.\nlexicon:\n  account: Checking Account\n"
-            "urls:\n  support: https://support.profile1.example.com\ntts_voices:\n"
-            "  en:\n    voice: en-US-Standard-A\n    speaking_rate: 1.0\n"
-            "  es:\n    voice: es-ES-Standard-A\n    speaking_rate: 1.1\n"
-        ),
-        "profiles/profile_1/channel_policy.yaml": (
-            "profile_id: profile_1\nsupported_countries: ['US']\n"
-            "api_routing:\n  core_api: https://core.profile1.example.com\nchannels:\n"
-            "  VOICE_TELEPHONY:\n    entry_agent: custom_entry\n"
-            "    disabled_agents: [pruned_agent_display]\n"
-            "    disabled_tools: [secret_tool_disabled]\n    supported_modalities: ['AUDIO']\n"
-            "  DIGITAL_APP:\n    supported_modalities: ['TEXT']\n    deeplink_widgets: true\n"
-        ),
-        "profiles/profile_2/identity.yaml": (
-            "profile_id: profile_2\ndisplay_name: Profile Two\n"
-            "lexicon:\n  account: Savings Account\nurls:\n  support: https://support.profile2.example.com\n"
-        ),
-        "profiles/profile_2/channel_policy.yaml": (
-            "profile_id: profile_2\napi_routing:\n  core_api: https://core.profile2.example.com\n"
-            "channels:\n  DIGITAL_APP:\n    supported_modalities: ['TEXT']\n"
-        ),
-        "locales/content_blocks.yaml": (
-            "blocks:\n  profile_1:\n    US:\n      en:\n        disclosure: Regulated disclosure.\n"
-        ),
-    }
-    for rel, body in manifest_files.items():
-        ws.m(rel, body)
-    ws.env_prod(
-        overrides={"overridden_key": "prod_val", "nested": {"replace": 2}}
-    )
-    return ws
 
 
 def test_build_all_pruning_tokens_deployments_and_determinism(
@@ -1919,16 +1770,6 @@ def test_root_agent_and_app_config_blame_attribution(
 def test_docs_build_guide_env_app_example_passes_cxas_lint(
     tmp_path: Path,
 ) -> None:
-    from cxas_scrapi.utils.linter import (  # noqa: PLC0415
-        Discovery,
-        LintConfig,
-        LintReport,
-        Severity,
-        build_context,
-        build_registry,
-        run_rules,
-    )
-
     ws = _WS(tmp_path, tmp_path / "core", tmp_path / "manifests")
     files: dict[str, str | dict[str, Any]] = {
         "app.json": {
@@ -2002,10 +1843,6 @@ def test_docs_build_guide_env_app_example_passes_cxas_lint(
 def test_validate_app_config_data_does_not_read_cwd_or_symlinks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
-        validate_app_config_data,
-    )
-
     leaked = _write(tmp_path / "outside/cwd_leak.txt", "SECRET FROM CWD\n")
     app_root = tmp_path / "app"
     app_root.mkdir()
@@ -2069,8 +1906,6 @@ def test_build_zip_non_sibling_out_does_not_mutate_external_openapi_schema(
 def test_build_zip_preserves_yaml12_strings_when_resolving_env_vars(
     tmp_path: Path,
 ) -> None:
-    from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader  # noqa: PLC0415
-
     ws = _ws(tmp_path)
     ws.edit_m(
         "profiles/profile_1/identity.yaml",

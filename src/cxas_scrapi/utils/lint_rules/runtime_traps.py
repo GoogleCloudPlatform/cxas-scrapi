@@ -31,12 +31,9 @@ Catches silent CES platform traps documented in Chapters 3-7 and Appendix A:
 """
 
 import ast
-import json
 import re
 import warnings
 from pathlib import Path
-
-import yaml
 
 from cxas_scrapi.utils.lint_rules.callbacks import _resolve_cb_type
 from cxas_scrapi.utils.linter import (
@@ -46,7 +43,12 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    CONFIG_EXTENSIONS,
+    YAML_EXTENSIONS,
+    load_config_text,
+)
 
 VARIABLE_COUNT_WARNING_LIMIT = 95
 LLM_POLICY_GUARDRAIL_LIMIT = 10
@@ -1031,13 +1033,12 @@ class CesJinjaSubsetSyntax(Rule):
 
 def _load_structured(file_path: Path, content: str) -> dict | None:
     try:
-        data = (
-            json.loads(content)
-            if file_path.suffix == ".json"
-            else (yaml.safe_load(content) or {})
-        )
+        data = load_config_text(file_path, content)
     except Exception:
         return None
+    if data is None and file_path.suffix.lower() in YAML_EXTENSIONS:
+        # Empty / comment-only YAML is an empty mapping (pre-polish parity).
+        return {}
     return data if isinstance(data, dict) else None
 
 
@@ -1068,7 +1069,7 @@ class AsyncToolMissingInactivityTimeout(Rule):
         for tool_dir in sorted(tools_root.iterdir()):
             if not tool_dir.is_dir():
                 continue
-            for suffix in (".json", ".yaml", ".yml"):
+            for suffix in CONFIG_EXTENSIONS:
                 cfg_path = tool_dir / f"{tool_dir.name}{suffix}"
                 if not cfg_path.is_file():
                     continue
@@ -1194,7 +1195,7 @@ class LlmPolicyGuardrailLimit(Rule):
         for gdir in sorted(guardrails_dir.iterdir()):
             if not gdir.is_dir():
                 continue
-            for suffix in (".json", ".yaml", ".yml"):
+            for suffix in CONFIG_EXTENSIONS:
                 gfile = gdir / f"{gdir.name}{suffix}"
                 if not gfile.is_file():
                     continue

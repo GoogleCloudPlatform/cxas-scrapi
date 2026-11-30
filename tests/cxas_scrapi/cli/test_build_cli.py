@@ -32,6 +32,7 @@ from cxas_scrapi.utils.feature_flags import (
     ENV_EXPERIMENTAL_PROFILES,
     is_profiles_enabled,
 )
+from tests.cxas_scrapi.build_fixtures import write_file
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -61,34 +62,26 @@ def _run_cli(
 
 def _setup_cli_workspace(tmp_path: Path) -> tuple[Path, Path]:
     core_dir = tmp_path / "core"
-    (core_dir / "agents/root").mkdir(parents=True)
-    (core_dir / "app.json").write_text(
-        json.dumps({"displayName": "CLI App", "rootAgent": "root"}),
-        encoding="utf-8",
+    write_file(
+        core_dir / "app.json", {"displayName": "CLI App", "rootAgent": "root"}
     )
-    (core_dir / "agents/root/root.json").write_text(
-        json.dumps({"displayName": "root"}), encoding="utf-8"
-    )
-    (core_dir / "global_instruction.txt").write_text(
-        "Hello @@profile.display_name@@\n", encoding="utf-8"
+    write_file(core_dir / "agents/root/root.json", {"displayName": "root"})
+    write_file(
+        core_dir / "global_instruction.txt", "Hello @@profile.display_name@@\n"
     )
 
     manifests_dir = tmp_path / "manifests"
-    p1 = manifests_dir / "profiles/profile_1"
-    p1.mkdir(parents=True)
-    (p1 / "identity.yaml").write_text(
-        "profile_id: profile_1\ndisplay_name: Profile One\n", encoding="utf-8"
+    write_file(
+        manifests_dir / "profiles/profile_1/identity.yaml",
+        "profile_id: profile_1\ndisplay_name: Profile One\n",
     )
-    (p1 / "channel_policy.yaml").write_text(
+    write_file(
+        manifests_dir / "profiles/profile_1/channel_policy.yaml",
         "profile_id: profile_1\nchannels:\n"
         "  WEB:\n    supported_modalities: ['TEXT']\n"
         "  VOICE_TELEPHONY:\n    supported_modalities: ['AUDIO']\n",
-        encoding="utf-8",
     )
-    (manifests_dir / "envs").mkdir()
-    (manifests_dir / "envs/prod.yaml").write_text(
-        "environment: prod\n", encoding="utf-8"
-    )
+    write_file(manifests_dir / "envs/prod.yaml", "environment: prod\n")
     return core_dir, manifests_dir
 
 
@@ -256,7 +249,7 @@ def test_cli_build_and_package_error_exits(
                 "--profile",
                 "profile_1",
                 "--channel",
-                "WHATSAPP",
+                "API",
                 "--env",
                 "prod",
                 "--out",
@@ -333,8 +326,16 @@ def test_cli_hides_and_blocks_when_flag_disabled(
         monkeypatch.setattr(sys, "argv", ["cxas", *argv])
         with pytest.raises(SystemExit) as exc:
             main()
-        assert exc.value.code == 1
-        assert expected_hint in capsys.readouterr().err
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "invalid choice" in err
+        assert "Traceback" not in err
+
+    monkeypatch.setattr(sys, "argv", ["cxas", "--help", "build"])
+    with pytest.raises(SystemExit) as exc_help:
+        main()
+    assert exc_help.value.code == 0
+    assert "usage:" in capsys.readouterr().out
 
     # Direct Python handler guards
     with pytest.raises(SystemExit) as exc_b:
@@ -369,15 +370,21 @@ def test_cli_hides_and_blocks_when_flag_disabled(
 def test_cli_subprocess_e2e_flag_off_and_flag_on(tmp_path: Path) -> None:
     core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
 
-    # Flag OFF: hidden from --help and blocked with opt-in hint
+    # Flag OFF: hidden from --help and rejected by argparse as invalid choice
     help_off = _run_cli(["--help"], env_override=None)
     assert help_off.returncode == 0
     assert ",build," not in help_off.stdout
     assert ",package," not in help_off.stdout
 
-    blocked = _run_cli(["build", "--help"], env_override=None)
-    assert blocked.returncode == 1
-    assert f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it." in blocked.stderr
+    help_before_cmd = _run_cli(["--help", "build"], env_override=None)
+    assert help_before_cmd.returncode == 0
+    assert "usage:" in help_before_cmd.stdout
+
+    for cmd in ("build", "package"):
+        blocked = _run_cli([cmd], env_override=None)
+        assert blocked.returncode == 2
+        assert "invalid choice" in blocked.stderr
+        assert "Traceback" not in blocked.stderr
 
     # Flag ON: build --zip + package with env resolution end-to-end
     out_dir = tmp_path / "e2e_out"

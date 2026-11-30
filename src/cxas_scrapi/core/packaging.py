@@ -21,12 +21,23 @@ import os
 import shutil
 import tempfile
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 import yaml
 
-from cxas_scrapi.utils.env_vars import iter_category_manifests
+from cxas_scrapi.utils.env_vars import (
+    extract_openapi_schema_file_ref,
+    iter_category_manifests,
+    resolve_app_env_variables_in_dir,
+    resolve_tool_and_toolset_env_vars_in_dir,
+)
+from cxas_scrapi.utils.tracing.app_config import (
+    has_bool_env_var_placeholders,
+    resolve_env_booleans_in_dir,
+)
 from cxas_scrapi.utils.yaml_utils import (
+    CONFIG_EXTENSIONS,
     Yaml12SafeLoader,
     resolve_confined_path,
     yaml12_context,
@@ -52,14 +63,14 @@ VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
     }
 )
 _ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS)
-_OPENAPI_SECTIONS = (
-    "openApiTool",
-    "open_api_tool",
-    "openApiToolset",
-    "open_api_toolset",
-)
-_OPENAPI_SCHEMA_KEYS = ("openApiSchema", "open_api_schema")
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+
+
+@dataclass
+class _StagedInputs:
+    files: list[Path] = field(default_factory=list)
+    dirs: list[Path] = field(default_factory=list)
+    schemas: list[Path] = field(default_factory=list)
 
 
 def _reject_symlink(path: Path, label: str) -> None:
@@ -87,10 +98,8 @@ def _validate_wrapper_dir(wrapper_dir: str) -> PurePosixPath:
     return posix
 
 
-def _copy_filtered_tree(
-    src: Path, dst: Path, files_out: list[Path], dirs_out: list[Path]
-) -> None:
-    dirs_out.append(src)
+def _copy_filtered_tree(src: Path, dst: Path, staged: _StagedInputs) -> None:
+    staged.dirs.append(src)
     for root, dirs, files in os.walk(src, followlinks=False):
         rpath, rel_root = Path(root), Path(root).relative_to(src)
         dirs[:] = sorted(
@@ -98,33 +107,20 @@ def _copy_filtered_tree(
         )
         for d in dirs:
             _reject_symlink(rpath / d, "archive source")
-            dirs_out.append(rpath / d)
+            staged.dirs.append(rpath / d)
         for fname in sorted(files):
             if fname.startswith(".") or fname.endswith((".pyc", ".pyo")):
                 continue
             src_f, dst_f = rpath / fname, dst / rel_root / fname
             _reject_symlink(src_f, "archive source")
-            files_out.append(src_f)
+            staged.files.append(src_f)
             dst_f.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_f, dst_f)
 
 
-def _schema_file_ref(val: object) -> str | None:
-    if not isinstance(val, str) or any(c in val for c in "\n\r\t"):
-        return None
-    s = val.strip()
-    # Spaces are legal in file names ("schemas/Order API.yaml"); inline
-    # specs are still rejected via newlines, ':' and leading '{' / '['.
-    if not s or "$env_var" in s:
-        return None
-    if ":" in s or s.startswith(("{", "[")):
-        return None
-    return s
-
-
 def _extract_openapi_schema_ref(path: Path) -> str | None:
     suffix = path.suffix.lower()
-    if suffix not in (".json", ".yaml", ".yml"):
+    if suffix not in CONFIG_EXTENSIONS:
         return None
     try:
         raw = path.read_text(encoding="utf-8")
@@ -135,17 +131,11 @@ def _extract_openapi_schema_ref(path: Path) -> str | None:
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
         return None
-    if not isinstance(data, dict):
-        return None
-    for oa_key in _OPENAPI_SECTIONS:
-        oa = data.get(oa_key)
-        if not isinstance(oa, dict):
-            continue
-        for skey in _OPENAPI_SCHEMA_KEYS:
-            ref = _schema_file_ref(oa.get(skey))
-            if ref is not None:
-                return ref
-    return None
+    return (
+        extract_openapi_schema_file_ref(data)
+        if isinstance(data, dict)
+        else None
+    )
 
 
 def _is_outside_app_ref(ref: str) -> bool:
@@ -158,11 +148,7 @@ def _is_outside_app_ref(ref: str) -> bool:
 
 
 def _stage_manifest_openapi_schema(
-    app_dir: Path,
-    temp_dir: Path,
-    fpath: Path,
-    files_out: list[Path],
-    schemas: list[Path],
+    app_dir: Path, temp_dir: Path, fpath: Path, staged: _StagedInputs
 ) -> None:
     ref = _extract_openapi_schema_ref(fpath)
     if ref is None:
@@ -171,7 +157,7 @@ def _stage_manifest_openapi_schema(
         cand = app_dir / ref
         try:
             if cand.exists():
-                schemas.append(cand.resolve())
+                staged.schemas.append(cand.resolve())
         except OSError:
             pass
         return
@@ -184,28 +170,26 @@ def _stage_manifest_openapi_schema(
             f"Referenced OpenAPI schema '{ref}' in '{rel_manifest}' "
             "was not found."
         )
-    schemas.append(resolved)
+    staged.schemas.append(resolved)
     dst = temp_dir / resolved.relative_to(app_dir)
     if not dst.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(resolved, dst)
-        files_out.append(resolved)
+        staged.files.append(resolved)
 
 
 def _stage_openapi_schemas(
-    app_dir: Path, temp_dir: Path, files_out: list[Path], schemas: list[Path]
+    app_dir: Path, temp_dir: Path, staged: _StagedInputs
 ) -> None:
     for cat in ("tools", "toolsets"):
         for _, fpath in iter_category_manifests(temp_dir, cat):
-            _stage_manifest_openapi_schema(
-                app_dir, temp_dir, fpath, files_out, schemas
-            )
+            _stage_manifest_openapi_schema(app_dir, temp_dir, fpath, staged)
 
 
 def _stage_archive_dir(
     app_dir: Path, temp_dir: Path, env_file: Path | None
-) -> tuple[list[Path], list[Path], list[Path]]:
-    files_out, dirs_out, schemas = [], [], []
+) -> _StagedInputs:
+    staged = _StagedInputs()
     for root_name in sorted(VALID_ARCHIVE_ROOTS):
         cur = app_dir
         for part in PurePosixPath(root_name).parts:
@@ -215,17 +199,17 @@ def _stage_archive_dir(
             continue
         dst = temp_dir / root_name
         if cur.is_dir():
-            _copy_filtered_tree(cur, dst, files_out, dirs_out)
+            _copy_filtered_tree(cur, dst, staged)
         elif cur.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(cur, dst)
-            files_out.append(cur)
+            staged.files.append(cur)
 
-    _stage_openapi_schemas(app_dir, temp_dir, files_out, schemas)
+    _stage_openapi_schemas(app_dir, temp_dir, staged)
     if env_file is not None:
         shutil.copy2(env_file, temp_dir / "environment.json")
-        files_out.append(env_file)
-    return files_out, dirs_out, schemas
+        staged.files.append(env_file)
+    return staged
 
 
 def _validate_output_zip_within_app_dir(
@@ -234,6 +218,8 @@ def _validate_output_zip_within_app_dir(
     if not output_zip.is_relative_to(app_dir):
         return
     rel = output_zip.relative_to(app_dir)
+    if not rel.parts:
+        raise ValueError(f"output_zip '{output_zip}' aliases app_dir.")
     rel_l = rel.as_posix().lower()
     protected = set(_ROOTS_LOWER) | {
         s.resolve().relative_to(app_dir).as_posix().lower()
@@ -251,21 +237,18 @@ def _validate_output_zip_within_app_dir(
 
 
 def _validate_output_zip_target(
-    output_zip: Path,
-    app_dir: Path,
-    staged: tuple[list[Path], list[Path], list[Path]],
+    output_zip: Path, app_dir: Path, staged: _StagedInputs
 ) -> None:
-    files_out, dirs_out, schemas = staged
-    _validate_output_zip_within_app_dir(output_zip, app_dir, schemas)
+    _validate_output_zip_within_app_dir(output_zip, app_dir, staged.schemas)
     if output_zip.parent.exists() and any(
-        _is_same_path(output_zip.parent, d) for d in dirs_out
+        _is_same_path(output_zip.parent, d) for d in staged.dirs
     ):
         raise ValueError(
             f"output_zip '{output_zip}' cannot be placed inside an archived "
             "directory."
         )
     if output_zip.exists():
-        for src in (app_dir, *files_out, *dirs_out, *schemas):
+        for src in (app_dir, *staged.files, *staged.dirs, *staged.schemas):
             if _is_same_path(output_zip, src):
                 raise ValueError(
                     f"output_zip '{output_zip}' aliases input path '{src}'."
@@ -292,15 +275,6 @@ def _resolve_staged_env(
     resolved_env_vars: list[str] | None,
     resolved_tool_env_vars: list[str] | None = None,
 ) -> None:
-    from cxas_scrapi.utils.env_vars import (  # noqa: PLC0415
-        resolve_app_env_variables_in_dir,
-        resolve_tool_and_toolset_env_vars_in_dir,
-    )
-    from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
-        has_bool_env_var_placeholders,
-        resolve_env_booleans_in_dir,
-    )
-
     with yaml12_context():
         resolved = resolve_app_env_variables_in_dir(temp_dir)
         if resolved_env_vars is not None:
@@ -366,10 +340,6 @@ def package_app_archive(
                 f"Environment file not found: {resolved_env_file}"
             )
 
-    if output_zip in (resolved_app_dir, resolved_env_file):
-        raise ValueError(
-            f"output_zip '{output_zip}' cannot alias app_dir or env_file."
-        )
     prefix = (
         _validate_wrapper_dir(wrapper_dir) if wrapper_dir is not None else None
     )

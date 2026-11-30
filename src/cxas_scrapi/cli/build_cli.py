@@ -39,9 +39,6 @@ if TYPE_CHECKING:
     import argparse
 
 
-EXPERIMENTAL_PROFILE_COMMANDS: frozenset[str] = frozenset({"build", "package"})
-
-
 def require_profiles_enabled(command: str) -> None:
     """Exit with an opt-in hint when experimental profile commands are off."""
     if not is_profiles_enabled():

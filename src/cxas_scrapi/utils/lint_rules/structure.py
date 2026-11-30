@@ -36,7 +36,11 @@ from cxas_scrapi.utils.linter import (
     get_toolset_tools,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    CONFIG_EXTENSIONS,
+    load_config_text,
+)
 
 
 @rule("structure")
@@ -586,15 +590,11 @@ def _collect_known_resource_names(app_root: Path, subdir: str) -> set[str]:
             known.add(entry.name.replace("_", " "))
             cfg, _ = _load_resource_dir_config(entry)
             _add_config_identifiers(cfg, known)
-        elif entry.is_file() and entry.suffix in (".json", ".yaml", ".yml"):
+        elif entry.is_file() and entry.suffix in CONFIG_EXTENSIONS:
             known.add(entry.stem)
             known.add(entry.stem.replace("_", " "))
             try:
-                cfg = (
-                    json.loads(entry.read_text())
-                    if entry.suffix == ".json"
-                    else yaml.safe_load(entry.read_text())
-                )
+                cfg = load_config_text(entry, entry.read_text())
             except Exception:
                 cfg = None
             _add_config_identifiers(cfg, known)
@@ -656,11 +656,7 @@ class AppResourceReferences(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         try:
-            app_config = (
-                json.loads(content)
-                if file_path.suffix == ".json"
-                else yaml.safe_load(content)
-            )
+            app_config = load_config_text(file_path, content)
         except Exception:
             return []
         if not isinstance(app_config, dict):

@@ -38,6 +38,9 @@ from google.protobuf.descriptor import Descriptor, FieldDescriptor
 
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
+    CONFIG_EXTENSIONS,
+    YAML_EXTENSIONS,
+    load_config_text,
     load_yaml_compat,
 )
 
@@ -626,14 +629,14 @@ def _iter_component_manifests(cat_dir: str) -> list[tuple[str, str, bool]]:
     for entry in sorted(os.listdir(cat_dir)):
         entry_path = os.path.join(cat_dir, entry)
         if os.path.isdir(entry_path):
-            for ext in (".json", ".yaml", ".yml"):
+            for ext in CONFIG_EXTENSIONS:
                 fpath = os.path.join(entry_path, f"{entry}{ext}")
                 if os.path.isfile(fpath):
-                    manifests.append((entry, fpath, ext in (".yaml", ".yml")))
+                    manifests.append((entry, fpath, ext in YAML_EXTENSIONS))
         elif os.path.isfile(entry_path):
             stem, ext = os.path.splitext(entry)
-            if ext in (".json", ".yaml", ".yml") and stem:
-                manifests.append((stem, entry_path, ext in (".yaml", ".yml")))
+            if ext in CONFIG_EXTENSIONS and stem:
+                manifests.append((stem, entry_path, ext in YAML_EXTENSIONS))
     return manifests
 
 
@@ -643,13 +646,12 @@ def has_bool_env_var_placeholders(agent_dir: str) -> bool:
     """
     app_desc = _RESOURCE_DESCRIPTORS["app"]
     for fname in APP_CONFIG_FILENAMES:
-        is_yaml = fname.endswith((".yaml", ".yml"))
         fpath = os.path.join(agent_dir, fname)
         if not os.path.isfile(fpath):
             continue
         try:
             with open(fpath, encoding="utf-8") as f:
-                data = load_yaml_compat(f.read()) if is_yaml else json.load(f)
+                data = load_config_text(fpath, f.read())
             if isinstance(data, dict):
                 target = (
                     data["app"] if isinstance(data.get("app"), dict) else data

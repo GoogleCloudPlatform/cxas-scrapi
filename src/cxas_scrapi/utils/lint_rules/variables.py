@@ -36,7 +36,11 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    YAML_EXTENSIONS,
+    load_config_text,
+)
 
 # ── Schema loading & caching ─────────────────────────────────────────────
 
@@ -102,12 +106,7 @@ def _load_app_config(app_root: Path) -> dict:
         if not p.exists():
             continue
         try:
-            text = p.read_text()
-            loaded = (
-                yaml.safe_load(text)
-                if name.endswith((".yaml", ".yml"))
-                else json.loads(text)
-            )
+            loaded = load_config_text(p, p.read_text())
             return loaded if isinstance(loaded, dict) else {}
         except (
             json.JSONDecodeError,
@@ -655,7 +654,7 @@ class EvalVariableDeclared(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.suffix not in (".yaml", ".yml"):
+        if file_path.suffix not in YAML_EXTENSIONS:
             return []
         schema = _load_var_schema(context)
         if not schema:

@@ -25,7 +25,9 @@ import yaml
 
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
-    load_yaml_compat,
+    CONFIG_EXTENSIONS,
+    YAML_EXTENSIONS,
+    load_config_text,
     resolve_confined_path,
 )
 
@@ -248,14 +250,11 @@ def _find_app_config_file(app_dir: Path) -> Path | None:
 
 
 def _load_config_file(path: Path) -> Any:
-    text = path.read_text(encoding="utf-8")
-    if path.suffix in (".yaml", ".yml"):
-        return load_yaml_compat(text)
-    return json.loads(text)
+    return load_config_text(path, path.read_text(encoding="utf-8"))
 
 
 def _write_config_file(path: Path, data: dict[str, Any]) -> None:
-    if path.suffix in (".yaml", ".yml"):
+    if path.suffix in YAML_EXTENSIONS:
         path.write_text(
             yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
             encoding="utf-8",
@@ -735,21 +734,16 @@ def iter_category_manifests(
     manifests: list[tuple[str, Path]] = []
     for child in sorted(cat_dir.iterdir()):
         if child.is_dir():
-            for ext in (".json", ".yaml", ".yml"):
+            for ext in CONFIG_EXTENSIONS:
                 candidate = child / f"{child.name}{ext}"
                 if candidate.is_file():
                     manifests.append((child.name, candidate))
                     break
         elif (
-            child.is_file()
-            and child.suffix in (".json", ".yaml", ".yml")
-            and child.stem
+            child.is_file() and child.suffix in CONFIG_EXTENSIONS and child.stem
         ):
             manifests.append((child.stem, child))
     return manifests
-
-
-_iter_category_manifests = iter_category_manifests
 
 
 def _get_resource_candidate_keys(
@@ -891,6 +885,44 @@ def _find_confined_schema_file(
     return None
 
 
+_OPENAPI_SECTIONS: tuple[str, ...] = (
+    "openApiTool",
+    "open_api_tool",
+    "openApiToolset",
+    "open_api_toolset",
+)
+
+
+def parse_openapi_schema_file_ref(val: object) -> str | None:
+    """Return a cleaned OpenAPI schema file path ref, or ``None`` for
+    non-strings, inline specs, URLs, or ``$env_var`` placeholders."""
+    if not isinstance(val, str) or any(c in val for c in "\n\r\t"):
+        return None
+    stripped = val.strip()
+    # Spaces are legal in file names ("schemas/Order API.yaml"); inline
+    # specs are still rejected via newlines, ':' and leading '{' / '['.
+    if not stripped or ENV_VAR_PLACEHOLDER in stripped:
+        return None
+    if ":" in stripped or stripped.startswith(("{", "[")):
+        return None
+    return stripped
+
+
+def extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
+    """Extract a file-path OpenAPI schema ref from a tool/toolset mapping."""
+    for oa_key in _OPENAPI_SECTIONS:
+        oa = data.get(oa_key)
+        if not isinstance(oa, dict):
+            continue
+        schema_key = _find_dict_key(oa, "openApiSchema")
+        if schema_key is None:
+            continue
+        ref = parse_openapi_schema_file_ref(oa.get(schema_key))
+        if ref is not None:
+            return ref
+    return None
+
+
 def _inspect_openapi_schema_value(
     root: Path,
     oa_key: str,
@@ -901,10 +933,10 @@ def _inspect_openapi_schema_value(
         return None
     if ENV_VAR_PLACEHOLDER in schema_val:
         return (oa_key, "url"), None, True
-    stripped = schema_val.strip()
-    if not stripped or "\n" in schema_val or stripped.startswith(("{", "[")):
+    ref = parse_openapi_schema_file_ref(schema_val)
+    if ref is None:
         return None
-    candidate_path = _find_confined_schema_file(root, stripped, manifest_dir)
+    candidate_path = _find_confined_schema_file(root, ref, manifest_dir)
     if candidate_path is None:
         return None
     try:
@@ -956,7 +988,7 @@ def collect_tool_and_toolset_env_var_placeholders(
 
     for category in _TOOL_AND_TOOLSET_CATEGORIES:
         cat_desc = descriptors.get(category)
-        for entry, mpath in _iter_category_manifests(root, category):
+        for entry, mpath in iter_category_manifests(root, category):
             try:
                 data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):
@@ -1446,7 +1478,7 @@ def preserve_tool_and_toolset_env_vars_on_pull(
             else {}
         )
 
-        for entry, mpath in _iter_category_manifests(root, category):
+        for entry, mpath in iter_category_manifests(root, category):
             try:
                 data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):

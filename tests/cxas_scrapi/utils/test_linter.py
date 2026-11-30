@@ -20,6 +20,8 @@ import typing
 
 import pytest
 
+from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
+from cxas_scrapi.utils.lint_rules.schema import _resolve_paths
 from cxas_scrapi.utils.linter import (
     Discovery,
     LintConfig,
@@ -35,6 +37,7 @@ from cxas_scrapi.utils.linter import (
     rule,
     run_rules,
 )
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 # ── Severity ─────────────────────────────────────────────────────────────
 
@@ -1162,16 +1165,6 @@ def test_lint_context_model_resolution(tmp_path: typing.Any) -> None:
 def test_app_yml_discovery_metadata_non_path_and_archive_roots(
     tmp_path: typing.Any,
 ) -> None:
-    from cxas_scrapi.core.packaging import (  # noqa: PLC0415
-        VALID_ARCHIVE_ROOTS,
-    )
-    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
-        _resolve_paths,
-    )
-    from cxas_scrapi.utils.yaml_utils import (  # noqa: PLC0415
-        APP_CONFIG_FILENAMES,
-    )
-
     # Direct app.yml layout
     direct_dir = tmp_path / "direct_app"
     direct_dir.mkdir()
