@@ -27,6 +27,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from cxas_scrapi.build.builder import is_build_output
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.core.packaging import package_app_archive
@@ -435,11 +436,14 @@ def app_push(args: argparse.Namespace) -> str | None:
     )
 
 
-def _resolve_push_env_file(app_dir: str, env_file: str | None) -> Path | None:
+def _resolve_push_env_file(
+    app_dir: str, env_file: str | None, *, yaml12: bool = False
+) -> Path | None:
     """Resolve an optional ``--env-file`` for ``cxas push``.
 
     Warns and skips when missing and the app contains no ``$env_var``
     placeholders; fails fast with ``FileNotFoundError`` when placeholders exist.
+    ``yaml12`` selects the same YAML loader the push packaging step uses.
     """
     if not env_file:
         return None
@@ -447,9 +451,9 @@ def _resolve_push_env_file(app_dir: str, env_file: str | None) -> Path | None:
         return Path(env_file)
     print(f"Warning: Custom environment file '{env_file}' not found. Skipping.")
     if (
-        collect_env_var_declaration_names(app_dir)
-        or collect_tool_and_toolset_env_var_placeholders(app_dir)
-        or has_bool_env_var_placeholders(app_dir)
+        collect_env_var_declaration_names(app_dir, yaml12=yaml12)
+        or collect_tool_and_toolset_env_var_placeholders(app_dir, yaml12=yaml12)
+        or has_bool_env_var_placeholders(app_dir, yaml12=yaml12)
     ):
         raise FileNotFoundError(
             f"Custom environment file '{env_file}' not found; required to "
@@ -459,8 +463,14 @@ def _resolve_push_env_file(app_dir: str, env_file: str | None) -> Path | None:
 
 
 def _package_app_for_push(app_dir: str, env_file: str | None) -> bytes:
-    """Stage, resolve ``$env_var`` placeholders, and ZIP ``app_dir`` for push."""
-    env_path = _resolve_push_env_file(app_dir, env_file)
+    """Stage, resolve ``$env_var`` placeholders, and ZIP ``app_dir`` for push.
+
+    ``cxas build`` output was validated under YAML 1.2, so it is packaged with
+    the YAML 1.2 loader (matching ``cxas build --zip``); standalone apps keep
+    the legacy YAML 1.1 loader.
+    """
+    yaml12 = is_build_output(Path(app_dir))
+    env_path = _resolve_push_env_file(app_dir, env_file, yaml12=yaml12)
     resolved_vars: list[str] = []
     resolved_resources: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -470,12 +480,17 @@ def _package_app_for_push(app_dir: str, env_file: str | None) -> bytes:
             temp_zip,
             env_path,
             wrapper_dir="agent",
-            yaml12=False,
+            yaml12=yaml12,
             resolved_env_vars=resolved_vars,
             resolved_tool_env_vars=resolved_resources,
         )
         app_content = temp_zip.read_bytes()
 
+    if yaml12:
+        print(
+            "Detected 'cxas build' output (.cxas-build-output); parsing YAML "
+            "with YAML 1.2 boolean rules"
+        )
     if env_path is not None:
         print(
             f"Included custom environment file from {env_file} as environment.json"

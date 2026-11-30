@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import filecmp
+import io
 import json
 import os
 import shutil
@@ -35,9 +36,11 @@ from cxas_scrapi.build.builder import (
     _render_python_source,
     _render_string_token,
     build_all,
+    is_build_output,
     merge_app_config,
 )
 from cxas_scrapi.build.manifests import ManifestError
+from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.linter import (
     Discovery,
@@ -2865,3 +2868,73 @@ def test_tokenized_identity_key_duplicating_literal_key_prunes_like_head(
         # is not an identity: the tool is kept and its duplicate keys fail.
         with pytest.raises(BuildError, match="Duplicate key 'displayName'"):
             ws.build("out_dup_key", ch="VOICE_TELEPHONY")
+
+
+def test_push_packaging_of_build_output_matches_build_zip_app_yaml(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: (d.pop("languages", None), d.pop("tts_voices", None)),
+    )
+    (ws.core / "app.json").unlink()
+    ws.w(
+        "app.yaml",
+        "displayName: Nordic App\n"
+        "rootAgent: default_agent\n"
+        "metadata: {country: NO}\n"
+        "variableDeclarations:\n"
+        "  - name: api_url\n"
+        "    schema:\n"
+        "      type: STRING\n"
+        "      default: '$env_var'\n",
+    )
+    ws.w(
+        "environment.json",
+        {
+            "app": {
+                "variableDeclarations": [
+                    {
+                        "name": "api_url",
+                        "schema": {"default": "https://nordic.example.com"},
+                    }
+                ]
+            }
+        },
+    )
+
+    zipped = ws.build("out_nordic_zip", zip_=True)
+    plain = ws.build("out_nordic_push")
+    assert zipped.zip_path is not None
+    with zipfile.ZipFile(zipped.zip_path) as zf:
+        build_zip_app = zf.read("agent/app.yaml")
+    push_zip = cli_app._package_app_for_push(str(plain.out_dir), None)
+    with zipfile.ZipFile(io.BytesIO(push_zip)) as zf:
+        push_app = zf.read("agent/app.yaml")
+
+    assert push_app == build_zip_app
+    pushed = yaml.load(push_app.decode("utf-8"), Loader=Yaml12SafeLoader)
+    assert pushed["metadata"]["country"] == "NO"
+
+
+def test_is_build_output_requires_regular_non_symlink_marker_file(
+    tmp_path: Path,
+) -> None:
+    regular = tmp_path / "regular"
+    regular.mkdir()
+    (regular / ".cxas-build-output").write_text("anything\n", "utf-8")
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    directory = tmp_path / "directory"
+    (directory / ".cxas-build-output").mkdir(parents=True)
+    symlinked = tmp_path / "symlinked"
+    symlinked.mkdir()
+    (symlinked / ".cxas-build-output").symlink_to(
+        regular / ".cxas-build-output"
+    )
+
+    assert is_build_output(regular)
+    assert not is_build_output(missing)
+    assert not is_build_output(directory)
+    assert not is_build_output(symlinked)

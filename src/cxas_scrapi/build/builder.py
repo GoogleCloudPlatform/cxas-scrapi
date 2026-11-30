@@ -87,6 +87,7 @@ __all__ = [
     "_swap_staging_dir",
     "build_all",
     "build_app",
+    "is_build_output",
     "merge_app_config",
 ]
 
@@ -100,6 +101,16 @@ _CORE_MANIFESTS_DIRNAME = "manifests"
 _BUILD_MARKER_FILE = ".cxas-build-output"
 _GLOBAL_INSTRUCTION_FILE = Path("global_instruction.txt")
 _IDENTITY_BLOCK_TOKEN = "@@profile.identity_block@@"
+
+
+def is_build_output(app_dir: Path) -> bool:
+    """Return True if ``app_dir`` holds the ``cxas build`` ownership marker.
+
+    The marker must be a regular file, not a symlink; its contents are not
+    read.
+    """
+    marker = Path(app_dir) / _BUILD_MARKER_FILE
+    return marker.is_file() and not marker.is_symlink()
 
 
 class BuildReport(BaseModel):
@@ -193,8 +204,7 @@ def _validate_output_target(
         raise BuildError(
             f"Output {label} '{res}' already exists and is not a directory."
         )
-    marker = res / _BUILD_MARKER_FILE
-    missing_marker = marker.is_symlink() or not marker.is_file()
+    missing_marker = not is_build_output(res)
     if (
         require_marker
         and res.exists()

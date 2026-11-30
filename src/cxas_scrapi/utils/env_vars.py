@@ -325,13 +325,15 @@ def _get_variable_declarations_list(
     return decls if isinstance(decls, list) else None
 
 
-def collect_env_var_declaration_names(app_dir: str | Path) -> set[str]:
+def collect_env_var_declaration_names(
+    app_dir: str | Path, *, yaml12: bool = False
+) -> set[str]:
     """Return variable names whose ``schema.default`` is ``"$env_var"``."""
     app_cfg = _find_app_config_file(Path(app_dir))
     if app_cfg is None:
         return set()
     try:
-        app_data = _load_config_file(app_cfg)
+        app_data = _load_config_file(app_cfg, yaml12=yaml12)
     except _CONFIG_IO_ERRORS:
         return set()
     if not isinstance(app_data, dict):

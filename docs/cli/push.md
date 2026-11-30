@@ -45,6 +45,8 @@ Everything else in the directory (e.g. `.git`, local test output) is ignored.
 
 When a variable in `app.json` (or `app.yaml`) sets `"default": "$env_var"`, `cxas push` resolves its typed default from `environment.json` (or `--env-file`) inside a temporary staging directory before uploading — leaving your local working tree untouched.
 
+**YAML parsing**: when `--app-dir` is a `cxas build` output directory (it contains the `.cxas-build-output` marker file), `cxas push` parses YAML with YAML 1.2 boolean rules, matching `cxas build --zip` (unquoted `NO`, `yes`, `on`, and `off` stay strings). Any other directory keeps YAML 1.1 parsing; copying a build output without its dotfiles drops the marker, so push falls back to YAML 1.1.
+
 Declare the placeholder in `app.json`:
 
 ```json

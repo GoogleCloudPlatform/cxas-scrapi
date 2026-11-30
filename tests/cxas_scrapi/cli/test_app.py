@@ -27,8 +27,10 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import yaml
 
 from cxas_scrapi.cli import app as cli_app
+from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
 
 
 @pytest.fixture
@@ -2178,3 +2180,120 @@ def test_app_push_rejects_symlinks_and_unresolved_boolean_env_vars(
     assert exc_bool.value.code == 1
     assert "Unresolved boolean '$env_var'" in capsys.readouterr().out
     mock_apps_client.import_as_new_app.assert_not_called()
+
+
+_NORDIC_APP_YAML = (
+    "displayName: Nordic App\n"
+    "metadata: {country: NO}\n"
+    "variableDeclarations:\n"
+    "  - name: api_url\n"
+    "    schema:\n"
+    "      type: STRING\n"
+    "      default: '$env_var'\n"
+)
+
+
+def _write_nordic_app(app_dir: Path) -> None:
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "app.yaml").write_text(_NORDIC_APP_YAML, encoding="utf-8")
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {
+                            "name": "api_url",
+                            "schema": {"default": "https://nordic.example.com"},
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _pushed_app_yaml(app_dir: Path) -> dict[str, typing.Any]:
+    zip_bytes = cli_app._package_app_for_push(str(app_dir), None)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        text = zf.read("agent/app.yaml").decode("utf-8")
+    return yaml.load(text, Loader=Yaml12SafeLoader)
+
+
+def test_package_for_push_of_build_output_keeps_yaml12_strings(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "built"
+    _write_nordic_app(app_dir)
+    (app_dir / ".cxas-build-output").write_text("cxas-build\n", "utf-8")
+
+    pushed = _pushed_app_yaml(app_dir)
+
+    assert pushed["metadata"]["country"] == "NO"
+    assert (
+        pushed["variableDeclarations"][0]["schema"]["default"]
+        == "https://nordic.example.com"
+    )
+
+
+def test_package_for_push_without_build_marker_keeps_yaml11_loading(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "standalone"
+    _write_nordic_app(app_dir)
+
+    pushed = _pushed_app_yaml(app_dir)
+
+    assert pushed["metadata"]["country"] is False
+    assert (
+        pushed["variableDeclarations"][0]["schema"]["default"]
+        == "https://nordic.example.com"
+    )
+
+
+def test_package_for_push_symlinked_build_marker_keeps_yaml11_loading(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "symlinked_marker"
+    _write_nordic_app(app_dir)
+    real_marker = tmp_path / "real_marker"
+    real_marker.write_text("cxas-build\n", "utf-8")
+    (app_dir / ".cxas-build-output").symlink_to(real_marker)
+
+    pushed = _pushed_app_yaml(app_dir)
+
+    assert pushed["metadata"]["country"] is False
+
+
+def test_package_for_push_of_build_output_missing_env_file_fails_fast(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "built_on_var"
+    app_dir.mkdir()
+    (app_dir / "app.yaml").write_text(
+        "displayName: Nordic App\n"
+        "variableDeclarations:\n"
+        "  - name: on\n"
+        "    schema:\n"
+        "      type: STRING\n"
+        "      default: '$env_var'\n",
+        encoding="utf-8",
+    )
+    (app_dir / ".cxas-build-output").write_text("cxas-build\n", "utf-8")
+
+    with pytest.raises(FileNotFoundError, match=r"missing\.json"):
+        cli_app._package_app_for_push(
+            str(app_dir), str(tmp_path / "missing.json")
+        )
+
+
+def test_package_for_push_directory_build_marker_keeps_yaml11_loading(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "directory_marker"
+    _write_nordic_app(app_dir)
+    (app_dir / ".cxas-build-output").mkdir()
+
+    pushed = _pushed_app_yaml(app_dir)
+
+    assert pushed["metadata"]["country"] is False
