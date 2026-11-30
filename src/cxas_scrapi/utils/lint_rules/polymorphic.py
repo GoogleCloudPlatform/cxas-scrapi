@@ -56,8 +56,43 @@ _TEXT_SUFFIXES = (".txt", ".json", ".yaml", ".yml", ".py")
 _NON_APP_DIRS = frozenset({"deployments", "evals", "manifests"})
 
 _DISPLAY_NAME_KEYS: tuple[str, str] = ("displayName", "display_name")
+_REF_IDENTITY_KEYS: tuple[str, ...] = (*_DISPLAY_NAME_KEYS, "name")
 _ROOT_AGENT_KEYS: tuple[str, str] = ("rootAgent", "root_agent")
 _CHILD_AGENT_KEYS: tuple[str, str] = ("childAgents", "child_agents")
+_TRANSFER_RULE_KEYS: tuple[tuple[str, str], ...] = (
+    ("transferRules", "childAgent"),
+    ("transfer_rules", "child_agent"),
+)
+_TOOL_NAME_CONTAINERS: tuple[str, ...] = (
+    "openApiTool",
+    "open_api_tool",
+    "connectorTool",
+    "connector_tool",
+    "mcpTool",
+    "mcp_tool",
+    "dataStoreTool",
+    "data_store_tool",
+    "fileSearchTool",
+    "file_search_tool",
+    "remoteAgentTool",
+    "remote_agent_tool",
+    "applicationIntegrationTool",
+    "application_integration_tool",
+    "enterpriseAgentTool",
+    "enterprise_agent_tool",
+    "googleSearchTool",
+    "google_search_tool",
+    "pythonFunction",
+    "python_function",
+    "clientFunction",
+    "client_function",
+    "widgetTool",
+    "widget_tool",
+    "agentTool",
+    "agent_tool",
+    "systemTool",
+    "system_tool",
+)
 _MODEL_SETTINGS_KEYS: tuple[str, str] = ("modelSettings", "model_settings")
 _LLM_POLICY_KEYS: tuple[str, str] = ("llmPolicy", "llm_policy")
 _LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
@@ -327,7 +362,11 @@ def _iter_guardrail_configs(app_root: Path) -> Iterator[Path]:
             yield preferred
             continue
         for path in sorted(entry.iterdir()):
-            if path.is_file() and path.suffix.lower() in CONFIG_EXTENSIONS:
+            if (
+                not path.name.startswith(".")
+                and path.is_file()
+                and path.suffix.lower() in CONFIG_EXTENSIONS
+            ):
                 yield path
 
 
@@ -409,6 +448,14 @@ def _load_context_manifests(
         return None, err
 
 
+def _parse_explicit_flag(raw: Any, label: str) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str) or not raw.strip():
+        return None, f"{label} must be a non-empty string."
+    return raw.strip(), None
+
+
 def _resolve_profile_context_checked(
     context: LintContext,
 ) -> tuple[_LintManifests | None, str | None, str | None, str | None]:
@@ -418,18 +465,19 @@ def _resolve_profile_context_checked(
     flags never silently fall back or skip when missing/invalid; they return a
     non-None ``error_message`` so callers fail loudly.
     """
+    explicit_profile, prof_err = _parse_explicit_flag(
+        context.profile_id, "Profile ID"
+    )
+    if prof_err:
+        return None, None, None, prof_err
+    explicit_channel, chan_err = _parse_explicit_flag(
+        context.channel, "Channel"
+    )
+    if chan_err:
+        return None, explicit_profile, None, chan_err
+
     app_root = context.app_root or context.project_root
     dep_profile, dep_channel = _deployment_metadata(app_root)
-    explicit_profile = (
-        context.profile_id
-        if isinstance(context.profile_id, str) and context.profile_id.strip()
-        else None
-    )
-    explicit_channel = (
-        context.channel
-        if isinstance(context.channel, str) and context.channel.strip()
-        else None
-    )
     profile = explicit_profile or dep_profile
     channel = explicit_channel or dep_channel
 
@@ -497,6 +545,7 @@ class BrandTokenLeak(Rule):
         "token from this profile's forbidden_tokens."
     )
     default_severity = Severity.ERROR
+    requires_profiles = True
 
     def check(
         self, file_path: Path, content: str, context: LintContext
@@ -575,6 +624,7 @@ class AgentToolCountCap(Rule):
         "(default 20; configure via cxaslint.yaml options.P002.max_tools)."
     )
     default_severity = Severity.WARNING
+    requires_profiles = True
 
     def check(
         self, file_path: Path, content: str, context: LintContext
@@ -614,6 +664,7 @@ class UnresolvedBuildTags(Rule):
         "{@start/end(Channel|Profile|AgentEnabled|ToolEnabled)_...} tags."
     )
     default_severity = Severity.ERROR
+    requires_profiles = True
 
     def check(
         self, file_path: Path, content: str, context: LintContext
@@ -657,6 +708,97 @@ class UnresolvedBuildTags(Rule):
 _FlagFn = Callable[[Path, str, int | None], None]
 
 
+def _matches_disabled_ref(
+    ref: Any, disabled_names: set[str], collection: str
+) -> str | None:
+    if not isinstance(ref, str):
+        return None
+    if ref in disabled_names:
+        return ref
+    prefix = f"{collection}/"
+    if ref.startswith(prefix):
+        tail = ref[len(prefix) :]
+        if tail in disabled_names:
+            return tail
+    if f"/{collection}/" in ref:
+        tail = ref.rsplit("/", 1)[-1]
+        if tail in disabled_names:
+            return tail
+    return None
+
+
+def _match_ref_item(
+    ref: Any, disabled_names: set[str], collection: str
+) -> str | None:
+    if not isinstance(ref, dict):
+        return _matches_disabled_ref(ref, disabled_names, collection)
+    for key in _REF_IDENTITY_KEYS:
+        matched = _matches_disabled_ref(
+            ref.get(key), disabled_names, collection
+        )
+        if matched is not None:
+            return matched
+    return None
+
+
+def _resource_entry_candidates(
+    entry_id: str, data: dict[str, Any], kind: str
+) -> list[str]:
+    candidates = [entry_id]
+    for key in _REF_IDENTITY_KEYS:
+        val = data.get(key)
+        if isinstance(val, str):
+            candidates.append(val)
+    if kind == "tool":
+        for container_key in _TOOL_NAME_CONTAINERS:
+            sub = data.get(container_key)
+            cname = sub.get("name") if isinstance(sub, dict) else None
+            if isinstance(cname, str):
+                candidates.append(cname)
+    return candidates
+
+
+def _check_pruned_resource_dir(
+    sub_dir: Path,
+    kind: str,
+    collection: str,
+    profile_id: str,
+    channel: str,
+    disabled_names: set[str],
+    flag: _FlagFn,
+) -> None:
+    for entry in sorted(sub_dir.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.is_dir():
+            entry_id, cfg_path = entry.name, _find_resource_config(entry)
+        elif _is_flat_config(entry):
+            entry_id, cfg_path = entry.stem, entry
+        else:
+            continue
+        cfg_data = _load_config(cfg_path) if cfg_path is not None else {}
+        matched = next(
+            (
+                hit
+                for cand in _resource_entry_candidates(entry_id, cfg_data, kind)
+                if (
+                    hit := _matches_disabled_ref(
+                        cand, disabled_names, collection
+                    )
+                )
+                is not None
+            ),
+            None,
+        )
+        if matched is not None:
+            flag(
+                entry,
+                f"{kind.title()} '{matched}' is disabled for "
+                f"{profile_id}/{channel} but present.",
+                None,
+            )
+
+
 def _check_pruned_resource_entries(
     app_root: Path,
     profile_id: str,
@@ -666,28 +808,38 @@ def _check_pruned_resource_entries(
 ) -> None:
     for kind, sub in (("agent", _FIELD_AGENTS), ("tool", _FIELD_TOOLS)):
         sub_dir = app_root / sub
-        if not sub_dir.is_dir():
-            continue
-        for entry in sorted(sub_dir.iterdir()):
-            if entry.name.startswith("."):
-                continue
-            if entry.is_dir():
-                entry_id, cfg_path = entry.name, _find_resource_config(entry)
-            elif _is_flat_config(entry):
-                entry_id, cfg_path = entry.stem, entry
-            else:
-                continue
-            raw_display = (
-                _get_field(_load_config(cfg_path), _DISPLAY_NAME_KEYS)
-                if cfg_path is not None
-                else None
+        if sub_dir.is_dir():
+            _check_pruned_resource_dir(
+                sub_dir, kind, sub, profile_id, channel, disabled[kind], flag
             )
-            display = raw_display if isinstance(raw_display, str) else ""
-            if entry_id in disabled[kind] or display in disabled[kind]:
+
+
+def _check_pruned_env_section(
+    env_json: Path,
+    section: Any,
+    kind: str,
+    collection: str,
+    disabled_names: set[str],
+    flag: _FlagFn,
+) -> None:
+    if isinstance(section, dict):
+        for res_name in sorted(section):
+            matched = _matches_disabled_ref(
+                res_name, disabled_names, collection
+            )
+            if matched is not None:
                 flag(
-                    entry,
-                    f"{kind.title()} '{display or entry_id}' is disabled for "
-                    f"{profile_id}/{channel} but present.",
+                    env_json,
+                    f"environment.json references disabled {kind} '{matched}'.",
+                    None,
+                )
+    elif isinstance(section, list):
+        for item in section:
+            matched = _match_ref_item(item, disabled_names, collection)
+            if matched is not None:
+                flag(
+                    env_json,
+                    f"environment.json references disabled {kind} '{matched}'.",
                     None,
                 )
 
@@ -700,36 +852,62 @@ def _check_pruned_env_json(
         return
     env_data = _load_config(env_json)
     for kind, section_key in (("agent", _FIELD_AGENTS), ("tool", _FIELD_TOOLS)):
-        section = env_data.get(section_key)
-        if not isinstance(section, dict):
-            continue
-        for res_name in sorted(section):
-            if isinstance(res_name, str) and res_name in disabled[kind]:
-                flag(
-                    env_json,
-                    f"environment.json references disabled {kind} "
-                    f"'{res_name}'.",
-                    None,
-                )
+        _check_pruned_env_section(
+            env_json,
+            env_data.get(section_key),
+            kind,
+            section_key,
+            disabled[kind],
+            flag,
+        )
 
 
-def _check_pruned_ref_list(
+def _check_pruned_ref_collection(
     agent_cfg: Path,
     refs: Any,
     kind: str,
+    collection: str,
     disabled_names: set[str],
     flag: _FlagFn,
 ) -> None:
-    if not isinstance(refs, list):
-        return
-    for ref in refs:
-        ref_name = (
-            _get_field(ref, _DISPLAY_NAME_KEYS)
-            if isinstance(ref, dict)
-            else ref
-        )
-        if isinstance(ref_name, str) and ref_name in disabled_names:
-            flag(agent_cfg, f"References disabled {kind} '{ref_name}'.", None)
+    if isinstance(refs, list):
+        for ref in refs:
+            matched = _match_ref_item(ref, disabled_names, collection)
+            if matched is not None:
+                flag(
+                    agent_cfg, f"References disabled {kind} '{matched}'.", None
+                )
+    elif isinstance(refs, dict):
+        for key in sorted(refs):
+            matched = _matches_disabled_ref(key, disabled_names, collection)
+            if matched is not None:
+                flag(
+                    agent_cfg, f"References disabled {kind} '{matched}'.", None
+                )
+
+
+def _check_pruned_transfer_rules(
+    agent_cfg: Path,
+    data: dict[str, Any],
+    disabled_agents: set[str],
+    flag: _FlagFn,
+) -> None:
+    for rules_key, child_key in _TRANSFER_RULE_KEYS:
+        rules = data.get(rules_key)
+        if not isinstance(rules, list):
+            continue
+        for item in rules:
+            if not isinstance(item, dict):
+                continue
+            matched = _matches_disabled_ref(
+                item.get(child_key), disabled_agents, _FIELD_AGENTS
+            )
+            if matched is not None:
+                flag(
+                    agent_cfg,
+                    f"Transfer rule references disabled agent '{matched}'.",
+                    None,
+                )
 
 
 def _check_pruned_config_refs(
@@ -738,25 +916,35 @@ def _check_pruned_config_refs(
     app_cfg = _find_app_config(app_root)
     if app_cfg is not None:
         root_agent = _get_field(_load_config(app_cfg), _ROOT_AGENT_KEYS)
-        if isinstance(root_agent, str) and root_agent in disabled["agent"]:
+        matched_root = _matches_disabled_ref(
+            root_agent, disabled["agent"], _FIELD_AGENTS
+        )
+        if matched_root is not None:
             flag(
                 app_cfg,
-                f"rootAgent references disabled agent '{root_agent}'.",
+                f"rootAgent references disabled agent '{matched_root}'.",
                 None,
             )
     _check_pruned_env_json(app_root, disabled, flag)
     for agent_cfg in _iter_resource_configs(app_root, _FIELD_AGENTS):
         data = _load_config(agent_cfg)
-        _check_pruned_ref_list(
-            agent_cfg, data.get(_FIELD_TOOLS), "tool", disabled["tool"], flag
+        _check_pruned_ref_collection(
+            agent_cfg,
+            data.get(_FIELD_TOOLS),
+            "tool",
+            _FIELD_TOOLS,
+            disabled["tool"],
+            flag,
         )
-        _check_pruned_ref_list(
+        _check_pruned_ref_collection(
             agent_cfg,
             _get_field(data, _CHILD_AGENT_KEYS),
             "agent",
+            _FIELD_AGENTS,
             disabled["agent"],
             flag,
         )
+        _check_pruned_transfer_rules(agent_cfg, data, disabled["agent"], flag)
 
 
 def _check_pruned_instruction_refs(
@@ -769,10 +957,14 @@ def _check_pruned_instruction_refs(
         for m in _INSTRUCTION_REF_RE.finditer(text):
             kind = m.group(1).lower()
             ref_name = m.group(2).strip()
-            if ref_name in disabled[kind]:
+            collection = _FIELD_AGENTS if kind == "agent" else _FIELD_TOOLS
+            matched = _matches_disabled_ref(
+                ref_name, disabled[kind], collection
+            )
+            if matched is not None:
                 flag(
                     path,
-                    f"Instruction references disabled {kind} '{ref_name}'.",
+                    f"Instruction references disabled {kind} '{matched}'.",
                     _line_of(text, m.start()),
                 )
 
@@ -789,6 +981,7 @@ class PrunedResourcesAbsent(Rule):
         "must not exist or be referenced in the built app."
     )
     default_severity = Severity.ERROR
+    requires_profiles = True
 
     def _resolve_channel_caps(
         self, file_path: Path, context: LintContext
@@ -998,6 +1191,7 @@ class PinnedGaModels(Rule):
         "gemini-1.x/2.0/2.5 model."
     )
     default_severity = Severity.ERROR
+    requires_profiles = True
 
     def check(
         self, file_path: Path, content: str, context: LintContext

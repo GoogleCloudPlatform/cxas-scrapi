@@ -495,3 +495,50 @@ def test_env_manifest_allows_non_model_settings_and_unpinned_agent_model() -> (
     assert guardrail_only.app == {
         "modelSettings": {"model": "gemini-3.5-flash"}
     }
+
+
+@pytest.mark.parametrize(
+    "app_yaml",
+    [
+        '  modelSettings: "garbage"\n',
+        "  modelSettings: [1, 2]\n",
+        "  modelSettings: 42\n",
+        "  modelSettings: true\n",
+        '  model_settings: "garbage"\n',
+    ],
+)
+def test_env_manifest_rejects_non_mapping_model_settings_when_agent_pin_set(
+    tmp_path: Path, app_yaml: str
+) -> None:
+    _write_minimal_profile(tmp_path)
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    (envs_dir / "prod.yaml").write_text(
+        "environment: prod\n"
+        "models:\n"
+        "  agent: gemini-3.5-flash\n"
+        f"app:\n{app_yaml}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ManifestError, match=r"(?s)prod\.yaml:.*model"):
+        load_manifests(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "raw_locked",
+    ["yes", "no", '"true"', '"false"', "1", "0"],
+)
+def test_env_manifest_locked_rejects_non_boolean_yaml_values(
+    tmp_path: Path, raw_locked: str
+) -> None:
+    _write_minimal_profile(tmp_path)
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    (envs_dir / "prod.yaml").write_text(
+        f"environment: prod\nlocked: {raw_locked}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ManifestError, match=r"(?s)prod\.yaml:.*locked"):
+        load_manifests(tmp_path)

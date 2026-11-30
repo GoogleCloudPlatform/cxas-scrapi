@@ -222,10 +222,10 @@ unquoted values such as `NO`, `no`, `yes`, `on`, and `off` stay strings).
 parsing for backward compatibility. Copying a build output without its
 dotfiles drops the marker, so `cxas push` falls back to YAML 1.1.
 
-Lint a built profile/channel app with polymorphic rules `P001`–`P005`:
+Lint a built profile/channel app with polymorphic rules `P001`–`P005` (requires `CXAS_EXPERIMENTAL_PROFILES=1` for `P001`–`P005` and the `--manifests-dir`, `--profile`, and `--channel` flags):
 
 ```bash
-cxas lint \
+CXAS_EXPERIMENTAL_PROFILES=1 cxas lint \
   --app-dir dist/profile_1/web \
   --manifests-dir manifests/
 ```

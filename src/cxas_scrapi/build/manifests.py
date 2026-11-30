@@ -40,6 +40,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     field_validator,
     model_validator,
 )
@@ -255,7 +256,12 @@ def validate_app_model_pin_conflict(
                 "'models.agent' instead of clearing modelSettings in "
                 f"'{FIELD_ENV_APP}:'."
             )
-        if isinstance(ms_val, Mapping) and FIELD_MODEL in ms_val:
+        if not isinstance(ms_val, Mapping):
+            raise ValueError(
+                f"Expected '{prefix}.{ms_key}' to be a mapping, got "
+                f"{type(ms_val).__name__}."
+            )
+        if FIELD_MODEL in ms_val:
             raise ValueError(
                 f"Conflicting key '{prefix}.{ms_key}.{FIELD_MODEL}' when "
                 "'models.agent' is set: configure the agent model via "
@@ -329,7 +335,7 @@ class EnvManifest(_StrictModel):
     templates: dict[str, str] = Field(default_factory=dict)
     overrides: dict[str, Any] = Field(default_factory=dict)
     app: dict[str, Any] | None = None
-    locked: bool | None = None
+    locked: StrictBool | None = None
     models: ModelPins | None = None
 
     @model_validator(mode="before")
