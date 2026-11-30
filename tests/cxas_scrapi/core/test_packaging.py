@@ -26,6 +26,7 @@ import pytest
 import yaml
 
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
 from tests.cxas_scrapi.build_fixtures import make_app_dir as _make_app
 
 if TYPE_CHECKING:
@@ -663,3 +664,58 @@ def test_package_rejects_malformed_or_non_object_env_file_without_placeholders(
     with pytest.raises(ValueError, match=r"(?i)environment\.json|json|object"):
         package_app_archive(app_dir, out_zip, env_file, wrapper_dir="agent")
     assert not out_zip.exists()
+
+
+@pytest.mark.parametrize(
+    ("yaml12", "expected_country"),
+    [
+        (True, "NO"),
+        (False, False),
+    ],
+)
+def test_package_app_archive_yaml12_flag_controls_yaml_boolean_coercion(
+    tmp_path: Path, yaml12: bool, expected_country: str | bool
+) -> None:
+    app_dir, env_file = _make_app(
+        tmp_path,
+        f"yaml_mode_{yaml12}",
+        cfg_name="app.yaml",
+        app_cfg=(
+            "displayName: Nordic App\n"
+            "metadata:\n"
+            "  country: NO\n"
+            "variableDeclarations:\n"
+            "  - name: api_url\n"
+            "    schema:\n"
+            "      type: STRING\n"
+            '      default: "$env_var"\n'
+        ),
+        env={
+            "app": {
+                "variableDeclarations": [
+                    {
+                        "name": "api_url",
+                        "schema": {"default": "https://api.example.com"},
+                    }
+                ]
+            }
+        },
+    )
+    out_zip = package_app_archive(
+        app_dir,
+        tmp_path / f"yaml_mode_{yaml12}.zip",
+        env_file,
+        yaml12=yaml12,
+    )
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        parsed = yaml.load(
+            zf.read("app.yaml").decode("utf-8"), Loader=Yaml12SafeLoader
+        )
+    assert parsed["metadata"]["country"] is expected_country or (
+        parsed["metadata"]["country"] == expected_country
+        and type(parsed["metadata"]["country"]) is type(expected_country)
+    )
+    assert (
+        parsed["variableDeclarations"][0]["schema"]["default"]
+        == "https://api.example.com"
+    )

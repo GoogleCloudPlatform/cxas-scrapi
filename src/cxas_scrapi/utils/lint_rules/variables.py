@@ -21,7 +21,6 @@ mistyped nested children, or wrong parent objects after a flat→nested
 """
 
 import ast
-import json
 import re
 import typing
 import warnings
@@ -36,15 +35,9 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
-    YAML_EXTENSIONS,
-    load_config_text,
-)
+from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS
 
 # ── Schema loading & caching ─────────────────────────────────────────────
-
-_SCHEMA_CACHE: dict[str, dict] = {}
 
 # Maps declared schema.type → tuple of acceptable Python type names.
 SCHEMA_TYPE_TO_PY = {
@@ -78,80 +71,13 @@ EVAL_VAR_KEYS = (
 )
 
 
-def _resolve_app_root(context: LintContext) -> Path | None:
-    """Locate the app root (dir containing app.json/app.yaml).
-
-    Prefers ``context.app_root`` when set, otherwise probes
-    ``context.app_dir`` directly and its immediate subdirectories
-    (mirroring ``Discovery._find_app_root``).
-    """
-    if context.app_root is not None:
-        return context.app_root
-    app_dir = context.app_dir
-    if app_dir is None or not app_dir.exists():
-        return None
-    for name in APP_CONFIG_FILENAMES:
-        if (app_dir / name).exists():
-            return app_dir
-    for d in app_dir.iterdir():
-        if d.is_dir() and not d.name.startswith("."):  # noqa: SIM102
-            if any((d / name).exists() for name in APP_CONFIG_FILENAMES):
-                return d
-    return None
-
-
-def _load_app_config(app_root: Path) -> dict:
-    for name in APP_CONFIG_FILENAMES:
-        p = app_root / name
-        if not p.exists():
-            continue
-        try:
-            loaded = load_config_text(p, p.read_text())
-            return loaded if isinstance(loaded, dict) else {}
-        except (
-            json.JSONDecodeError,
-            yaml.YAMLError,
-            OSError,
-            UnicodeDecodeError,
-        ):
-            return {}
-    return {}
-
-
 def _load_var_schema(context: LintContext) -> dict:
-    """Return ``{var_name: schema_dict}`` for declared variables (cached)."""
-    app_root = _resolve_app_root(context)
-    if app_root is None:
-        return {}
-    key = str(app_root)
-    if key in _SCHEMA_CACHE:
-        return _SCHEMA_CACHE[key]
-    cfg = _load_app_config(app_root)
-    decls = [
-        *(
-            cfg.get("variableDeclarations")
-            or cfg.get("variable_declarations")
-            or []
-        ),
-        *(
-            cfg.get("predefinedVariableDeclarations")
-            or cfg.get("predefined_variable_declarations")
-            or []
-        ),
-    ]
-    schema: dict[str, dict] = {}
-    for d in decls:
-        if isinstance(d, dict):
-            name = d.get("name")
-            if name:
-                schema[name] = d.get("schema") or {}
-    _SCHEMA_CACHE[key] = schema
-    return schema
+    """Return ``{var_name: schema_dict}`` for declared variables."""
+    return context.get_variable_schema()
 
 
 def _clear_schema_cache() -> None:
-    """Test helper — drop the schema cache so a new fixture is re-read."""
-    _SCHEMA_CACHE.clear()
+    """No-op compatibility shim; variable schema now lives on LintContext."""
 
 
 # ── Path resolver ────────────────────────────────────────────────────────
@@ -1225,10 +1151,9 @@ def _clear_writer_cache() -> None:
 
 
 def _tools_run_in_parallel(context: LintContext) -> bool:
-    app_root = _resolve_app_root(context)
-    if app_root is None:
+    if context.resolve_app_root() is None:
         return False
-    mode = _load_app_config(app_root).get("toolExecutionMode") or "PARALLEL"
+    mode = context.get_app_config().get("toolExecutionMode") or "PARALLEL"
     return str(mode).upper() != "SEQUENTIAL"
 
 
@@ -1246,7 +1171,7 @@ class ToolVariableSingleWriter(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         tool = _tool_name(file_path)
-        app_root = _resolve_app_root(context)
+        app_root = context.resolve_app_root()
         if tool is None or app_root is None:
             return []
         if not _tools_run_in_parallel(context):
@@ -1303,7 +1228,7 @@ class ToolFlatVariableGroup(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         tool = _tool_name(file_path)
-        app_root = _resolve_app_root(context)
+        app_root = context.resolve_app_root()
         if tool is None or app_root is None:
             return []
         schema = _load_var_schema(context)

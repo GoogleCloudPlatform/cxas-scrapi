@@ -16,17 +16,12 @@
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import json
 import re
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import yaml
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 # Supported CES config file extensions and app filenames (in precedence order).
 CONFIG_EXTENSIONS: tuple[str, ...] = (".json", ".yaml", ".yml")
@@ -36,31 +31,15 @@ APP_CONFIG_FILENAMES: tuple[str, ...] = tuple(
 )
 
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
-_USE_YAML12: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "cxas_use_yaml12", default=False
-)
 
 
-@contextlib.contextmanager
-def yaml12_context() -> Iterator[None]:
-    """Enable YAML 1.2 parsing for ``load_yaml_compat`` within this block."""
-    token = _USE_YAML12.set(True)
-    try:
-        yield
-    finally:
-        _USE_YAML12.reset(token)
-
-
-def load_yaml_compat(text: str) -> Any:
-    """Parse YAML using YAML 1.2 inside ``yaml12_context()``, else YAML 1.1."""
-    loader = Yaml12SafeLoader if _USE_YAML12.get() else yaml.SafeLoader
-    return yaml.load(text, Loader=loader)
-
-
-def load_config_text(path: Path | str, text: str) -> Any:
+def load_config_text(
+    path: Path | str, text: str, *, yaml12: bool = False
+) -> Any:
     """Parse ``text`` as YAML for ``.yaml``/``.yml`` paths, else JSON."""
     if Path(path).suffix.lower() in YAML_EXTENSIONS:
-        return load_yaml_compat(text)
+        loader = Yaml12SafeLoader if yaml12 else yaml.SafeLoader
+        return yaml.load(text, Loader=loader)
     return json.loads(text)
 
 

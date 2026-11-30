@@ -17,11 +17,13 @@
 
 import argparse
 import io
+import json
 import os
 import sys
 import time
 import typing
 import zipfile
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -2026,3 +2028,153 @@ def test_app_pull_preserves_tool_and_toolset_env_vars_and_syncs_env_json(
         pulled_env["toolsets"]["Orders MCP"]["mcpToolset"]["serverAddress"]
         == exported_mcp
     )
+
+
+def test_app_push_inherits_packaging_roots_openapi_staging_and_missing_env_skip(
+    mock_apps_client: typing.Any,
+    tmp_path: Path,
+    capsys: typing.Any,
+) -> None:
+    app_dir = tmp_path / "app_src"
+    (app_dir / "pythonEnvFiles").mkdir(parents=True)
+    (app_dir / "tools" / "search_api").mkdir(parents=True)
+    (app_dir / "schemas").mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Packaged Push App"}), encoding="utf-8"
+    )
+    (app_dir / "pythonEnvFiles" / "requirements.txt").write_text(
+        "pydantic>=2\n", encoding="utf-8"
+    )
+    (app_dir / "schemas" / "search.yaml").write_text(
+        "openapi: 3.0.0\nservers:\n  - url: $env_var\n", encoding="utf-8"
+    )
+    (app_dir / "tools" / "search_api" / "search_api.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search_api",
+                "openApiTool": {"openApiSchema": "schemas/search.yaml"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    env_file = tmp_path / "prod.env.json"
+    env_file.write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "search_api": {
+                        "openApiTool": {
+                            "url": "https://search.prod.example.com"
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mock_apps_client.import_as_new_app.return_value = _mock_import_lro(
+        "projects/test-project/locations/us/apps/pkg-id", []
+    )
+
+    args = argparse.Namespace(
+        app_dir=str(app_dir),
+        to=None,
+        env_file=str(env_file),
+        display_name="Packaged Push App",
+        project_id="test-project",
+        location="us",
+    )
+    cli_app.app_push(args)
+
+    zip_bytes = mock_apps_client.import_as_new_app.call_args[1]["app_content"]
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        names = set(zf.namelist())
+        assert "agent/pythonEnvFiles/requirements.txt" in names
+        staged_schema = zf.read("agent/schemas/search.yaml").decode("utf-8")
+    assert "https://search.prod.example.com" in staged_schema
+    assert "$env_var" not in staged_schema
+
+    out = capsys.readouterr().out
+    assert "Included custom environment file" in out
+    assert "Resolved 1 '$env_var' tool/toolset field(s)" in out
+
+    # Missing --env-file warns and skips when the app has no $env_var placeholders
+    plain_dir = tmp_path / "plain_app"
+    plain_dir.mkdir()
+    (plain_dir / "app.json").write_text(
+        json.dumps({"displayName": "Plain App"}), encoding="utf-8"
+    )
+    mock_apps_client.import_as_new_app.reset_mock()
+    cli_app.app_push(
+        argparse.Namespace(
+            app_dir=str(plain_dir),
+            to=None,
+            env_file=str(tmp_path / "absent.env.json"),
+            display_name="Plain App",
+            project_id="test-project",
+            location="us",
+        )
+    )
+    mock_apps_client.import_as_new_app.assert_called_once()
+    assert "not found. Skipping." in capsys.readouterr().out
+
+
+def test_app_push_rejects_symlinks_and_unresolved_boolean_env_vars(
+    mock_apps_client: typing.Any,
+    tmp_path: Path,
+    capsys: typing.Any,
+) -> None:
+    # 1. Symlink inside app_dir is rejected before import
+    secret = tmp_path / "outside_secret.txt"
+    secret.write_text("secret", encoding="utf-8")
+    sym_dir = tmp_path / "sym_app"
+    (sym_dir / "agents" / "root").mkdir(parents=True)
+    (sym_dir / "app.json").write_text(
+        json.dumps({"displayName": "Sym App"}), encoding="utf-8"
+    )
+    (sym_dir / "agents" / "root" / "leak.txt").symlink_to(secret)
+
+    with pytest.raises(SystemExit) as exc_sym:
+        cli_app.app_push(
+            argparse.Namespace(
+                app_dir=str(sym_dir),
+                to=None,
+                env_file=None,
+                display_name="Sym App",
+                project_id="test-project",
+                location="us",
+            )
+        )
+    assert exc_sym.value.code == 1
+    assert "Symlinks are not permitted" in capsys.readouterr().out
+    mock_apps_client.import_as_new_app.assert_not_called()
+
+    # 2. Unresolved boolean $env_var fails fast before import
+    bool_dir = tmp_path / "bool_fail_app"
+    bool_dir.mkdir()
+    (bool_dir / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Bool Fail App",
+                "loggingSettings": {
+                    "bigqueryExportSettings": {"enabled": "$env_var"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_bool:
+        cli_app.app_push(
+            argparse.Namespace(
+                app_dir=str(bool_dir),
+                to=None,
+                env_file=None,
+                display_name="Bool Fail App",
+                project_id="test-project",
+                location="us",
+            )
+        )
+    assert exc_bool.value.code == 1
+    assert "Unresolved boolean '$env_var'" in capsys.readouterr().out
+    mock_apps_client.import_as_new_app.assert_not_called()

@@ -28,19 +28,16 @@ import yaml
 
 from cxas_scrapi.utils.env_vars import (
     extract_openapi_schema_file_ref,
+    has_bool_env_var_placeholders,
     iter_category_manifests,
     resolve_app_env_variables_in_dir,
-    resolve_tool_and_toolset_env_vars_in_dir,
-)
-from cxas_scrapi.utils.tracing.app_config import (
-    has_bool_env_var_placeholders,
     resolve_env_booleans_in_dir,
+    resolve_tool_and_toolset_env_vars_in_dir,
 )
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
-    Yaml12SafeLoader,
+    load_config_text,
     resolve_confined_path,
-    yaml12_context,
 )
 
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
@@ -118,16 +115,12 @@ def _copy_filtered_tree(src: Path, dst: Path, staged: _StagedInputs) -> None:
             shutil.copy2(src_f, dst_f)
 
 
-def _extract_openapi_schema_ref(path: Path) -> str | None:
-    suffix = path.suffix.lower()
-    if suffix not in CONFIG_EXTENSIONS:
+def _extract_openapi_schema_ref(path: Path, *, yaml12: bool) -> str | None:
+    if path.suffix.lower() not in CONFIG_EXTENSIONS:
         return None
     try:
-        raw = path.read_text(encoding="utf-8")
-        data = (
-            json.loads(raw)
-            if suffix == ".json"
-            else yaml.load(raw, Loader=Yaml12SafeLoader)
+        data = load_config_text(
+            path, path.read_text(encoding="utf-8"), yaml12=yaml12
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
         return None
@@ -148,9 +141,14 @@ def _is_outside_app_ref(ref: str) -> bool:
 
 
 def _stage_manifest_openapi_schema(
-    app_dir: Path, temp_dir: Path, fpath: Path, staged: _StagedInputs
+    app_dir: Path,
+    temp_dir: Path,
+    fpath: Path,
+    staged: _StagedInputs,
+    *,
+    yaml12: bool,
 ) -> None:
-    ref = _extract_openapi_schema_ref(fpath)
+    ref = _extract_openapi_schema_ref(fpath, yaml12=yaml12)
     if ref is None:
         return
     if _is_outside_app_ref(ref):
@@ -179,15 +177,17 @@ def _stage_manifest_openapi_schema(
 
 
 def _stage_openapi_schemas(
-    app_dir: Path, temp_dir: Path, staged: _StagedInputs
+    app_dir: Path, temp_dir: Path, staged: _StagedInputs, *, yaml12: bool
 ) -> None:
     for cat in ("tools", "toolsets"):
         for _, fpath in iter_category_manifests(temp_dir, cat):
-            _stage_manifest_openapi_schema(app_dir, temp_dir, fpath, staged)
+            _stage_manifest_openapi_schema(
+                app_dir, temp_dir, fpath, staged, yaml12=yaml12
+            )
 
 
 def _stage_archive_dir(
-    app_dir: Path, temp_dir: Path, env_file: Path | None
+    app_dir: Path, temp_dir: Path, env_file: Path | None, *, yaml12: bool
 ) -> _StagedInputs:
     staged = _StagedInputs()
     for root_name in sorted(VALID_ARCHIVE_ROOTS):
@@ -205,7 +205,7 @@ def _stage_archive_dir(
             shutil.copy2(cur, dst)
             staged.files.append(cur)
 
-    _stage_openapi_schemas(app_dir, temp_dir, staged)
+    _stage_openapi_schemas(app_dir, temp_dir, staged, yaml12=yaml12)
     if env_file is not None:
         shutil.copy2(env_file, temp_dir / "environment.json")
         staged.files.append(env_file)
@@ -274,20 +274,23 @@ def _resolve_staged_env(
     temp_dir: Path,
     resolved_env_vars: list[str] | None,
     resolved_tool_env_vars: list[str] | None = None,
+    *,
+    yaml12: bool = True,
 ) -> None:
-    with yaml12_context():
-        resolved = resolve_app_env_variables_in_dir(temp_dir)
-        if resolved_env_vars is not None:
-            resolved_env_vars.extend(resolved)
-        resolve_env_booleans_in_dir(str(temp_dir))
-        if has_bool_env_var_placeholders(str(temp_dir)):
-            raise ValueError(
-                "Unresolved boolean '$env_var' placeholder(s) remain in app "
-                "config after applying environment.json."
-            )
-        resolved_tools = resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
-        if resolved_tool_env_vars is not None:
-            resolved_tool_env_vars.extend(resolved_tools)
+    resolved = resolve_app_env_variables_in_dir(temp_dir, yaml12=yaml12)
+    if resolved_env_vars is not None:
+        resolved_env_vars.extend(resolved)
+    resolve_env_booleans_in_dir(temp_dir, yaml12=yaml12)
+    if has_bool_env_var_placeholders(temp_dir, yaml12=yaml12):
+        raise ValueError(
+            "Unresolved boolean '$env_var' placeholder(s) remain in app "
+            "config after applying environment.json."
+        )
+    resolved_tools = resolve_tool_and_toolset_env_vars_in_dir(
+        temp_dir, yaml12=yaml12
+    )
+    if resolved_tool_env_vars is not None:
+        resolved_tool_env_vars.extend(resolved_tools)
 
 
 def _write_deterministic_zip(
@@ -320,6 +323,7 @@ def package_app_archive(
     *,
     wrapper_dir: str | None = None,
     resolve_env: bool = True,
+    yaml12: bool = True,
     resolved_env_vars: list[str] | None = None,
     resolved_tool_env_vars: list[str] | None = None,
 ) -> Path:
@@ -347,13 +351,16 @@ def package_app_archive(
     with tempfile.TemporaryDirectory() as tmp:
         temp_dir = Path(tmp)
         staged = _stage_archive_dir(
-            resolved_app_dir, temp_dir, resolved_env_file
+            resolved_app_dir, temp_dir, resolved_env_file, yaml12=yaml12
         )
         _validate_output_zip_target(output_zip, resolved_app_dir, staged)
         _validate_staged_env_file(temp_dir)
         if resolve_env:
             _resolve_staged_env(
-                temp_dir, resolved_env_vars, resolved_tool_env_vars
+                temp_dir,
+                resolved_env_vars,
+                resolved_tool_env_vars,
+                yaml12=yaml12,
             )
         _write_deterministic_zip(output_zip, temp_dir, prefix)
     return output_zip

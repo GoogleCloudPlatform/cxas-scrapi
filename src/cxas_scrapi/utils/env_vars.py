@@ -15,13 +15,17 @@
 """Environment variable resolution for app variables, tools, and toolsets."""
 
 import contextlib
+import copy
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+from google.cloud.ces_v1beta import types as ces_types
+from google.protobuf.descriptor import Descriptor, FieldDescriptor
 
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
@@ -31,7 +35,50 @@ from cxas_scrapi.utils.yaml_utils import (
     resolve_confined_path,
 )
 
+logger = logging.getLogger(__name__)
+
+_CONFIG_IO_ERRORS = (
+    OSError,
+    UnicodeDecodeError,
+    json.JSONDecodeError,
+    yaml.YAMLError,
+)
+
 ENV_VAR_PLACEHOLDER = "$env_var"
+
+_RESOURCE_DESCRIPTORS: dict[str, Descriptor] = {
+    "app": ces_types.App.pb().DESCRIPTOR,
+    "agents": ces_types.Agent.pb().DESCRIPTOR,
+    "tools": ces_types.Tool.pb().DESCRIPTOR,
+    "toolsets": ces_types.Toolset.pb().DESCRIPTOR,
+    "guardrails": ces_types.Guardrail.pb().DESCRIPTOR,
+    "evaluations": ces_types.Evaluation.pb().DESCRIPTOR,
+    "evaluationExpectations": ces_types.EvaluationExpectation.pb().DESCRIPTOR,
+}
+
+_ENV_CATEGORY_KEYS: frozenset[str] = frozenset(
+    {
+        "app",
+        "agents",
+        "tools",
+        "toolsets",
+        "guardrails",
+        "examples",
+        "evaluations",
+        "evaluationExpectations",
+    }
+)
+_APP_VAR_DECL_KEYS: frozenset[str] = frozenset(
+    {"variableDeclarations", "variable_declarations"}
+)
+_COMPONENT_CATEGORIES: tuple[str, ...] = (
+    "tools",
+    "toolsets",
+    "agents",
+    "guardrails",
+    "evaluations",
+    "evaluationExpectations",
+)
 CONNECTION_NAME_RE = re.compile(
     r"^projects/[^/\s]+/locations/[^/\s]+/connections/[^/\s]+$"
 )
@@ -249,8 +296,10 @@ def _find_app_config_file(app_dir: Path) -> Path | None:
     return None
 
 
-def _load_config_file(path: Path) -> Any:
-    return load_config_text(path, path.read_text(encoding="utf-8"))
+def _load_config_file(path: Path, *, yaml12: bool = False) -> Any:
+    return load_config_text(
+        path, path.read_text(encoding="utf-8"), yaml12=yaml12
+    )
 
 
 def _write_config_file(path: Path, data: dict[str, Any]) -> None:
@@ -282,7 +331,7 @@ def collect_env_var_declaration_names(app_dir: str | Path) -> set[str]:
         return set()
     try:
         app_data = _load_config_file(app_cfg)
-    except (json.JSONDecodeError, yaml.YAMLError, OSError):
+    except _CONFIG_IO_ERRORS:
         return set()
     if not isinstance(app_data, dict):
         return set()
@@ -306,7 +355,9 @@ def collect_env_var_declaration_names(app_dir: str | Path) -> set[str]:
     return names
 
 
-def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
+def resolve_app_env_variables_in_dir(
+    app_dir: str | Path, *, yaml12: bool = False
+) -> list[str]:
     """Resolve ``"$env_var"`` defaults in staged ``app.json`` / ``app.yaml``.
 
     Reads ``environment.json`` in ``app_dir``, validates structure and schema
@@ -322,7 +373,7 @@ def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
     app_data: Any = None
     if app_cfg is not None:
         try:
-            app_data = _load_config_file(app_cfg)
+            app_data = _load_config_file(app_cfg, yaml12=yaml12)
         except (json.JSONDecodeError, yaml.YAMLError) as e:
             raise ValueError(f"Invalid {app_cfg.name}: {e}") from e
         if isinstance(app_data, dict):
@@ -774,15 +825,10 @@ def _get_resource_candidate_keys(
     return keys[0], tuple(keys)
 
 
-def _get_proto_descriptors() -> dict[str, Any]:
-    from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
-        _RESOURCE_DESCRIPTORS,
-    )
-
-    return _RESOURCE_DESCRIPTORS
-
-
-def _resolve_proto_field(desc: Any, key: str) -> Any:
+def _resolve_proto_field(
+    desc: Descriptor | None, key: str
+) -> FieldDescriptor | None:
+    """Find a field on ``desc`` matching ``key`` (snake_case or camelCase)."""
     if desc is None or desc.full_name.startswith("google.protobuf."):
         return None
     for proto_field in desc.fields:
@@ -791,14 +837,27 @@ def _resolve_proto_field(desc: Any, key: str) -> Any:
     return None
 
 
+def _coerce_bool(value: Any) -> bool | None:
+    """Coerce a boolean, 0/1 integer, or stringified boolean to ``bool``."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes"):
+            return True
+        if norm in ("false", "0", "no"):
+            return False
+    return None
+
+
 def _collect_placeholders_from_dict(
     node: dict[str, Any],
-    desc: Any,
+    desc: Descriptor | None,
     prefix: tuple[str | int, ...],
     out: list[tuple[tuple[str | int, ...], bool]],
 ) -> None:
-    from google.protobuf.descriptor import FieldDescriptor  # noqa: PLC0415
-
     for key, val in node.items():
         proto_field = _resolve_proto_field(desc, key)
         if (
@@ -978,20 +1037,21 @@ def _detect_openapi_schema_placeholder(
 
 def collect_tool_and_toolset_env_var_placeholders(
     app_dir: str | Path,
+    *,
+    yaml12: bool = False,
 ) -> list[ResourceEnvPlaceholder]:
     """Return all non-boolean ``"$env_var"`` placeholders across ``tools/``
     and ``toolsets/`` manifests (including OpenAPI schemas with ``$env_var``).
     """
     root = Path(app_dir)
-    descriptors = _get_proto_descriptors()
     found: list[ResourceEnvPlaceholder] = []
 
     for category in _TOOL_AND_TOOLSET_CATEGORIES:
-        cat_desc = descriptors.get(category)
+        cat_desc = _RESOURCE_DESCRIPTORS.get(category)
         for entry, mpath in iter_category_manifests(root, category):
             try:
-                data = _load_config_file(mpath)
-            except (json.JSONDecodeError, yaml.YAMLError, OSError):
+                data = _load_config_file(mpath, yaml12=yaml12)
+            except _CONFIG_IO_ERRORS:
                 continue
             if not isinstance(data, dict):
                 continue
@@ -1169,6 +1229,8 @@ def validate_tool_and_toolset_env_vars(
     app_dir: str | Path,
     env_data: Any,
     env_label: str = "environment.json",
+    *,
+    yaml12: bool = False,
 ) -> tuple[
     list[tuple[ResourceEnvPlaceholder, Any]],
     list[str],
@@ -1179,7 +1241,9 @@ def validate_tool_and_toolset_env_vars(
 
     Returns ``(resolutions, resolved_labels, issues)``.
     """
-    placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
+    placeholders = collect_tool_and_toolset_env_var_placeholders(
+        app_dir, yaml12=yaml12
+    )
     if not placeholders:
         return [], [], []
 
@@ -1364,12 +1428,16 @@ def _shared_schema_conflict_issues(
 
 def resolve_tool_and_toolset_env_vars_in_dir(
     app_dir: str | Path,
+    *,
+    yaml12: bool = False,
 ) -> list[str]:
     """Resolve ``"$env_var"`` placeholders across staged ``tools/`` and
     ``toolsets/`` manifests (and OpenAPI schemas) from ``environment.json``.
     """
     root = Path(app_dir)
-    placeholders = collect_tool_and_toolset_env_var_placeholders(root)
+    placeholders = collect_tool_and_toolset_env_var_placeholders(
+        root, yaml12=yaml12
+    )
     if not placeholders:
         return []
 
@@ -1395,7 +1463,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         raise ValueError(f"Invalid JSON in environment.json: {e}") from e
 
     resolutions, resolved_labels, issues = validate_tool_and_toolset_env_vars(
-        root, env_data
+        root, env_data, yaml12=yaml12
     )
     if issues:
         raise ValueError("; ".join(i.message for i in issues))
@@ -1415,7 +1483,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         )
 
     for mpath, items in by_manifest.items():
-        data = _load_config_file(mpath)
+        data = _load_config_file(mpath, yaml12=yaml12)
         for ph, val in items:
             if ph.openapi_schema_inline:
                 oa_dict = data.get(ph.field_path[0])
@@ -1597,3 +1665,496 @@ def preserve_tool_and_toolset_env_vars_on_pull(
         )
 
     return preserved
+
+
+def _is_user_message_field(field: FieldDescriptor) -> bool:
+    return (
+        field.type == FieldDescriptor.TYPE_MESSAGE
+        and field.message_type is not None
+        and not field.message_type.full_name.startswith("google.protobuf.")
+    )
+
+
+def _merge_bool_map_entry(
+    target_map: Any, env_val: dict[str, Any], map_desc: Descriptor
+) -> tuple[bool, bool]:
+    if not isinstance(target_map, dict):
+        return False, False
+    val_field = map_desc.fields_by_name["value"]
+    target_modified = False
+    env_modified = False
+    if val_field.type == FieldDescriptor.TYPE_BOOL:
+        for map_key, map_env_val in list(env_val.items()):
+            coerced = _coerce_bool(map_env_val)
+            if coerced is None:
+                continue
+            if env_val[map_key] is not coerced:
+                env_val[map_key] = coerced
+                env_modified = True
+            if target_map.get(map_key) is not coerced:
+                target_map[map_key] = coerced
+                target_modified = True
+    elif _is_user_message_field(val_field):
+        for map_key, map_env_val in env_val.items():
+            if isinstance(map_env_val, dict) and isinstance(
+                target_map.get(map_key), dict
+            ):
+                t_mod, e_mod = _merge_env_booleans_into_dict(
+                    target_map[map_key], map_env_val, val_field.message_type
+                )
+                target_modified |= t_mod
+                env_modified |= e_mod
+    return target_modified, env_modified
+
+
+def _merge_repeated_booleans(
+    target_list: Any, env_val: Any, msg_desc: Descriptor
+) -> tuple[bool, bool]:
+    if not (isinstance(env_val, list) and isinstance(target_list, list)):
+        return False, False
+    named_targets = {
+        t["name"]: t
+        for t in target_list
+        if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
+    }
+    use_names = bool(named_targets) and any(
+        isinstance(e, dict) and isinstance(e.get("name"), str) for e in env_val
+    )
+    if use_names:
+        pairs = [
+            (named_targets[e["name"]], e)
+            for e in env_val
+            if isinstance(e, dict)
+            and isinstance(e.get("name"), str)
+            and e["name"] in named_targets
+        ]
+    else:
+        pairs = [
+            (t, e)
+            for t, e in zip(target_list, env_val, strict=False)
+            if isinstance(t, dict) and isinstance(e, dict)
+        ]
+    target_modified = False
+    env_modified = False
+    for t_item, e_item in pairs:
+        t_mod, e_mod = _merge_env_booleans_into_dict(t_item, e_item, msg_desc)
+        target_modified |= t_mod
+        env_modified |= e_mod
+    return target_modified, env_modified
+
+
+def _merge_single_message_booleans(
+    target: dict[str, Any],
+    target_key: str,
+    env_val: dict[str, Any],
+    msg_desc: Descriptor,
+) -> tuple[bool, bool]:
+    existing_child = target.get(target_key)
+    if isinstance(existing_child, dict):
+        return _merge_env_booleans_into_dict(existing_child, env_val, msg_desc)
+    if target_key not in target or existing_child is None:
+        sub_target: dict[str, Any] = {}
+        t_mod, e_mod = _merge_env_booleans_into_dict(
+            sub_target, env_val, msg_desc
+        )
+        if t_mod and sub_target:
+            target[target_key] = sub_target
+            return True, e_mod
+        return False, e_mod
+    return False, False
+
+
+def _apply_scalar_bool_override(
+    target: dict[str, Any],
+    target_key: str,
+    env_node: dict[str, Any],
+    key: str,
+    env_val: Any,
+) -> tuple[bool, bool]:
+    coerced = _coerce_bool(env_val)
+    if coerced is None:
+        return False, False
+    env_mod = env_node[key] is not coerced
+    if env_mod:
+        env_node[key] = coerced
+    target_mod = target.get(target_key) is not coerced
+    if target_mod:
+        target[target_key] = coerced
+    return target_mod, env_mod
+
+
+def _merge_env_booleans_into_dict(
+    target: dict[str, Any],
+    env_node: dict[str, Any],
+    desc: Descriptor,
+    skip_keys: frozenset[str] = frozenset(),
+) -> tuple[bool, bool]:
+    """Recursively resolve boolean ``$env_var`` placeholders and boolean
+    overrides from ``env_node`` into ``target`` guided by protobuf ``desc``.
+
+    Returns ``(target_modified, env_modified)``.
+    """
+    target_modified = False
+    env_modified = False
+    for key, env_val in list(env_node.items()):
+        if key in skip_keys:
+            continue
+        proto_field = _resolve_proto_field(desc, key)
+        if proto_field is None:
+            continue
+        target_key = next(
+            (
+                k
+                for k in (key, proto_field.camelcase_name, proto_field.name)
+                if k in target
+            ),
+            key,
+        )
+        if (
+            proto_field.type == FieldDescriptor.TYPE_BOOL
+            and not proto_field.is_repeated
+        ):
+            t_mod, e_mod = _apply_scalar_bool_override(
+                target, target_key, env_node, key, env_val
+            )
+        elif not _is_user_message_field(proto_field):
+            continue
+        elif proto_field.message_type.GetOptions().map_entry and isinstance(
+            env_val, dict
+        ):
+            t_mod, e_mod = _merge_bool_map_entry(
+                target.get(target_key), env_val, proto_field.message_type
+            )
+        elif proto_field.is_repeated:
+            t_mod, e_mod = _merge_repeated_booleans(
+                target.get(target_key), env_val, proto_field.message_type
+            )
+        elif isinstance(env_val, dict):
+            t_mod, e_mod = _merge_single_message_booleans(
+                target, target_key, env_val, proto_field.message_type
+            )
+        else:
+            continue
+        target_modified |= t_mod
+        env_modified |= e_mod
+    return target_modified, env_modified
+
+
+def _field_has_bool_placeholder(proto_field: FieldDescriptor, val: Any) -> bool:
+    msg_desc = proto_field.message_type
+    if msg_desc.GetOptions().map_entry and isinstance(val, dict):
+        val_field = msg_desc.fields_by_name["value"]
+        if val_field.type == FieldDescriptor.TYPE_BOOL:
+            return any(v == ENV_VAR_PLACEHOLDER for v in val.values())
+        if _is_user_message_field(val_field):
+            return any(
+                isinstance(mv, dict)
+                and _dict_has_bool_placeholders(mv, val_field.message_type)
+                for mv in val.values()
+            )
+        return False
+    if proto_field.is_repeated and isinstance(val, list):
+        return any(
+            isinstance(item, dict)
+            and _dict_has_bool_placeholders(item, msg_desc)
+            for item in val
+        )
+    if not proto_field.is_repeated and isinstance(val, dict):
+        return _dict_has_bool_placeholders(val, msg_desc)
+    return False
+
+
+def _dict_has_bool_placeholders(
+    target: dict[str, Any],
+    desc: Descriptor,
+    skip_keys: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if ``target`` has ``"$env_var"`` on any proto bool field."""
+    for key, val in target.items():
+        if key in skip_keys:
+            continue
+        proto_field = _resolve_proto_field(desc, key)
+        if proto_field is None:
+            continue
+        if (
+            proto_field.type == FieldDescriptor.TYPE_BOOL
+            and not proto_field.is_repeated
+            and val == ENV_VAR_PLACEHOLDER
+        ):
+            return True
+        if _is_user_message_field(proto_field) and _field_has_bool_placeholder(
+            proto_field, val
+        ):
+            return True
+    return False
+
+
+def has_bool_env_var_placeholders(
+    agent_dir: str | Path, *, yaml12: bool = False
+) -> bool:
+    """Return True if any staged manifest in ``agent_dir`` has a boolean
+    ``"$env_var"`` placeholder.
+    """
+    root = Path(agent_dir)
+    app_desc = _RESOURCE_DESCRIPTORS["app"]
+    for fname in APP_CONFIG_FILENAMES:
+        fpath = root / fname
+        if not fpath.is_file():
+            continue
+        try:
+            data = _load_config_file(fpath, yaml12=yaml12)
+        except _CONFIG_IO_ERRORS:
+            continue
+        if isinstance(data, dict):
+            target = data["app"] if isinstance(data.get("app"), dict) else data
+            if _dict_has_bool_placeholders(
+                target, app_desc, skip_keys=_APP_VAR_DECL_KEYS
+            ):
+                return True
+
+    for category in _COMPONENT_CATEGORIES:
+        cat_desc = _RESOURCE_DESCRIPTORS[category]
+        for _, mpath in iter_category_manifests(root, category):
+            try:
+                comp_data = _load_config_file(mpath, yaml12=yaml12)
+            except _CONFIG_IO_ERRORS:
+                continue
+            if isinstance(comp_data, dict) and _dict_has_bool_placeholders(
+                comp_data, cat_desc
+            ):
+                return True
+    return False
+
+
+def _replace_map_bool_placeholders(
+    val: dict[str, Any], map_desc: Descriptor
+) -> None:
+    val_field = map_desc.fields_by_name["value"]
+    if val_field.type == FieldDescriptor.TYPE_BOOL:
+        for map_key, map_val in list(val.items()):
+            if map_val == ENV_VAR_PLACEHOLDER:
+                val[map_key] = False
+    elif _is_user_message_field(val_field):
+        for map_val in val.values():
+            if isinstance(map_val, dict):
+                _replace_bool_placeholders_with_default(
+                    map_val, val_field.message_type
+                )
+
+
+def _replace_field_bool_placeholders(
+    proto_field: FieldDescriptor, val: Any
+) -> None:
+    msg_desc = proto_field.message_type
+    if msg_desc.GetOptions().map_entry and isinstance(val, dict):
+        _replace_map_bool_placeholders(val, msg_desc)
+    elif proto_field.is_repeated and isinstance(val, list):
+        for item in val:
+            if isinstance(item, dict):
+                _replace_bool_placeholders_with_default(item, msg_desc)
+    elif not proto_field.is_repeated and isinstance(val, dict):
+        _replace_bool_placeholders_with_default(val, msg_desc)
+
+
+def _replace_bool_placeholders_with_default(
+    target: dict[str, Any], desc: Descriptor
+) -> None:
+    """Replace literal ``"$env_var"`` on proto bool fields with ``False``."""
+    for key, val in list(target.items()):
+        proto_field = _resolve_proto_field(desc, key)
+        if proto_field is None:
+            continue
+        if (
+            proto_field.type == FieldDescriptor.TYPE_BOOL
+            and not proto_field.is_repeated
+            and val == ENV_VAR_PLACEHOLDER
+        ):
+            target[key] = False
+        elif _is_user_message_field(proto_field):
+            _replace_field_bool_placeholders(proto_field, val)
+
+
+def resolve_env_booleans_for_lint(
+    data: dict[str, Any],
+    category: str,
+    resource_name: str,
+    app_root: Path,
+    env_file: Path | None = None,
+) -> None:
+    """Resolve boolean ``$env_var`` placeholders in-memory for ``cxas lint``."""
+    desc = _RESOURCE_DESCRIPTORS.get(category)
+    if desc is None or not isinstance(data, dict):
+        return
+
+    env_path = (
+        env_file
+        if env_file is not None and env_file.is_file()
+        else app_root / "environment.json"
+    )
+    if not env_path.is_file():
+        _replace_bool_placeholders_with_default(data, desc)
+        return
+
+    try:
+        env_data = json.loads(env_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if not isinstance(env_data, dict):
+        return
+
+    env_copy = copy.deepcopy(env_data)
+    if category == "app":
+        target_app = data["app"] if isinstance(data.get("app"), dict) else data
+        if isinstance(env_copy.get("app"), dict):
+            _merge_env_booleans_into_dict(
+                target_app,
+                env_copy["app"],
+                desc,
+                skip_keys=_APP_VAR_DECL_KEYS,
+            )
+        _merge_env_booleans_into_dict(
+            target_app,
+            env_copy,
+            desc,
+            skip_keys=_ENV_CATEGORY_KEYS | _APP_VAR_DECL_KEYS,
+        )
+        return
+
+    cat_env = env_copy.get(category)
+    if not isinstance(cat_env, dict):
+        return
+    disp = data.get("displayName") or data.get("display_name")
+    spec = (
+        cat_env.get(disp) if isinstance(disp, str) and disp else None
+    ) or cat_env.get(resource_name)
+    if isinstance(spec, dict):
+        _merge_env_booleans_into_dict(data, spec, desc)
+
+
+def _resolve_app_file_booleans(
+    fpath: Path,
+    env_data: dict[str, Any],
+    app_desc: Descriptor,
+    *,
+    yaml12: bool,
+) -> tuple[bool, bool]:
+    try:
+        app_data = _load_config_file(fpath, yaml12=yaml12)
+        if not isinstance(app_data, dict):
+            return False, False
+        target_app = (
+            app_data["app"]
+            if isinstance(app_data.get("app"), dict)
+            else app_data
+        )
+        app_mod = False
+        env_mod = False
+        if isinstance(env_data.get("app"), dict):
+            t_mod, e_mod = _merge_env_booleans_into_dict(
+                target_app,
+                env_data["app"],
+                app_desc,
+                skip_keys=_APP_VAR_DECL_KEYS,
+            )
+            app_mod |= t_mod
+            env_mod |= e_mod
+        t_mod, e_mod = _merge_env_booleans_into_dict(
+            target_app,
+            env_data,
+            app_desc,
+            skip_keys=_ENV_CATEGORY_KEYS | _APP_VAR_DECL_KEYS,
+        )
+        app_mod |= t_mod
+        env_mod |= e_mod
+        if app_mod:
+            _write_config_file(fpath, app_data)
+        return app_mod, env_mod
+    except _CONFIG_IO_ERRORS as e:
+        logger.warning(f"Failed to resolve booleans in {fpath}: {e}")
+        return False, False
+
+
+def _resolve_component_booleans(
+    root: Path,
+    category: str,
+    cat_env: dict[str, Any],
+    *,
+    yaml12: bool,
+) -> tuple[bool, bool]:
+    cat_desc = _RESOURCE_DESCRIPTORS[category]
+    any_mod = False
+    env_mod = False
+    for entry, mpath in iter_category_manifests(root, category):
+        try:
+            comp_data = _load_config_file(mpath, yaml12=yaml12)
+            if not isinstance(comp_data, dict):
+                continue
+            disp = comp_data.get("displayName") or comp_data.get("display_name")
+            spec = (
+                cat_env.get(disp) if isinstance(disp, str) and disp else None
+            ) or cat_env.get(entry)
+            if not isinstance(spec, dict):
+                continue
+            t_mod, e_mod = _merge_env_booleans_into_dict(
+                comp_data, spec, cat_desc
+            )
+            env_mod |= e_mod
+            if t_mod:
+                _write_config_file(mpath, comp_data)
+                any_mod = True
+        except _CONFIG_IO_ERRORS as e:
+            logger.warning(f"Failed to resolve booleans in {mpath}: {e}")
+    return any_mod, env_mod
+
+
+def resolve_env_booleans_in_dir(
+    agent_dir: str | Path, *, yaml12: bool = False
+) -> bool:
+    """Resolve boolean ``$env_var`` placeholders and boolean overrides from
+    ``environment.json`` into staged resource manifests inside ``agent_dir``.
+    """
+    root = Path(agent_dir)
+    env_path = root / "environment.json"
+    if not env_path.is_file():
+        return False
+
+    try:
+        env_data = json.loads(env_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        logger.warning(f"Failed to parse {env_path}: {e}")
+        return False
+    if not isinstance(env_data, dict):
+        return False
+
+    any_modified = False
+    env_modified = False
+    app_desc = _RESOURCE_DESCRIPTORS["app"]
+
+    for fname in APP_CONFIG_FILENAMES:
+        fpath = root / fname
+        if fpath.is_file():
+            f_mod, e_mod = _resolve_app_file_booleans(
+                fpath, env_data, app_desc, yaml12=yaml12
+            )
+            any_modified |= f_mod
+            env_modified |= e_mod
+
+    for category in _COMPONENT_CATEGORIES:
+        cat_env = env_data.get(category)
+        if isinstance(cat_env, dict):
+            c_mod, e_mod = _resolve_component_booleans(
+                root, category, cat_env, yaml12=yaml12
+            )
+            any_modified |= c_mod
+            env_modified |= e_mod
+
+    if env_modified:
+        try:
+            env_path.write_text(
+                json.dumps(env_data, indent=2) + "\n", encoding="utf-8"
+            )
+            any_modified = True
+        except OSError as e:
+            logger.debug(f"Could not update staged {env_path}: {e}")
+
+    return any_modified

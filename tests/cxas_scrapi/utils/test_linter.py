@@ -17,6 +17,7 @@
 
 import json
 import typing
+from pathlib import Path
 
 import pytest
 
@@ -31,8 +32,10 @@ from cxas_scrapi.utils.linter import (
     Rule,
     RuleRegistry,
     Severity,
+    _extract_variable_schema,
     build_context,
     build_registry,
+    get_toolset_tools,
     reset_registry,
     rule,
     run_rules,
@@ -1411,3 +1414,154 @@ def test_full_lint_non_dict_app_config_reports_v001_without_crashing(
     by_rule = {r.rule_id: r.message for r in report.errors}
     assert "V001" in by_rule
     assert "Expected a JSON/YAML object" in by_rule["V001"]
+
+
+def test_extract_variable_schema_and_build_context_handle_malformed_decls(
+    tmp_path: Path,
+) -> None:
+    assert _extract_variable_schema({"variableDeclarations": {"a": 1}}) == {}
+    assert _extract_variable_schema({"variableDeclarations": "not-list"}) == {}
+    assert _extract_variable_schema(
+        {
+            "variableDeclarations": [
+                {"name": ["unhashable"], "schema": {"type": "STRING"}},
+                {"name": {"k": "v"}, "schema": {"type": "STRING"}},
+                {"name": "scalar_schema", "schema": "STRING"},
+                {"name": "valid_var", "schema": {"type": "STRING"}},
+                "not-a-dict",
+            ]
+        }
+    ) == {
+        "scalar_schema": {},
+        "valid_var": {"type": "STRING"},
+    }
+
+    yaml_app = tmp_path / "malformed_yaml_app"
+    yaml_app.mkdir()
+    (yaml_app / "app.yaml").write_text(
+        "displayName: Demo\nvariableDeclarations:\n  bad_key: 1\n",
+        encoding="utf-8",
+    )
+    disc_yaml = Discovery(yaml_app, yaml_app / "evals")
+    ctx_yaml = build_context(yaml_app, LintConfig(app_dir="."), disc_yaml)
+    assert ctx_yaml.get_variable_schema() == {}
+
+    json_app = tmp_path / "malformed_json_app"
+    json_app.mkdir()
+    (json_app / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Demo",
+                "variableDeclarations": [
+                    {"name": ["bad"], "schema": {"type": "STRING"}},
+                    {"name": "ok_var", "schema": "not-a-dict"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    disc_json = Discovery(json_app, json_app / "evals")
+    ctx_json = build_context(json_app, LintConfig(app_dir="."), disc_json)
+    assert ctx_json.get_variable_schema() == {"ok_var": {}}
+
+
+def test_build_context_ignores_non_list_child_agents(tmp_path: Path) -> None:
+    (tmp_path / "app.yaml").write_text("displayName: Demo\n", encoding="utf-8")
+    root_dir = tmp_path / "agents" / "root_agent"
+    root_dir.mkdir(parents=True)
+    (root_dir / "root_agent.yaml").write_text(
+        "displayName: Root\nchildAgents: not-a-list\n",
+        encoding="utf-8",
+    )
+    other_dir = tmp_path / "agents" / "other_agent"
+    other_dir.mkdir(parents=True)
+    (other_dir / "other_agent.yaml").write_text(
+        "displayName: Other\nchildAgents:\n",
+        encoding="utf-8",
+    )
+
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, LintConfig(app_dir="."), disc)
+    assert dict(ctx.agent_to_parents) == {}
+
+
+@pytest.mark.parametrize(
+    "paths_yaml",
+    [
+        "openapi: 3.0.0\npaths: null\n",
+        "openapi: 3.0.0\npaths:\n  - /orders\n",
+    ],
+)
+def test_get_toolset_tools_handles_non_dict_openapi_paths(
+    tmp_path: Path, paths_yaml: str
+) -> None:
+    ts_dir = tmp_path / "toolsets" / "orders_api"
+    (ts_dir / "open_api_toolset").mkdir(parents=True)
+    (ts_dir / "orders_api.yaml").write_text(
+        "displayName: orders_api\n"
+        "openApiToolset:\n"
+        "  openApiSchema: toolsets/orders_api/open_api_toolset/"
+        "open_api_schema.yaml\n",
+        encoding="utf-8",
+    )
+    (ts_dir / "open_api_toolset" / "open_api_schema.yaml").write_text(
+        paths_yaml, encoding="utf-8"
+    )
+
+    res = get_toolset_tools(tmp_path, "orders_api")
+    assert res.tools == []
+
+
+def test_resolve_app_root_prefers_file_path_over_sibling_app_in_multi_app_dir(
+    tmp_path: Path,
+) -> None:
+    app_a = tmp_path / "app_a"
+    app_b = tmp_path / "app_b"
+    app_a.mkdir()
+    (app_b / "agents" / "root_agent").mkdir(parents=True)
+    (app_b / "guardrails" / "safety").mkdir(parents=True)
+    (app_a / "app.json").write_text('{"displayName": "A"}', encoding="utf-8")
+    (app_b / "app.json").write_text('{"displayName": "B"}', encoding="utf-8")
+    agent_file = app_b / "agents" / "root_agent" / "root_agent.json"
+    agent_file.write_text('{"displayName": "root_agent"}', encoding="utf-8")
+
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+    )
+    assert ctx.resolve_app_root(agent_file) == app_b
+    assert ctx.resolve_app_root(app_b / "app.json") == app_b
+    assert ctx.resolve_app_root(app_b / "guardrails" / "safety") == app_b
+
+
+def test_resolve_app_root_infers_root_for_nested_tool_and_callback_files(
+    tmp_path: Path,
+) -> None:
+    app_a = tmp_path / "app_a"
+    app_b = tmp_path / "app_b"
+    app_a.mkdir()
+    app_b.mkdir()
+    (app_a / "app.json").write_text('{"displayName": "A"}', encoding="utf-8")
+    (app_b / "app.json").write_text('{"displayName": "B"}', encoding="utf-8")
+    tool_py = app_b / "tools" / "lookup" / "python_function" / "python_code.py"
+    tool_py.parent.mkdir(parents=True)
+    tool_py.write_text("def lookup(): pass\n", encoding="utf-8")
+    cb_py = (
+        app_b
+        / "agents"
+        / "root_agent"
+        / "before_model_callbacks"
+        / "cb_1"
+        / "python_code.py"
+    )
+    cb_py.parent.mkdir(parents=True)
+    cb_py.write_text("def cb(ctx): pass\n", encoding="utf-8")
+
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+    )
+    assert ctx.resolve_app_root(tool_py) == app_b
+    assert ctx.resolve_app_root(cb_py) == app_b

@@ -33,6 +33,7 @@ import yaml
 from google.cloud.ces_v1beta import types
 from google.protobuf import json_format
 
+from cxas_scrapi.utils.env_vars import resolve_env_booleans_for_lint
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -41,7 +42,7 @@ from cxas_scrapi.utils.linter import (
     rule,
 )
 from cxas_scrapi.utils.yaml_utils import (
-    YAML_EXTENSIONS,
+    CONFIG_EXTENSIONS,
     load_config_text,
     resolve_confined_path,
 )
@@ -50,14 +51,14 @@ from cxas_scrapi.utils.yaml_utils import (
 
 
 def _load_json_or_yaml(directory: Path, file_name: str) -> typing.Any:
-    """Load config from ``.yaml``, ``.yml``, or ``.json``."""
-    for ext in (*YAML_EXTENSIONS, ".json"):
+    """Load config from ``.json``, ``.yaml``, or ``.yml``."""
+    for ext in CONFIG_EXTENSIONS:
         path = directory / f"{file_name}{ext}"
         if path.exists():
             return load_config_text(path, path.read_text(encoding="utf-8"))
     raise FileNotFoundError(
-        f"Missing {file_name}.yaml, {file_name}.yml, or "
-        f"{file_name}.json in {directory}"
+        f"Missing {file_name}.json, {file_name}.yaml, or "
+        f"{file_name}.yml in {directory}"
     )
 
 
@@ -485,10 +486,6 @@ def validate_app_config_data(
 
     Returns a list of error strings (empty if valid). Does not mutate ``data``.
     """
-    from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
-        resolve_env_booleans_for_lint,
-    )
-
     if (key_err := _non_string_key_error(data)) is not None:
         return [key_err]
     payload: dict[str, typing.Any] = copy.deepcopy(dict(data))
@@ -716,10 +713,6 @@ class SchemaValid(Rule):
             return [self.make_result(rel, str(e))]
 
         _strip_v1main_only_fields(data, self.target)
-
-        from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
-            resolve_env_booleans_for_lint,
-        )
 
         target_to_category = {
             "app_config": "app",

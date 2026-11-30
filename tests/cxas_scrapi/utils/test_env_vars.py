@@ -26,14 +26,17 @@ from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
     collect_tool_and_toolset_env_var_placeholders,
     extract_env_variable_defaults,
+    has_bool_env_var_placeholders,
     parse_env_variable_declarations,
     preserve_env_var_placeholders_on_pull,
     preserve_tool_and_toolset_env_vars_on_pull,
     resolve_app_env_variables_in_dir,
+    resolve_env_booleans_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
     validate_tool_and_toolset_env_vars,
     validate_value_for_schema,
 )
+from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
 
 
 @pytest.mark.parametrize(
@@ -1094,3 +1097,81 @@ def test_validate_reports_shared_schema_conflict_and_ignores_non_utf8_schema(
         encoding="utf-8",
     )
     assert collect_tool_and_toolset_env_var_placeholders(binary_app) == []
+
+
+@pytest.mark.parametrize(
+    ("yaml12", "expected_country"),
+    [
+        (True, "NO"),
+        (False, False),
+    ],
+)
+def test_resolve_env_booleans_in_dir_respects_explicit_yaml12_flag(
+    tmp_path: Path, yaml12: bool, expected_country: str | bool
+) -> None:
+    app_dir = tmp_path / f"bool_yaml12_{yaml12}"
+    app_dir.mkdir()
+    (app_dir / "app.yaml").write_text(
+        "displayName: Nordic App\n"
+        "metadata:\n"
+        "  country: NO\n"
+        "loggingSettings:\n"
+        "  bigqueryExportSettings:\n"
+        '    enabled: "$env_var"\n',
+        encoding="utf-8",
+    )
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "app": {
+                    "loggingSettings": {
+                        "bigqueryExportSettings": {"enabled": True}
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert has_bool_env_var_placeholders(app_dir, yaml12=yaml12) is True
+    assert resolve_env_booleans_in_dir(app_dir, yaml12=yaml12) is True
+    assert has_bool_env_var_placeholders(app_dir, yaml12=yaml12) is False
+
+    parsed = yaml.load(
+        (app_dir / "app.yaml").read_text(encoding="utf-8"),
+        Loader=Yaml12SafeLoader,
+    )
+    assert (
+        parsed["loggingSettings"]["bigqueryExportSettings"]["enabled"] is True
+    )
+    assert parsed["metadata"]["country"] == expected_country
+    assert type(parsed["metadata"]["country"]) is type(expected_country)
+
+
+def test_non_utf8_manifest_files_do_not_crash_env_var_collectors(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "binary_manifests_app"
+    bad_tool_dir = app_dir / "tools" / "bad_tool"
+    good_tool_dir = app_dir / "tools" / "good_tool"
+    bad_ts_dir = app_dir / "toolsets" / "bad_toolset"
+    bad_tool_dir.mkdir(parents=True)
+    good_tool_dir.mkdir(parents=True)
+    bad_ts_dir.mkdir(parents=True)
+
+    (app_dir / "app.json").write_bytes(b"\xff\xfe\x80\x81")
+    (bad_tool_dir / "bad_tool.json").write_bytes(b"\xff\xfe\x80\x81")
+    (bad_ts_dir / "bad_toolset.yaml").write_bytes(b"\xff\xfe\x80\x81")
+    (good_tool_dir / "good_tool.json").write_text(
+        json.dumps(
+            {
+                "displayName": "good_tool",
+                "openApiTool": {"url": ENV_VAR_PLACEHOLDER},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert collect_env_var_declaration_names(app_dir) == set()
+    placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
+    assert len(placeholders) == 1
+    assert placeholders[0].entry == "good_tool"

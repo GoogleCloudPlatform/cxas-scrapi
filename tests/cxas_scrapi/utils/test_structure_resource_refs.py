@@ -19,7 +19,11 @@ from pathlib import Path
 
 from cxas_scrapi.utils.lint_rules.structure import (
     AgentResourceReferences,
+    AgentToolReferences,
     AppGuardrailReferences,
+    CallbackFileReferences,
+    ChildAgentReferences,
+    StrictAgentPathLayout,
     ToolFileReferences,
     ToolsetFileReferences,
 )
@@ -265,3 +269,68 @@ def test_structure_category_dispatches_s010_to_s013(tmp_path: Path) -> None:
     )
     rule_ids = {r.rule_id for r in report.results}
     assert "S010" in rule_ids
+
+
+def test_yaml_agent_null_list_keys_do_not_crash_structure_rules(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    agent_yaml = agent_dir / "root_agent.yaml"
+    agent_yaml.write_text(
+        "displayName: Root Agent\n"
+        "instruction: agents/root_agent/instruction.txt\n"
+        "tools:\n"
+        "toolsets:\n"
+        "childAgents:\n"
+        "guardrails:\n"
+        "beforeAgentCallbacks:\n",
+        encoding="utf-8",
+    )
+    instruction = agent_dir / "instruction.txt"
+    instruction.write_text("Greet the caller.\n", encoding="utf-8")
+
+    ctx = _make_context(tmp_path)
+    yaml_content = agent_yaml.read_text(encoding="utf-8")
+    inst_content = instruction.read_text(encoding="utf-8")
+
+    assert AgentToolReferences().check(instruction, inst_content, ctx) == []
+    assert CallbackFileReferences().check(agent_yaml, yaml_content, ctx) == []
+    assert ChildAgentReferences().check(agent_yaml, yaml_content, ctx) == []
+    assert StrictAgentPathLayout().check(agent_yaml, yaml_content, ctx) == []
+    assert AgentResourceReferences().check(agent_yaml, yaml_content, ctx) == []
+
+
+def test_app_resource_references_ignores_non_list_guardrails(
+    tmp_path: Path,
+) -> None:
+    app_yaml = tmp_path / "app.yaml"
+    app_yaml.write_text(
+        "displayName: Demo\nguardrails: 456\n", encoding="utf-8"
+    )
+    ctx = _make_context(tmp_path)
+    assert (
+        AppGuardrailReferences().check(
+            app_yaml, app_yaml.read_text(encoding="utf-8"), ctx
+        )
+        == []
+    )
+
+
+def test_child_agent_references_ignores_non_string_entries(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    agent_yaml = agent_dir / "root_agent.yaml"
+    agent_yaml.write_text(
+        "displayName: Root Agent\nchildAgents:\n  - {bad: entry}\n",
+        encoding="utf-8",
+    )
+    ctx = _make_context(tmp_path)
+    assert (
+        ChildAgentReferences().check(
+            agent_yaml, agent_yaml.read_text(encoding="utf-8"), ctx
+        )
+        == []
+    )
