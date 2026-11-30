@@ -38,22 +38,18 @@ from cxas_scrapi.utils.linter import (
     ENV_VAR_PLACEHOLDER,
     FIELD_DISPLAY_NAME,
     AgentGraph,
+    AppWorkspace,
     LintContext,
     LintResult,
     Rule,
     Severity,
     _load_config_dict,
-    collect_attached_guardrails,
-    discover_local_resources,
-    discover_openapi_schema_paths,
     extract_resource_ref_candidates,
     get_field,
     is_voice_app,
     match_local_resources,
     parse_config_content,
     rel_to_project,
-    resolve_agent_graph,
-    resolve_app_root,
     rule,
     safe_ast_parse,
 )
@@ -544,7 +540,7 @@ def _tool_referenced_in_other_tools(
 
 
 def _collect_guardrail_config_files(
-    app_root: Path,
+    workspace: AppWorkspace,
     guardrails_dir: Path,
     graph: AgentGraph | None,
     filter_reachable: bool,
@@ -555,8 +551,8 @@ def _collect_guardrail_config_files(
             for ext in CONFIG_EXTENSIONS
             for p in sorted(guardrails_dir.rglob(f"*{ext}"))
         ]
-    gr_resources = discover_local_resources(app_root, "guardrails")
-    app_grs, agent_grs = collect_attached_guardrails(graph, gr_resources)
+    gr_resources = workspace.local_resources("guardrails")
+    app_grs, agent_grs = workspace.attached_guardrails
     gr_files: list[Path] = []
     for res in gr_resources:
         if res not in app_grs and not any(
@@ -572,16 +568,16 @@ def _collect_guardrail_config_files(
 
 
 def _tool_referenced_in_guardrails(
-    app_root: Path,
+    workspace: AppWorkspace,
     candidate_names: set[str],
     graph: AgentGraph | None,
     filter_reachable: bool,
 ) -> bool:
-    guardrails_dir = app_root / "guardrails"
+    guardrails_dir = workspace.app_root / "guardrails"
     if guardrails_dir.is_symlink() or not guardrails_dir.is_dir():
         return False
     gr_files = _collect_guardrail_config_files(
-        app_root, guardrails_dir, graph, filter_reachable
+        workspace, guardrails_dir, graph, filter_reachable
     )
     return any(
         (gr_data := _load_config_dict(gr_path)) is not None
@@ -591,12 +587,13 @@ def _tool_referenced_in_guardrails(
 
 
 def _is_tool_referenced_in_code_or_guardrails(
-    app_root: Path,
+    workspace: AppWorkspace,
     candidate_names: set[str],
     own_tool_dir: Path,
     graph: AgentGraph | None = None,
 ) -> bool:
     """Return True if candidate tool is referenced in code or guardrails."""
+    app_root = workspace.app_root
     filter_reachable = graph is not None and graph.root_agent_dir is not None
     return (
         _tool_referenced_in_agents(
@@ -606,7 +603,7 @@ def _is_tool_referenced_in_code_or_guardrails(
             app_root, candidate_names, own_tool_dir, graph, filter_reachable
         )
         or _tool_referenced_in_guardrails(
-            app_root, candidate_names, graph, filter_reachable
+            workspace, candidate_names, graph, filter_reachable
         )
     )
 
@@ -645,7 +642,8 @@ class ToolDisplayNameUnreferenced(Rule):
             candidate_names.add(clean_name)
             candidate_names.add(clean_name.rsplit("/", 1)[-1])
 
-        graph = resolve_agent_graph(app_root)
+        ws = context.workspace_for(app_root)
+        graph = ws.agent_graph
         attaching_agents = [
             agent_name
             for agent_name, agent_cfg in sorted(graph.agent_configs.items())
@@ -667,7 +665,7 @@ class ToolDisplayNameUnreferenced(Rule):
             return []
 
         if _is_tool_referenced_in_code_or_guardrails(
-            app_root, candidate_names, cfg_path.parent, graph=graph
+            ws, candidate_names, cfg_path.parent, graph=graph
         ):
             return []
 
@@ -1555,11 +1553,11 @@ class ToolToolsetEnvVarParity(Rule):
         "stale/dangling tools and toolsets entries"
     )
     default_severity = Severity.WARNING
-    target = "app_config"
+    target = "app"
 
     def _check_dangling_entries(
         self,
-        app_root: Path,
+        workspace: AppWorkspace,
         env_data: dict[str, typing.Any],
         env_rel: str,
     ) -> list[LintResult]:
@@ -1568,7 +1566,7 @@ class ToolToolsetEnvVarParity(Rule):
             raw_sec = env_data.get(subdir)
             if not isinstance(raw_sec, dict) or not raw_sec:
                 continue
-            resources = discover_local_resources(app_root, subdir)
+            resources = workspace.local_resources(subdir)
             for env_key in sorted(k for k in raw_sec if isinstance(k, str)):
                 if not match_local_resources(
                     env_key, subdir, resources, case_sensitive=True
@@ -1593,7 +1591,8 @@ class ToolToolsetEnvVarParity(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        app_root = resolve_app_root(file_path, context)
+        ws = context.get_workspace(file_path)
+        app_root = ws.app_root
         env_path = (
             context.env_file
             if context.env_file is not None
@@ -1627,7 +1626,7 @@ class ToolToolsetEnvVarParity(Rule):
         env_data = _load_config_dict(env_path)
         if env_data is None:
             return []
-        return self._check_dangling_entries(app_root, env_data, env_rel)
+        return self._check_dangling_entries(ws, env_data, env_rel)
 
 
 def _is_valid_openapi_server_url(url: typing.Any) -> bool:
@@ -1666,7 +1665,7 @@ class OpenApiSchemaValidity(Rule):
         "valid server URLs"
     )
     default_severity = Severity.ERROR
-    target = "app_config"
+    target = "app"
 
     def _validate_servers(
         self, rel: str, servers: typing.Any
@@ -1765,10 +1764,10 @@ class OpenApiSchemaValidity(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        app_root = resolve_app_root(file_path, context)
+        ws = context.get_workspace(file_path)
         results: list[LintResult] = []
         seen_schemas: set[Path] = set()
-        for _kind, _key, schema_path in discover_openapi_schema_paths(app_root):
+        for _kind, _key, schema_path in ws.openapi_schema_paths:
             if schema_path in seen_schemas:
                 continue
             seen_schemas.add(schema_path)

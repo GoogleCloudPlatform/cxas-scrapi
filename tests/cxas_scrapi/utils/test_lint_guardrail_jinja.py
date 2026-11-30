@@ -175,3 +175,27 @@ def test_s019_flat_guardrail_files_dispatched_via_run_rules(
     )
     assert [r.rule_id for r in report.results] == ["S019"]
     assert report.results[0].file == "guardrails/flat_safety.yaml"
+
+
+def test_s019_accepts_app_root_directly_and_ignores_app_json_suppression(
+    tmp_path: Path,
+) -> None:
+    """S019 handles app_root directory directly and is not suppressed by app.json ignore."""
+    (tmp_path / "app.json").write_text(json.dumps({"displayName": "app"}))
+    _write_guardrail(tmp_path, "llmPolicy", "Hello {{ name }}!")
+
+    direct = GuardrailJinjaSyntax().check(tmp_path, "", _context(tmp_path))
+    assert [r.rule_id for r in direct] == ["S019"]
+    assert direct[0].file == "guardrails/safety/safety.json"
+
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        LintConfig(ignore=["app.json"]),
+        _context(tmp_path),
+        Discovery(tmp_path, tmp_path / "evals"),
+        report,
+        specific_rules={"S019"},
+    )
+    assert [r.rule_id for r in report.results] == ["S019"]
+    assert report.results[0].file == "guardrails/safety/safety.json"

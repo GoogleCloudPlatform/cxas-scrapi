@@ -501,9 +501,13 @@ class InvalidPythonSyntax(Rule):
         return []
 
 
+_CONFIG_ATTR = "config"
+_EXCLUDED_TOOLS_ATTRS: frozenset[str] = frozenset(
+    {"excluded_tools", "excludedTools"}
+)
+
 _VOICE_MUTATING_METHODS = frozenset(
     {
-        "hide_tool",
         "append",
         "extend",
         "insert",
@@ -516,37 +520,73 @@ _VOICE_MUTATING_METHODS = frozenset(
 )
 
 
+def _unwrap_chain(expr: ast.AST) -> tuple[str, list[str | None]] | None:
+    """Decompose attribute/subscript chain into ``(root_name, steps)``."""
+    steps: list[str | None] = []
+    while isinstance(expr, (ast.Attribute, ast.Subscript)):
+        steps.append(expr.attr if isinstance(expr, ast.Attribute) else None)
+        expr = expr.value
+    if not isinstance(expr, ast.Name):
+        return None
+    steps.reverse()
+    return expr.id, steps
+
+
+def _advance_kind(kind: str, steps: list[str | None]) -> str:
+    """Classify an attribute/subscript chain from a known alias kind."""
+    if kind == "excluded_tools":
+        return "excluded_tools"
+    if kind == "request" and steps[0] == _CONFIG_ATTR:
+        if len(steps) == 1:
+            return "config"
+        return (
+            "excluded_tools" if steps[1] in _EXCLUDED_TOOLS_ATTRS else "other"
+        )
+    if kind == "config" and steps[0] in _EXCLUDED_TOOLS_ATTRS:
+        return "excluded_tools"
+    return "other"
+
+
 class _VoiceRequestMutationVisitor(ast.NodeVisitor):
-    """AST visitor detecting mutations to ``before_model_callback`` request."""
+    """AST visitor detecting unsupported ``before_model_callback`` mutations."""
 
     def __init__(self) -> None:
         self.mutations: list[ast.AST] = []
         self.llm_req_name = "llm_request"
-        self.alias_names: set[str] = set()
+        self.aliases: dict[str, str] = {}
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         prev_name = self.llm_req_name
-        prev_aliases = set(self.alias_names)
+        prev_aliases = dict(self.aliases)
         all_pos = list(node.args.posonlyargs) + list(node.args.args)
         if node.name == "before_model_callback" and len(all_pos) >= 2:  # noqa: PLR2004
             self.llm_req_name = all_pos[1].arg
-            self.alias_names = set()
+            self.aliases = {}
+        else:
+            params = [*all_pos, *node.args.kwonlyargs]
+            params.extend(a for a in (node.args.vararg, node.args.kwarg) if a)
+            for param in params:
+                self.aliases.pop(param.arg, None)
         self.generic_visit(node)
         self.llm_req_name = prev_name
-        self.alias_names = prev_aliases
+        self.aliases = prev_aliases
 
     visit_FunctionDef = _visit_fn
     visit_AsyncFunctionDef = _visit_fn
 
-    def _is_request_expr(
-        self, expr: ast.AST, *, include_aliases: bool = False
-    ) -> bool:
-        while isinstance(expr, (ast.Attribute, ast.Subscript)):
-            expr = expr.value
-        return isinstance(expr, ast.Name) and (
-            expr.id == self.llm_req_name
-            or (include_aliases and expr.id in self.alias_names)
+    def _classify_expr(self, expr: ast.AST) -> str | None:
+        unwrapped = _unwrap_chain(expr)
+        if unwrapped is None:
+            return None
+        root_id, steps = unwrapped
+        kind = (
+            "request"
+            if root_id == self.llm_req_name
+            else self.aliases.get(root_id)
         )
+        if kind is None or not steps:
+            return kind
+        return _advance_kind(kind, steps)
 
     def _is_mutation_target(self, target: ast.AST) -> bool:
         if isinstance(target, (ast.Tuple, ast.List)):
@@ -554,36 +594,91 @@ class _VoiceRequestMutationVisitor(ast.NodeVisitor):
         if isinstance(target, ast.Starred):
             return self._is_mutation_target(target.value)
         if isinstance(target, (ast.Attribute, ast.Subscript)):
-            return self._is_request_expr(target.value, include_aliases=True)
+            kind = self._classify_expr(target)
+            return kind is not None and kind != "excluded_tools"
         return False
 
     def _track_alias(self, alias: str, value: ast.AST) -> None:
-        if self._is_request_expr(value, include_aliases=True):
-            self.alias_names.add(alias)
+        kind = self._classify_expr(value)
+        if kind is not None:
+            self.aliases[alias] = kind
         else:
-            self.alias_names.discard(alias)
+            self.aliases.pop(alias, None)
+
+    def _is_setattr_mutation(self, args: list[ast.expr]) -> bool:
+        kind = self._classify_expr(args[0])
+        if kind is None or kind == "excluded_tools":
+            return False
+        if kind == "config" and len(args) >= 2:  # noqa: PLR2004
+            attr = args[1]
+            if (
+                isinstance(attr, ast.Constant)
+                and attr.value in _EXCLUDED_TOOLS_ATTRS
+            ):
+                return False
+        return True
 
     def _is_mutating_call(self, node: ast.Call) -> bool:
         if isinstance(node.func, ast.Attribute):
-            return node.func.attr in _VOICE_MUTATING_METHODS and (
-                self._is_request_expr(node.func.value, include_aliases=True)
-            )
-        return (
+            if node.func.attr not in _VOICE_MUTATING_METHODS:
+                return False
+            kind = self._classify_expr(node.func.value)
+            return kind is not None and kind != "excluded_tools"
+        if (
             isinstance(node.func, ast.Name)
             and node.func.id in {"setattr", "delattr"}
-            and bool(node.args)
-            and self._is_request_expr(node.args[0], include_aliases=True)
+            and node.args
+        ):
+            return self._is_setattr_mutation(node.args)
+        return False
+
+    def _collect_bindings(
+        self, target: ast.AST, value: ast.AST | None
+    ) -> list[tuple[str, str | None]]:
+        """Return ``(name, alias_kind)`` for every name bound by ``target``."""
+        if isinstance(target, ast.Name):
+            kind = self._classify_expr(value) if value is not None else None
+            return [(target.id, kind)]
+        if isinstance(target, ast.Starred):
+            return self._collect_bindings(target.value, None)
+        if not isinstance(target, (ast.Tuple, ast.List)):
+            return []
+        paired = (
+            isinstance(value, (ast.Tuple, ast.List))
+            and len(value.elts) == len(target.elts)
+            and not any(
+                isinstance(e, ast.Starred) for e in (*target.elts, *value.elts)
+            )
         )
+        bindings: list[tuple[str, str | None]] = []
+        for idx, elt in enumerate(target.elts):
+            elt_value = value.elts[idx] if paired else None
+            bindings.extend(self._collect_bindings(elt, elt_value))
+        return bindings
 
     def visit_Assign(self, node: ast.Assign) -> None:
         if any(self._is_mutation_target(t) for t in node.targets):
             self.mutations.append(node)
-        elif len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            self._track_alias(node.targets[0].id, node.value)
+        # Evaluate every binding against the pre-assignment aliases first so
+        # swaps (``a, b = b, a``) and chained targets see consistent state.
+        bindings = [
+            b
+            for t in node.targets
+            for b in self._collect_bindings(t, node.value)
+        ]
+        for name, kind in bindings:
+            if kind is None:
+                self.aliases.pop(name, None)
+            else:
+                self.aliases[name] = kind
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        if self._is_mutation_target(node.target):
+        if self._is_mutation_target(node.target) or (
+            isinstance(node.target, ast.Name)
+            and self._classify_expr(node.target)
+            not in {None, "excluded_tools", "request"}
+        ):
             self.mutations.append(node)
         self.generic_visit(node)
 
@@ -612,7 +707,7 @@ class VoiceBeforeModelToolMutation(Rule):
     name = "voice-before-model-request-mutation"
     description = (
         "Live native-audio voice models ignore before_model llm_request "
-        "mutations"
+        "mutations other than config.hide_tool() / config.excluded_tools"
     )
     default_severity = Severity.WARNING
 
@@ -636,12 +731,15 @@ class VoiceBeforeModelToolMutation(Rule):
                 file=rel,
                 line=getattr(mutation, "lineno", None),
                 message=(
-                    "Live native-audio voice streaming ignores before_model "
-                    "llm_request mutations"
+                    "Live native-audio voice streaming ignores non-exclusion "
+                    "before_model llm_request mutations (only "
+                    "config.hide_tool() and config.excluded_tools are applied)"
                 ),
                 fix=(
-                    "Configure channel-specific tools/prompts statically or"
-                    " move dynamic gating into before_tool_callback."
+                    "Use llm_request.config.hide_tool() / "
+                    "llm_request.config.excluded_tools for dynamic tool "
+                    "gating, or configure channel-specific prompts/tools "
+                    "statically."
                 ),
             )
             for mutation in visitor.mutations
