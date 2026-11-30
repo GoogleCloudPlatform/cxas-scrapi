@@ -926,12 +926,12 @@ def test_dict_child_agents_resolved_across_s014_to_s018(
     assert UnusedGuardrail().check(app_json, "", ctx) == []
     assert AgentRefSelfOrOrphan().check(app_json, "", ctx) == []
 
-    # Cycle via dict childAgents is caught by S014
+    # Cycle via dict childAgents is caught by S014 (fresh context for mutated disk state)
     _write_json(
         tmp_path / "agents" / "returns" / "returns.json",
         {"displayName": "Returns", "childAgents": [{"displayName": "Root"}]},
     )
-    cycle_res = AgentTreeCycle().check(app_json, "", ctx)
+    cycle_res = AgentTreeCycle().check(app_json, "", _ctx(tmp_path))
     assert [r.rule_id for r in cycle_res] == ["S014"]
 
 

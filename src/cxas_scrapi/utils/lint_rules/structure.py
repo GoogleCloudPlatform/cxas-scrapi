@@ -42,15 +42,12 @@ from cxas_scrapi.utils.linter import (
     ToolsetValidationBehavior,
     _build_agent_ref_resolver,
     _load_config_dict,
-    collect_attached_guardrails,
-    discover_local_resources,
     find_agent_config,
     get_toolset_tools,
     load_structured_config,
     match_local_resources,
+    normalize_path,
     rel_to_project,
-    resolve_agent_graph,
-    resolve_app_root,
     resolve_safe_app_file,
     rule,
 )
@@ -1031,17 +1028,17 @@ class AgentTreeCycle(Rule):
     name = "agent-tree-cycle"
     description = "Agent childAgents hierarchy must form an acyclic tree"
     default_severity = Severity.ERROR
-    target = "app_config"
+    target = "app"
 
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        app_root = resolve_app_root(file_path, context)
-        graph = resolve_agent_graph(app_root)
+        graph = context.get_workspace(file_path).agent_graph
         if not graph.cycles:
             return []
 
-        rel = rel_to_project(file_path, context)
+        report_path = graph.app_config_path or file_path
+        rel = rel_to_project(report_path, context)
         return [
             self.make_result(
                 file=rel,
@@ -1063,13 +1060,12 @@ class OrphanedAgent(Rule):
     name = "orphaned-agent"
     description = "Every agent under agents/ is reachable from rootAgent"
     default_severity = Severity.WARNING
-    target = "app_config"
+    target = "app"
 
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        app_root = resolve_app_root(file_path, context)
-        graph = resolve_agent_graph(app_root)
+        graph = context.get_workspace(file_path).agent_graph
         if graph.root_agent_dir is None:
             return []
 
@@ -1168,17 +1164,17 @@ class UnusedToolset(Rule):
         "agent"
     )
     default_severity = Severity.WARNING
-    target = "app_config"
+    target = "app"
 
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        app_root = resolve_app_root(file_path, context)
-        resources = discover_local_resources(app_root, "toolsets")
+        ws = context.get_workspace(file_path)
+        resources = ws.local_resources("toolsets")
         if not resources:
             return []
 
-        graph = resolve_agent_graph(app_root)
+        graph = ws.agent_graph
         refs_by_resource: dict[LocalResource, set[str]] = defaultdict(set)
         for agent_name, cfg in sorted(graph.agent_configs.items()):
             raw_toolsets = cfg.get("toolsets")
@@ -1218,20 +1214,18 @@ class UnusedGuardrail(Rule):
         "one reachable agent"
     )
     default_severity = Severity.WARNING
-    target = "app_config"
+    target = "app"
 
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        app_root = resolve_app_root(file_path, context)
-        resources = discover_local_resources(app_root, "guardrails")
+        ws = context.get_workspace(file_path)
+        resources = ws.local_resources("guardrails")
         if not resources:
             return []
 
-        graph = resolve_agent_graph(app_root)
-        app_referenced, agent_refs = collect_attached_guardrails(
-            graph, resources
-        )
+        graph = ws.agent_graph
+        app_referenced, agent_refs = ws.attached_guardrails
         return _report_unused_resources(
             self,
             resources,
@@ -1292,7 +1286,7 @@ class AgentRefSelfOrOrphan(Rule):
         "or an orphaned/unreachable agent via {@AGENT:}"
     )
     default_severity = Severity.WARNING
-    target = "app_config"
+    target = "app"
 
     def _scan_instruction_refs(
         self,
@@ -1350,8 +1344,8 @@ class AgentRefSelfOrOrphan(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        app_root = resolve_app_root(file_path, context)
-        graph = resolve_agent_graph(app_root)
+        ws = context.get_workspace(file_path)
+        graph = ws.agent_graph
         if not graph.agent_dirs:
             return []
 
@@ -1361,7 +1355,7 @@ class AgentRefSelfOrOrphan(Rule):
         results: list[LintResult] = []
         for agent_name, agent_dir in sorted(graph.agent_dirs.items()):
             loaded = _read_agent_instruction(
-                app_root, agent_name, agent_dir, graph, context
+                ws.app_root, agent_name, agent_dir, graph, context
             )
             if loaded is None:
                 continue
@@ -1406,14 +1400,33 @@ def _extract_guardrail_prompts(data: dict) -> list[str]:
     return prompts
 
 
+def _is_app_target(file_path: Path, context: LintContext) -> bool:
+    """Return True if ``file_path`` targets an app root, not one guardrail."""
+    if file_path.name in APP_CONFIG_NAMES:
+        return True
+    if not file_path.is_dir():
+        return False
+    target = normalize_path(file_path)
+    if context.app_root is not None and target == normalize_path(
+        context.app_root
+    ):
+        return True
+    if (
+        target == normalize_path(context.app_dir)
+        and target.parent.name != "guardrails"
+    ):
+        return True
+    return any((file_path / name).exists() for name in APP_CONFIG_NAMES)
+
+
 def _iter_guardrail_config_paths(
     file_path: Path, context: LintContext
 ) -> list[Path]:
-    """Return guardrail config paths for an app_config or direct target."""
-    if file_path.name in APP_CONFIG_NAMES:
-        app_root = resolve_app_root(file_path, context)
+    """Return guardrail config paths for an app or direct guardrail path."""
+    if _is_app_target(file_path, context):
+        ws = context.get_workspace(file_path)
         paths: list[Path] = []
-        for res in discover_local_resources(app_root, "guardrails"):
+        for res in ws.local_resources("guardrails"):
             if res.report_path.is_dir():
                 for ext in CONFIG_EXTENSIONS:
                     paths.extend(sorted(res.report_path.glob(f"*{ext}")))
@@ -1434,7 +1447,7 @@ def _iter_guardrail_config_paths(
 @rule("structure")
 class GuardrailJinjaSyntax(Rule):
     id = "S019"
-    target = "app_config"
+    target = "app"
     name = "guardrail-jinja-syntax"
     description = "Detects Jinja tokens inside guardrail policy prompts."
     default_severity = Severity.ERROR

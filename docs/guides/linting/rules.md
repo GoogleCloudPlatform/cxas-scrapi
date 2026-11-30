@@ -176,7 +176,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | C012 | `after-model-unreturned-response` | Error | `after_model_callback` mutates or constructs `LlmResponse` without returning it |
     | C018 | `callback-llm-response-traps` | Error | Catches `Part.from_text(partial=...)`, `Part.from_end_session(session_escalated=...)`, `partial=True` hazards, and empty `parts=[]` |
     | C019 | `sandbox-typing-and-imports` | Error | Unimported `typing` annotations, blocked sandbox HTTP/process imports, or `ThreadPoolExecutor` + `tools.*` (callbacks and tools) |
-    | C024 | `voice-before-model-request-mutation` | Warning | Live native-audio voice models ignore `before_model` `llm_request` mutations |
+    | C024 | `voice-before-model-request-mutation` | Warning | Live native-audio voice models ignore `before_model` `llm_request` mutations other than `config.hide_tool()` / `config.excluded_tools` |
 
     ---
 
@@ -256,11 +256,11 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **C024 — voice-before-model-request-mutation**
 
-    Live native-audio voice streaming models (`gemini-2.5-flash-native-audio-preview`, `gemini-3-flash-native-audio`, `gemini-3.0-flash-native-audio-preview`, `gemini-3.1-flash-live`) ignore `before_model_callback` mutations to `llm_request`. Cascaded models (such as `gemini-composite-v1`) are unaffected.
+    Live native-audio voice streaming models (`gemini-2.5-flash-native-audio-preview`, `gemini-3-flash-native-audio`, `gemini-3.0-flash-native-audio-preview`, `gemini-3.1-flash-live`) support tool exclusions via `llm_request.config.hide_tool(...)` and `llm_request.config.excluded_tools` / `excludedTools`, but ignore all other `before_model_callback` mutations to `llm_request` (such as `contents`, `config.system_instruction`, or `config.tools`). Cascaded models (such as `gemini-composite-v1`) are unaffected.
 
-    *Triggers:* A `before_model_callbacks` Python file mutates the `llm_request` argument (assignments, deletions, `hide_tool()`, or list/dict mutators such as `append`/`extend`/`insert`/`pop`/`remove`/`clear`/`update`/`setdefault`) on a live native-audio model.
+    *Triggers:* A `before_model_callbacks` Python file performs a non-exclusion mutation on the `llm_request` argument (assignments, deletions, `setattr`/`delattr`, or list/dict mutators such as `append`/`extend`/`insert`/`pop`/`remove`/`clear`/`update`/`setdefault`) on a live native-audio model. Calls to `config.hide_tool(...)` and mutations to `config.excluded_tools` / `config.excludedTools` are allowed.
 
-    *Fix:* Configure channel-specific tools and prompts statically or move dynamic gating into `before_tool_callback`.
+    *Fix:* Use `llm_request.config.hide_tool()` / `llm_request.config.excluded_tools` for dynamic tool gating, or configure channel-specific prompts and tools statically.
 
 === "T — Tools"
 
