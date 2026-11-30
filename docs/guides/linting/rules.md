@@ -605,7 +605,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
 === "P — Profile-Based Build"
 
-    Rules in the `P` category validate apps built by `cxas build`. `P001` and `P004` use build profile context (resolved automatically from `deployments/*.yaml` plus `--manifests-dir`, or overridden with `--profile` and `--channel`). Without profile context those two rules are skipped cleanly.
+    Rules in the `P` category validate apps built by `cxas build` and are gated behind `CXAS_EXPERIMENTAL_PROFILES=1` (along with the `--manifests-dir`, `--profile`, and `--channel` flags on `cxas lint`). `P001` and `P004` use build profile context (resolved automatically from `deployments/*.yaml` plus `--manifests-dir`, or overridden with `--profile` and `--channel`). Without profile context those two rules are skipped cleanly.
 
     | ID | Name | Default | Description |
     |----|------|---------|-------------|

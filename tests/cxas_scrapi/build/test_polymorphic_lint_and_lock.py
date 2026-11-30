@@ -36,12 +36,27 @@ from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.cli.main import get_parser
 from cxas_scrapi.utils.linter import (
     CES_PLATFORM_SYSTEM_TOOLS,
+    Discovery,
+    LintConfig,
     LintContext,
+    LintReport,
+    build_context,
     build_registry,
     collect_lint_report,
+    run_rules,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture(autouse=True)
+def _enable_experimental_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enable experimental profiles for polymorphic build/lint tests by default.
+
+    Feature-flag gating tests explicitly clear or override
+    ``CXAS_EXPERIMENTAL_PROFILES`` via ``monkeypatch``.
+    """
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
 
 
 def _make_poly_workspace(
@@ -587,11 +602,16 @@ def test_clear_staged_app_lock_preserves_yaml12_no_and_unicode(
     assert "Zürich Nordic App" in raw
 
 
-def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    args: list[str], *, profiles_flag: str | None = "1"
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPATH"] = str(_REPO_ROOT / "src")
-    env["CXAS_EXPERIMENTAL_PROFILES"] = "1"
+    if profiles_flag is None:
+        env.pop("CXAS_EXPERIMENTAL_PROFILES", None)
+    else:
+        env["CXAS_EXPERIMENTAL_PROFILES"] = profiles_flag
     return subprocess.run(
         [sys.executable, "-m", "cxas_scrapi.cli.main", *args],
         capture_output=True,
@@ -2313,3 +2333,508 @@ def test_p004_and_p005_inspect_snake_case_yaml_and_flat_configs(
     # P005: app.yaml, root_agent.yaml, web_only_agent.yaml, g1 llm_policy,
     # g1 custom_policy, kb rewriter, kb summarizer = 7
     assert len(p005) == 7
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "mutator"),
+    [
+        (
+            "app.json",
+            lambda d: d.__setitem__("modelSettings", "bad-string"),
+        ),
+        (
+            "agents/root_agent/root_agent.json",
+            lambda d: d.__setitem__("modelSettings", [1, 2]),
+        ),
+        (
+            "guardrails/brand_guard/brand_guard.json",
+            lambda d: d["llmPolicy"].__setitem__("modelSettings", 99),
+        ),
+        (
+            "tools/kb_search/kb_search.json",
+            lambda d: d["dataStoreTool"]["modalityConfigs"][0][
+                "rewriterConfig"
+            ].__setitem__("modelSettings", "bad"),
+        ),
+    ],
+)
+def test_build_rejects_non_mapping_model_settings_instead_of_overwriting(
+    tmp_path: Path,
+    rel_path: str,
+    mutator: object,
+) -> None:
+    """Model pinning must raise BuildError on non-mapping modelSettings instead
+    of silently overwriting malformed config values before V001 validation."""
+    core_dir, manifests_dir = _make_poly_workspace(
+        tmp_path,
+        models={
+            "agent": "gemini-3.5-flash",
+            "guardrail": "gemini-3.5-flash-lite",
+            "data_store": "gemini-3.5-flash-lite",
+        },
+    )
+    target = core_dir / rel_path
+    data = json.loads(target.read_text(encoding="utf-8"))
+    mutator(data)  # type: ignore[operator]
+    target.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(BuildError, match=r"modelSettings|model_settings"):
+        build_app(
+            core_dir,
+            manifests_dir,
+            "brand_1",
+            "WEB",
+            "prod",
+            tmp_path / "built_bad_ms",
+        )
+
+
+def test_p004_catches_transfer_rules_resource_paths_and_tool_containers(
+    tmp_path: Path,
+) -> None:
+    """P004 detects pruned agents/tools in transferRules, resource-path forms,
+    dict-form tools, tool container names, environment.json, and instructions."""
+    core_dir, manifests_dir = _make_poly_workspace(
+        tmp_path,
+        models={
+            "agent": "gemini-3.5-flash",
+            "guardrail": "gemini-3.5-flash-lite",
+            "data_store": "gemini-3.5-flash-lite",
+        },
+    )
+    out_dir = tmp_path / "built_voice"
+    build_app(
+        core_dir,
+        manifests_dir,
+        "brand_1",
+        "VOICE_TELEPHONY",
+        "prod",
+        out_dir,
+    )
+
+    app_cfg = out_dir / "app.json"
+    app_data = json.loads(app_cfg.read_text(encoding="utf-8"))
+    app_data["rootAgent"] = (
+        "projects/p/locations/us/apps/a/agents/web_only_agent"
+    )
+    app_cfg.write_text(json.dumps(app_data), encoding="utf-8")
+
+    root_cfg = out_dir / "agents" / "root_agent" / "root_agent.json"
+    root_data = json.loads(root_cfg.read_text(encoding="utf-8"))
+    root_data["childAgents"] = ["agents/web_only_agent"]
+    root_data["transferRules"] = [{"childAgent": "web_only_agent"}]
+    root_data["transfer_rules"] = [{"child_agent": "agents/web_only_agent"}]
+    root_data["tools"] = [
+        "tools/disabled_tool",
+        {"name": "disabled_tool"},
+    ]
+    root_cfg.write_text(json.dumps(root_data), encoding="utf-8")
+
+    (out_dir / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Use {@TOOL: tools/disabled_tool} or {@AGENT: agents/web_only_agent}.\n",
+        encoding="utf-8",
+    )
+
+    alias_tool = out_dir / "tools" / "alias_dir"
+    alias_tool.mkdir(parents=True)
+    (alias_tool / "alias_dir.json").write_text(
+        json.dumps(
+            {
+                "name": "projects/p/locations/us/apps/a/tools/disabled_tool",
+                "pythonFunction": {"name": "disabled_tool"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (out_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "tools/disabled_tool": {"url": "https://example.com"}
+                },
+                "agents": [{"name": "web_only_agent"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    p004_rule = build_registry().get("P004")
+    assert p004_rule is not None
+    ctx = LintContext(
+        project_root=out_dir,
+        app_dir=out_dir,
+        evals_dir=out_dir / "evals",
+        app_root=out_dir,
+        manifests_dir=manifests_dir,
+    )
+    results = p004_rule.check(out_dir / "app.json", "", ctx)
+    pairs = [(r.file, r.message) for r in results]
+    assert any(f == "app.json" and "web_only_agent" in m for f, m in pairs), (
+        pairs
+    )
+    assert any(
+        "root_agent.json" in f and "web_only_agent" in m for f, m in pairs
+    ), pairs
+    assert any(
+        "root_agent.json" in f and "disabled_tool" in m for f, m in pairs
+    ), pairs
+    assert any("alias_dir" in f and "disabled_tool" in m for f, m in pairs), (
+        pairs
+    )
+    assert any(
+        f == "environment.json" and "disabled_tool" in m for f, m in pairs
+    ), pairs
+    assert any(
+        f == "environment.json" and "web_only_agent" in m for f, m in pairs
+    ), pairs
+    assert any(
+        "instruction.txt" in f and "disabled_tool" in m for f, m in pairs
+    ), pairs
+    assert any(
+        "instruction.txt" in f and "web_only_agent" in m for f, m in pairs
+    ), pairs
+    # 1 rootAgent + 1 childAgents + 2 transferRules/transfer_rules + 2 tools
+    # + 1 alias_dir tool + 2 environment.json + 2 instruction refs = 11
+    assert len(results) >= 11, pairs
+
+
+def test_governed_push_packages_before_unlocking_live_app(
+    tmp_path: Path,
+) -> None:
+    """Local packaging failures must fail fast without unlocking a live
+    locked CES app."""
+    target_name = "projects/p/locations/us/apps/locked_prod"
+    apps_client = MagicMock()
+    live = MagicMock()
+    live.locked = True
+    apps_client.get_app.return_value = live
+
+    with pytest.raises(SystemExit) as exc:
+        cli_app._app_push(
+            app_dir=str(tmp_path / "missing_app_dir"),
+            apps_client=apps_client,
+            target_app_name=target_name,
+            identifier=target_name,
+            display_name="App",
+        )
+    assert exc.value.code == 1
+    assert apps_client.update_app.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--profile", ""],
+        ["--channel", ""],
+    ],
+)
+def test_lint_rejects_empty_profile_and_channel_flags(
+    tmp_path: Path, extra_args: list[str]
+) -> None:
+    """Explicit empty --profile '' or --channel '' must fail loudly instead of
+    silently falling back to deployments/*.yaml."""
+    core_dir, manifests_dir = _make_poly_workspace(
+        tmp_path,
+        models={
+            "agent": "gemini-3.5-flash",
+            "guardrail": "gemini-3.5-flash-lite",
+            "data_store": "gemini-3.5-flash-lite",
+        },
+    )
+    out_dir = tmp_path / "built_web"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
+
+    proc = _run_cli(
+        [
+            "lint",
+            "--app-dir",
+            str(out_dir),
+            "--manifests-dir",
+            str(manifests_dir),
+            *extra_args,
+            "--rule",
+            "P001,P004",
+            "--json",
+        ]
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+
+
+def test_guardrail_config_iteration_skips_hidden_dotfiles(
+    tmp_path: Path,
+) -> None:
+    """Hidden dotfiles inside guardrail directories are ignored by model
+    pinning and P005."""
+    core_dir, manifests_dir = _make_poly_workspace(
+        tmp_path,
+        models={
+            "agent": "gemini-3.5-flash",
+            "guardrail": "gemini-3.5-flash-lite",
+            "data_store": "gemini-3.5-flash-lite",
+        },
+    )
+    out_dir = tmp_path / "built_gr"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
+
+    hidden_dir = out_dir / "guardrails" / "custom"
+    hidden_dir.mkdir(parents=True)
+    (hidden_dir / ".backup.json").write_text(
+        json.dumps(
+            {"llmPolicy": {"modelSettings": {"model": "gemini-2.0-flash"}}}
+        ),
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(out_dir, manifests_dir=manifests_dir)
+    p005 = [r for r in rep.results if r.rule_id == "P005"]
+    assert p005 == [], p005
+
+
+def test_governed_push_import_warnings_restores_lock_only_when_previously_locked(
+    tmp_path: Path,
+) -> None:
+    """When ImportAppResponse contains warnings (exit 1), a previously locked
+    target is re-locked while a previously unlocked target stays unlocked."""
+    app_dir = tmp_path / "locked_bundle"
+    (app_dir / "agents" / "root").mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root", "locked": True}),
+        encoding="utf-8",
+    )
+    (app_dir / "agents" / "root" / "root.json").write_text(
+        json.dumps({"displayName": "root"}), encoding="utf-8"
+    )
+    target_name = "projects/p/locations/us/apps/warn_app"
+
+    for initially_locked, expected_updates in (
+        (True, [{"locked": False}, {"locked": True}]),
+        (False, []),
+    ):
+        apps_client = MagicMock()
+        live = MagicMock()
+        live.locked = initially_locked
+        apps_client.get_app.return_value = live
+        resp = MagicMock()
+        resp.result.return_value.name = target_name
+        resp.result.return_value.warnings = ["Resource rejected"]
+        apps_client.import_app.return_value = resp
+
+        with pytest.raises(SystemExit) as exc:
+            cli_app._app_push(
+                app_dir=str(app_dir),
+                apps_client=apps_client,
+                target_app_name=target_name,
+                identifier=target_name,
+                display_name="App",
+            )
+        assert exc.value.code == 1
+        assert [
+            c.kwargs for c in apps_client.update_app.call_args_list
+        ] == expected_updates
+
+
+def test_governed_push_supports_app_yml_without_mutating_source(
+    tmp_path: Path,
+) -> None:
+    """Governed lock push clears locked in staged app.yml, locks after import,
+    and leaves the local app.yml untouched."""
+    app_dir = tmp_path / "yml_bundle"
+    (app_dir / "agents" / "root").mkdir(parents=True)
+    src_yml = app_dir / "app.yml"
+    src_yml.write_text(
+        "displayName: Yml App\nrootAgent: root\nlocked: true\n",
+        encoding="utf-8",
+    )
+    (app_dir / "agents" / "root" / "root.json").write_text(
+        json.dumps({"displayName": "root"}), encoding="utf-8"
+    )
+    target_name = "projects/p/locations/us/apps/yml_app"
+
+    staged_locked: list[object] = []
+
+    def _capture_import(
+        app_name: str, app_content: bytes, conflict_strategy: str | None = None
+    ) -> MagicMock:
+        with zipfile.ZipFile(io.BytesIO(app_content)) as zf:
+            doc = yaml.safe_load(zf.read("agent/app.yml").decode("utf-8"))
+            staged_locked.append(doc.get("locked"))
+        lro = MagicMock()
+        lro.result.return_value.name = app_name
+        lro.result.return_value.warnings = []
+        return lro
+
+    apps_client = MagicMock()
+    live = MagicMock()
+    live.locked = False
+    apps_client.get_app.return_value = live
+    apps_client.import_app.side_effect = _capture_import
+
+    result = cli_app._app_push(
+        app_dir=str(app_dir),
+        apps_client=apps_client,
+        target_app_name=target_name,
+        identifier=target_name,
+        display_name="Yml App",
+    )
+    assert result == target_name
+    assert staged_locked == [False]
+    assert yaml.safe_load(src_yml.read_text(encoding="utf-8"))["locked"] is True
+    assert [c.kwargs for c in apps_client.update_app.call_args_list] == [
+        {"locked": True}
+    ]
+
+
+def _make_ga_app_with_profile_violations(tmp_path: Path) -> Path:
+    """Create a plain GA app that would trigger P002, P003, and P005 if
+    experimental profiles were enabled, plus cxaslint.yaml forcing P005 on."""
+    app_dir = tmp_path / "ga_app"
+    (app_dir / "agents" / "root_agent").mkdir(parents=True)
+    tool_names = [f"tool_{i}" for i in range(25)]
+    for tname in tool_names:
+        tdir = app_dir / "tools" / tname
+        tdir.mkdir(parents=True)
+        (tdir / f"{tname}.json").write_text(
+            json.dumps({"displayName": tname}), encoding="utf-8"
+        )
+    (app_dir / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Plain GA App",
+                "rootAgent": "root_agent",
+                "modelSettings": {"model": "gemini-2.5-flash"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "tools": tool_names,
+                "modelSettings": {"model": "gemini-2.5-flash"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Plain GA text containing @@foo@@ and {@startChannel_WEB}.\n",
+        encoding="utf-8",
+    )
+    return app_dir
+
+
+@pytest.mark.parametrize("flag_value", [None, "", "0", "false"])
+def test_profiles_flag_off_hides_cli_flags_and_polymorphic_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_value: str | None,
+) -> None:
+    """When CXAS_EXPERIMENTAL_PROFILES is unset or falsy, CLI lint flags and
+    P001-P005 rules remain hidden and inactive across CLI and Python APIs."""
+    if flag_value is None:
+        monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
+    else:
+        monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", flag_value)
+
+    help_proc = _run_cli(["lint", "--help"], profiles_flag=flag_value)
+    assert help_proc.returncode == 0
+    for hidden_flag in ("--manifests-dir", "--profile", "--channel"):
+        assert hidden_flag not in help_proc.stdout
+
+    reject_proc = _run_cli(
+        ["lint", "--app-dir", str(tmp_path), "--manifests-dir", str(tmp_path)],
+        profiles_flag=flag_value,
+    )
+    assert reject_proc.returncode == 2  # noqa: PLR2004
+
+    list_proc = _run_cli(["lint", "--list-rules"], profiles_flag=flag_value)
+    assert list_proc.returncode == 0
+    for pid in ("P001", "P002", "P003", "P004", "P005"):
+        assert pid not in list_proc.stdout
+
+    app_dir = _make_ga_app_with_profile_violations(tmp_path)
+    (app_dir / "cxaslint.yaml").write_text(
+        "rules:\n  P002: error\n  P003: error\n  P005: error\n",
+        encoding="utf-8",
+    )
+
+    # Full CLI lint and explicit --rule P005 must produce zero P001-P005 hits.
+    full_proc = _run_cli(
+        ["lint", "--app-dir", str(app_dir), "--json"],
+        profiles_flag=flag_value,
+    )
+    full_items = json.loads(full_proc.stdout)
+    assert not [r for r in full_items if r["rule_id"].startswith("P")]
+
+    explicit_proc = _run_cli(
+        ["lint", "--app-dir", str(app_dir), "--rule", "P005", "--json"],
+        profiles_flag=flag_value,
+    )
+    assert explicit_proc.returncode == 0
+    assert json.loads(explicit_proc.stdout) == []
+
+    # Programmatic registry, run_rules, collect_lint_report, and app_lint.
+    registry = build_registry()
+    for pid in ("P001", "P002", "P003", "P004", "P005"):
+        assert registry.get(pid) is None
+
+    config = LintConfig.load(app_dir)
+    discovery = Discovery(app_dir, app_dir / "evals")
+    ctx = build_context(app_dir, config, discovery)
+    rep = LintReport()
+    run_rules(registry, config, ctx, discovery, rep, specific_rules={"P005"})
+    assert rep.results == []
+
+    collected = collect_lint_report(app_dir, manifests_dir=tmp_path / "missing")
+    assert not [r for r in collected.results if r.rule_id.startswith("P")]
+
+    # app_lint ignores injected profile args when flag is OFF.
+    fake_args = argparse.Namespace(
+        app_dir=str(app_dir),
+        manifests_dir=str(tmp_path / "missing_manifests"),
+        profile="nonexistent",
+        channel="WEB",
+        rule="P005",
+        json_output=True,
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli_app.app_lint(fake_args)
+    assert exc.value.code == 0
+
+
+@pytest.mark.parametrize("flag_value", ["1", "true", "yes"])
+def test_profiles_flag_on_enables_cli_flags_and_polymorphic_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_value: str,
+) -> None:
+    """When CXAS_EXPERIMENTAL_PROFILES is truthy, CLI lint flags and
+    P001-P005 rules are exposed and enforce violations."""
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", flag_value)
+
+    help_proc = _run_cli(["lint", "--help"], profiles_flag=flag_value)
+    assert help_proc.returncode == 0
+    for visible_flag in ("--manifests-dir", "--profile", "--channel"):
+        assert visible_flag in help_proc.stdout
+
+    list_proc = _run_cli(["lint", "--list-rules"], profiles_flag=flag_value)
+    assert list_proc.returncode == 0
+    for pid in ("P001", "P002", "P003", "P004", "P005"):
+        assert pid in list_proc.stdout
+
+    app_dir = _make_ga_app_with_profile_violations(tmp_path)
+    lint_proc = _run_cli(
+        [
+            "lint",
+            "--app-dir",
+            str(app_dir),
+            "--rule",
+            "P002,P003,P005",
+            "--json",
+        ],
+        profiles_flag=flag_value,
+    )
+    assert lint_proc.returncode == 1
+    found_ids = {item["rule_id"] for item in json.loads(lint_proc.stdout)}
+    assert found_ids == {"P002", "P003", "P005"}

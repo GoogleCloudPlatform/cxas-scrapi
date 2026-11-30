@@ -208,12 +208,14 @@ def test_rule_decorator_deduplication() -> None:
     _REGISTERED_IDS.discard(("XDUP001", "test_dedup"))
 
 
-def test_reset_registry() -> None:
+def test_reset_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """reset_registry() clears all registered rules."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
         _REGISTERED_IDS,
         _RULE_REGISTRY,
     )
+
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
 
     # Ensure there are rules registered
     registry = build_registry()
@@ -247,7 +249,13 @@ def test_reset_registry() -> None:
 
     registry_restored = build_registry()
     assert len(registry_restored.all_rules()) == initial_count
-    assert len(registry_restored.all_rules()) == 113  # noqa: PLR2004
+    assert len(registry_restored.all_rules()) == 108  # noqa: PLR2004
+
+    # Dynamic toggle to experimental profiles ON exposes P001-P005 without reload.
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    assert len(build_registry().all_rules()) == 113  # noqa: PLR2004
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
+    assert len(build_registry().all_rules()) == 108  # noqa: PLR2004
 
 
 # ── LintConfig ───────────────────────────────────────────────────────────
@@ -546,10 +554,24 @@ def test_discovery_filtering(tmp_path: typing.Any) -> None:
 # ── Runner ───────────────────────────────────────────────────────────────
 
 
-def test_build_registry_all_rules() -> None:
-    registry = build_registry()
-    all_rules = registry.all_rules()
-    assert len(all_rules) == 113  # noqa: PLR2004
+def test_build_registry_all_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
+    ga_registry = build_registry()
+    assert len(ga_registry.all_rules()) == 108  # noqa: PLR2004
+    for pid in ("P001", "P002", "P003", "P004", "P005"):
+        assert ga_registry.get(pid) is None
+
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    profiles_registry = build_registry()
+    assert len(profiles_registry.all_rules()) == 113  # noqa: PLR2004
+    for pid in ("P001", "P002", "P003", "P004", "P005"):
+        assert profiles_registry.get(pid) is not None
+
+    # Disabling the flag dynamically hides P001-P005 even on an existing registry.
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
+    assert len(profiles_registry.all_rules()) == 108  # noqa: PLR2004
+    for pid in ("P001", "P002", "P003", "P004", "P005"):
+        assert profiles_registry.get(pid) is None
 
 
 def test_build_context(tmp_path: typing.Any) -> None:

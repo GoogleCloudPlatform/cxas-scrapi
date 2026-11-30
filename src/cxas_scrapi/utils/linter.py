@@ -35,6 +35,7 @@ from pathlib import Path
 
 import yaml
 
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
@@ -311,6 +312,7 @@ class Rule(ABC):
     category: str = ""
     target: str = ""
     models: list[str] | None = None
+    requires_profiles: bool = False
 
     def is_applicable_for_model(self, model: str | None) -> bool:
         """Check if this rule is applicable for the given model.
@@ -404,9 +406,18 @@ def rule(
     return decorator
 
 
+def _is_rule_active(rule_obj: Rule) -> bool:
+    """Return True when a rule is active under current feature flags."""
+    return not rule_obj.requires_profiles or is_profiles_enabled()
+
+
 def get_registered_rules() -> dict[str, list[Rule]]:
-    """Return all auto-registered rules, keyed by category."""
-    return dict(_RULE_REGISTRY)
+    """Return all active auto-registered rules, keyed by category."""
+    return {
+        cat: active
+        for cat, rules in _RULE_REGISTRY.items()
+        if (active := [r for r in rules if _is_rule_active(r)])
+    }
 
 
 def reset_registry() -> None:
@@ -613,12 +624,18 @@ class RuleRegistry:
 
     def get(self, rule_id: str) -> Rule | None:
         for (rid, _cat), r in self._rules.items():
-            if rid == rule_id:
+            if rid == rule_id and _is_rule_active(r):
                 return r
         return None
 
     def all_rules(self) -> list[Rule]:
-        return sorted(self._rules.values(), key=lambda r: (r.id, r.category))
+        return [
+            r
+            for r in sorted(
+                self._rules.values(), key=lambda r: (r.id, r.category)
+            )
+            if _is_rule_active(r)
+        ]
 
     def rules_for_category(self, category: str) -> list[Rule]:
         return [r for r in self.all_rules() if r.category == category]
@@ -1273,6 +1290,8 @@ def run_rules(
     """Run lint rules against discovered files."""
 
     def should_run(rule_obj: typing.Any) -> bool:
+        if not _is_rule_active(rule_obj):
+            return False
         if specific_rules and rule_obj.id not in specific_rules:
             return False
         if model_only and not rule_obj.models:

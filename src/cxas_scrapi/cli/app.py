@@ -41,6 +41,7 @@ from cxas_scrapi.utils.env_vars import (
     preserve_env_var_placeholders_on_pull,
     preserve_tool_and_toolset_env_vars_on_pull,
 )
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     YAML_EXTENSIONS,
@@ -566,31 +567,32 @@ def _is_app_locked(apps_client: Apps | None, app_name: str) -> bool:
         return False
 
 
-def _prepare_push_lock(
+def _unlock_live_app_for_import(
     apps_client: Apps,
     target_app_name: str | None,
     desired_lock: bool | None,
     was_locked: bool,
-) -> tuple[str | None, Any]:
-    relock_target: str | None = None
-    if was_locked and target_app_name:
-        reason = (
-            "unlocking it (bundle declares locked=false)..."
-            if desired_lock is False
-            else "unlocking it for import (it will be re-locked afterwards)..."
-        )
-        print(f"Target app {target_app_name} is locked; {reason}")
-        apps_client.update_app(target_app_name, locked=False)
-        relock_target = target_app_name
+) -> str | None:
+    if not (was_locked and target_app_name):
+        return None
+    reason = (
+        "unlocking it (bundle declares locked=false)..."
+        if desired_lock is False
+        else "unlocking it for import (it will be re-locked afterwards)..."
+    )
+    print(f"Target app {target_app_name} is locked; {reason}")
+    apps_client.update_app(target_app_name, locked=False)
+    return target_app_name
 
-    post_stage_hook = None
-    if desired_lock is True:
-        post_stage_hook = _clear_staged_app_lock
-        print(
-            "Bundle declares locked=true (governed lock): importing with "
-            "locked=false and applying the lock after import."
-        )
-    return relock_target, post_stage_hook
+
+def _stage_hook_for_lock(desired_lock: bool | None) -> Any:
+    if desired_lock is not True:
+        return None
+    print(
+        "Bundle declares locked=true (governed lock): importing with "
+        "locked=false and applying the lock after import."
+    )
+    return _clear_staged_app_lock
 
 
 def _restore_push_lock(
@@ -619,19 +621,20 @@ def _app_push(
 ) -> str | None:
     """Helper to push an app to CXAS."""
     desired_lock = _bundle_lock_policy(app_dir)
-    was_locked = bool(target_app_name) and _is_app_locked(
-        apps_client, target_app_name
-    )
     relock_target: str | None = None
 
     try:
-        relock_target, post_stage_hook = _prepare_push_lock(
-            apps_client, target_app_name, desired_lock, was_locked
-        )
+        # Package and validate the local bundle before mutating remote lock.
         app_content = _package_app_for_push(
             app_dir,
             env_file,
-            post_stage_hook=post_stage_hook,
+            post_stage_hook=_stage_hook_for_lock(desired_lock),
+        )
+        was_locked = bool(target_app_name) and _is_app_locked(
+            apps_client, target_app_name
+        )
+        relock_target = _unlock_live_app_for_import(
+            apps_client, target_app_name, desired_lock, was_locked
         )
 
         # If no target is specified, the SDK creates a new app with the
@@ -852,6 +855,32 @@ def apps_get(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _check_channel_context_error(
+    loaded: Any,
+    profile_id: str | None,
+    channel: str | None,
+    app_root: Path,
+) -> str | None:
+    if channel is None:
+        return None
+    if not channel.strip():
+        return "Channel must be a non-empty string."
+    eff_profile = profile_id
+    if not eff_profile:
+        from cxas_scrapi.utils.lint_rules.polymorphic import (  # noqa: PLC0415
+            _deployment_metadata,
+        )
+
+        eff_profile, _ = _deployment_metadata(app_root)
+    policy = loaded.policies.get(eff_profile) if eff_profile else None
+    if policy is not None and channel not in policy.channels:
+        return (
+            f"Unknown channel '{channel}' for profile '{eff_profile}'. "
+            f"Known channels: {sorted(policy.channels)}"
+        )
+    return None
+
+
 def _check_manifests_context_error(
     manifests_dir: Path,
     profile_id: str | None,
@@ -869,27 +898,15 @@ def _check_manifests_context_error(
         loaded = load_manifests(manifests_dir)
     except ManifestError as exc:
         return f"Failed to load manifests from '{manifests_dir}': {exc}"
-    if profile_id and profile_id not in loaded.profiles:
-        return (
-            f"Unknown profile '{profile_id}'. Known profiles: "
-            f"{sorted(loaded.profiles)}"
-        )
-    if not channel:
-        return None
-    eff_profile = profile_id
-    if not eff_profile:
-        from cxas_scrapi.utils.lint_rules.polymorphic import (  # noqa: PLC0415
-            _deployment_metadata,
-        )
-
-        eff_profile, _ = _deployment_metadata(app_root)
-    policy = loaded.policies.get(eff_profile) if eff_profile else None
-    if policy is not None and channel not in policy.channels:
-        return (
-            f"Unknown channel '{channel}' for profile '{eff_profile}'. "
-            f"Known channels: {sorted(policy.channels)}"
-        )
-    return None
+    if profile_id is not None:
+        if not profile_id.strip():
+            return "Profile ID must be a non-empty string."
+        if profile_id not in loaded.profiles:
+            return (
+                f"Unknown profile '{profile_id}'. Known profiles: "
+                f"{sorted(loaded.profiles)}"
+            )
+    return _check_channel_context_error(loaded, profile_id, channel, app_root)
 
 
 def _validate_lint_manifests_context(
@@ -918,6 +935,24 @@ def _validate_lint_manifests_context(
     else:
         print(f"ERROR: {manifests_err}", file=sys.stderr)
     sys.exit(1)
+
+
+def _configure_lint_profile_context(
+    context: Any,
+    args: argparse.Namespace,
+    app_root: Path,
+    *,
+    json_output: bool,
+) -> None:
+    if not is_profiles_enabled():
+        return
+    manifests_arg = getattr(args, "manifests_dir", None)
+    context.manifests_dir = (
+        Path(manifests_arg).resolve() if manifests_arg else None
+    )
+    context.profile_id = getattr(args, "profile", None)
+    context.channel = getattr(args, "channel", None)
+    _validate_lint_manifests_context(context, app_root, json_output=json_output)
 
 
 def app_lint(args: argparse.Namespace) -> None:
@@ -1027,14 +1062,8 @@ def app_lint(args: argparse.Namespace) -> None:
         model_override=model_override,
         env_file=resolved_env_file,
     )
-    manifests_arg = getattr(args, "manifests_dir", None)
-    context.manifests_dir = (
-        Path(manifests_arg).resolve() if manifests_arg else None
-    )
-    context.profile_id = getattr(args, "profile", None)
-    context.channel = getattr(args, "channel", None)
-    _validate_lint_manifests_context(
-        context, discovery.app_root, json_output=json_output
+    _configure_lint_profile_context(
+        context, args, discovery.app_root, json_output=json_output
     )
 
     if not json_output:

@@ -220,10 +220,10 @@ as `NO`, `no`, `yes`, `on`, and `off` stay strings). Standalone commands
 (`cxas push` and `cxas lint`) retain standard YAML 1.1 parsing for backward
 compatibility.
 
-Lint a built profile/channel app with polymorphic rules `P001`–`P005`:
+Lint a built profile/channel app with polymorphic rules `P001`–`P005` (requires `CXAS_EXPERIMENTAL_PROFILES=1` for `P001`–`P005` and the `--manifests-dir`, `--profile`, and `--channel` flags):
 
 ```bash
-cxas lint \
+CXAS_EXPERIMENTAL_PROFILES=1 cxas lint \
   --app-dir dist/profile_1/web \
   --manifests-dir manifests/
 ```

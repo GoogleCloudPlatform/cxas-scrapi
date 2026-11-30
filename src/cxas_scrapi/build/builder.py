@@ -2256,7 +2256,9 @@ def _iter_guardrail_configs(out_dir: Path) -> list[Path]:
             found.extend(
                 p
                 for p in sorted(entry.iterdir())
-                if p.is_file() and p.suffix.lower() in CONFIG_EXTENSIONS
+                if not p.name.startswith(".")
+                and p.is_file()
+                and p.suffix.lower() in CONFIG_EXTENSIONS
             )
         elif (
             entry.is_file()
@@ -2273,8 +2275,13 @@ def _set_model(holder: dict[str, Any], model: str) -> None:
         MODEL_SETTINGS_KEYS[0],
     )
     settings = holder.get(ms_key)
-    if not isinstance(settings, dict):
+    if settings is None:
         settings = {}
+    elif not isinstance(settings, dict):
+        raise BuildError(
+            f"Expected '{ms_key}' to be an object/mapping, got "
+            f"{type(settings).__name__}."
+        )
     settings[FIELD_MODEL] = model
     holder[ms_key] = settings
 
@@ -2283,7 +2290,7 @@ def _rewrite_config(
     path: Path, mutator: Callable[[dict[str, Any]], bool]
 ) -> None:
     data = _read_config_strict(path)
-    if isinstance(data, dict) and mutator(data):
+    if isinstance(data, dict) and _wrap(path, mutator, data):
         _write_config(path, data)
 
 
