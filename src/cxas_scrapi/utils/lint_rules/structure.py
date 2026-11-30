@@ -984,7 +984,7 @@ def _is_root_agent_dir(agent_dir: Path, root_identifiers: set[str]) -> bool:
 class AgentContractDoc(Rule):
     """Opt-in rule: require a contract doc for every non-root sub-agent."""
 
-    id = "S014"
+    id = "S021"
     name = "require-agent-contracts"
     description = (
         "Every non-root sub-agent must have a matching <agent_name>.md "

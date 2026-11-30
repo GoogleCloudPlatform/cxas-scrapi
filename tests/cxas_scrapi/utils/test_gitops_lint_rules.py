@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for opt-in GitOps lint rules (S014 and V105)."""
+"""Unit tests for opt-in GitOps lint rules (S021 and V107)."""
 
 from __future__ import annotations
 
@@ -92,20 +92,20 @@ def _run_specific(root: Path, rule_ids: set[str]) -> LintReport:
 
 
 def test_s014_silent_by_default(tmp_path: Path) -> None:
-    """S014 emits zero findings when require_agent_contracts is unset/False."""
+    """S021 emits zero findings when require_agent_contracts is unset/False."""
     _create_sample_app(tmp_path, sub_agents=("billing_agent", "orders_agent"))
     (tmp_path / "cxaslint.yaml").write_text(
         "app_dir: src/agent\n", encoding="utf-8"
     )
 
-    report = _run_specific(tmp_path, {"S014"})
+    report = _run_specific(tmp_path, {"S021"})
     assert report.results == []
 
 
 def test_s014_flags_missing_subagent_contracts_and_passes_when_present(
     tmp_path: Path,
 ) -> None:
-    """S014 flags non-root sub-agents missing contract docs and ignores root."""
+    """S021 flags non-root sub-agents missing contract docs and ignores root."""
     _create_sample_app(tmp_path, sub_agents=("billing_agent", "orders_agent"))
     (tmp_path / "cxaslint.yaml").write_text(
         yaml.safe_dump(
@@ -125,9 +125,9 @@ def test_s014_flags_missing_subagent_contracts_and_passes_when_present(
         "# Billing\n", encoding="utf-8"
     )
 
-    report = _run_specific(tmp_path, {"S014"})
+    report = _run_specific(tmp_path, {"S021"})
     assert len(report.results) == 1
-    assert report.results[0].rule_id == "S014"
+    assert report.results[0].rule_id == "S021"
     assert "orders_agent" in report.results[0].message
     assert "root_agent" not in report.results[0].message
 
@@ -135,12 +135,12 @@ def test_s014_flags_missing_subagent_contracts_and_passes_when_present(
     (contracts_dir / "orders_agent.md").write_text(
         "# Orders\n", encoding="utf-8"
     )
-    report_after = _run_specific(tmp_path, {"S014"})
+    report_after = _run_specific(tmp_path, {"S021"})
     assert report_after.results == []
 
 
 def test_v105_silent_by_default(tmp_path: Path) -> None:
-    """V105 emits zero findings when allowed_variable_prefixes is unset/empty."""
+    """V107 emits zero findings when allowed_variable_prefixes is unset/empty."""
     _create_sample_app(
         tmp_path,
         variables=[
@@ -152,12 +152,12 @@ def test_v105_silent_by_default(tmp_path: Path) -> None:
         "app_dir: src/agent\n", encoding="utf-8"
     )
 
-    report = _run_specific(tmp_path, {"V105"})
+    report = _run_specific(tmp_path, {"V107"})
     assert report.results == []
 
 
 def test_v105_enforces_allowed_variable_prefixes(tmp_path: Path) -> None:
-    """V105 flags declared variables that don't start with an allowed prefix."""
+    """V107 flags declared variables that don't start with an allowed prefix."""
     _create_sample_app(
         tmp_path,
         variables=[
@@ -176,12 +176,12 @@ def test_v105_enforces_allowed_variable_prefixes(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    report = _run_specific(tmp_path, {"V105"})
+    report = _run_specific(tmp_path, {"V107"})
     assert len(report.results) == 1
-    assert report.results[0].rule_id == "V105"
+    assert report.results[0].rule_id == "V107"
     assert "bad_var" in report.results[0].message
 
-    # Fixing app.json clears all V105 findings
+    # Fixing app.json clears all V107 findings
     app_json = tmp_path / "src" / "agent" / "app.json"
     data = json.loads(app_json.read_text(encoding="utf-8"))
     data["variableDeclarations"] = [
@@ -190,5 +190,5 @@ def test_v105_enforces_allowed_variable_prefixes(tmp_path: Path) -> None:
     ]
     app_json.write_text(json.dumps(data), encoding="utf-8")
 
-    report_after = _run_specific(tmp_path, {"V105"})
+    report_after = _run_specific(tmp_path, {"V107"})
     assert report_after.results == []

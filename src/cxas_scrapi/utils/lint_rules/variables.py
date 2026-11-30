@@ -13,13 +13,12 @@
 # limitations under the License.
 
 
-"""Variable-reference lint rules (V100-V106).
-"""Variable-reference lint rules (V100-V105).
+"""Variable-reference lint rules (V100-V107).
 
 Surfaces state/instruction/eval references that target undeclared keys,
 mistyped nested children, or wrong parent objects after a flat→nested
 ``variableDeclarations`` migration. See issue #291 for the bug catalogue.
-Also includes opt-in ``variableDeclarations`` prefix governance (V105).
+Also includes opt-in ``variableDeclarations`` prefix governance (V107).
 """
 
 import ast
@@ -1239,7 +1238,7 @@ class ToolVariableSingleWriter(Rule):
 class VariablePrefixRule(Rule):
     """Opt-in rule: enforce allowed prefixes on declared app variables."""
 
-    id = "V105"
+    id = "V107"
     name = "allowed-variable-prefixes"
     description = (
         "Every variable in app.json/app.yaml variableDeclarations must "

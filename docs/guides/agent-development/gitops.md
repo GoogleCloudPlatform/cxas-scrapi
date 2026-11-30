@@ -59,7 +59,7 @@ This creates:
 
 - **PR/MR title lint & SemVer helper:** Every provider CI pipeline validates PR/MR titles against Conventional Commits, and `scripts/bump-version.py` computes (and with `--apply`, tags) the next `vX.Y.Z` release from commit history.
 - **Tag vs. branch promotion (`--model tags|branches`):** Default `--model tags` uses SemVer tag releases. Teams using long-lived `dev`/`qa`/`main` branches can pass `--model branches` to also scaffold `scripts/promote.sh` and a weekly scheduled promotion workflow (`cxas_promote.yml`, GitLab `promote-dev-to-qa`, or `cloudbuild-promote.yaml`).
-- **Opt-in contract & variable governance:** Uncomment `require_agent_contracts: true` (rule `S014`) or `allowed_variable_prefixes` (rule `V105`) in `cxaslint.yaml` when your team is ready to enforce sub-agent contract docs or session variable naming conventions. Both rules are completely silent by default.
+- **Opt-in contract & variable governance:** Uncomment `require_agent_contracts: true` (rule `S021`) or `allowed_variable_prefixes` (rule `V107`) in `cxaslint.yaml` when your team is ready to enforce sub-agent contract docs or session variable naming conventions. Both rules are completely silent by default.
 
 ---
 

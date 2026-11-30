@@ -971,11 +971,11 @@ app_dir: {app_dir}
 evals_dir: evals/
 
 # --- Opt-in GitOps governance rules (disabled by default) ---
-# Require docs/contracts/<agent_name>.md for every non-root sub-agent (S014):
+# Require docs/contracts/<agent_name>.md for every non-root sub-agent (S021):
 # require_agent_contracts: true
 # contracts_dir: docs/contracts
 
-# Enforce allowed prefixes on app.json variableDeclarations (V105):
+# Enforce allowed prefixes on app.json variableDeclarations (V107):
 # allowed_variable_prefixes:
 #   - user_
 #   - session_
