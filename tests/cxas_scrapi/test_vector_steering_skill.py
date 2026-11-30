@@ -54,6 +54,9 @@ embed_and_sync = _load_module(
 scaffold_tools = _load_module(
     "vs_scaffold_tools", SCRIPTS_DIR / "scaffold_agent_tools.py"
 )
+calibrate_mod = _load_module(
+    "vs_calibrate_thresholds", SCRIPTS_DIR / "calibrate_thresholds.py"
+)
 cf_main = _load_module("vs_cf_main", CF_MAIN_PATH)
 
 
@@ -307,6 +310,7 @@ def test_scaffolded_cxas_app_executes_and_passes_cxas_lint(
         env_key="dev",
         modality="voice",
         target_platform="gecx",
+        routing_mode="tool_call",
         merge_app_vars=True,
         sync_env_json=True,
         wire_steering_agent="Steering_Agent",
@@ -583,6 +587,129 @@ def test_callback_inject_and_fast_route_modes_execute_and_pass_lint(
         f"cxas lint failed for callback_fast_route:\n"
         f"STDOUT:\n{lint_proc.stdout}\nSTDERR:\n{lint_proc.stderr}"
     )
+
+    # Verify generated CXAS TurnEvals YAML structure
+    turn_evals_path = Path(outputs["turn_evals"])
+    assert turn_evals_path.is_file()
+    import yaml  # noqa: PLC0415
+
+    eval_doc = yaml.safe_load(turn_evals_path.read_text(encoding="utf-8"))
+    assert eval_doc["config"]["modality"] == "TEXT"
+    assert len(eval_doc["conversations"]) >= 2
+    assert any(
+        c["expectations"][0]["type"] == "agent_transfer"
+        for c in eval_doc["conversations"]
+    )
+
+
+def test_auto_routing_mode_and_callback_inject_post_update_transfer() -> None:
+    cfg = config_loader.load_vector_steering_config(
+        str(
+            SKILL_DIR / "resources" / "config" / "vector_steering.example.yaml"
+        ),
+        base_dir=str(REPO_ROOT),
+    )
+    catalog_with_targets = config_loader.load_intents_catalog(
+        str(
+            SKILL_DIR / "resources" / "config" / "intents_catalog.example.yaml"
+        ),
+        base_dir=str(REPO_ROOT),
+    )
+    assert (
+        scaffold_tools.resolve_routing_mode("auto", catalog_with_targets)
+        == "callback_fast_route"
+    )
+    for spec in catalog_with_targets.values():
+        spec.target_agent = ""
+    assert (
+        scaffold_tools.resolve_routing_mode("auto", catalog_with_targets)
+        == "callback_inject"
+    )
+
+    # Verify callback_inject transfers deterministically on post-update_intent pass
+    catalog_with_targets["order_status"].target_agent = "Order_Status"
+    cb_code = scaffold_tools.build_before_model_callback_code(
+        cfg, catalog_with_targets, fast_route=False
+    )
+
+    class _Part:
+        def __init__(self, text: str = "", agent: str = "") -> None:
+            self.text = text
+            self.agent = agent
+
+        def text_or_transcript(self) -> str:
+            return self.text
+
+        @classmethod
+        def from_agent_transfer(cls, agent: str) -> _Part:
+            return cls(agent=agent)
+
+    class _Resp:
+        def __init__(self, parts: list[Any]) -> None:
+            self.parts = parts
+
+        @classmethod
+        def from_parts(cls, parts: list[Any]) -> _Resp:
+            return cls(parts=parts)
+
+    cb_ns: dict[str, Any] = {
+        "CallbackContext": Any,
+        "LlmRequest": Any,
+        "LlmResponse": _Resp,
+        "Part": _Part,
+        "tools": SimpleNamespace(),
+    }
+    exec(cb_code, cb_ns)  # noqa: S102
+    state = {
+        "Intent": "order_status",
+        "_vector_steering_state": {
+            "last_callback_query": "Where is my parcel",
+            "last_callback_result": {
+                "processed_action": "DISAMBIGUATION_REQUIRED",
+                "intent": "unknown",
+                "top_matches": [],
+            },
+        },
+    }
+    ctx = SimpleNamespace(
+        state=state,
+        get_last_user_input=lambda: [_Part(text="Where is my parcel")],
+    )
+    req = SimpleNamespace(config=SimpleNamespace(tools=[]))
+    transfer_resp = cb_ns["before_model_callback"](ctx, req)
+    assert transfer_resp is not None
+    assert transfer_resp.parts[0].agent == "Order_Status"
+
+
+def test_offline_threshold_calibrator_selects_optimal_thresholds(
+    tmp_path: Path,
+) -> None:
+    emb_path = tmp_path / "embeddings.json"
+    records = [
+        {"id": "order_status:::1", "embedding": [1.0, 0.0, 0.0, 0.0]},
+        {"id": "order_status:::2", "embedding": [0.98, 0.19, 0.0, 0.0]},
+        {"id": "cancel_order:::1", "embedding": [0.0, 0.0, 1.0, 0.0]},
+        {"id": "cancel_order:::2", "embedding": [0.0, 0.0, 0.99, 0.14]},
+    ]
+    emb_path.write_text(
+        "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+    )
+    report = calibrate_mod.calibrate_thresholds(str(emb_path))
+    assert report["indexed_vectors"] == 4
+    assert report["distinct_intents"] == 2
+    assert report["recommended"]["false_route_pct"] == 0.0
+    assert report["recommended"]["fast_route_pct"] == 100.0
+
+
+def test_skill_scripts_have_no_vertexai_sdk_dependency() -> None:
+    for py_file in sorted(SCRIPTS_DIR.glob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        assert "import vertexai" not in text, (
+            f"{py_file.name} should use Vertex AI REST API instead of vertexai SDK"
+        )
+        assert "from google.cloud import aiplatform" not in text, (
+            f"{py_file.name} should use Vertex AI REST API instead of aiplatform SDK"
+        )
 
 
 def test_skill_markdown_links_resolve() -> None:
