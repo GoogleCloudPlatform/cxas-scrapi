@@ -28,9 +28,10 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import yaml
 
@@ -42,16 +43,51 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    CONFIG_EXTENSIONS,
+    YAML_EXTENSIONS,
+    Yaml12SafeLoader,
+)
 
 _PROFILE_ID_RE = re.compile(r"^[a-z0-9_-]{2,64}$")
 _TEXT_SUFFIXES = (".txt", ".json", ".yaml", ".yml", ".py")
-_CONFIG_SUFFIXES = (".json", ".yaml", ".yml")
 # Build metadata written by `cxas build`; never pushed (not an archive root).
 _NON_APP_DIRS = frozenset({"deployments", "evals", "manifests"})
+
+_DISPLAY_NAME_KEYS: tuple[str, str] = ("displayName", "display_name")
+_ROOT_AGENT_KEYS: tuple[str, str] = ("rootAgent", "root_agent")
+_CHILD_AGENT_KEYS: tuple[str, str] = ("childAgents", "child_agents")
+_MODEL_SETTINGS_KEYS: tuple[str, str] = ("modelSettings", "model_settings")
+_LLM_POLICY_KEYS: tuple[str, str] = ("llmPolicy", "llm_policy")
+_LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
+    "llmPromptSecurity",
+    "llm_prompt_security",
+)
+_CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
+_DATA_STORE_TOOL_KEYS: tuple[str, str] = ("dataStoreTool", "data_store_tool")
+_MODALITY_CONFIGS_KEYS: tuple[str, str] = (
+    "modalityConfigs",
+    "modality_configs",
+)
+_MODALITY_TYPE_KEYS: tuple[str, str] = ("modalityType", "modality_type")
+_REWRITER_CONFIG_KEYS: tuple[str, str] = ("rewriterConfig", "rewriter_config")
+_SUMMARIZATION_CONFIG_KEYS: tuple[str, str] = (
+    "summarizationConfig",
+    "summarization_config",
+)
+_FIELD_MODEL: str = "model"
+_FIELD_DISABLED: str = "disabled"
+_FIELD_TOOLS: str = "tools"
+_FIELD_AGENTS: str = "agents"
+
+
+def _get_field(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return None
+
 
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"@@[A-Za-z0-9_.:\-]+@@")
 _DANGLING_PLACEHOLDER_RE = re.compile(
@@ -111,6 +147,70 @@ def _load_lint_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
+def _load_profile_identity(p_dir: Path) -> _ProfileInfo:
+    id_path = p_dir / "identity.yaml"
+    if not id_path.is_file():
+        raise ValueError(f"Missing '{id_path}'")
+    id_data = _load_lint_yaml(id_path)
+    pid = id_data.get("profile_id")
+    display = id_data.get("display_name")
+    if not isinstance(pid, str) or pid != p_dir.name:
+        raise ValueError(
+            f"{id_path}: profile_id '{pid}' does not match '{p_dir.name}'"
+        )
+    if not isinstance(display, str) or not display:
+        raise ValueError(f"{id_path}: display_name must be non-empty")
+    raw_forbidden = id_data.get("forbidden_tokens") or []
+    if not isinstance(raw_forbidden, list) or not all(
+        isinstance(t, str) for t in raw_forbidden
+    ):
+        raise ValueError(
+            f"{id_path}: forbidden_tokens must be a list of strings"
+        )
+    return _ProfileInfo(
+        profile_id=pid,
+        display_name=display,
+        forbidden_tokens=tuple(raw_forbidden),
+    )
+
+
+def _parse_channel_caps(
+    pol_path: Path, ch_name: Any, ch_cfg: Any
+) -> _ChannelCapsInfo:
+    if not isinstance(ch_name, str) or not isinstance(ch_cfg, dict):
+        raise ValueError(f"{pol_path}: invalid channel '{ch_name}'")
+    da = ch_cfg.get("disabled_agents") or []
+    dt = ch_cfg.get("disabled_tools") or []
+    if not isinstance(da, list) or not isinstance(dt, list):
+        raise ValueError(
+            f"{pol_path}: disabled_agents/disabled_tools must be lists"
+        )
+    return _ChannelCapsInfo(
+        disabled_agents=tuple(str(x) for x in da),
+        disabled_tools=tuple(str(x) for x in dt),
+    )
+
+
+def _load_channel_policy(p_dir: Path) -> _PolicyInfo | None:
+    pol_path = p_dir / "channel_policy.yaml"
+    if not pol_path.is_file():
+        return None
+    pol_data = _load_lint_yaml(pol_path)
+    pol_pid = pol_data.get("profile_id")
+    if not isinstance(pol_pid, str) or pol_pid != p_dir.name:
+        raise ValueError(
+            f"{pol_path}: profile_id '{pol_pid}' does not match '{p_dir.name}'"
+        )
+    raw_channels = pol_data.get("channels")
+    if not isinstance(raw_channels, dict) or not raw_channels:
+        raise ValueError(f"{pol_path}: channels must be a non-empty mapping")
+    channels = {
+        ch_name: _parse_channel_caps(pol_path, ch_name, ch_cfg)
+        for ch_name, ch_cfg in raw_channels.items()
+    }
+    return _PolicyInfo(profile_id=pol_pid, channels=channels)
+
+
 def _load_lint_manifests(root: Path) -> _LintManifests:
     """Lightweight leaf manifest loader avoiding ``utils -> build`` imports."""
     if not root.is_dir():
@@ -124,62 +224,11 @@ def _load_lint_manifests(root: Path) -> _LintManifests:
     for p_dir in sorted(p for p in profiles_dir.iterdir() if p.is_dir()):
         if not _PROFILE_ID_RE.fullmatch(p_dir.name):
             raise ValueError(f"Invalid profile directory '{p_dir.name}'")
-        id_path = p_dir / "identity.yaml"
-        if not id_path.is_file():
-            raise ValueError(f"Missing '{id_path}'")
-        id_data = _load_lint_yaml(id_path)
-        pid = id_data.get("profile_id")
-        display = id_data.get("display_name")
-        if not isinstance(pid, str) or pid != p_dir.name:
-            raise ValueError(
-                f"{id_path}: profile_id '{pid}' does not match '{p_dir.name}'"
-            )
-        if not isinstance(display, str) or not display:
-            raise ValueError(f"{id_path}: display_name must be non-empty")
-        raw_forbidden = id_data.get("forbidden_tokens") or []
-        if not isinstance(raw_forbidden, list) or not all(
-            isinstance(t, str) for t in raw_forbidden
-        ):
-            raise ValueError(
-                f"{id_path}: forbidden_tokens must be a list of strings"
-            )
-        profiles[pid] = _ProfileInfo(
-            profile_id=pid,
-            display_name=display,
-            forbidden_tokens=tuple(raw_forbidden),
-        )
-
-        pol_path = p_dir / "channel_policy.yaml"
-        if pol_path.is_file():
-            pol_data = _load_lint_yaml(pol_path)
-            pol_pid = pol_data.get("profile_id")
-            if not isinstance(pol_pid, str) or pol_pid != p_dir.name:
-                raise ValueError(
-                    f"{pol_path}: profile_id '{pol_pid}' does not match "
-                    f"'{p_dir.name}'"
-                )
-            raw_channels = pol_data.get("channels")
-            if not isinstance(raw_channels, dict) or not raw_channels:
-                raise ValueError(
-                    f"{pol_path}: channels must be a non-empty mapping"
-                )
-            channels: dict[str, _ChannelCapsInfo] = {}
-            for ch_name, ch_cfg in raw_channels.items():
-                if not isinstance(ch_name, str) or not isinstance(ch_cfg, dict):
-                    raise ValueError(f"{pol_path}: invalid channel '{ch_name}'")
-                da = ch_cfg.get("disabled_agents") or []
-                dt = ch_cfg.get("disabled_tools") or []
-                if not isinstance(da, list) or not isinstance(dt, list):
-                    raise ValueError(
-                        f"{pol_path}: disabled_agents/disabled_tools must be "
-                        "lists"
-                    )
-                channels[ch_name] = _ChannelCapsInfo(
-                    disabled_agents=tuple(str(x) for x in da),
-                    disabled_tools=tuple(str(x) for x in dt),
-                )
-            policies[pid] = _PolicyInfo(profile_id=pid, channels=channels)
-
+        info = _load_profile_identity(p_dir)
+        profiles[info.profile_id] = info
+        policy = _load_channel_policy(p_dir)
+        if policy is not None:
+            policies[policy.profile_id] = policy
     return _LintManifests(profiles=profiles, policies=policies)
 
 
@@ -210,7 +259,7 @@ def _load_config(path: Path) -> dict[str, Any]:
         return {}
     try:
         text = path.read_text(encoding="utf-8")
-        if path.suffix.lower() in (".yaml", ".yml"):
+        if path.suffix.lower() in YAML_EXTENSIONS:
             data = yaml.load(text, Loader=Yaml12SafeLoader)
         else:
             data = json.loads(text)
@@ -220,8 +269,8 @@ def _load_config(path: Path) -> dict[str, Any]:
 
 
 def _find_app_config(app_root: Path) -> Path | None:
-    for suffix in _CONFIG_SUFFIXES:
-        candidate = app_root / f"app{suffix}"
+    for name in APP_CONFIG_FILENAMES:
+        candidate = app_root / name
         if candidate.is_file():
             return candidate
     return None
@@ -229,40 +278,56 @@ def _find_app_config(app_root: Path) -> Path | None:
 
 def _find_resource_config(res_dir: Path) -> Path | None:
     """Find ``<res_dir>/<res_dir.name>.{json,yaml,yml}`` (preferring JSON)."""
-    for suffix in _CONFIG_SUFFIXES:
+    for suffix in CONFIG_EXTENSIONS:
         candidate = res_dir / f"{res_dir.name}{suffix}"
         if candidate.is_file():
             return candidate
     return None
 
 
+def _is_flat_config(entry: Path) -> bool:
+    return (
+        entry.is_file()
+        and entry.suffix.lower() in CONFIG_EXTENSIONS
+        and bool(entry.stem)
+    )
+
+
 def _iter_resource_configs(app_root: Path, subdir: str) -> Iterator[Path]:
-    """Yield one config path per resource dir under ``app_root/subdir``."""
+    """Yield one config path per resource entry under ``app_root/subdir``."""
     base = app_root / subdir
     if not base.is_dir():
         return
-    for res_dir in sorted(base.iterdir()):
-        if not res_dir.is_dir():
+    for entry in sorted(base.iterdir()):
+        if entry.name.startswith("."):
             continue
-        cfg = _find_resource_config(res_dir)
-        if cfg is not None:
-            yield cfg
+        if entry.is_dir():
+            cfg = _find_resource_config(entry)
+            if cfg is not None:
+                yield cfg
+        elif _is_flat_config(entry):
+            yield entry
 
 
 def _iter_guardrail_configs(app_root: Path) -> Iterator[Path]:
-    """Yield guardrail config files under ``app_root/guardrails/*/``."""
+    """Yield guardrail config files under ``app_root/guardrails/``."""
     base = app_root / "guardrails"
     if not base.is_dir():
         return
-    for gr_dir in sorted(base.iterdir()):
-        if not gr_dir.is_dir():
+    for entry in sorted(base.iterdir()):
+        if entry.name.startswith("."):
             continue
-        preferred = _find_resource_config(gr_dir)
+        if _is_flat_config(entry):
+            yield entry
+            continue
+        if not entry.is_dir():
+            continue
+        preferred = _find_resource_config(entry)
         if preferred is not None:
             yield preferred
             continue
-        for path in sorted(gr_dir.iterdir()):
-            if path.is_file() and path.suffix.lower() in _CONFIG_SUFFIXES:
+        for path in sorted(entry.iterdir()):
+            if path.is_file() and path.suffix.lower() in CONFIG_EXTENSIONS:
                 yield path
 
 
@@ -302,6 +367,48 @@ def _deployment_metadata(app_root: Path) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _load_context_manifests(
+    context: LintContext,
+    app_root: Path,
+    *,
+    has_explicit_target: bool,
+) -> tuple[_LintManifests | None, str | None]:
+    if context.manifests_dir is not None:
+        manifests_dir = Path(context.manifests_dir)
+        if not manifests_dir.is_dir():
+            return None, f"Manifests directory not found: {manifests_dir}"
+        try:
+            return _load_lint_manifests(manifests_dir), None
+        except ValueError as exc:
+            return (
+                None,
+                f"Failed to load manifests from '{manifests_dir}': {exc}",
+            )
+
+    auto_candidates = (
+        app_root / "manifests",
+        context.project_root / "manifests",
+    )
+    manifests_dir = next((c for c in auto_candidates if c.is_dir()), None)
+    if manifests_dir is None:
+        err = (
+            "--profile/--channel specified but no manifests directory was "
+            "found (pass --manifests-dir)."
+            if has_explicit_target
+            else None
+        )
+        return None, err
+    try:
+        return _load_lint_manifests(manifests_dir), None
+    except ValueError as exc:
+        err = (
+            f"Failed to load manifests from '{manifests_dir}': {exc}"
+            if has_explicit_target
+            else None
+        )
+        return None, err
+
+
 def _resolve_profile_context_checked(
     context: LintContext,
 ) -> tuple[_LintManifests | None, str | None, str | None, str | None]:
@@ -326,73 +433,31 @@ def _resolve_profile_context_checked(
     profile = explicit_profile or dep_profile
     channel = explicit_channel or dep_channel
 
-    if context.manifests_dir is not None:
-        manifests_dir = Path(context.manifests_dir)
-        if not manifests_dir.is_dir():
-            return (
-                None,
-                profile,
-                channel,
-                f"Manifests directory not found: {manifests_dir}",
-            )
-        try:
-            manifests = _load_lint_manifests(manifests_dir)
-        except ValueError as exc:
-            return (
-                None,
-                profile,
-                channel,
-                f"Failed to load manifests from '{manifests_dir}': {exc}",
-            )
-    else:
-        auto_candidates = [
-            app_root / "manifests",
-            context.project_root / "manifests",
-        ]
-        manifests_dir = next((c for c in auto_candidates if c.is_dir()), None)
-        if manifests_dir is None:
-            if explicit_profile or explicit_channel:
-                return (
-                    None,
-                    profile,
-                    channel,
-                    "--profile/--channel specified but no manifests directory "
-                    "was found (pass --manifests-dir).",
-                )
-            return None, profile, channel, None
-        try:
-            manifests = _load_lint_manifests(manifests_dir)
-        except ValueError as exc:
-            if explicit_profile or explicit_channel:
-                return (
-                    None,
-                    profile,
-                    channel,
-                    f"Failed to load manifests from '{manifests_dir}': {exc}",
-                )
-            return None, profile, channel, None
+    manifests, load_err = _load_context_manifests(
+        context,
+        app_root,
+        has_explicit_target=bool(explicit_profile or explicit_channel),
+    )
+    if manifests is None:
+        return None, profile, channel, load_err
 
     if not profile:
-        if context.manifests_dir is not None or explicit_channel:
-            return (
-                None,
-                None,
-                channel,
-                "Could not determine profile ID from deployments/*.yaml "
-                "(pass --profile).",
-            )
-        return None, None, channel, None
+        err = (
+            "Could not determine profile ID from deployments/*.yaml "
+            "(pass --profile)."
+            if context.manifests_dir is not None or explicit_channel
+            else None
+        )
+        return None, None, channel, err
 
     if profile not in manifests.profiles:
-        if explicit_profile or context.manifests_dir is not None:
-            return (
-                None,
-                profile,
-                channel,
-                f"Unknown profile '{profile}'. Known profiles: "
-                f"{sorted(manifests.profiles)}",
-            )
-        return None, profile, channel, None
+        err = (
+            f"Unknown profile '{profile}'. Known profiles: "
+            f"{sorted(manifests.profiles)}"
+            if explicit_profile or context.manifests_dir is not None
+            else None
+        )
+        return None, profile, channel, err
 
     return manifests, profile, channel, None
 
@@ -539,14 +604,14 @@ class AgentToolCountCap(Rule):
 
 @rule("structure")
 class UnresolvedBuildTags(Rule):
-    """P003: no unresolved multi-brand build template tags in built output."""
+    """P003: no unresolved profile build template tags in built output."""
 
     id = "P003"
     target = "app_config"
     name = "unresolved-build-tags"
     description = (
         "Built app must not contain unresolved @@...@@ placeholders or "
-        "{@start/end(Channel|Brand|AgentEnabled|ToolEnabled)_...} tags."
+        "{@start/end(Channel|Profile|AgentEnabled|ToolEnabled)_...} tags."
     )
     default_severity = Severity.ERROR
 
@@ -589,6 +654,129 @@ class UnresolvedBuildTags(Rule):
         return results
 
 
+_FlagFn = Callable[[Path, str, int | None], None]
+
+
+def _check_pruned_resource_entries(
+    app_root: Path,
+    profile_id: str,
+    channel: str,
+    disabled: dict[str, set[str]],
+    flag: _FlagFn,
+) -> None:
+    for kind, sub in (("agent", _FIELD_AGENTS), ("tool", _FIELD_TOOLS)):
+        sub_dir = app_root / sub
+        if not sub_dir.is_dir():
+            continue
+        for entry in sorted(sub_dir.iterdir()):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                entry_id, cfg_path = entry.name, _find_resource_config(entry)
+            elif _is_flat_config(entry):
+                entry_id, cfg_path = entry.stem, entry
+            else:
+                continue
+            raw_display = (
+                _get_field(_load_config(cfg_path), _DISPLAY_NAME_KEYS)
+                if cfg_path is not None
+                else None
+            )
+            display = raw_display if isinstance(raw_display, str) else ""
+            if entry_id in disabled[kind] or display in disabled[kind]:
+                flag(
+                    entry,
+                    f"{kind.title()} '{display or entry_id}' is disabled for "
+                    f"{profile_id}/{channel} but present.",
+                    None,
+                )
+
+
+def _check_pruned_env_json(
+    app_root: Path, disabled: dict[str, set[str]], flag: _FlagFn
+) -> None:
+    env_json = app_root / "environment.json"
+    if not env_json.is_file():
+        return
+    env_data = _load_config(env_json)
+    for kind, section_key in (("agent", _FIELD_AGENTS), ("tool", _FIELD_TOOLS)):
+        section = env_data.get(section_key)
+        if not isinstance(section, dict):
+            continue
+        for res_name in sorted(section):
+            if isinstance(res_name, str) and res_name in disabled[kind]:
+                flag(
+                    env_json,
+                    f"environment.json references disabled {kind} "
+                    f"'{res_name}'.",
+                    None,
+                )
+
+
+def _check_pruned_ref_list(
+    agent_cfg: Path,
+    refs: Any,
+    kind: str,
+    disabled_names: set[str],
+    flag: _FlagFn,
+) -> None:
+    if not isinstance(refs, list):
+        return
+    for ref in refs:
+        ref_name = (
+            _get_field(ref, _DISPLAY_NAME_KEYS)
+            if isinstance(ref, dict)
+            else ref
+        )
+        if isinstance(ref_name, str) and ref_name in disabled_names:
+            flag(agent_cfg, f"References disabled {kind} '{ref_name}'.", None)
+
+
+def _check_pruned_config_refs(
+    app_root: Path, disabled: dict[str, set[str]], flag: _FlagFn
+) -> None:
+    app_cfg = _find_app_config(app_root)
+    if app_cfg is not None:
+        root_agent = _get_field(_load_config(app_cfg), _ROOT_AGENT_KEYS)
+        if isinstance(root_agent, str) and root_agent in disabled["agent"]:
+            flag(
+                app_cfg,
+                f"rootAgent references disabled agent '{root_agent}'.",
+                None,
+            )
+    _check_pruned_env_json(app_root, disabled, flag)
+    for agent_cfg in _iter_resource_configs(app_root, _FIELD_AGENTS):
+        data = _load_config(agent_cfg)
+        _check_pruned_ref_list(
+            agent_cfg, data.get(_FIELD_TOOLS), "tool", disabled["tool"], flag
+        )
+        _check_pruned_ref_list(
+            agent_cfg,
+            _get_field(data, _CHILD_AGENT_KEYS),
+            "agent",
+            disabled["agent"],
+            flag,
+        )
+
+
+def _check_pruned_instruction_refs(
+    app_root: Path, disabled: dict[str, set[str]], flag: _FlagFn
+) -> None:
+    for path in _iter_app_text_files(app_root):
+        if path.suffix != ".txt":
+            continue
+        text = _read(path)
+        for m in _INSTRUCTION_REF_RE.finditer(text):
+            kind = m.group(1).lower()
+            ref_name = m.group(2).strip()
+            if ref_name in disabled[kind]:
+                flag(
+                    path,
+                    f"Instruction references disabled {kind} '{ref_name}'.",
+                    _line_of(text, m.start()),
+                )
+
+
 @rule("structure")
 class PrunedResourcesAbsent(Rule):
     """P004: channel-disabled agents/tools are fully absent."""
@@ -597,48 +785,61 @@ class PrunedResourcesAbsent(Rule):
     target = "app_config"
     name = "pruned-resources-absent"
     description = (
-        "Agents/tools disabled for the brand's channel (channel_policy.yaml) "
+        "Agents/tools disabled for the profile's channel (channel_policy.yaml) "
         "must not exist or be referenced in the built app."
     )
     default_severity = Severity.ERROR
 
-    def check(
-        self, file_path: Path, content: str, context: LintContext
-    ) -> list[LintResult]:
+    def _resolve_channel_caps(
+        self, file_path: Path, context: LintContext
+    ) -> tuple[
+        str | None, str | None, _ChannelCapsInfo | None, list[LintResult]
+    ]:
         manifests, profile_id, channel, ctx_err = (
             _resolve_profile_context_checked(context)
         )
         if ctx_err:
-            return [
-                self.make_result(
-                    file=_rel(file_path, context),
-                    message=ctx_err,
-                    fix=(
-                        "Pass a valid --manifests-dir, --profile, and "
-                        "--channel matching manifests/profiles/."
-                    ),
-                )
-            ]
+            return (
+                None,
+                None,
+                None,
+                [
+                    self.make_result(
+                        file=_rel(file_path, context),
+                        message=ctx_err,
+                        fix=(
+                            "Pass a valid --manifests-dir, --profile, and "
+                            "--channel matching manifests/profiles/."
+                        ),
+                    )
+                ],
+            )
         if manifests is None or profile_id is None:
-            return []
+            return None, None, None, []
         if channel is None:
-            if context.channel is not None:
-                return [
+            if context.channel is None:
+                return None, None, None, []
+            return (
+                None,
+                None,
+                None,
+                [
                     self.make_result(
                         file=_rel(file_path, context),
                         message="Channel must be a non-empty string.",
                         fix="Pass a valid --channel from channel_policy.yaml.",
                     )
-                ]
-            return []
+                ],
+            )
         policy = manifests.policies.get(profile_id)
-        caps: _ChannelCapsInfo | None = (
-            policy.channels.get(channel) if policy else None
-        )
-        if caps is None:
-            if context.channel is not None:
-                known = sorted(policy.channels) if policy else []
-                return [
+        caps = policy.channels.get(channel) if policy else None
+        if caps is None and context.channel is not None:
+            known = sorted(policy.channels) if policy else []
+            return (
+                None,
+                None,
+                None,
+                [
                     self.make_result(
                         file=_rel(file_path, context),
                         message=(
@@ -650,8 +851,24 @@ class PrunedResourcesAbsent(Rule):
                             "channel_policy.yaml."
                         ),
                     )
-                ]
-            return []
+                ],
+            )
+        return profile_id, channel, caps, []
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        profile_id, channel, caps, setup_errors = self._resolve_channel_caps(
+            file_path, context
+        )
+        if (
+            setup_errors
+            or caps is None
+            or profile_id is None
+            or channel is None
+        ):
+            return setup_errors
+
         disabled = {
             "agent": set(caps.disabled_agents),
             "tool": set(caps.disabled_tools) - CES_PLATFORM_SYSTEM_TOOLS,
@@ -673,104 +890,80 @@ class PrunedResourcesAbsent(Rule):
                 )
             )
 
-        for kind, sub in (("agent", "agents"), ("tool", "tools")):
-            sub_dir = app_root / sub
-            if not sub_dir.is_dir():
-                continue
-            for res_dir in sorted(sub_dir.iterdir()):
-                if not res_dir.is_dir():
-                    continue
-                cfg_path = _find_resource_config(res_dir)
-                raw_display = (
-                    _load_config(cfg_path).get("displayName")
-                    if cfg_path is not None
-                    else None
-                )
-                display = raw_display if isinstance(raw_display, str) else ""
-                if res_dir.name in disabled[kind] or display in disabled[kind]:
-                    _flag(
-                        res_dir,
-                        f"{kind.title()} '{display or res_dir.name}' is "
-                        f"disabled for {profile_id}/{channel} but present.",
-                    )
-
-        app_cfg = _find_app_config(app_root)
-        if app_cfg is not None:
-            root_agent = _load_config(app_cfg).get("rootAgent")
-            if isinstance(root_agent, str) and root_agent in disabled["agent"]:
-                _flag(
-                    app_cfg,
-                    f"rootAgent references disabled agent '{root_agent}'.",
-                )
-
-        env_json = app_root / "environment.json"
-        if env_json.is_file():
-            env_tools = _load_config(env_json).get("tools")
-            if isinstance(env_tools, dict):
-                for tool_name in sorted(env_tools):
-                    if (
-                        isinstance(tool_name, str)
-                        and tool_name in disabled["tool"]
-                    ):
-                        _flag(
-                            env_json,
-                            f"environment.json references disabled tool "
-                            f"'{tool_name}'.",
-                        )
-
-        for agent_cfg in _iter_resource_configs(app_root, "agents"):
-            data = _load_config(agent_cfg)
-            tools = data.get("tools")
-            if isinstance(tools, list):
-                for ref in tools:
-                    ref_name = (
-                        ref.get("displayName") if isinstance(ref, dict) else ref
-                    )
-                    if (
-                        isinstance(ref_name, str)
-                        and ref_name in disabled["tool"]
-                    ):
-                        _flag(
-                            agent_cfg, f"References disabled tool '{ref_name}'."
-                        )
-            child_agents = data.get("childAgents")
-            if isinstance(child_agents, list):
-                for ref in child_agents:
-                    ref_name = (
-                        ref.get("displayName") if isinstance(ref, dict) else ref
-                    )
-                    if (
-                        isinstance(ref_name, str)
-                        and ref_name in disabled["agent"]
-                    ):
-                        _flag(
-                            agent_cfg,
-                            f"References disabled agent '{ref_name}'.",
-                        )
-
-        for path in _iter_app_text_files(app_root):
-            if path.suffix != ".txt":
-                continue
-            text = _read(path)
-            for m in _INSTRUCTION_REF_RE.finditer(text):
-                kind = m.group(1).lower()
-                ref_name = m.group(2).strip()
-                if ref_name in disabled[kind]:
-                    _flag(
-                        path,
-                        f"Instruction references disabled {kind} '{ref_name}'.",
-                        _line_of(text, m.start()),
-                    )
+        _check_pruned_resource_entries(
+            app_root, profile_id, channel, disabled, _flag
+        )
+        _check_pruned_config_refs(app_root, disabled, _flag)
+        _check_pruned_instruction_refs(app_root, disabled, _flag)
         return results
 
 
 def _extract_model_value(holder: Any) -> Any:
     if not isinstance(holder, dict):
         return None
-    ms = holder.get("modelSettings")
+    ms = _get_field(holder, _MODEL_SETTINGS_KEYS)
     if not isinstance(ms, dict):
         return None
-    return ms.get("model")
+    return ms.get(_FIELD_MODEL)
+
+
+def _iter_guardrail_model_slots(
+    app_root: Path,
+) -> Iterator[tuple[Path, str, Any, bool]]:
+    for gr_cfg in _iter_guardrail_configs(app_root):
+        data = _load_config(gr_cfg)
+        llm_policy = _get_field(data, _LLM_POLICY_KEYS)
+        if isinstance(llm_policy, dict):
+            yield (
+                gr_cfg,
+                "guardrail llmPolicy",
+                _extract_model_value(llm_policy),
+                True,
+            )
+        sec = _get_field(data, _LLM_PROMPT_SECURITY_KEYS)
+        custom = (
+            _get_field(sec, _CUSTOM_POLICY_KEYS)
+            if isinstance(sec, dict)
+            else None
+        )
+        if isinstance(custom, dict):
+            yield (
+                gr_cfg,
+                "guardrail llmPromptSecurity.customPolicy",
+                _extract_model_value(custom),
+                True,
+            )
+
+
+def _iter_modality_config_slots(
+    tool_cfg: Path, cfg: Any
+) -> Iterator[tuple[Path, str, Any, bool]]:
+    if not isinstance(cfg, dict):
+        return
+    modality = _get_field(cfg, _MODALITY_TYPE_KEYS) or "?"
+    for key_pair in (_REWRITER_CONFIG_KEYS, _SUMMARIZATION_CONFIG_KEYS):
+        sub = _get_field(cfg, key_pair)
+        if isinstance(sub, dict) and sub.get(_FIELD_DISABLED) is not True:
+            yield (
+                tool_cfg,
+                f"data store {modality} {key_pair[0]}",
+                _extract_model_value(sub),
+                True,
+            )
+
+
+def _iter_data_store_model_slots(
+    app_root: Path,
+) -> Iterator[tuple[Path, str, Any, bool]]:
+    for tool_cfg in _iter_resource_configs(app_root, _FIELD_TOOLS):
+        ds = _get_field(_load_config(tool_cfg), _DATA_STORE_TOOL_KEYS)
+        if not isinstance(ds, dict):
+            continue
+        modality_configs = _get_field(ds, _MODALITY_CONFIGS_KEYS)
+        if not isinstance(modality_configs, list):
+            continue
+        for cfg in modality_configs:
+            yield from _iter_modality_config_slots(tool_cfg, cfg)
 
 
 def _model_slots(app_root: Path) -> Iterator[tuple[Path, str, Any, bool]]:
@@ -780,7 +973,7 @@ def _model_slots(app_root: Path) -> Iterator[tuple[Path, str, Any, bool]]:
     app_model = _extract_model_value(app)
     if app_cfg is not None and app_model is not None:
         yield app_cfg, "app modelSettings", app_model, True
-    for agent_cfg in _iter_resource_configs(app_root, "agents"):
+    for agent_cfg in _iter_resource_configs(app_root, _FIELD_AGENTS):
         model = _extract_model_value(_load_config(agent_cfg))
         yield (
             agent_cfg,
@@ -788,43 +981,8 @@ def _model_slots(app_root: Path) -> Iterator[tuple[Path, str, Any, bool]]:
             model,
             app_model is None,
         )
-    for gr_cfg in _iter_guardrail_configs(app_root):
-        data = _load_config(gr_cfg)
-        holders = []
-        if isinstance(data.get("llmPolicy"), dict):
-            holders.append(("llmPolicy", data["llmPolicy"]))
-        sec = data.get("llmPromptSecurity")
-        if isinstance(sec, dict) and isinstance(sec.get("customPolicy"), dict):
-            holders.append(
-                ("llmPromptSecurity.customPolicy", sec["customPolicy"])
-            )
-        for label, holder in holders:
-            yield (
-                gr_cfg,
-                f"guardrail {label}",
-                _extract_model_value(holder),
-                True,
-            )
-    for tool_cfg in _iter_resource_configs(app_root, "tools"):
-        ds = _load_config(tool_cfg).get("dataStoreTool")
-        if not isinstance(ds, dict):
-            continue
-        modality_configs = ds.get("modalityConfigs")
-        if not isinstance(modality_configs, list):
-            continue
-        for cfg in modality_configs:
-            if not isinstance(cfg, dict):
-                continue
-            for key in ("rewriterConfig", "summarizationConfig"):
-                sub = cfg.get(key)
-                if not isinstance(sub, dict) or sub.get("disabled") is True:
-                    continue
-                yield (
-                    tool_cfg,
-                    f"data store {cfg.get('modalityType', '?')} {key}",
-                    _extract_model_value(sub),
-                    True,
-                )
+    yield from _iter_guardrail_model_slots(app_root)
+    yield from _iter_data_store_model_slots(app_root)
 
 
 @rule("structure")

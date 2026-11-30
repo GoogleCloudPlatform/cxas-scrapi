@@ -121,7 +121,9 @@ app:
 - **`models:`** (optional) pins explicit GA model IDs across the three slots
   CES applies (`agent` for `app.json` and agent configs, `guardrail` for LLM
   policy and prompt-security judges, and `data_store` for enabled data-store
-  rewriter/summarizer configs).
+  rewriter/summarizer configs). When `models.agent` is set, `app:` cannot set
+  or null `modelSettings.model` (non-`model` subfields such as `temperature`
+  remain allowed, and `models:` pins are applied last).
 - **`locked: true`** (optional) declares governed lock policy in built
   `app.json`. When pushing a locked bundle (or pushing to an already-locked
   CES app), `cxas push` unlocks the target if needed, imports with
@@ -140,6 +142,9 @@ deterministic order (later layers win):
    before merging)
 3. Profile-derived settings (`rootAgent` from channel `entry_agent`,
    `audioProcessingConfig.synthesizeSpeechConfigs`, and `languageSettings`)
+4. `envs/<env>.yaml` `models:` pins (applied after `app:` overrides, preserving
+   sibling `modelSettings` fields)
+5. `envs/<env>.yaml` `locked:` policy (applied before final `V001` validation)
 
 Merge semantics for `app:`:
 
