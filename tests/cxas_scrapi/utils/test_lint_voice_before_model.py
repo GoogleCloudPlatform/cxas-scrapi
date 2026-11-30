@@ -36,7 +36,7 @@ from cxas_scrapi.utils.linter import (
 
 _MUTATING = (
     "def before_model_callback(cb, req):\n"
-    "    req.hide_tool('x')\n"
+    "    req.contents.append('x')\n"
     "    req.config = 1\n"
 )
 
@@ -423,6 +423,115 @@ def test_c024_ast_edge_cases_and_alias_safety(
     )
     assert len(res) == expected_count
     assert all(r.rule_id == "C024" for r in res)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Direct hide_tool and excluded_tools / excludedTools mutations
+        (
+            "def before_model_callback(cb, req):\n"
+            "    req.config.hide_tool('secret_tool')\n"
+            "    req.config.excluded_tools = ['a']\n"
+            "    req.config.excludedTools = ['b']\n"
+            "    req.config.excluded_tools.append('c')\n"
+            "    req.config.excluded_tools.extend(['d'])\n"
+            "    req.config.excluded_tools += ['e']\n"
+            "    req.config.excluded_tools[0] = 'f'\n"
+            "    del req.config.excluded_tools[0]\n"
+            "    req.config.excluded_tools: list[str] = ['g']\n"
+        ),
+        # Via config alias (cfg) and excluded_tools alias (ex)
+        (
+            "def before_model_callback(cb, req):\n"
+            "    cfg = req.config\n"
+            "    cfg.hide_tool('secret_tool')\n"
+            "    cfg.excluded_tools = ['a']\n"
+            "    cfg.excludedTools.append('b')\n"
+            "    ex = cfg.excluded_tools\n"
+            "    ex.append('c')\n"
+            "    ex.extend(['d'])\n"
+            "    ex += ['e']\n"
+            "    ex[0] = 'f'\n"
+            "    del ex[0]\n"
+        ),
+        # setattr / delattr targeting excluded_tools / excludedTools on config
+        (
+            "def before_model_callback(cb, req):\n"
+            "    cfg = req.config\n"
+            "    setattr(req.config, 'excluded_tools', ['a'])\n"
+            "    setattr(cfg, 'excludedTools', ['b'])\n"
+            "    delattr(cfg, 'excluded_tools')\n"
+        ),
+    ],
+)
+def test_c024_allows_live_voice_tool_exclusions(
+    tmp_path: Path, code: str
+) -> None:
+    """hide_tool() and config.excluded_tools/excludedTools are supported."""
+    cb_file = _callback(tmp_path, code=code)
+    assert (
+        VoiceBeforeModelToolMutation().check(cb_file, code, _context(tmp_path))
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_lines"),
+    [
+        # Unsupported config & request mutations
+        (
+            "def before_model_callback(cb, req):\n"
+            "    req.config.system_instruction = 'hi'\n"
+            "    req.config.systemInstruction = 'hi'\n"
+            "    req.contents.append('x')\n"
+            "    req.config.tools.pop()\n"
+            "    req.config = {}\n",
+            [2, 3, 4, 5, 6],
+        ),
+        # Config alias mutating non-exclusion attrs & setattr/delattr
+        (
+            "def before_model_callback(cb, req):\n"
+            "    cfg = req.config\n"
+            "    cfg.hide_tool('allowed')\n"
+            "    cfg.system_instruction = 'blocked'\n"
+            "    cfg.tools.append('blocked')\n"
+            "    setattr(cfg, 'system_instruction', 'blocked')\n"
+            "    delattr(cfg, 'system_instruction')\n"
+            "    del cfg.system_instruction\n",
+            [4, 5, 6, 7, 8],
+        ),
+        # Rebinding excluded_tools alias to contents re-enables flagging
+        (
+            "def before_model_callback(cb, req):\n"
+            "    ex = req.config.excluded_tools\n"
+            "    ex.append('allowed')\n"
+            "    ex = req.contents\n"
+            "    ex.append('blocked')\n",
+            [5],
+        ),
+        # excluded_tools directly on req (not req.config) & mixed tuple unpack
+        (
+            "def before_model_callback(cb, req):\n"
+            "    req.excluded_tools = ['x']\n"
+            "    setattr(req, 'excluded_tools', ['x'])\n"
+            "    t = req.tools\n"
+            "    t += ['x']\n"
+            "    req.config.excluded_tools, req.config.system_instruction = ['a'], 'b'\n",
+            [2, 3, 5, 6],
+        ),
+    ],
+)
+def test_c024_still_flags_non_exclusion_mutations(
+    tmp_path: Path, code: str, expected_lines: list[int]
+) -> None:
+    """Non-exclusion mutations to llm_request remain flagged on live voice."""
+    cb_file = _callback(tmp_path, code=code)
+    res = VoiceBeforeModelToolMutation().check(
+        cb_file, code, _context(tmp_path)
+    )
+    assert [r.rule_id for r in res] == ["C024"] * len(expected_lines)
+    assert [r.line for r in res] == expected_lines
 
 
 @pytest.mark.parametrize(

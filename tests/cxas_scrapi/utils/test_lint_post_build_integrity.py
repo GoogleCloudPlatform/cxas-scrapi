@@ -1359,14 +1359,71 @@ def test_per_file_override_reenables_globally_off_cross_file_rule(
     ]
     assert rep.results[0].severity == Severity.ERROR
 
-    # An unrelated per_file entry must NOT leak a rule turned off on app.json
+    # An unrelated per_file entry must NOT leak a globally-off target="app" rule
     cfg_no_leak = LintConfig(
-        per_file={
-            "app.json": {"T021": "off"},
-            "never-matches.yml": {"T021": "error"},
-        }
+        rules={"T021": Severity.OFF},
+        per_file={"never-matches.yml": {"T021": "error"}},
     )
     assert _run_specific(tmp_path, {"T021"}, config=cfg_no_leak).results == []
+
+
+def test_app_target_ignore_and_per_file_on_app_json_do_not_suppress_other_paths(
+    tmp_path: Path,
+) -> None:
+    """ignore/per_file on app.json must not suppress target='app' findings on tools/**."""
+    _write_json(
+        tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
+    )
+    _write_json(
+        tmp_path / "agents" / "root" / "root.json", {"displayName": "root"}
+    )
+    for subdir in ("critical", "other"):
+        _write_yaml(
+            tmp_path
+            / "tools"
+            / subdir
+            / "open_api_tool"
+            / "open_api_schema.yaml",
+            {"openapi": "3.0.0", "paths": {}},
+        )
+
+    expected_files = [
+        "tools/critical/open_api_tool/open_api_schema.yaml",
+        "tools/other/open_api_tool/open_api_schema.yaml",
+    ]
+
+    rep_ignored_app = _run_specific(
+        tmp_path, {"T021"}, config=LintConfig(ignore=["app.json"])
+    )
+    assert sorted(r.file for r in rep_ignored_app.results) == expected_files
+
+    rep_per_file_app_off = _run_specific(
+        tmp_path,
+        {"T021"},
+        config=LintConfig(per_file={"app.json": {"T021": "off"}}),
+    )
+    assert (
+        sorted(r.file for r in rep_per_file_app_off.results) == expected_files
+    )
+
+    # Suppressing the actual emitted path still works for both ignore and per_file
+    rep_per_file_scoped = _run_specific(
+        tmp_path,
+        {"T021"},
+        config=LintConfig(per_file={"tools/critical/**": {"T021": "off"}}),
+    )
+    assert [r.file for r in rep_per_file_scoped.results] == [
+        "tools/other/open_api_tool/open_api_schema.yaml"
+    ]
+
+    rep_ignore_scoped = _run_specific(
+        tmp_path,
+        {"T021"},
+        config=LintConfig(ignore=["tools/critical/**"]),
+    )
+    assert [r.file for r in rep_ignore_scoped.results] == [
+        "tools/other/open_api_tool/open_api_schema.yaml"
+    ]
 
 
 def test_per_file_override_reenables_globally_off_non_target_cross_file_rule(

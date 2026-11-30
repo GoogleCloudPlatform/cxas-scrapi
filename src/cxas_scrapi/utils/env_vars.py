@@ -879,16 +879,13 @@ def _detect_default_openapi_schema_placeholder(
         oa_candidates[0],
     )
     for ext in (".yaml", ".yml"):
-        candidate_path = (
-            root / category / entry / default_folder / f"open_api_schema{ext}"
+        # Reuse the hardened reader so symlinks at any path component (e.g. a
+        # symlinked ``open_api_tool/`` dir) and out-of-root resolutions are
+        # rejected before the file is read or later rewritten.
+        candidate_path = _read_schema_file_if_placeholder(
+            root, f"{category}/{entry}/{default_folder}/open_api_schema{ext}"
         )
-        if candidate_path.is_symlink() or not candidate_path.is_file():
-            continue
-        try:
-            raw = candidate_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if ENV_VAR_PLACEHOLDER in raw:
+        if candidate_path is not None:
             return (default_oa_key, "url"), candidate_path, False
     return None
 
@@ -896,10 +893,27 @@ def _detect_default_openapi_schema_placeholder(
 def _read_schema_file_if_placeholder(
     root: Path, schema_val: str
 ) -> Path | None:
-    if "\n" in schema_val:
+    """Return the schema file under ``root`` if it contains ``$env_var``.
+
+    Rejects absolute paths, ``..`` traversal, symlinks at any path component,
+    and anything resolving outside ``root`` so callers never read or rewrite
+    files outside the app directory.
+    """
+    if "\n" in schema_val or "://" in schema_val:
         return None
-    candidate_path = root / schema_val
-    if candidate_path.is_symlink() or not candidate_path.is_file():
+    rel = Path(schema_val)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    candidate_path = root
+    for part in rel.parts:
+        candidate_path = candidate_path / part
+        if candidate_path.is_symlink():
+            return None
+    if not candidate_path.is_file():
+        return None
+    try:
+        candidate_path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
         return None
     try:
         raw = candidate_path.read_text(encoding="utf-8")
