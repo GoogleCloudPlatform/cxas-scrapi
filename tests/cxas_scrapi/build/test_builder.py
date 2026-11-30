@@ -29,6 +29,7 @@ import pytest
 import yaml
 
 from cxas_scrapi.build import builder as builder_mod
+from cxas_scrapi.build import python_renderer as python_renderer_mod
 from cxas_scrapi.build.builder import (
     BuildError,
     _render_python_source,
@@ -2513,9 +2514,9 @@ def test_legacy_fstring_expression_literal_substitution(
         _render_string_token(tok_quote, dummy_path, _sub(r"a\b"))
 
     # 4. End-to-end _render_python_source with _FSTRING_START = None monkeypatched
-    monkeypatch.setattr(builder_mod, "_FSTRING_START", None)
-    monkeypatch.setattr(builder_mod, "_FSTRING_MIDDLE", None)
-    monkeypatch.setattr(builder_mod, "_FSTRING_END", None)
+    monkeypatch.setattr(python_renderer_mod, "_FSTRING_START", None)
+    monkeypatch.setattr(python_renderer_mod, "_FSTRING_MIDDLE", None)
+    monkeypatch.setattr(python_renderer_mod, "_FSTRING_END", None)
     src = """MSG = f"{str('@@profile.name@@')} {{lit}} @@profile.name@@"\n"""
     fake_tokens = [
         tokenize.TokenInfo(tokenize.NAME, "MSG", (1, 0), (1, 3), src),
@@ -2587,9 +2588,9 @@ def test_legacy_fstring_equals_aligned_format_spec_and_walrus(
 ) -> None:
     """Python < 3.12 f-strings handle ``:=`` alignment specs and ``(x := ...)``."""
     dummy_path = tmp_path / "fmt.py"
-    monkeypatch.setattr(builder_mod, "_FSTRING_START", None)
-    monkeypatch.setattr(builder_mod, "_FSTRING_MIDDLE", None)
-    monkeypatch.setattr(builder_mod, "_FSTRING_END", None)
+    monkeypatch.setattr(python_renderer_mod, "_FSTRING_START", None)
+    monkeypatch.setattr(python_renderer_mod, "_FSTRING_MIDDLE", None)
+    monkeypatch.setattr(python_renderer_mod, "_FSTRING_END", None)
 
     def _sub(text: str) -> str:
         return text.replace("@@profile.lexicon.width@@", "06").replace(
@@ -2614,3 +2615,253 @@ def test_legacy_fstring_equals_aligned_format_spec_and_walrus(
     exec(f"out = {rendered_walrus}", ns_walrus)
     assert ns_walrus["x"] == -42
     assert ns_walrus["out"] == "-00042"
+
+
+def _fail_swap_on_call(monkeypatch: pytest.MonkeyPatch, fail_call: int) -> None:
+    """Make the ``fail_call``-th ``_swap_staging_dir`` call raise ``OSError``."""
+    real_swap = builder_mod._swap_staging_dir
+    calls = 0
+
+    def _swap(staging_dir: Path, out_dir: Path) -> Path | None:
+        nonlocal calls
+        calls += 1
+        if calls == fail_call:
+            raise OSError("simulated swap failure")
+        return real_swap(staging_dir, out_dir)
+
+    monkeypatch.setattr(builder_mod, "_swap_staging_dir", _swap)
+
+
+def _build_leftovers(root: Path) -> list[str]:
+    return [
+        p.name
+        for p in root.rglob("*")
+        if p.name.startswith(".cxas-build-stage") or ".tmp-" in p.name
+    ]
+
+
+def test_build_all_swap_failure_removes_fresh_nested_out_root_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    out_root = tmp_path / "deep" / "nested" / "out"
+    _fail_swap_on_call(monkeypatch, 2)
+
+    with pytest.raises(OSError, match="simulated swap failure"):
+        build_all(ws.core, ws.manifests, out_root, "prod")
+
+    assert not (tmp_path / "deep").exists()
+    assert _build_leftovers(tmp_path) == []
+
+
+def test_build_all_swap_failure_leaves_existing_empty_out_root_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    out_root = tmp_path / "existing_out"
+    out_root.mkdir()
+    _fail_swap_on_call(monkeypatch, 2)
+
+    with pytest.raises(OSError, match="simulated swap failure"):
+        build_all(ws.core, ws.manifests, out_root, "prod")
+
+    assert out_root.is_dir()
+    assert list(out_root.iterdir()) == []
+    assert _build_leftovers(tmp_path) == []
+
+
+def test_build_app_swap_failure_removes_fresh_nested_out_dir_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    out_dir = tmp_path / "deep_single" / "nested" / "app"
+    _fail_swap_on_call(monkeypatch, 1)
+
+    with pytest.raises(OSError, match="simulated swap failure"):
+        ws.build(out_dir, ch="DIGITAL_APP")
+
+    assert not (tmp_path / "deep_single").exists()
+    assert _build_leftovers(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "agent_cfg",
+    [
+        {"displayName": "Dual Disabled", "display_name": "Dual Alias"},
+        {"display_name": "Dual Disabled", "displayName": "Dual Alias"},
+    ],
+    ids=["displayName_disabled", "display_name_disabled"],
+)
+def test_each_dual_display_name_key_matches_disabled_agents(
+    tmp_path: Path, agent_cfg: dict[str, str]
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/dual_agent/dual_agent.json", agent_cfg)
+    ws.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: d["channels"]["DIGITAL_APP"].__setitem__(
+            "disabled_agents", ["Dual Disabled"]
+        ),
+    )
+
+    rep = ws.build("out_dual_disabled", ch="DIGITAL_APP")
+
+    assert not (rep.out_dir / "agents/dual_agent").exists()
+    assert (rep.out_dir / "agents/default_agent").is_dir()
+
+
+def test_each_dual_display_name_key_participates_in_collision_detection(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "agents/agent_a/agent_a.json",
+        {"displayName": "SharedTitle", "display_name": "UniqueA"},
+    )
+    ws.w("agents/agent_b/agent_b.json", {"displayName": "SharedTitle"})
+
+    with pytest.raises(
+        BuildError, match="Ambiguous agents identifier 'SharedTitle'"
+    ):
+        ws.build("out_dual_collision", ch="DIGITAL_APP")
+
+
+def _write_dual_display_system_tool(
+    ws: _WS, folder: str, sys_name: str
+) -> None:
+    """Tool whose last displayName spelling is empty, so it has no display."""
+    ws.w(
+        f"tools/{folder}/{folder}.json",
+        {
+            "display_name": "SysTool",
+            "displayName": "",
+            "systemTool": {"name": sys_name},
+        },
+    )
+
+
+def test_dual_display_with_empty_last_spelling_prunes_disabled_system_tool(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/secret_tool_dir/secret_tool_dir.json",
+        {"displayName": "other_secret"},
+    )
+    _write_dual_display_system_tool(ws, "sys_tool", "secret_tool_disabled")
+
+    rep = ws.build("out_dual_sys_pruned", ch="VOICE_TELEPHONY")
+
+    assert not (rep.out_dir / "tools/sys_tool").exists()
+
+
+def test_dual_display_with_empty_last_spelling_detects_system_tool_collision(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    _write_dual_display_system_tool(ws, "sys_a", "shared_sys")
+    ws.w("tools/sys_b/sys_b.json", {"displayName": "shared_sys"})
+
+    with pytest.raises(
+        BuildError, match="Ambiguous tools identifier 'shared_sys'"
+    ):
+        ws.build("out_dual_sys_collision", ch="DIGITAL_APP")
+
+
+def _spy_staging_dirs(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    seen: list[Path] = []
+    real_prepare = builder_mod._prepare_staging_context
+
+    def _prepare(core: Path, staging: Path, manifests: Any, target: Any) -> Any:
+        seen.append(staging)
+        return real_prepare(core, staging, manifests, target)
+
+    monkeypatch.setattr(builder_mod, "_prepare_staging_context", _prepare)
+    return seen
+
+
+def test_build_app_stages_as_sibling_of_fresh_nested_out_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    seen = _spy_staging_dirs(monkeypatch)
+    out_dir = tmp_path / "fresh" / "nested" / "app"
+
+    ws.build(out_dir, ch="DIGITAL_APP")
+
+    assert [p.parent for p in seen] == [out_dir.parent]
+
+
+def test_build_all_stages_each_target_as_sibling_of_its_out_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    seen = _spy_staging_dirs(monkeypatch)
+
+    reports = build_all(ws.core, ws.manifests, tmp_path / "out_root", "prod")
+
+    assert [p.parent for p in seen] == [r.out_dir.parent for r in reports]
+
+
+@pytest.mark.parametrize(
+    ("lexicon", "tool_cfg", "disabled_id", "expect_pruned"),
+    [
+        (
+            {"id_key": "name", "first_name": "first_name"},
+            {
+                "name": "@@profile.lexicon.first_name@@",
+                "@@profile.lexicon.id_key@@": "second_name",
+            },
+            "first_name",
+            True,
+        ),
+        (
+            {"id_key": "displayName"},
+            {
+                "displayName": "X",
+                "display_name": "",
+                "@@profile.lexicon.id_key@@": "Y",
+                "systemTool": {"name": "sys_disabled"},
+            },
+            "sys_disabled",
+            False,
+        ),
+    ],
+    ids=[
+        "tokenized_name_key_keeps_every_name_id",
+        "last_display_spelling_wins",
+    ],
+)
+def test_tokenized_identity_key_duplicating_literal_key_prunes_like_head(
+    tmp_path: Path,
+    lexicon: dict[str, str],
+    tool_cfg: dict[str, Any],
+    disabled_id: str,
+    expect_pruned: bool,
+) -> None:
+    """Pruning decisions for duplicated identity keys match the pre-split engine.
+
+    Every occurrence of an identity key contributes its rendered id, and the
+    last occurrence (in file order) decides whether the tool has a displayName.
+    """
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d["lexicon"].update(lexicon),
+    )
+    ws.w("tools/dup_key_tool/dup_key_tool.json", tool_cfg)
+    ws.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: d["channels"]["VOICE_TELEPHONY"].__setitem__(
+            "disabled_tools", ["secret_tool_disabled", disabled_id]
+        ),
+    )
+
+    if expect_pruned:
+        rep = ws.build("out_dup_key", ch="VOICE_TELEPHONY")
+        assert not (rep.out_dir / "tools/dup_key_tool").exists()
+    else:
+        # The last displayName spelling ("Y") is non-empty, so systemTool.name
+        # is not an identity: the tool is kept and its duplicate keys fail.
+        with pytest.raises(BuildError, match="Duplicate key 'displayName'"):
+            ws.build("out_dup_key", ch="VOICE_TELEPHONY")
