@@ -60,6 +60,8 @@ CONTRACT_SCHEMA_VERSION = "1.0"
 _CONTRACT_MAJOR_VERSION = CONTRACT_SCHEMA_VERSION.split(".", 1)[0]
 ARTIFACT_DESCRIPTOR_SUFFIX = ".artifact.json"
 BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
+# Key inside ``BuildManifest.lock_policy`` holding the governed-lock boolean.
+MANIFEST_LOCKED_KEY = "locked"
 
 
 class ProvenanceKind(str, enum.Enum):
@@ -320,6 +322,8 @@ class BuildManifest(_JsonContract):
     provenance: Mapping[str, tuple[ProvenanceEntry, ...]] = field(
         default_factory=dict
     )
+    model_pins: Mapping[str, Any] | None = None
+    lock_policy: Mapping[str, Any] | None = None
     python_lib: Mapping[str, Any] | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
 
@@ -347,13 +351,13 @@ class BuildManifest(_JsonContract):
                 }
             ),
         )
-        object.__setattr__(
-            self,
-            "python_lib",
-            _freeze_value(self.python_lib)
-            if self.python_lib is not None
-            else None,
-        )
+        for opt_field in ("model_pins", "lock_policy", "python_lib"):
+            val = getattr(self, opt_field)
+            object.__setattr__(
+                self,
+                opt_field,
+                _freeze_value(val) if val is not None else None,
+            )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -370,20 +374,20 @@ class BuildManifest(_JsonContract):
                 for k, entries in self.provenance.items()
             },
         }
-        if self.python_lib is not None:
-            payload["python_lib"] = _unfreeze_value(self.python_lib)
+        for opt_field in ("model_pins", "lock_policy", "python_lib"):
+            val = getattr(self, opt_field)
+            if val is not None:
+                payload[opt_field] = _unfreeze_value(val)
         return payload
 
     @classmethod
     def from_dict(cls, data: Any) -> BuildManifest:
         if not isinstance(data, dict):
             raise ValueError("Build manifest root must be a JSON object.")
-        raw_python_lib = data.get("python_lib")
-        python_lib = (
-            _any_dict(data, "python_lib")
-            if raw_python_lib is not None
-            else None
-        )
+        optional_maps = {
+            k: _any_dict(data, k) if data.get(k) is not None else None
+            for k in ("model_pins", "lock_policy", "python_lib")
+        }
         return cls(
             schema_version=_validate_schema_version(
                 data.get("schema_version"), context="Build manifest"
@@ -396,7 +400,9 @@ class BuildManifest(_JsonContract):
             tokens=_any_dict(data, "tokens"),
             brand_variables=_any_dict(data, "brand_variables"),
             provenance=_parse_provenance_map(data.get("provenance")),
-            python_lib=python_lib,
+            model_pins=optional_maps["model_pins"],
+            lock_policy=optional_maps["lock_policy"],
+            python_lib=optional_maps["python_lib"],
         )
 
 

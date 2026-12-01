@@ -26,13 +26,15 @@ import tempfile
 import time
 import zipfile
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
+    BUILD_MANIFEST_FILENAME,
+    MANIFEST_LOCKED_KEY,
     ArtifactDescriptor,
 )
 from cxas_scrapi.core.deployments import Deployments
@@ -458,6 +460,64 @@ def _load_verified_archive(
     return app_content, desc_path, descriptor
 
 
+def _archive_lock_policy(app_content: bytes) -> bool | None:
+    """Governed lock declared by the archive's build manifest, if any.
+
+    Reads ``lock_policy.locked`` from ``.cxas-build-manifest.json`` inside the
+    ZIP with stdlib ``zipfile`` + ``json`` only; the archive bytes are never
+    re-packaged.
+    """
+    with zipfile.ZipFile(io.BytesIO(app_content)) as zf:
+        manifest_names = [
+            name
+            for name in zf.namelist()
+            if PurePosixPath(name).name == BUILD_MANIFEST_FILENAME
+        ]
+        if not manifest_names:
+            return None
+        manifest = json.loads(zf.read(manifest_names[0]).decode("utf-8"))
+    policy = manifest.get("lock_policy") if isinstance(manifest, dict) else None
+    locked = (
+        policy.get(MANIFEST_LOCKED_KEY) if isinstance(policy, dict) else None
+    )
+    return locked if isinstance(locked, bool) else None
+
+
+def _unlock_live_app_for_import(
+    apps_client: Apps, target_app_name: str | None, desired_lock: bool
+) -> str | None:
+    """Clear a live governed lock so import can proceed; return relock target."""
+    if not target_app_name:
+        return None
+    if (
+        getattr(apps_client.get_app(target_app_name), "locked", False)
+        is not True
+    ):
+        return None
+    reason = (
+        "unlocking it (archive declares locked=false)..."
+        if desired_lock is False
+        else "unlocking it for import (it will be re-locked afterwards)..."
+    )
+    print(f"Target app {target_app_name} is locked; {reason}")
+    apps_client.update_app(target_app_name, locked=False)
+    return target_app_name
+
+
+def _restore_push_lock(apps_client: Apps, relock_target: str | None) -> None:
+    """Best-effort re-lock after a failed governed push."""
+    if not relock_target:
+        return
+    print(f"Push did not complete; restoring lock on {relock_target}...")
+    try:
+        apps_client.update_app(relock_target, locked=True)
+    except _ARCHIVE_PUSH_ERRORS as relock_err:
+        print(
+            f"ERROR: failed to restore lock on {relock_target}: {relock_err}",
+            file=sys.stderr,
+        )
+
+
 def _create_pushed_version(
     apps_client: Apps, app_name: str, args: argparse.Namespace
 ) -> str:
@@ -522,7 +582,14 @@ def _app_push_archive(
     display_name: str | None = None,
     args: argparse.Namespace | None = None,
 ) -> str | None:
-    """Upload a pre-packaged ``.zip`` archive verbatim and update its descriptor."""
+    """Upload a pre-packaged ``.zip`` archive verbatim and update its descriptor.
+
+    With ``--governed-lock`` the archive's build manifest ``lock_policy``
+    drives the CES ``App.locked`` flag: a locked target is unlocked for the
+    import and re-locked afterwards (or left unlocked when the archive
+    declares ``locked: false``); a failed push restores the previous lock.
+    """
+    relock_target: str | None = None
     try:
         app_content, desc_path, descriptor = _load_verified_archive(archive)
         deployment = getattr(args, "deployment", None) if args else None
@@ -531,6 +598,19 @@ def _app_push_archive(
         )
         if deployment and not create_version:
             _validate_pinnable_app_version(descriptor.app_version)
+
+        desired_lock: bool | None = None
+        if args is not None and getattr(args, "governed_lock", False):
+            desired_lock = _archive_lock_policy(app_content)
+            if desired_lock is None:
+                raise ValueError(
+                    "--governed-lock requires the archive build manifest "
+                    f"({BUILD_MANIFEST_FILENAME}) to declare 'lock_policy' "
+                    "(set 'locked: true|false' in the env manifest)."
+                )
+            relock_target = _unlock_live_app_for_import(
+                apps_client, target_app_name, desired_lock
+            )
 
         print("Uploading to CES...")
         if target_app_name:
@@ -551,6 +631,8 @@ def _app_push_archive(
         app_name = _handle_import_result(
             result, "pushed to" if identifier else "pushed"
         )
+        if desired_lock is True and app_name:
+            relock_target = app_name
 
         created_version: str | None = None
         if create_version and app_name and args is not None:
@@ -574,8 +656,14 @@ def _app_push_archive(
             )
             descriptor.save_json(desc_path)
 
+        if desired_lock is True and app_name:
+            print(f"Locking app {app_name} (locked=true)...")
+            apps_client.update_app(app_name, locked=True)
+            print(f"App {app_name} is locked.")
+        relock_target = None
         return app_name
     except _ARCHIVE_PUSH_ERRORS as e:
+        _restore_push_lock(apps_client, relock_target)
         print(f"Failed to push app: {e}")
         sys.exit(1)
 
@@ -643,6 +731,9 @@ def _app_push(
     """Helper to push an app to CXAS."""
     if args is not None and getattr(args, "deployment", None):
         print("Error: --deployment requires --archive.")
+        sys.exit(1)
+    if args is not None and getattr(args, "governed_lock", False):
+        print("Error: --governed-lock requires --archive.")
         sys.exit(1)
     marker_path = Path(app_dir) / _BUILD_OUTPUT_MARKER
     if not marker_path.is_symlink() and marker_path.is_file():

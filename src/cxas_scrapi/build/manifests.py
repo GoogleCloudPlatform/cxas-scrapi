@@ -41,6 +41,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     field_validator,
     model_validator,
 )
@@ -106,6 +107,8 @@ FIELD_ENV_APP: str = "app"
 FIELD_ENV_OVERRIDES: str = "overrides"
 FIELD_ENV_TEMPLATES: str = "templates"
 TEMPLATE_KEY_SUFFIX: str = "_template"
+MODEL_SETTINGS_KEYS: tuple[str, str] = ("modelSettings", "model_settings")
+FIELD_MODEL: str = "model"
 FORBIDDEN_APP_KEYS: frozenset[str] = frozenset(
     {
         "name",
@@ -289,8 +292,41 @@ def _validate_json_compatible(value: Any, path: str, section: str) -> None:
         )
 
 
+def validate_app_model_pin_conflict(
+    mapping: Mapping[str, Any], *, prefix: str = FIELD_ENV_APP
+) -> None:
+    """Reject ``modelSettings.model`` or ``modelSettings: null`` when pinned."""
+    for ms_key in MODEL_SETTINGS_KEYS:
+        if ms_key not in mapping:
+            continue
+        ms_val = mapping[ms_key]
+        if ms_val is None:
+            raise ValueError(
+                f"Conflicting key '{prefix}.{ms_key}: null' when "
+                "'models.agent' is set: configure the agent model via "
+                "'models.agent' instead of clearing modelSettings in "
+                f"'{FIELD_ENV_APP}:'."
+            )
+        if not isinstance(ms_val, Mapping):
+            raise ValueError(
+                f"Expected '{prefix}.{ms_key}' to be a mapping, got "
+                f"{type(ms_val).__name__}."
+            )
+        if FIELD_MODEL in ms_val:
+            raise ValueError(
+                f"Conflicting key '{prefix}.{ms_key}.{FIELD_MODEL}' when "
+                "'models.agent' is set: configure the agent model via "
+                f"'models.agent' (not '{FIELD_ENV_APP}.{ms_key}."
+                f"{FIELD_MODEL}'). Non-model subfields of '{ms_key}' remain "
+                "allowed."
+            )
+
+
 def validate_app_overlay_mapping(
-    mapping: Any, *, prefix: str = FIELD_ENV_APP
+    mapping: Any,
+    *,
+    prefix: str = FIELD_ENV_APP,
+    forbid_agent_model: bool = False,
 ) -> None:
     """Validate ``app:`` overlay key types and reject forbidden App fields."""
     if not isinstance(mapping, Mapping):
@@ -305,6 +341,31 @@ def validate_app_overlay_mapping(
                 "overrides: server-managed, read-only, or lock-controlled "
                 "CES App fields cannot be set via env manifests."
             )
+    if forbid_agent_model:
+        validate_app_model_pin_conflict(mapping, prefix=prefix)
+
+
+class ModelPins(_StrictModel):
+    """Model slots CES applies, pinned per environment.
+
+    ``agent`` -> ``app.json`` and every agent ``modelSettings.model``;
+    ``guardrail`` -> LLM policy / prompt-security guardrail judge model;
+    ``data_store`` -> data-store tool rewriter and summarizer models.
+    """
+
+    agent: str | None = None
+    guardrail: str | None = None
+    data_store: str | None = None
+
+    @field_validator("agent", "guardrail", "data_store")
+    @classmethod
+    def _non_blank_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("model pin must not be blank")
+        return stripped
 
 
 class EnvManifest(_StrictModel):
@@ -321,6 +382,8 @@ class EnvManifest(_StrictModel):
     templates: dict[str, str] = Field(default_factory=dict)
     overrides: dict[str, Any] = Field(default_factory=dict)
     app: dict[str, Any] | None = None
+    locked: StrictBool | None = None
+    models: ModelPins | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -367,6 +430,16 @@ class EnvManifest(_StrictModel):
         if templates:
             out[FIELD_ENV_TEMPLATES] = templates
         return out
+
+    @model_validator(mode="after")
+    def _validate_app_vs_model_pins(self) -> EnvManifest:
+        if (
+            self.app is not None
+            and self.models is not None
+            and self.models.agent is not None
+        ):
+            validate_app_model_pin_conflict(self.app)
+        return self
 
 
 class ContentBlockCatalog(_StrictModel):

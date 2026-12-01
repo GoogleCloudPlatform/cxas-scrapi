@@ -184,7 +184,11 @@ def _apply_app_layers(
         except BuildError as exc:
             raise BuildError(f"{source_label}: {exc}") from exc
         try:
-            validate_app_overlay_mapping(rendered_layer)
+            validate_app_overlay_mapping(
+                rendered_layer,
+                forbid_agent_model=ctx.env_manifest.models is not None
+                and ctx.env_manifest.models.agent is not None,
+            )
         except ValueError as exc:
             raise BuildError(f"{source_label}: {exc}") from exc
         _reject_snake_root_agent(rendered_layer, source_label)

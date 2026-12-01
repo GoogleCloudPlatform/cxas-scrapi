@@ -44,6 +44,7 @@ from cxas_scrapi.build.manifest_writer import (
     write_deployment_manifest,
 )
 from cxas_scrapi.build.manifests import Manifests, load_manifests
+from cxas_scrapi.build.model_pins import apply_model_pins
 from cxas_scrapi.build.pruning_hooks import pruning_hooks
 from cxas_scrapi.build.staging import (
     BUILD_MARKER_FILE,
@@ -406,6 +407,7 @@ def _run_staging_build(
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
         warnings.extend(_render_single_file(fpath, ctx))
+    apply_model_pins(ctx.staging_dir, ctx.env_manifest.models)
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
     _run_package_hooks(

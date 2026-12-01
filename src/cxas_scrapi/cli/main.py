@@ -2917,6 +2917,15 @@ def get_parser() -> argparse.ArgumentParser:
                 "app_version after uploading --archive."
             ),
         )
+        parser_push.add_argument(
+            "--governed-lock",
+            action="store_true",
+            help=(
+                "Apply the archive build manifest 'lock_policy' to the CES "
+                "app: unlock a locked target for import and re-lock it "
+                "afterwards (requires --archive)."
+            ),
+        )
     parser_push.set_defaults(func=app_push)
 
     # Parser for 'lint'
