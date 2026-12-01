@@ -29,11 +29,11 @@ The skill bundles a generic starter agent
 
 - `scripts/scaffold_from_sample.py` copies the starter into a new app
   directory.
-- `scripts/check_tool_visibility.py` renders the instruction for every
-  playbook and task, lists the tools the model can see, and catches template
-  and tool anti-patterns that `cxas lint` misses.
-- `scripts/sync_tool_descriptions.py` copies tool docstrings into the tool
-  JSON files.
+- `scripts/check_tool_visibility.py` renders the instruction across playbooks,
+  tasks, and synthesized `{{% if ... %}}` branches, lists the tools the model
+  can see, and catches template and tool anti-patterns `cxas lint` misses.
+- `scripts/sync_tool_descriptions.py` copies tool docstrings into tool JSON
+  files and creates missing `<tool>.json` wrappers automatically.
 - `scripts/run_locally.py` runs tools and the callback on your machine.
 - `scripts/run_conversation.py` runs a test conversation against the deployed
   app.
@@ -360,10 +360,10 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
    `tools/<name>/<name>.json`, entry function first), add it to the `tools`
    list, and declare every state variable and object property it reads or
    writes in `app.json` `variableDeclarations`. Then sync the descriptions:
-   `python3 <skill-dir>/scripts/sync_tool_descriptions.py cxas_app/<app-dir>`.
-   The sync only updates tools that already have a JSON file, so copy a sample
-   tool's JSON, replace the tool name in it, and leave the description for the
-   sync to fill in.
+   `python3 <skill-dir>/scripts/sync_tool_descriptions.py cxas_app/<app-dir>`
+   (which creates missing `<tool>.json` wrappers automatically when only
+   `python_code.py` exists, and updates existing `pythonFunction.description`
+   fields from each entry function's docstring).
 
 1. Check before pushing:
 
@@ -376,23 +376,25 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
      '<tool>={"<arg>": "<value>"}' callback
    ```
 
-   Keep the sample's `cxaslint.yaml`; it turns off only the four rules that
-   don't fit this design. The checker fails on a missing `load_task`,
-   undeclared instruction variables, single-brace control tags or variables,
-   non-bare `{{ ... }}` output expressions, `not in` and subscripts (which a
-   push rejects), Jinja comments (which the platform does not strip), hidden
-   playbook or task lists, `<session_snapshot>` state dumps, prose state checks
-   on declared variables, tools returning coaching prose or text to repeat
-   (`message`, `instructions`, `phrase`) or spreading a dict into the result,
+   Keep the starter's `cxaslint.yaml`; it turns off only the rules that
+   don't fit this design and keeps `options.V105.ignore` for framework keys.
+   `check_tool_visibility.py` automatically synthesizes branch states from
+   `{{% if ... %}}` / `{{% elif ... %}}` conditions (including
+   `pending_handoff_reason` and dotted `OBJECT` properties) and fails on a
+   missing `load_task`, undeclared instruction variables or `OBJECT`
+   properties, single-brace control tags or variables, non-bare `{{ ... }}`
+   output expressions, `not in` and subscripts, Jinja comments, hidden playbook
+   or task lists, `<session_snapshot>` state dumps, prose state checks on
+   declared variables, hardcoded sample confirmation codes, tools returning
+   coaching prose or text to repeat (`message`, `instructions`, `phrase`),
+   spreading dicts (`**x`), missing handoff `reason` handling,
    `afterModelCallbacks`, names shared by a playbook or task and a tool, router
    lists that don't match the instruction, routers writing other state or
-   reading `rationale`, references to object properties that aren't
-   declared, tool names outside `{@TOOL: ...}` or in `<role>`
-   or `<constraints>`, tools visible at the start that
+   reading `rationale`, tool names outside `{@TOOL: ...}` or in `<role>`,
+   `<context>`, or `<constraints>`, tools visible at the start that
    `<anytime_actions>` doesn't name, registered tools nothing uses, and a
    visible `end_session` or `set_next_agent_actions`. To check branches that
-   depend on other state, pass the full state, including the playbook and task,
-   with `--state '{"current_playbook": "...", "current_task": "...", ...}'`,
+   depend on other state, pass `--state '{"current_playbook": "...", "current_task": "...", ...}'`
    and add `--print` to read the rendered instruction. `run_locally.py` walks
    one flow per task through the real tool and callback code, so Python errors
    show up now instead of after a push. The first `callback` step plays the

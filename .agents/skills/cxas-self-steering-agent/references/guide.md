@@ -993,11 +993,16 @@ can render and verify it.
   and dot access, but rejects `not in` (write `not a in ['x', 'y']`) and
   subscripts like `order['status']` (use `order.status`). Inside `{{ ... }}`
   output tags, CES **only** substitutes bare variables (`{{var}}`, `{{a.b}}`);
-  expressions such as `{{ x or "none" }}` or `{{ "a" if c else "b" }}` are not
-  evaluated and are sent to the model as literal `{{ ... }}` code. Standard
-  Python `jinja2` evaluates those expressions, so `check_tool_visibility.py`
-  explicitly flags non-bare `{{ ... }}` output tags and leaves them literal
-  when rendering.
+  expressions such as `{{ x or "none" }}`, `{{ x | default("none") }}`, or
+  `{{ "a" if c else "b" }}` are not evaluated and are sent to the model as
+  literal `{{ ... }}` code. Standard Python `jinja2` evaluates those
+  expressions, so `check_tool_visibility.py` and `run_locally.py` explicitly
+  flag non-bare `{{ ... }}` output tags and leave them literal when
+  rendering. `check_tool_visibility.py` also synthesizes branch states from
+  `{{% if ... %}}` / `{{% elif ... %}}` conditions (including dotted `OBJECT`
+  properties) to catch hidden-branch regressions, undeclared `OBJECT`
+  properties, returned-dict prose keys or `**x` spreads, router state
+  violations, missing handoff reasons, and hardcoded sample confirmation codes.
 
 - **Single-brace blocks and variables:** Single-brace `{var}` is never
   substituted, and single-brace control blocks (`{% if ... %}`) make the
@@ -1045,7 +1050,8 @@ can render and verify it.
   from the Python docstring. Keep docstrings focused on what the tool and its
   parameters mean rather than repeating conversation policy, and keep each
   tool JSON's `pythonFunction.description` in sync with
-  `scripts/sync_tool_descriptions.py`.
+  `scripts/sync_tool_descriptions.py` (which creates missing `<tool>.json`
+  wrappers automatically when run without `--check`).
 
 - **Entry function ordering (T004):** Put each tool's entry function, named
   like the tool, first in `python_code.py` and helpers after it, or
