@@ -88,15 +88,15 @@ class TestDiscoveryAndIsolation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "a.yml",
+            tmp_path / ".cxas" / "targets" / "a.yml",
             {"target": {"project_id": "p-a"}},
         )
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "b.yaml",
+            tmp_path / ".cxas" / "targets" / "b.yaml",
             {"target": {"project_id": "p-b"}},
         )
         _write_json(
-            tmp_path / ".cxas" / "profiles" / "c.json",
+            tmp_path / ".cxas" / "targets" / "c.json",
             {"target": {"project_id": "p-c"}},
         )
 
@@ -110,10 +110,10 @@ class TestDiscoveryAndIsolation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {"target": {"project_id": "dev-proj", "location": "us"}},
         )
-        monkeypatch.setenv("CXAS_PROFILE", "dev")
+        monkeypatch.setenv("CXAS_TARGET", "dev")
 
         prof = load_profile(None)
         assert prof is not None
@@ -125,7 +125,7 @@ class TestDiscoveryAndIsolation:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_PROFILE", raising=False)
+        monkeypatch.delenv("CXAS_TARGET", raising=False)
         assert load_profile(None) is None
 
     def test_active_project_isolates_sibling_profiles(
@@ -144,11 +144,11 @@ class TestDiscoveryAndIsolation:
             {"gcp_project_id": "b-base", "deployed_app_id": "b-app"},
         )
         _write_yaml(
-            tmp_path / "proj_a" / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / "proj_a" / ".cxas" / "targets" / "dev.yml",
             {"target": {"project_id": "proj-a-dev"}},
         )
         _write_yaml(
-            tmp_path / "proj_b" / ".cxas" / "profiles" / "only_b.yml",
+            tmp_path / "proj_b" / ".cxas" / "targets" / "only_b.yml",
             {"target": {"project_id": "proj-b-only"}},
         )
 
@@ -177,7 +177,7 @@ class TestInheritanceAndCycles:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {
                 "protected": False,
                 "target": {
@@ -202,7 +202,7 @@ class TestInheritanceAndCycles:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "alice.local.yml",
+            tmp_path / ".cxas" / "targets" / "alice.local.yml",
             {
                 "extends": "dev",
                 "target": {
@@ -252,8 +252,8 @@ class TestInheritanceAndCycles:
     ) -> None:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
-        _write_yaml(tmp_path / ".cxas" / "profiles" / "a.yml", {"extends": "b"})
-        _write_yaml(tmp_path / ".cxas" / "profiles" / "b.yml", {"extends": "a"})
+        _write_yaml(tmp_path / ".cxas" / "targets" / "a.yml", {"extends": "b"})
+        _write_yaml(tmp_path / ".cxas" / "targets" / "b.yml", {"extends": "a"})
 
         with pytest.raises(ProfileCycleError, match="a -> b -> a"):
             load_profile("a")
@@ -272,7 +272,7 @@ class TestGuardrailsAndValidation:
         monkeypatch.delenv("CI", raising=False)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "prod.yml",
+            tmp_path / ".cxas" / "targets" / "prod.yml",
             {
                 "protected": True,
                 "target": {
@@ -309,15 +309,15 @@ class TestGuardrailsAndValidation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {"target": {"project_id": "p", "location": "us", "app_id": "a"}},
         )
-        monkeypatch.setenv("CXAS_PROFILE", "dev")
+        monkeypatch.setenv("CXAS_TARGET", "dev")
         env_prof = load_profile(None)
-        with pytest.raises(ProfileError, match="CXAS_PROFILE"):
+        with pytest.raises(ProfileError, match="CXAS_TARGET"):
             guard_env_profile_target_conflict(env_prof, explicit_to="other-app")
 
-        # Explicitly passed --profile is allowed with --to
+        # Explicitly passed --target is allowed with --to
         cli_prof = load_profile("dev")
         guard_env_profile_target_conflict(cli_prof, explicit_to="other-app")
 
@@ -327,7 +327,7 @@ class TestGuardrailsAndValidation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "bad.yml",
+            tmp_path / ".cxas" / "targets" / "bad.yml",
             {
                 "target": {"project_id": "p1"},
                 "overrides": {
@@ -344,7 +344,7 @@ class TestGuardrailsAndValidation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "bad.yml",
+            tmp_path / ".cxas" / "targets" / "bad.yml",
             {"overrides": {"environment.json": {"app": {}}}},
         )
         with pytest.raises(ProfileError, match="not allowed"):
@@ -356,7 +356,7 @@ class TestGuardrailsAndValidation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "sec.yml",
+            tmp_path / ".cxas" / "targets" / "sec.yml",
             {
                 "overrides": {
                     "app.json": {
@@ -378,7 +378,7 @@ class TestGuardrailsAndValidation:
         (tmp_path / ".git").mkdir()
         monkeypatch.setenv("MY_SECRETS_DIR", str(tmp_path / "sec"))
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {"env_file": "${MY_SECRETS_DIR}/dev.env.json"},
         )
         prof = load_profile("dev")
@@ -435,7 +435,7 @@ class TestDeepMergeAndStaging:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "single.yml",
+            tmp_path / ".cxas" / "targets" / "single.yml",
             {
                 "overrides": {
                     "app.json": {
@@ -469,7 +469,7 @@ class TestDeepMergeAndStaging:
 
         # Inherited child null tombstone deleting key from base app.json
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "child.yml",
+            tmp_path / ".cxas" / "targets" / "child.yml",
             {
                 "extends": "single",
                 "overrides": {
@@ -486,7 +486,7 @@ class TestDeepMergeAndStaging:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {
                 "overrides": {
                     "app.json": {
@@ -539,7 +539,7 @@ class TestDeepMergeAndStaging:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {
                 "target": {"project_id": "dev-p"},
                 "overrides": {"app.json": {"displayName": "Dev Name"}},
@@ -556,7 +556,7 @@ class TestDeepMergeAndStaging:
 
 
 class TestPullPreservationAndRuntimeConfig:
-    """Safe pull --profile preservation, list/validate, and foundry config.py."""
+    """Safe pull --target preservation, list/validate, and foundry config.py."""
 
     def test_pull_snapshot_and_restore_preserves_base_values(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -564,7 +564,7 @@ class TestPullPreservationAndRuntimeConfig:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {
                 "overrides": {
                     "app.json": {
@@ -617,11 +617,11 @@ class TestPullPreservationAndRuntimeConfig:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {"target": {"project_id": "p", "location": "us", "app_id": "a"}},
         )
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "prod.yml",
+            tmp_path / ".cxas" / "targets" / "prod.yml",
             {
                 "protected": True,
                 "target": {
@@ -655,7 +655,7 @@ class TestPullPreservationAndRuntimeConfig:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "profiles" / "dev.yml",
+            tmp_path / ".cxas" / "targets" / "dev.yml",
             {
                 "target": {"project_id": "prof-proj", "app_id": "prof-app"},
                 "overrides": {"gecx-config.json": {"modality": "audio"}},
@@ -702,7 +702,7 @@ class TestPullPreservationAndRuntimeConfig:
             },
         )
         _write_yaml(
-            proj / ".cxas" / "profiles" / "sandbox.yml",
+            proj / ".cxas" / "targets" / "sandbox.yml",
             {
                 "target": {
                     "project_id": "sandbox-proj",
@@ -713,7 +713,7 @@ class TestPullPreservationAndRuntimeConfig:
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv("CXAS_PROFILE", "sandbox")
+        monkeypatch.setenv("CXAS_TARGET", "sandbox")
         mod._project_dir = None
 
         cfg = mod.load_config()

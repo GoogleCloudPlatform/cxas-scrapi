@@ -130,12 +130,12 @@ def get_project_path(*parts: typing.Any) -> typing.Any:
 
 
 def _extract_cli_profile_arg() -> typing.Optional[str]:
-    """Extract ``--profile <val>`` or ``--profile=<val>`` from ``sys.argv``."""
+    """Extract ``--target <val>`` or ``--target=<val>`` from ``sys.argv``."""
     argv = sys.argv[1:]
     for idx, tok in enumerate(argv):
-        if tok == "--profile" and idx + 1 < len(argv):
+        if tok == "--target" and idx + 1 < len(argv):
             return argv[idx + 1]
-        if tok.startswith("--profile="):
+        if tok.startswith("--target="):
             return tok.split("=", 1)[1]
     return None
 
@@ -143,7 +143,7 @@ def _extract_cli_profile_arg() -> typing.Optional[str]:
 def load_config(profile: typing.Optional[str] = None) -> typing.Any:
     """Load gecx-config.json from the active project and return the full config dict.
 
-    Respects ``--profile`` and ``CXAS_PROFILE`` via
+    Respects ``--target`` and ``CXAS_TARGET`` via
     ``cxas_scrapi.utils.profiles.resolve_runtime_config`` when ``cxas_scrapi``
     is installed, with a graceful fallback to raw ``gecx-config.json`` when not.
 
@@ -162,7 +162,7 @@ def load_config(profile: typing.Optional[str] = None) -> typing.Any:
     effective_profile = (
         profile
         or _extract_cli_profile_arg()
-        or os.environ.get("CXAS_PROFILE", "").strip()
+        or os.environ.get("CXAS_TARGET", "").strip()
         or None
     )
     if effective_profile:

@@ -20,10 +20,10 @@ Profiles let developers and CI pipelines target different CXAS environments
 Discovery order:
 1. Explicit file path (ends in .yml/.yaml/.json, contains a path separator,
    or exists on disk).
-2. ``<project_or_repo_root>/.cxas/profiles/<name>.{yml,yaml,json}``
+2. ``<project_or_repo_root>/.cxas/targets/<name>.{yml,yaml,json}``
    (respecting ``GECX_PROJECT`` and ``.active-project`` so sibling projects
    never leak into each other).
-3. ``CXAS_PROFILE`` environment variable when ``--profile`` is omitted.
+3. ``CXAS_TARGET`` environment variable when ``--target`` is omitted.
 """
 
 from __future__ import annotations
@@ -42,9 +42,9 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-ENV_PROFILE_VAR = "CXAS_PROFILE"
+ENV_PROFILE_VAR = "CXAS_TARGET"
 ENV_PROJECT_VAR = "GECX_PROJECT"
-PROFILES_REL_DIR = Path(".cxas") / "profiles"
+PROFILES_REL_DIR = Path(".cxas") / "targets"
 PROFILE_EXTENSIONS = (".yml", ".yaml", ".json")
 
 ALLOWED_TOP_LEVEL_KEYS = frozenset(
@@ -237,7 +237,7 @@ class ResolvedProfile:
         return f"Profile: {self.name} -> {self.target.target_label}"
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize resolved profile for ``cxas profile show --json``."""
+        """Serialize resolved profile for ``cxas target show --json``."""
         return {
             "name": self.name,
             "source_path": str(self.source_path),
@@ -376,10 +376,10 @@ def _looks_like_explicit_path(profile_ref: str) -> bool:
 def _profile_search_dirs(
     project_root: Path, workspace_root: Path
 ) -> list[Path]:
-    """Return ordered list of ``.cxas/profiles`` directories to search.
+    """Return ordered list of ``.cxas/targets`` directories to search.
 
-    Searches the active project's ``.cxas/profiles`` first, then the shared
-    repo/workspace root ``.cxas/profiles`` (if distinct). Sibling project
+    Searches the active project's ``.cxas/targets`` first, then the shared
+    repo/workspace root ``.cxas/targets`` (if distinct). Sibling project
     folders are never searched.
     """
     dirs: list[Path] = [project_root / PROFILES_REL_DIR]
@@ -416,7 +416,7 @@ def find_profile_file(
 
     search_dirs = _profile_search_dirs(project_root, workspace_root)
 
-    # If user passed a filename like "dev.yml", also check .cxas/profiles/
+    # If user passed a filename like "dev.yml", also check .cxas/targets/
     if _looks_like_explicit_path(ref):
         for pdir in search_dirs:
             candidate = pdir / ref
@@ -424,7 +424,7 @@ def find_profile_file(
                 return candidate.resolve()
         raise ProfileNotFoundError(f"Profile file not found: '{profile_ref}'.")
 
-    # 2. Named profile inside <root>/.cxas/profiles/<name>.{yml,yaml,json}
+    # 2. Named profile inside <root>/.cxas/targets/<name>.{yml,yaml,json}
     for pdir in search_dirs:
         for ext in PROFILE_EXTENSIONS:
             candidate = pdir / f"{ref}{ext}"
@@ -751,9 +751,9 @@ def load_profile(
     *,
     start_dir: str | Path | None = None,
 ) -> ResolvedProfile | None:
-    """Resolve and load a profile from CLI arg or ``CXAS_PROFILE`` env var.
+    """Resolve and load a profile from CLI arg or ``CXAS_TARGET`` env var.
 
-    Returns ``None`` when neither ``profile_ref`` nor ``CXAS_PROFILE`` is set.
+    Returns ``None`` when neither ``profile_ref`` nor ``CXAS_TARGET`` is set.
     """
     source_kind = "cli"
     effective_ref = profile_ref
@@ -924,12 +924,12 @@ def guard_env_profile_target_conflict(
     *,
     explicit_to: str | None,
 ) -> None:
-    """Fail fast if ``--to`` is passed with a ``CXAS_PROFILE`` env profile."""
+    """Fail fast if ``--to`` is passed with a ``CXAS_TARGET`` env profile."""
     if profile is not None and profile.source_kind == "env" and explicit_to:
         raise ProfileError(
             f"Refusing to run with explicit --to '{explicit_to}' while "
             f"profile '{profile.name}' is active via {ENV_PROFILE_VAR}. "
-            "Pass --profile explicitly or unset "
+            "Pass --target explicitly or unset "
             f"{ENV_PROFILE_VAR} to avoid silently injecting profile overrides "
             "and env_file onto another app."
         )
@@ -1107,7 +1107,7 @@ def render_gecx_config_diff(
 
 
 # ---------------------------------------------------------------------------
-# Safe `cxas pull --profile` preservation helpers
+# Safe `cxas pull --target` preservation helpers
 # ---------------------------------------------------------------------------
 
 _MISSING = object()
@@ -1201,7 +1201,7 @@ def restore_overridden_app_values(
     snapshot: dict[str, Any],
     profile: ResolvedProfile | None,
 ) -> list[str]:
-    """Restore base tracked values after ``cxas pull --profile`` extracts."""
+    """Restore base tracked values after ``cxas pull --target`` extracts."""
     if not snapshot or profile is None or not profile.app_overrides:
         return []
     app_cfg = _find_app_config_file(app_dir)
@@ -1267,7 +1267,7 @@ def resolve_runtime_config(
 
     Precedence (lowest -> highest):
     1. ``gecx-config.json`` at active project root (or ``base_gecx_config``).
-    2. Profile (``--profile`` or ``CXAS_PROFILE``), including ``extends``.
+    2. Profile (``--target`` or ``CXAS_TARGET``), including ``extends``.
     3. Explicit ``cli_overrides`` (non-None values only).
     """
     profile = load_profile(profile_name, start_dir=start_dir)

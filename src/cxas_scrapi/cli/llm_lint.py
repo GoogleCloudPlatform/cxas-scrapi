@@ -348,7 +348,7 @@ def llm_lint(args: argparse.Namespace) -> None:
     """Executes the main linter flow."""
     profile = None
     try:
-        profile = load_profile(getattr(args, "profile", None))
+        profile = load_profile(getattr(args, "target", None))
     except ProfileError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
