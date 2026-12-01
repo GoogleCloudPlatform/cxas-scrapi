@@ -1406,11 +1406,28 @@ def app_lint(args: argparse.Namespace) -> None:
         report.print_and_exit(json_output, show_fixes)
         return
 
-    # Full app lint
-    project_root = Path(getattr(args, "app_dir", ".")).resolve()
+    # Full app lint: if --app-dir points inside a repo whose cxaslint.yaml
+    # lives in a parent directory (e.g. --app-dir src/agent), load config from
+    # that ancestor so opt-in rules (S021, V107) and contracts_dir still apply.
+    requested_dir = Path(getattr(args, "app_dir", ".")).resolve()
+    project_root = requested_dir
+    found_ancestor_config = False
+    if not (requested_dir / "cxaslint.yaml").exists():
+        for ancestor in requested_dir.parents:
+            if (ancestor / "cxaslint.yaml").exists():
+                project_root = ancestor
+                found_ancestor_config = True
+                break
+            if (ancestor / ".git").exists():
+                break
+
     config = LintConfig.load(project_root)
 
-    app_dir = project_root / config.app_dir
+    app_dir = (
+        requested_dir
+        if found_ancestor_config
+        else project_root / config.app_dir
+    )
     evals_dir = project_root / config.evals_dir
 
     limit_agents = None

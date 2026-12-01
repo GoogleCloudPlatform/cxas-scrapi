@@ -102,7 +102,7 @@ cxas workspace down --yes
 |--------|---------|-----------------|
 | **Push draft + version** | `cxas push --profile prod --with-lock --create-version --version-name v1.2.0 --fail-if-version-exists --on-drift=fail` | Updates CES draft atomically (unlock → push → re-lock), records `cxas.last_push`, and creates immutable version `v1.2.0`. |
 | **Promote traffic** | `cxas deployments promote --profile prod --version v1.2.0` | Resolves `v1.2.0` and flips `Deployment.app_version` to serve live traffic. |
-| **Instant rollback** | `cxas rollback --profile prod --deployment live --version v1.1.0 --allow-protected` | Flips `Deployment.app_version` back to `v1.1.0` and warns if other deployments still point to the broken version. |
+| **Instant rollback** | `cxas rollback --profile prod --deployment primary --version v1.1.0 --allow-protected` | Flips `Deployment.app_version` back to `v1.1.0` and warns if other deployments still point to the broken version. |
 
 ### Guardrail Guarantees
 

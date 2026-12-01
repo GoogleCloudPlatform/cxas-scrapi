@@ -175,6 +175,7 @@ def _render_ci_workflow(
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     paths:
       - '{app_dir}/**'
       - 'evals/**'
@@ -487,7 +488,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@{SHA_CHECKOUT} # v4.2.2
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Open promotion PR
@@ -502,9 +502,10 @@ jobs:
           SOURCE_BRANCH: ${{{{ inputs.source_branch || 'dev' }}}}
           TARGET_BRANCH: ${{{{ inputs.target_branch || 'qa' }}}}
         run: |
-          git fetch origin "${{SOURCE_BRANCH}}" "${{TARGET_BRANCH}}"
-          AHEAD=$(git rev-list --count \\
-            "origin/${{TARGET_BRANCH}}..origin/${{SOURCE_BRANCH}}")
+          CMP="repos/${{GITHUB_REPOSITORY}}/compare"
+          AHEAD=$(gh api \\
+            "${{CMP}}/${{TARGET_BRANCH}}...${{SOURCE_BRANCH}}" \\
+            --jq '.ahead_by')
           if [ "${{AHEAD}}" -eq 0 ]; then
             echo "No commits to promote."
             exit 0
@@ -1164,7 +1165,7 @@ def _render_release_pr_template() -> str:
 ### Rollback Command
 
 ```bash
-cxas rollback --profile prod --version <previous-tag> --deployment live
+cxas rollback --profile prod --version <previous-tag> --deployment primary
 ```
 """
 
@@ -1261,7 +1262,7 @@ def scaffold_gitops_repo(
                 "project_id": project_id,
                 "location": location,
                 "app_id": f"{slug}-qa",
-                "deployment_id": "live",
+                "deployment_id": "primary",
             },
             "app_dir": app_dir,
             "env_file": "envs/env-qa.json",
@@ -1273,7 +1274,7 @@ def scaffold_gitops_repo(
                 "project_id": project_id,
                 "location": location,
                 "app_id": f"{slug}-prod",
-                "deployment_id": "live",
+                "deployment_id": "primary",
             },
             "app_dir": app_dir,
             "env_file": "envs/env-prod.json",

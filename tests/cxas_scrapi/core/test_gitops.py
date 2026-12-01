@@ -696,6 +696,30 @@ def test_github_promote_workflow_prefers_custom_token_with_fallback(
         == "${{ secrets.CXAS_PROMOTE_TOKEN != '' }}"
     )
     assert "::notice::CXAS_PROMOTE_TOKEN is not set" in step["run"]
+    assert "git fetch" not in step["run"]
+    assert "gh api" in step["run"]
+
+    # Default qa/prod deployment_id satisfies CES 5-36 char resource ID regex.
+    deploy_id_re = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-_]{4,35}$")
+    for env in ("qa", "prod"):
+        prof_data = yaml.safe_load(
+            (tmp_path / ".cxas" / "profiles" / f"{env}.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        dep_id = prof_data["target"]["deployment_id"]
+        assert deploy_id_re.match(dep_id), (
+            f"Invalid CES deployment_id: {dep_id}"
+        )
+
+    # cxas_ci.yml re-runs on PR title edits so pr-title-lint updates.
+    ci_data = yaml.safe_load(
+        (tmp_path / ".github" / "workflows" / "cxas_ci.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    on_block = ci_data.get("on", ci_data.get(True))
+    assert "edited" in on_block["pull_request"]["types"]
 
     # CLI output mentions CXAS_PROMOTE_TOKEN only for github + branches.
     gitops.init_gitops(
