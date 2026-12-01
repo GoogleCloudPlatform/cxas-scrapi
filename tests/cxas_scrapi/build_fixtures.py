@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from cxas_scrapi.build.builder import BuildReport, build_app
+from cxas_scrapi.build.builder import BuildReport, RenderHooks, build_app
 from tests.cxas_scrapi.app_fixtures import (
     make_app_dir,
     read_json,
@@ -100,6 +100,7 @@ class BuildWorkspace:
         zip_: bool = False,
         core: Path | None = None,
         manifests: Path | None = None,
+        hooks: RenderHooks | None = None,
     ) -> BuildReport:
         out_p = self.tmp / out if isinstance(out, str) else out
         return build_app(
@@ -110,6 +111,7 @@ class BuildWorkspace:
             env,
             out_p,
             package_zip=zip_,
+            hooks=hooks,
         )
 
 
