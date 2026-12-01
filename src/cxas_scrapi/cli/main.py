@@ -2852,6 +2852,16 @@ def get_parser() -> argparse.ArgumentParser:
             "the exported app will be deleted."
         ),
     )
+    if is_profiles_enabled():
+        parser_pull.add_argument(
+            "--sync-deployments",
+            action="store_true",
+            default=False,
+            help=(
+                "Also export live CES Deployment configs to "
+                "deployments/<deployment_id>.yaml."
+            ),
+        )
     _add_project_location_args(parser_pull, required=False)
     parser_pull.set_defaults(func=app_pull)
 
@@ -2907,6 +2917,15 @@ def get_parser() -> argparse.ArgumentParser:
     )
     attach_hot_patch_args(parser_push)
     if is_profiles_enabled():
+        parser_push.add_argument(
+            "--sync-deployments",
+            action="store_true",
+            default=False,
+            help=(
+                "Also sync deployments/*.yaml configs via the CES Deployments "
+                "API (skips cxas build channel-metadata files)."
+            ),
+        )
         parser_push.add_argument(
             "--archive",
             help=(
