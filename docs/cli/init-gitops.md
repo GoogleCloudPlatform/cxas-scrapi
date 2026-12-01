@@ -1,6 +1,6 @@
 # cxas init-gitops
 
-`cxas init-gitops` scaffolds a developer-first GitOps repository layout for CX Agent Studio: environment profiles (`.cxas/profiles/{dev,qa,prod}.yml`), example environment files, `CODEOWNERS`, `.gitignore` safety rules, a release PR checklist, and SHA-pinned GitHub Actions workflows.
+`cxas init-gitops` scaffolds a developer-first GitOps repository layout for CX Agent Studio: environment profiles (`.cxas/targets/{dev,qa,prod}.yml`), example environment files, `CODEOWNERS`, `.gitignore` safety rules, a release PR checklist, and SHA-pinned GitHub Actions workflows.
 
 ## Usage
 
@@ -37,7 +37,7 @@ cxas init-gitops [--provider github|gitlab|ssm]
 ### Common Scaffold (All Providers)
 
 - `src/agent/` and `evals/contracts/`
-- `.cxas/profiles/dev.yml` (`protected: false`), `qa.yml` (`protected: true`), `prod.yml` (`protected: true`)
+- `.cxas/targets/dev.yml` (`protected: false`), `qa.yml` (`protected: true`), `prod.yml` (`protected: true`)
 - `envs/env-dev.example.json`, `envs/env-qa.example.json`, `envs/env-prod.example.json`
 - `CODEOWNERS` and `.gitignore` (`*.local.*`, `envs/*.json`, `!envs/*.example.json`)
 - `docs/contracts/README.md` and `docs/contracts/_template.md` (sub-agent interface contract starter)
@@ -51,8 +51,8 @@ cxas init-gitops [--provider github|gitlab|ssm]
 - **`--provider github` (default):**
   - `.github/PULL_REQUEST_TEMPLATE/release.md`
   - `.github/dependabot.yml` (weekly `pip` updates for `requirements-ci.txt` and `github-actions` updates for the SHA-pinned actions). Dependabot PRs only see Dependabot secrets, so also add `GCP_WORKLOAD_IDENTITY_PROVIDER` / `GCP_SERVICE_ACCOUNT` as Dependabot secrets or the `evals` job fails at GCP auth on bump PRs
-  - `.github/workflows/cxas_ci.yml` (Conventional Commit `pr-title-lint` job; credential-free `lint` job running `cxas profile validate` and `cxas lint` for every PR, including forks; and an `evals` job with `id-token: write` running `cxas ci-test --evals-dir evals/ --snapshot --runs 3 --min-pass-rate 0.9` only for same-repo PRs. Fork PRs get a notice that a maintainer must run the authenticated evals)
-  - `.github/workflows/cxas_release.yml` (SemVer tag promotion: atomic `--with-lock` push + `--fail-if-version-exists` + `--on-drift=fail` + `deployments promote`)
+  - `.github/workflows/cxas_ci.yml` (Conventional Commit `pr-title-lint` job; credential-free `lint` job running `cxas target validate` and `cxas lint` for every PR, including forks; and an `evals` job with `id-token: write` running `cxas ci-test --evals-dir evals/ --snapshot --runs 3 --min-pass-rate 0.9` only for same-repo PRs. Fork PRs get a notice that a maintainer must run the authenticated evals)
+  - `.github/workflows/cxas_release.yml` (SemVer tag promotion: atomic `--with-lock` push + `--fail-if-version-exists` + `--on-console-diff=fail` + `deployments promote`)
   - `.github/workflows/cxas_cleanup.yml` (same-repo PR-close `cxas workspace down` + nightly `cxas workspace cleanup --all-users --include-ci --yes`)
   - `.github/workflows/cxas_promote.yml` (only with `--model branches`: Monday 09:00 UTC scheduled + manual `dev -> qa` promotion PR via `gh pr create`). Uses `secrets.CXAS_PROMOTE_TOKEN` (a fine-grained PAT with `Contents: Read` and `Pull requests: Read and write`, or a GitHub App token) so `cxas_ci.yml` runs on the opened PR and PR creation succeeds without enabling *Allow GitHub Actions to create and approve pull requests*; falls back to `GITHUB_TOKEN` with a workflow notice if unset.
   - All GitHub Actions workflows pin third-party actions to full 40-character commit SHAs, declare minimal `permissions:`, and set `persist-credentials: false` on `actions/checkout`.
@@ -65,7 +65,7 @@ cxas init-gitops [--provider github|gitlab|ssm]
 
 ## Related Commands
 
-- [`cxas profile`](profile.md) — Inspect and validate generated profiles.
+- [`cxas target`](target.md) — Inspect and validate generated profiles.
 - [`cxas workspace`](workspace.md) — Spin up and tear down ephemeral feature-branch workspaces.
 - [`cxas ci-test`](ci-test.md) — Run the PR gate locally or in CI.
 - [`cxas init-github-action`](init-github-action.md) — Legacy Docker-based GitHub Actions generator (preserved for backward compatibility).

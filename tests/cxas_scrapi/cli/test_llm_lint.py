@@ -666,7 +666,7 @@ def test_llm_lint_app_dir_iterates_all_sub_agents(
         location="us-central1",
         model="gemini-2.5-flash",
         output=None,
-        profile=None,
+        target=None,
     )
     llm_lint(args)
 

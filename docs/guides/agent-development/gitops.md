@@ -1,13 +1,13 @@
 ---
 title: GitOps & Multi-Team Releases
-description: Developer-first GitOps guide for CX Agent Studio using --profile overlays, ephemeral workspaces, native locks, stateless drift gates, snapshot evals, and SemVer promotion with instant rollback.
+description: Developer-first GitOps guide for CX Agent Studio using --target overlays, ephemeral workspaces, native locks, stateless drift gates, snapshot evals, and SemVer promotion with instant rollback.
 ---
 
 # GitOps & Multi-Team Releases
 
 This guide describes the recommended **GitOps workflow** for developing, testing, and promoting CX Agent Studio agents across `dev`, `qa`, and `prod` environments without stash tax, config collisions, or accidental overwrites.
 
-> **Looking for basic Git branching concepts?** Start with [Team Collaboration](team-collaboration.md). This page builds on it with the full `--profile`, `workspace`, `lock`, `drift`, `snapshot`, and `init-gitops` toolchain.
+> **Looking for basic Git branching concepts?** Start with [Team Collaboration](team-collaboration.md). This page builds on it with the full `--target`, `workspace`, `lock`, `drift`, `snapshot`, and `init-gitops` toolchain.
 
 ---
 
@@ -29,7 +29,7 @@ This creates:
 ├── src/agent/                              # Tracked CES app source (app.json, agents/, tools/)
 ├── evals/
 │   └── contracts/                          # Cross-team contract evaluations
-├── .cxas/profiles/
+├── .cxas/targets/
 │   ├── dev.yml                             # Unprotected dev target
 │   ├── qa.yml                              # protected: true
 │   ├── prod.yml                            # protected: true
@@ -62,7 +62,7 @@ This creates:
 - **PR/MR title lint & SemVer helper:** Every provider CI pipeline validates PR/MR titles against Conventional Commits, and `scripts/bump-version.py` computes (and with `--apply`, tags) the next `vX.Y.Z` release from commit history.
 - **Tag vs. branch promotion (`--model tags|branches`):** Default `--model tags` uses SemVer tag releases. Teams using long-lived `dev`/`qa`/`main` branches can pass `--model branches` to also scaffold `scripts/promote.sh` and a weekly scheduled promotion workflow (`cxas_promote.yml`, GitLab `promote-dev-to-qa`, or `cloudbuild-promote.yaml`). On GitHub, `cxas_promote.yml` uses `secrets.CXAS_PROMOTE_TOKEN` (a fine-grained PAT with `Contents: Read` + `Pull requests: Read and write`, or a GitHub App token) and falls back to `GITHUB_TOKEN` with a notice — set `CXAS_PROMOTE_TOKEN` so `cxas_ci.yml` triggers automatically on the promotion PR and PR creation works even when *Allow GitHub Actions to create and approve pull requests* is off.
 - **Pinned CI tooling (`requirements-ci.txt`):** Every generated pipeline (GitHub Actions, GitLab CI, and Cloud Build) installs cxas-scrapi from `requirements-ci.txt`, pinned to the version that ran `cxas init-gitops` (unpinned with a warning if the version can't be detected). Upgrade by merging the weekly Dependabot PR (`.github/dependabot.yml`, GitHub only), editing the pin by hand, or re-running `cxas init-gitops --force` with a newer cxas-scrapi installed. On GitLab, use [Renovate](https://docs.renovatebot.com/) (its `pip_requirements` manager picks up `requirements-ci.txt`) to get the same bump MRs.
-- **Fork PRs/MRs:** Pull requests from forks get no OIDC token or repository secrets, so the GitHub PR gate is split into a credential-free `lint` job (PR title lint, `cxas profile validate`, `cxas lint`, `contents: read` only) that runs for every PR, and an `evals` job (`id-token: write`, GCP auth + `cxas ci-test` snapshot evals) that runs only when `github.event.pull_request.head.repo.full_name == github.repository`. Fork PRs get a `::notice::` explaining that a maintainer must run the authenticated evals (for example by pushing the branch to the main repo). The cleanup workflow skips fork PR closes the same way. On GitLab, `pr_snapshot_evals` only runs when the MR pipeline runs in the target project (`$CI_PROJECT_ID == $CI_MERGE_REQUEST_PROJECT_ID`), so maintainers can still [run the pipeline in the parent project](https://docs.gitlab.com/ee/ci/pipelines/merge_request_pipelines.html#run-pipelines-in-the-parent-project) for fork MRs. Dependabot PRs on GitHub only see [Dependabot secrets](https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions#accessing-secrets), so add `GCP_WORKLOAD_IDENTITY_PROVIDER` / `GCP_SERVICE_ACCOUNT` there too if you rely on the default secret references.
+- **Fork PRs/MRs:** Pull requests from forks get no OIDC token or repository secrets, so the GitHub PR gate is split into a credential-free `lint` job (PR title lint, `cxas target validate`, `cxas lint`, `contents: read` only) that runs for every PR, and an `evals` job (`id-token: write`, GCP auth + `cxas ci-test` snapshot evals) that runs only when `github.event.pull_request.head.repo.full_name == github.repository`. Fork PRs get a `::notice::` explaining that a maintainer must run the authenticated evals (for example by pushing the branch to the main repo). The cleanup workflow skips fork PR closes the same way. On GitLab, `pr_snapshot_evals` only runs when the MR pipeline runs in the target project (`$CI_PROJECT_ID == $CI_MERGE_REQUEST_PROJECT_ID`), so maintainers can still [run the pipeline in the parent project](https://docs.gitlab.com/ee/ci/pipelines/merge_request_pipelines.html#run-pipelines-in-the-parent-project) for fork MRs. Dependabot PRs on GitHub only see [Dependabot secrets](https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions#accessing-secrets), so add `GCP_WORKLOAD_IDENTITY_PROVIDER` / `GCP_SERVICE_ACCOUNT` there too if you rely on the default secret references.
 - **Opt-in contract & variable governance:** Uncomment `require_agent_contracts: true` (rule `S021`) or `allowed_variable_prefixes` (rule `V107`) in `cxaslint.yaml` when your team is ready to enforce sub-agent contract docs or session variable naming conventions. Both rules are completely silent by default.
 
 ### Required GitHub Secrets (`--provider github`)
@@ -77,14 +77,14 @@ Add these under **Settings → Secrets and variables → Actions** (and also und
 
 ---
 
-## 2. Zero-Stash Developer Loop (`--profile` & `workspace`)
+## 2. Zero-Stash Developer Loop (`--target` & `workspace`)
 
 Instead of editing tracked `app.json` or `gecx-config.json` to point at a personal sandbox or experiment with a new model, create a gitignored local profile or spin up an ephemeral branch workspace:
 
 ```bash
 git checkout -b feat/billing-handoff
-cxas workspace up --profile dev --team billing
-export CXAS_PROFILE=ws-feat-billing-handoff.local
+cxas workspace up --target dev --team billing
+export CXAS_TARGET=ws-feat-billing-handoff.local
 
 # Preview merged config diffs without calling CES
 cxas push --dry-run
@@ -101,8 +101,8 @@ cxas workspace down --yes
 
 ### Safe Pulls & Capturing Console Tweaks
 
-- `cxas pull --profile <name>` preserves tracked base values for any keys overridden by `overrides.app.json`/`app.yaml` (unless `--accept-profile-overrides` is passed).
-- `cxas pull --profile dev --branch fix/console-tweak` creates a clean Git branch before pulling ad-hoc Cloud Console edits so they can be reviewed in a PR.
+- `cxas pull --target <name>` preserves tracked base values for any keys overridden by `overrides.app.json`/`app.yaml` (unless `--accept-target-overrides` is passed).
+- `cxas pull --target dev --branch fix/console-tweak` creates a clean Git branch before pulling ad-hoc Cloud Console edits so they can be reviewed in a PR.
 
 ---
 
@@ -110,15 +110,15 @@ cxas workspace down --yes
 
 | Action | Command | What It Changes |
 |--------|---------|-----------------|
-| **Push draft + version** | `cxas push --profile prod --with-lock --create-version --version-name v1.2.0 --fail-if-version-exists --on-drift=fail` | Updates CES draft atomically (unlock → push → re-lock), records `cxas.last_push`, and creates immutable version `v1.2.0`. |
-| **Promote traffic** | `cxas deployments promote --profile prod --version v1.2.0` | Resolves `v1.2.0` and flips `Deployment.app_version` to serve live traffic. |
-| **Instant rollback** | `cxas rollback --profile prod --deployment primary --version v1.1.0 --allow-protected` | Flips `Deployment.app_version` back to `v1.1.0` and warns if other deployments still point to the broken version. |
+| **Push draft + version** | `cxas push --target prod --with-lock --create-version --version-name v1.2.0 --fail-if-version-exists --on-console-diff=fail` | Updates CES draft atomically (unlock → push → re-lock), records `cxas.last_push`, and creates immutable version `v1.2.0`. |
+| **Promote traffic** | `cxas deployments promote --target prod --version v1.2.0` | Resolves `v1.2.0` and flips `Deployment.app_version` to serve live traffic. |
+| **Instant rollback** | `cxas rollback --target prod --deployment primary --version v1.1.0 --allow-protected` | Flips `Deployment.app_version` back to `v1.1.0` and warns if other deployments still point to the broken version. |
 
 ### Guardrail Guarantees
 
 - **`protected: true`:** Local mutations (`push`, `delete`, `deployments promote`, `rollback`) refuse to run against `qa`/`prod` unless `--allow-protected` or `CI=true` is set.
-- **Native locks (`cxas lock` / `--with-lock`):** Foreign edit locks are never overridden by `--force`; `--with-lock` guarantees re-locking in `finally` even if a push fails mid-flight.
-- **Stateless drift gate (`--on-drift=fail`):** Compares live CES changelogs against `cxas.last_push` stored in `App.metadata` (ignoring lock/metadata bookkeeping) so stateless CI runners detect out-of-band Console tweaks with zero local state files.
+- **Native locks (`cxas app-lock` / `--with-lock`):** Foreign edit locks are never overridden by `--force`; `--with-lock` guarantees re-locking in `finally` even if a push fails mid-flight.
+- **Stateless drift gate (`--on-console-diff=fail`):** Compares live CES changelogs against `cxas.last_push` stored in `App.metadata` (ignoring lock/metadata bookkeeping) so stateless CI runners detect out-of-band Console tweaks with zero local state files.
 
 ---
 
@@ -146,7 +146,7 @@ lint_and_profiles:
   image: python:3.11-slim
   script:
     - pip install -r requirements-ci.txt
-    - cxas profile validate --all
+    - cxas target validate --all
     - cxas lint --app-dir src/agent
 
 pr_evals:
@@ -173,8 +173,8 @@ release_tag:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
   script:
     - pip install -r requirements-ci.txt
-    - cxas push --profile prod --with-lock --create-version --version-name "$CI_COMMIT_TAG" --fail-if-version-exists --on-drift=fail
-    - cxas deployments promote --profile prod --version "$CI_COMMIT_TAG"
+    - cxas push --target prod --with-lock --create-version --version-name "$CI_COMMIT_TAG" --fail-if-version-exists --on-console-diff=fail
+    - cxas deployments promote --target prod --version "$CI_COMMIT_TAG"
 ```
 
 ### GCP Secure Source Manager / Cloud Build (`cloudbuild.yaml`)
@@ -189,17 +189,17 @@ steps:
       - -c
       - |
         pip install --quiet -r requirements-ci.txt
-        cxas profile validate --all
+        cxas target validate --all
         cxas lint --app-dir src/agent
         cxas push \
-          --profile "${_TARGET_ENV}" \
+          --target "${_TARGET_ENV}" \
           --with-lock \
           --create-version \
           --version-name "${TAG_NAME}" \
           --fail-if-version-exists \
-          --on-drift=fail
+          --on-console-diff=fail
         cxas deployments promote \
-          --profile "${_TARGET_ENV}" \
+          --target "${_TARGET_ENV}" \
           --version "${TAG_NAME}"
 substitutions:
   _TARGET_ENV: prod

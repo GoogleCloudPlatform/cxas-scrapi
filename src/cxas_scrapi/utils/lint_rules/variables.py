@@ -18,7 +18,6 @@
 Surfaces state/instruction/eval references that target undeclared keys,
 mistyped nested children, or wrong parent objects after a flat→nested
 ``variableDeclarations`` migration. See issue #291 for the bug catalogue.
-Also includes opt-in ``variableDeclarations`` prefix governance (V107).
 """
 
 import ast
@@ -1234,17 +1233,6 @@ class ToolVariableSingleWriter(Rule):
         "in parallel"
     )
     default_severity = Severity.WARNING
-@rule("config")
-class VariablePrefixRule(Rule):
-    """Opt-in rule: enforce allowed prefixes on declared app variables."""
-
-    id = "V107"
-    name = "allowed-variable-prefixes"
-    description = (
-        "Every variable in app.json/app.yaml variableDeclarations must "
-        "start with one of allowed_variable_prefixes (opt-in)"
-    )
-    default_severity = Severity.ERROR
 
     def check(
         self, file_path: Path, content: str, context: LintContext
@@ -1341,6 +1329,23 @@ class ToolFlatVariableGroup(Rule):
                 ),
             )
         ]
+
+
+@rule("config")
+class VariablePrefixRule(Rule):
+    """Opt-in rule: enforce allowed prefixes on declared app variables."""
+
+    id = "V107"
+    name = "allowed-variable-prefixes"
+    description = (
+        "Every variable in app.json/app.yaml variableDeclarations must "
+        "start with one of allowed_variable_prefixes (opt-in)"
+    )
+    default_severity = Severity.ERROR
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
         prefixes = context.allowed_variable_prefixes
         if not prefixes:
             return []

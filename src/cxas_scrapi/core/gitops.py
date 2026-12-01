@@ -16,7 +16,7 @@
 
 Generates a lean, developer-first GitOps layout with:
 - ``src/agent/`` and ``evals/contracts/``
-- ``.cxas/profiles/{dev,qa,prod}.yml`` (``protected: true`` on ``qa``/``prod``)
+- ``.cxas/targets/{dev,qa,prod}.yml`` (``protected: true`` on ``qa``/``prod``)
 - ``envs/{env-dev,env-qa,env-prod}.example.json``
 - ``CODEOWNERS``, ``.gitignore`` safety entries, and release PR template
 - SHA-pinned, minimal-permission GitHub Actions workflows (``cxas_ci.yml``,
@@ -179,7 +179,7 @@ on:
     paths:
       - '{app_dir}/**'
       - 'evals/**'
-      - '.cxas/profiles/**'
+      - '.cxas/targets/**'
       - '{CI_REQUIREMENTS_FILE}'
 
 permissions:
@@ -238,7 +238,7 @@ jobs:
 
       - name: Validate profiles and lint agent
         run: |
-          cxas profile validate --all
+          cxas target validate --all
           cxas lint --app-dir "{app_dir}"
 
       - name: Fork PR notice
@@ -365,14 +365,14 @@ jobs:
           RELEASE_TAG: ${{{{ inputs.version_tag || github.ref_name }}}}
         run: |
           cxas push \\
-            --profile "${{TARGET_ENV}}" \\
+            --target "${{TARGET_ENV}}" \\
             --with-lock \\
             --create-version \\
             --version-name "${{RELEASE_TAG}}" \\
             --fail-if-version-exists \\
-            --on-drift=fail
+            --on-console-diff=fail
           cxas deployments promote \\
-            --profile "${{TARGET_ENV}}" \\
+            --target "${{TARGET_ENV}}" \\
             --version "${{RELEASE_TAG}}"
 """
 
@@ -592,7 +592,7 @@ lint_and_validate:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/'
   script:
-    - cxas profile validate --all
+    - cxas target validate --all
     - cxas lint --app-dir "$APP_DIR"
 
 pr_snapshot_evals:
@@ -647,13 +647,13 @@ release_qa:
       fi
     - >
       cxas push
-      --profile qa
+      --target qa
       --with-lock
       --create-version
       --version-name "$CI_COMMIT_TAG"
       --fail-if-version-exists
-      --on-drift=fail
-    - cxas deployments promote --profile qa --version "$CI_COMMIT_TAG"
+      --on-console-diff=fail
+    - cxas deployments promote --target qa --version "$CI_COMMIT_TAG"
 
 release_prod:
   stage: release
@@ -672,13 +672,13 @@ release_prod:
       fi
     - >
       cxas push
-      --profile prod
+      --target prod
       --with-lock
       --create-version
       --version-name "$CI_COMMIT_TAG"
       --fail-if-version-exists
-      --on-drift=fail
-    - cxas deployments promote --profile prod --version "$CI_COMMIT_TAG"
+      --on-console-diff=fail
+    - cxas deployments promote --target prod --version "$CI_COMMIT_TAG"
 {promote_job}
 nightly_workspace_cleanup:
   stage: cleanup
@@ -753,7 +753,7 @@ steps:
           mkdir -p envs
           printf '%s' "$$ENV_DEV_JSON" > envs/env-dev.json
         fi
-        cxas profile validate --all
+        cxas target validate --all
         cxas lint --app-dir "${{_APP_DIR}}"
         cxas ci-test \\
           --app-dir "${{_APP_DIR}}" \\
@@ -803,14 +803,14 @@ steps:
           printf '%s' "$$ENV_PROD_JSON" > "envs/env-${{_TARGET_ENV}}.json"
         fi
         cxas push \\
-          --profile "${{_TARGET_ENV}}" \\
+          --target "${{_TARGET_ENV}}" \\
           --with-lock \\
           --create-version \\
           --version-name "${{_TAG_NAME}}" \\
           --fail-if-version-exists \\
-          --on-drift=fail
+          --on-console-diff=fail
         cxas deployments promote \\
-          --profile "${{_TARGET_ENV}}" \\
+          --target "${{_TARGET_ENV}}" \\
           --version "${{_TAG_NAME}}"
 """
 
@@ -1035,7 +1035,7 @@ if [ "${AHEAD}" -eq 0 ]; then
 fi
 
 if command -v cxas >/dev/null 2>&1; then
-  cxas profile validate --all
+  cxas target validate --all
 fi
 
 TITLE="chore(release): promote ${SOURCE_BRANCH} to ${TARGET_BRANCH}"
@@ -1147,8 +1147,8 @@ def _render_codeowners(app_dir: str) -> str:
 # Replace @org/cxas-platform-owners with your team handle(s).
 {app_dir}/app.json                     @org/cxas-platform-owners
 {app_dir}/global_instruction.txt       @org/cxas-platform-owners
-.cxas/profiles/qa.yml                  @org/cxas-platform-owners
-.cxas/profiles/prod.yml                @org/cxas-platform-owners
+.cxas/targets/qa.yml                  @org/cxas-platform-owners
+.cxas/targets/prod.yml                @org/cxas-platform-owners
 evals/contracts/                       @org/cxas-platform-owners
 """
 
@@ -1157,15 +1157,15 @@ def _render_release_pr_template() -> str:
     return """## CXAS Agent Release Checklist
 
 - [ ] `cxas lint --app-dir src/agent` passes with zero errors
-- [ ] `cxas profile validate --all` passes
+- [ ] `cxas target validate --all` passes
 - [ ] PR snapshot evals (`cxas ci-test --snapshot --runs 3`) pass gate
-- [ ] No unintended out-of-band Console drift (`--on-drift=fail` verified)
+- [ ] No out-of-band Console drift (`--on-console-diff=fail` verified)
 - [ ] Target SemVer tag (`vX.Y.Z`) and rollback target version documented below
 
 ### Rollback Command
 
 ```bash
-cxas rollback --profile prod --version <previous-tag> --deployment primary
+cxas rollback --target prod --version <previous-tag> --deployment primary
 ```
 """
 
@@ -1281,7 +1281,7 @@ def scaffold_gitops_repo(
         },
     }
     for env_name, data in profiles_spec.items():
-        p_path = root / ".cxas" / "profiles" / f"{env_name}.yml"
+        p_path = root / ".cxas" / "targets" / f"{env_name}.yml"
         if _write_if_needed(
             p_path, yaml.safe_dump(data, sort_keys=False), force=force
         ):
@@ -1468,12 +1468,10 @@ def init_gitops(args: argparse.Namespace) -> None:
     for path in written:
         print(f"  - {path}")
     print("\nNext steps:")
+    print("  1. Review .cxas/targets/{dev,qa,prod}.yml and envs/*.example.json")
+    print("  2. Run `cxas target validate --all`")
     print(
-        "  1. Review .cxas/profiles/{dev,qa,prod}.yml and envs/*.example.json"
-    )
-    print("  2. Run `cxas profile validate --all`")
-    print(
-        "  3. Spin up a personal sandbox with `cxas workspace up --profile dev`"
+        "  3. Spin up a personal sandbox with `cxas workspace up --target dev`"
     )
     version = resolve_cxas_scrapi_version()
     pin = f"cxas-scrapi=={version}" if version else "cxas-scrapi (unpinned)"

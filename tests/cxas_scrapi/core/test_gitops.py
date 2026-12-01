@@ -58,7 +58,7 @@ def test_scaffold_gitops_repo_creates_valid_profiles_and_pinned_workflows(
     ).is_file()
     for env in ("dev", "qa", "prod"):
         assert (tmp_path / "envs" / f"env-{env}.example.json").is_file()
-        assert (tmp_path / ".cxas" / "profiles" / f"{env}.yml").is_file()
+        assert (tmp_path / ".cxas" / "targets" / f"{env}.yml").is_file()
 
     # Validate all 3 profiles
     monkeypatch.chdir(tmp_path)
@@ -183,7 +183,7 @@ def test_scaffold_gitops_repo_gitlab_provider(
     assert "ENV_DEV_JSON" in raw_gl
     assert "ENV_QA_JSON" in raw_gl
     assert "ENV_PROD_JSON" in raw_gl
-    assert "--on-drift=fail" in raw_gl
+    assert "--on-console-diff=fail" in raw_gl
     assert "--fail-if-version-exists" in raw_gl
 
     # Profiles validate cleanly
@@ -247,7 +247,7 @@ def test_scaffold_gitops_repo_ssm_provider(
     assert "$$ENV_PROD_JSON" in rel_raw
     assert "$${ENV_PROD_JSON:-}" in rel_raw
     assert "--with-lock" in rel_raw
-    assert "--on-drift=fail" in rel_raw
+    assert "--on-console-diff=fail" in rel_raw
     assert "--fail-if-version-exists" in rel_raw
 
     # Profiles validate cleanly
@@ -703,7 +703,7 @@ def test_github_promote_workflow_prefers_custom_token_with_fallback(
     deploy_id_re = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-_]{4,35}$")
     for env in ("qa", "prod"):
         prof_data = yaml.safe_load(
-            (tmp_path / ".cxas" / "profiles" / f"{env}.yml").read_text(
+            (tmp_path / ".cxas" / "targets" / f"{env}.yml").read_text(
                 encoding="utf-8"
             )
         )
