@@ -1,6 +1,6 @@
 ---
 name: cxas-gitops
-description: >
+description: >-
   Developer-first GitOps workflow for CX Agent Studio (CXAS) using --profile
   overlays, ephemeral feature-branch workspaces, native CES edit locks,
   stateless drift gates, snapshot evaluations, and SemVer tag promotions with
@@ -35,6 +35,11 @@ Scaffolds `src/agent/`, `evals/contracts/`, `.cxas/profiles/{dev,qa,prod}.yml`
 `scripts/bump-version.py` (SemVer tag-bump helper), release checklist, and
 provider-specific CI/CD pipelines with Conventional Commit PR/MR title linting
 (SHA-pinned GitHub Actions, `.gitlab-ci.yml`, or Cloud Build `cloudbuild-*.yaml`).
+
+CI installs cxas-scrapi from the generated `requirements-ci.txt`, pinned to
+the version that ran `init-gitops`. Bump it via the Dependabot PR
+(`.github/dependabot.yml`, GitHub) or Renovate (GitLab), by editing the file,
+or by re-running `cxas init-gitops --force`.
 
 Validate profiles immediately:
 
@@ -77,6 +82,11 @@ cxas ci-test \
   --runs 3 \
   --min-pass-rate 0.9
 ```
+
+Fork PRs get no OIDC token or secrets: the generated GitHub gate runs
+title lint, `profile validate` and `cxas lint` for everyone, but the `evals`
+job (GCP auth + `ci-test`) only runs for same-repo PRs. GitLab runs
+`pr_snapshot_evals` only when the pipeline runs in the target project.
 
 ## 4. Protected Release & Instant Rollback
 

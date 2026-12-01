@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
+from cxas_scrapi.core import gitops
 from cxas_scrapi.core.github import init_github_action
 from cxas_scrapi.core.gitops import scaffold_gitops_repo
 from cxas_scrapi.utils.profiles import load_profile, validate_profile
@@ -437,3 +438,234 @@ def test_bump_version_script_patch_minor_major_and_apply(
         text=True,
     )
     assert out.stdout.strip() == "v1.0.0"
+
+
+# --- Fork-PR guards & pinned cxas-scrapi install (requirements-ci.txt) ---
+
+_ALL_COMBOS = [
+    (p, m) for p in ("github", "gitlab", "ssm") for m in ("tags", "branches")
+]
+_BARE_INSTALL_RE = re.compile(
+    r"(uv tool install|pip install)(\s+--?\S+)*\s+cxas-scrapi\b"
+)
+
+
+def _pipeline_files(root: Path) -> list[Path]:
+    files = sorted((root / ".github" / "workflows").glob("*.yml"))
+    files += sorted(root.glob("cloudbuild-*.yaml"))
+    if (root / ".gitlab-ci.yml").exists():
+        files.append(root / ".gitlab-ci.yml")
+    return files
+
+
+@pytest.fixture
+def mock_cxas_version(monkeypatch: pytest.MonkeyPatch) -> str:
+    version = "9.8.7"
+
+    def _fake_version(name: str) -> str:
+        assert name == "cxas-scrapi"
+        return version
+
+    monkeypatch.setattr(gitops.importlib_metadata, "version", _fake_version)
+    return version
+
+
+def test_github_pr_gate_splits_lint_and_same_repo_evals(
+    tmp_path: Path, mock_cxas_version: str
+) -> None:
+    scaffold_gitops_repo(tmp_path, provider="github")
+    raw = (tmp_path / ".github" / "workflows" / "cxas_ci.yml").read_text(
+        encoding="utf-8"
+    )
+    data = yaml.safe_load(raw)
+
+    # Least privilege: no workflow-wide id-token; only the evals job gets it.
+    assert data["permissions"] == {"contents": "read"}
+    # Dependabot bumps of the pin must trigger the PR gate.
+    on_block = data.get("on", data.get(True))
+    assert "requirements-ci.txt" in on_block["pull_request"]["paths"]
+    jobs = data["jobs"]
+    assert set(jobs) == {"pr-title-lint", "lint", "evals"}
+    assert jobs["lint"]["permissions"] == {"contents": "read"}
+    assert "id-token" not in jobs["pr-title-lint"]["permissions"]
+    assert jobs["evals"]["permissions"] == {
+        "contents": "read",
+        "id-token": "write",
+    }
+
+    # Lint job is credential-free and runs for forks too.
+    lint_steps = jobs["lint"]["steps"]
+    assert "if" not in jobs["lint"]
+    assert not any(
+        "google-github-actions/auth" in s.get("uses", "") for s in lint_steps
+    )
+    assert not any("ci-test" in s.get("run", "") for s in lint_steps)
+    assert any("cxas lint" in s.get("run", "") for s in lint_steps)
+    notice = next(s for s in lint_steps if s["name"] == "Fork PR notice")
+    assert notice["if"] == gitops.GH_FORK_PR
+    assert "::notice::Fork PR" in notice["run"]
+
+    # Evals job: same-repo guard, after lint, holds auth + ci-test.
+    evals = jobs["evals"]
+    assert evals["if"] == gitops.GH_SAME_REPO_PR
+    assert (
+        evals["if"]
+        == "github.event.pull_request.head.repo.full_name == github.repository"
+    )
+    assert evals["needs"] == "lint"
+    uses = [s.get("uses", "") for s in evals["steps"]]
+    assert any(u.startswith("google-github-actions/auth@") for u in uses)
+    assert any("cxas ci-test" in s.get("run", "") for s in evals["steps"])
+
+
+def test_github_cleanup_skips_fork_pr_close(
+    tmp_path: Path, mock_cxas_version: str
+) -> None:
+    scaffold_gitops_repo(tmp_path, provider="github")
+    data = yaml.safe_load(
+        (tmp_path / ".github" / "workflows" / "cxas_cleanup.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert data["permissions"] == {"contents": "read"}
+    job = data["jobs"]["cleanup"]
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    cond = job["if"]
+    assert "github.event_name != 'pull_request'" in cond
+    assert gitops.GH_SAME_REPO_PR in cond
+
+
+def test_gitlab_snapshot_evals_guarded_against_fork_pipelines(
+    tmp_path: Path, mock_cxas_version: str
+) -> None:
+    scaffold_gitops_repo(tmp_path, provider="gitlab")
+    gl = yaml.safe_load(
+        (tmp_path / ".gitlab-ci.yml").read_text(encoding="utf-8")
+    )
+    evals_rule = gl["pr_snapshot_evals"]["rules"][0]["if"]
+    assert "merge_request_event" in evals_rule
+    assert gitops.GL_IN_TARGET_PROJECT in evals_rule
+    notice_rule = gl["fork_mr_notice"]["rules"][0]["if"]
+    assert gitops.GL_IN_FORK_PROJECT in notice_rule
+    # Credential-free lint still runs for every MR.
+    assert gl["lint_and_validate"]["rules"][0]["if"] == (
+        '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    )
+
+
+@pytest.mark.parametrize(("provider", "model"), _ALL_COMBOS)
+def test_all_pipelines_install_pinned_requirements(
+    tmp_path: Path, mock_cxas_version: str, provider: str, model: str
+) -> None:
+    scaffold_gitops_repo(tmp_path, provider=provider, model=model)
+
+    req = (tmp_path / "requirements-ci.txt").read_text(encoding="utf-8")
+    pins = [
+        ln for ln in req.splitlines() if ln and not ln.lstrip().startswith("#")
+    ]
+    assert pins == [f"cxas-scrapi=={mock_cxas_version}"]
+
+    files = _pipeline_files(tmp_path)
+    assert files
+    installs = 0
+    for path in files:
+        raw = path.read_text(encoding="utf-8")
+        assert isinstance(yaml.safe_load(raw), dict), path
+        assert not _BARE_INSTALL_RE.search(raw), (
+            f"{path.name}: unpinned cxas-scrapi install"
+        )
+        installs += raw.count("-r requirements-ci.txt")
+    assert installs >= 1
+
+    dependabot = tmp_path / ".github" / "dependabot.yml"
+    if provider == "github":
+        dep = yaml.safe_load(dependabot.read_text(encoding="utf-8"))
+        assert dep["version"] == 2
+        ecosystems = {u["package-ecosystem"]: u for u in dep["updates"]}
+        assert set(ecosystems) == {"pip", "github-actions"}
+        assert ecosystems["pip"]["directory"] == "/"
+        assert ecosystems["pip"]["schedule"]["interval"] == "weekly"
+    else:
+        assert not dependabot.exists()
+
+
+def test_every_install_step_reads_requirements_ci(
+    tmp_path: Path, mock_cxas_version: str
+) -> None:
+    """Each GitHub job / GitLab anchor / Cloud Build step uses the pin file."""
+    for provider in ("github", "gitlab", "ssm"):
+        root = tmp_path / provider
+        scaffold_gitops_repo(root, provider=provider)
+        for path in _pipeline_files(root):
+            raw = path.read_text(encoding="utf-8")
+            n_install = len(re.findall(r"\b(?:uv |)pip install\b", raw))
+            n_pinned = raw.count("-r requirements-ci.txt")
+            assert n_install == n_pinned, path.name
+
+    gh = (tmp_path / "github" / ".github" / "workflows").glob("*.yml")
+    counts = {
+        p.name: p.read_text(encoding="utf-8").count(gitops.GH_INSTALL_CMD)
+        for p in gh
+    }
+    assert counts == {
+        "cxas_ci.yml": 2,
+        "cxas_release.yml": 1,
+        "cxas_cleanup.yml": 1,
+    }
+
+
+def test_requirements_ci_respects_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        gitops.importlib_metadata, "version", lambda _name: "1.0.0"
+    )
+    scaffold_gitops_repo(tmp_path, provider="gitlab")
+    req = tmp_path / "requirements-ci.txt"
+    assert "cxas-scrapi==1.0.0" in req.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(
+        gitops.importlib_metadata, "version", lambda _name: "2.0.0"
+    )
+    scaffold_gitops_repo(tmp_path, provider="gitlab")
+    assert "cxas-scrapi==1.0.0" in req.read_text(encoding="utf-8")
+
+    scaffold_gitops_repo(tmp_path, provider="gitlab", force=True)
+    assert "cxas-scrapi==2.0.0" in req.read_text(encoding="utf-8")
+
+
+def test_resolve_version_strips_local_segment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gitops.importlib_metadata, "version", lambda _name: "1.11.0+g1234"
+    )
+    assert gitops.resolve_cxas_scrapi_version() == "1.11.0"
+
+
+def test_unknown_version_falls_back_unpinned_with_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _missing(name: str) -> str:
+        raise gitops.importlib_metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(gitops.importlib_metadata, "version", _missing)
+    monkeypatch.delattr("cxas_scrapi.__version__", raising=False)
+    with pytest.warns(UserWarning, match="unpinned"):
+        scaffold_gitops_repo(tmp_path, provider="ssm")
+    req = (tmp_path / "requirements-ci.txt").read_text(encoding="utf-8")
+    pins = [ln for ln in req.splitlines() if ln and not ln.startswith("#")]
+    assert pins == ["cxas-scrapi"]
+
+
+def test_unknown_metadata_uses_package_dunder_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cxas_scrapi  # noqa: PLC0415
+
+    def _missing(name: str) -> str:
+        raise gitops.importlib_metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(gitops.importlib_metadata, "version", _missing)
+    monkeypatch.setattr(cxas_scrapi, "__version__", "3.2.1", raising=False)
+    assert gitops.resolve_cxas_scrapi_version() == "3.2.1"

@@ -44,18 +44,20 @@ cxas init-gitops [--provider github|gitlab|ssm]
 - `cxaslint.yaml` (commented starter config showing opt-in `require_agent_contracts` / `allowed_variable_prefixes`)
 - `scripts/bump-version.py` (stdlib-only SemVer tag-bump helper inspecting Conventional Commits since latest `v*` tag; supports `--apply`)
 - `scripts/promote.sh` (only with `--model branches`: pre-flight checked `dev -> qa` / `qa -> main` PR/MR helper)
+- `requirements-ci.txt` (`cxas-scrapi==<version>`, pinned to the cxas-scrapi version that ran `cxas init-gitops`; unpinned with a warning if it can't be detected). Every generated pipeline installs from this file. Upgrade via the Dependabot PR (GitHub), Renovate (GitLab), editing the file, or re-running `cxas init-gitops --force`.
 
 ### Provider-Specific Pipelines
 
 - **`--provider github` (default):**
   - `.github/PULL_REQUEST_TEMPLATE/release.md`
-  - `.github/workflows/cxas_ci.yml` (Conventional Commit `pr-title-lint` job + PR gate: `cxas profile validate`, `cxas lint`, `cxas ci-test --evals-dir evals/ --snapshot --runs 3 --min-pass-rate 0.9`)
+  - `.github/dependabot.yml` (weekly `pip` updates for `requirements-ci.txt` and `github-actions` updates for the SHA-pinned actions). Dependabot PRs only see Dependabot secrets, so also add `GCP_WORKLOAD_IDENTITY_PROVIDER` / `GCP_SERVICE_ACCOUNT` as Dependabot secrets or the `evals` job fails at GCP auth on bump PRs
+  - `.github/workflows/cxas_ci.yml` (Conventional Commit `pr-title-lint` job; credential-free `lint` job running `cxas profile validate` and `cxas lint` for every PR, including forks; and an `evals` job with `id-token: write` running `cxas ci-test --evals-dir evals/ --snapshot --runs 3 --min-pass-rate 0.9` only for same-repo PRs. Fork PRs get a notice that a maintainer must run the authenticated evals)
   - `.github/workflows/cxas_release.yml` (SemVer tag promotion: atomic `--with-lock` push + `--fail-if-version-exists` + `--on-drift=fail` + `deployments promote`)
-  - `.github/workflows/cxas_cleanup.yml` (PR-close `cxas workspace down` + nightly `cxas workspace cleanup --all-users --include-ci --yes`)
+  - `.github/workflows/cxas_cleanup.yml` (same-repo PR-close `cxas workspace down` + nightly `cxas workspace cleanup --all-users --include-ci --yes`)
   - `.github/workflows/cxas_promote.yml` (only with `--model branches`: Monday 09:00 UTC scheduled + manual `dev -> qa` promotion PR via `gh pr create`)
   - All GitHub Actions workflows pin third-party actions to full 40-character commit SHAs, declare minimal `permissions:`, and set `persist-credentials: false` on `actions/checkout`.
 - **`--provider gitlab`:**
-  - `.gitlab-ci.yml` with stages `[lint, test, release, cleanup]`, `mr-title-lint` job, masked/protected `ENV_DEV_JSON`/`ENV_QA_JSON`/`ENV_PROD_JSON` handling, manual `prod` promotion gate, and (with `--model branches`) scheduled `promote-dev-to-qa` job.
+  - `.gitlab-ci.yml` with stages `[lint, test, release, cleanup]`, `mr-title-lint` job, masked/protected `ENV_DEV_JSON`/`ENV_QA_JSON`/`ENV_PROD_JSON` handling, manual `prod` promotion gate, `pr_snapshot_evals` guarded to pipelines running in the target project (`$CI_PROJECT_ID == $CI_MERGE_REQUEST_PROJECT_ID`, with a `fork_mr_notice` job for fork pipelines), and (with `--model branches`) scheduled `promote-dev-to-qa` job.
   - `.gitlab/merge_request_templates/release.md`
 - **`--provider ssm` (GCP Secure Source Manager + Cloud Build):**
   - `cloudbuild-ci.yaml` (with optional `_PR_TITLE` Conventional Commit check), `cloudbuild-release.yaml`, `cloudbuild-cleanup.yaml`, and (with `--model branches`) `cloudbuild-promote.yaml` using Secret Manager `availableSecrets` and native Cloud Build service account auth.

@@ -45,11 +45,13 @@ This creates:
 │   ├── bump-version.py                     # Conventional-Commit SemVer tag helper
 │   └── promote.sh                          # (--model branches) dev->qa / qa->main helper
 ├── cxaslint.yaml                           # Commented opt-in governance rules
+├── requirements-ci.txt                     # cxas-scrapi==<generating version> used by all CI
 ├── CODEOWNERS
 └── .github/
+    ├── dependabot.yml                      # Weekly pip (requirements-ci.txt) + Actions bumps
     ├── PULL_REQUEST_TEMPLATE/release.md
     └── workflows/
-        ├── cxas_ci.yml                     # PR title lint + lint + snapshot ci-test
+        ├── cxas_ci.yml                     # PR title lint + lint (all PRs) + snapshot ci-test (same-repo PRs)
         ├── cxas_release.yml                # SemVer tag promotion (locked + drift-gated)
         ├── cxas_cleanup.yml                # PR-close & nightly workspace sweep
         └── cxas_promote.yml                # (--model branches) weekly dev->qa PR
@@ -59,6 +61,8 @@ This creates:
 
 - **PR/MR title lint & SemVer helper:** Every provider CI pipeline validates PR/MR titles against Conventional Commits, and `scripts/bump-version.py` computes (and with `--apply`, tags) the next `vX.Y.Z` release from commit history.
 - **Tag vs. branch promotion (`--model tags|branches`):** Default `--model tags` uses SemVer tag releases. Teams using long-lived `dev`/`qa`/`main` branches can pass `--model branches` to also scaffold `scripts/promote.sh` and a weekly scheduled promotion workflow (`cxas_promote.yml`, GitLab `promote-dev-to-qa`, or `cloudbuild-promote.yaml`).
+- **Pinned CI tooling (`requirements-ci.txt`):** Every generated pipeline (GitHub Actions, GitLab CI, and Cloud Build) installs cxas-scrapi from `requirements-ci.txt`, pinned to the version that ran `cxas init-gitops` (unpinned with a warning if the version can't be detected). Upgrade by merging the weekly Dependabot PR (`.github/dependabot.yml`, GitHub only), editing the pin by hand, or re-running `cxas init-gitops --force` with a newer cxas-scrapi installed. On GitLab, use [Renovate](https://docs.renovatebot.com/) (its `pip_requirements` manager picks up `requirements-ci.txt`) to get the same bump MRs.
+- **Fork PRs/MRs:** Pull requests from forks get no OIDC token or repository secrets, so the GitHub PR gate is split into a credential-free `lint` job (PR title lint, `cxas profile validate`, `cxas lint`, `contents: read` only) that runs for every PR, and an `evals` job (`id-token: write`, GCP auth + `cxas ci-test` snapshot evals) that runs only when `github.event.pull_request.head.repo.full_name == github.repository`. Fork PRs get a `::notice::` explaining that a maintainer must run the authenticated evals (for example by pushing the branch to the main repo). The cleanup workflow skips fork PR closes the same way. On GitLab, `pr_snapshot_evals` only runs when the MR pipeline runs in the target project (`$CI_PROJECT_ID == $CI_MERGE_REQUEST_PROJECT_ID`), so maintainers can still [run the pipeline in the parent project](https://docs.gitlab.com/ee/ci/pipelines/merge_request_pipelines.html#run-pipelines-in-the-parent-project) for fork MRs. Dependabot PRs on GitHub only see [Dependabot secrets](https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions#accessing-secrets), so add `GCP_WORKLOAD_IDENTITY_PROVIDER` / `GCP_SERVICE_ACCOUNT` there too if you rely on the default secret references.
 - **Opt-in contract & variable governance:** Uncomment `require_agent_contracts: true` (rule `S021`) or `allowed_variable_prefixes` (rule `V107`) in `cxaslint.yaml` when your team is ready to enforce sub-agent contract docs or session variable naming conventions. Both rules are completely silent by default.
 
 ---
@@ -131,7 +135,7 @@ lint_and_profiles:
   stage: validate
   image: python:3.11-slim
   script:
-    - pip install cxas-scrapi
+    - pip install -r requirements-ci.txt
     - cxas profile validate --all
     - cxas lint --app-dir src/agent
 
@@ -141,7 +145,7 @@ pr_evals:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   script:
-    - pip install cxas-scrapi
+    - pip install -r requirements-ci.txt
     - cxas ci-test
         --app-dir src/agent
         --project-id "$PROJECT_ID"
@@ -158,7 +162,7 @@ release_tag:
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
   script:
-    - pip install cxas-scrapi
+    - pip install -r requirements-ci.txt
     - cxas push --profile prod --with-lock --create-version --version-name "$CI_COMMIT_TAG" --fail-if-version-exists --on-drift=fail
     - cxas deployments promote --profile prod --version "$CI_COMMIT_TAG"
 ```
@@ -174,7 +178,7 @@ steps:
       - pipefail
       - -c
       - |
-        pip install --quiet cxas-scrapi
+        pip install --quiet -r requirements-ci.txt
         cxas profile validate --all
         cxas lint --app-dir src/agent
         cxas push \
