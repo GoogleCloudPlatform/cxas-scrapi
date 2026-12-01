@@ -669,3 +669,51 @@ def test_unknown_metadata_uses_package_dunder_version(
     monkeypatch.setattr(gitops.importlib_metadata, "version", _missing)
     monkeypatch.setattr(cxas_scrapi, "__version__", "3.2.1", raising=False)
     assert gitops.resolve_cxas_scrapi_version() == "3.2.1"
+
+
+def test_github_promote_workflow_prefers_custom_token_with_fallback(
+    tmp_path: Path,
+    mock_cxas_version: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """cxas_promote.yml prefers CXAS_PROMOTE_TOKEN so cxas_ci.yml triggers."""
+    scaffold_gitops_repo(tmp_path, provider="github", model="branches")
+    wf_raw = (
+        tmp_path / ".github" / "workflows" / "cxas_promote.yml"
+    ).read_text(encoding="utf-8")
+    wf_data = yaml.safe_load(wf_raw)
+    step = next(
+        s
+        for s in wf_data["jobs"]["promote"]["steps"]
+        if s["name"] == "Open promotion PR"
+    )
+    assert (
+        step["env"]["GH_TOKEN"]
+        == "${{ secrets.CXAS_PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}"
+    )
+    assert (
+        step["env"]["USING_CUSTOM_TOKEN"]
+        == "${{ secrets.CXAS_PROMOTE_TOKEN != '' }}"
+    )
+    assert "::notice::CXAS_PROMOTE_TOKEN is not set" in step["run"]
+
+    # CLI output mentions CXAS_PROMOTE_TOKEN only for github + branches.
+    gitops.init_gitops(
+        argparse.Namespace(
+            target_dir=str(tmp_path / "cli-branches"),
+            provider="github",
+            model="branches",
+        )
+    )
+    out_branches = capsys.readouterr().out
+    assert "CXAS_PROMOTE_TOKEN" in out_branches
+
+    gitops.init_gitops(
+        argparse.Namespace(
+            target_dir=str(tmp_path / "cli-tags"),
+            provider="github",
+            model="tags",
+        )
+    )
+    out_tags = capsys.readouterr().out
+    assert "CXAS_PROMOTE_TOKEN" not in out_tags

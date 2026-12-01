@@ -87,6 +87,9 @@ GH_SAME_REPO_PR = (
 GH_FORK_PR = (
     "github.event.pull_request.head.repo.full_name != github.repository"
 )
+# Token expression for cxas_promote.yml: prefer a custom PAT / GitHub App
+# token so pull_request CI triggers, falling back to GITHUB_TOKEN.
+GH_PROMOTE_TOKEN = "${{ secrets.CXAS_PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}"
 # GitLab rule: true only when the MR pipeline runs in the target project
 # (same-project MR, or a maintainer-triggered parent pipeline for a fork MR).
 # Pipelines running in a fork project have no access to parent CI variables.
@@ -488,8 +491,14 @@ jobs:
           persist-credentials: false
 
       - name: Open promotion PR
+        # GITHUB_TOKEN cannot trigger pull_request CI checks (cxas_ci.yml) and
+        # fails unless "Allow GitHub Actions to create and approve pull
+        # requests" is enabled. Set CXAS_PROMOTE_TOKEN (fine-grained PAT with
+        # Contents: Read + Pull requests: Read & write, or a GitHub App token)
+        # so the promotion PR runs cxas_ci.yml automatically.
         env:
-          GH_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+          GH_TOKEN: {GH_PROMOTE_TOKEN}
+          USING_CUSTOM_TOKEN: ${{{{ secrets.CXAS_PROMOTE_TOKEN != '' }}}}
           SOURCE_BRANCH: ${{{{ inputs.source_branch || 'dev' }}}}
           TARGET_BRANCH: ${{{{ inputs.target_branch || 'qa' }}}}
         run: |
@@ -506,6 +515,12 @@ jobs:
           if [ "${{EXISTING}}" -gt 0 ]; then
             echo "Promotion PR already open."
             exit 0
+          fi
+          if [ "${{USING_CUSTOM_TOKEN}}" != "true" ]; then
+            echo "::notice::CXAS_PROMOTE_TOKEN is not set; falling back to" \\
+              "GITHUB_TOKEN. PRs opened with GITHUB_TOKEN do not trigger" \\
+              "cxas_ci.yml and require 'Allow GitHub Actions to create and" \\
+              "approve pull requests' to be enabled in repository settings."
           fi
           T="chore(release): promote ${{SOURCE_BRANCH}}->${{TARGET_BRANCH}}"
           gh pr create \\
@@ -1471,3 +1486,12 @@ def init_gitops(args: argparse.Namespace) -> None:
             "Fork PRs run title lint, profile validation and `cxas lint` only; "
             "authenticated snapshot evals run for same-repo PRs."
         )
+        if model.strip().lower() == "branches":
+            print(
+                "For weekly promotion PRs (`cxas_promote.yml`) to trigger "
+                "`cxas_ci.yml`, add a `CXAS_PROMOTE_TOKEN` secret "
+                "(fine-grained PAT or GitHub App token); otherwise it falls "
+                "back to `GITHUB_TOKEN` (which does not trigger workflows and "
+                "requires enabling 'Allow GitHub Actions to create and approve "
+                "pull requests')."
+            )
