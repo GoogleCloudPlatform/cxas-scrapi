@@ -38,6 +38,7 @@ from cxas_scrapi.build.context import (
 from cxas_scrapi.build.manifests import (
     FIELD_ENV_APP,
     ProfileIdentity,
+    validate_app_model_pin_conflict,
     validate_app_overlay_mapping,
 )
 from cxas_scrapi.build.tokens import BuildError
@@ -185,6 +186,11 @@ def _apply_app_layers(
             raise BuildError(f"{source_label}: {exc}") from exc
         try:
             validate_app_overlay_mapping(rendered_layer)
+            if (
+                ctx.env_manifest.models is not None
+                and ctx.env_manifest.models.agent is not None
+            ):
+                validate_app_model_pin_conflict(rendered_layer)
         except ValueError as exc:
             raise BuildError(f"{source_label}: {exc}") from exc
         _reject_snake_root_agent(rendered_layer, source_label)

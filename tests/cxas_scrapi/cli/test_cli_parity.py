@@ -139,7 +139,11 @@ def scenario_lint_results(
     ("help_args", "forbidden"),
     [
         (["--help"], (",build,", ",package,", "\n  build ", "\n  package ")),
-        (["push", "--help"], ("--archive", "--deployment")),
+        (
+            ["push", "--help"],
+            ("--archive", "--deployment", "--governed-lock"),
+        ),
+        (["apps", "--help"], ("lock", "unlock")),
         (["lint", "--help"], ("--archive", "--deployment")),
         (["pull", "--help"], ("--archive", "--deployment")),
         (["init", "--help"], ("--archive", "--deployment")),
@@ -159,6 +163,7 @@ def test_flag_off_help_contains_no_experimental_surface(
     "help_args",
     [
         ["--help"],
+        ["apps", "--help"],
         ["push", "--help"],
         ["pull", "--help"],
         ["init", "--help"],

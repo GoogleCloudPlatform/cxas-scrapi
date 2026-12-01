@@ -81,6 +81,8 @@ if TYPE_CHECKING:
         app_push,
         apps_get,
         apps_list,
+        apps_lock,
+        apps_unlock,
     )
     from cxas_scrapi.cli.build_cli import register as register_build_subparsers
     from cxas_scrapi.cli.build_cli import validate_lint_profile_context
@@ -105,6 +107,8 @@ else:
     app_push = LazyCallable("cxas_scrapi.cli.app", "app_push")
     apps_get = LazyCallable("cxas_scrapi.cli.app", "apps_get")
     apps_list = LazyCallable("cxas_scrapi.cli.app", "apps_list")
+    apps_lock = LazyCallable("cxas_scrapi.cli.app", "apps_lock")
+    apps_unlock = LazyCallable("cxas_scrapi.cli.app", "apps_unlock")
     handle_local_create = LazyCallable(
         "cxas_scrapi.cli.create_local", "handle_local_create"
     )
@@ -2917,6 +2921,15 @@ def get_parser() -> argparse.ArgumentParser:
                 "app_version after uploading --archive."
             ),
         )
+        parser_push.add_argument(
+            "--governed-lock",
+            action="store_true",
+            help=(
+                "Apply the archive build manifest 'lock_policy' to the CES "
+                "app: unlock a locked target for import and re-lock it "
+                "afterwards (requires --archive)."
+            ),
+        )
     parser_push.set_defaults(func=app_push)
 
     # Parser for 'lint'
@@ -3146,7 +3159,14 @@ def get_parser() -> argparse.ArgumentParser:
     parser_branch.set_defaults(func=app_branch)
 
     # Subparsers for 'apps'
-    parser_apps = subparsers.add_parser("apps", help="Manage apps (list, get).")
+    parser_apps = subparsers.add_parser(
+        "apps",
+        help=(
+            "Manage apps (list, get, lock, unlock)."
+            if is_profiles_enabled()
+            else "Manage apps (list, get)."
+        ),
+    )
     apps_subparsers = parser_apps.add_subparsers(
         title="Apps Commands", dest="apps_command", required=True
     )
@@ -3162,6 +3182,19 @@ def get_parser() -> argparse.ArgumentParser:
     )
     _add_project_location_args(parser_apps_get, required=False)
     parser_apps_get.set_defaults(func=apps_get)
+
+    if is_profiles_enabled():
+        for subcmd, help_text, handler in (
+            ("lock", "Lock an app (set locked=true).", apps_lock),
+            ("unlock", "Unlock an app (set locked=false).", apps_unlock),
+        ):
+            parser_apps_sub = apps_subparsers.add_parser(subcmd, help=help_text)
+            parser_apps_sub.add_argument(
+                "app",
+                help="App Resource Name or Display Name.",
+            )
+            _add_project_location_args(parser_apps_sub, required=False)
+            parser_apps_sub.set_defaults(func=handler)
 
     # Subparsers for 'conversations'
     parser_convs = subparsers.add_parser(

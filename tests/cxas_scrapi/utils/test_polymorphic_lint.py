@@ -881,6 +881,49 @@ def test_p005_valid_ga_models_and_null_model_settings_pass(
     assert not [r for r in rep.results if r.rule_id == "P005"]
 
 
+def test_p005_flags_deprecated_snake_case_model_alongside_camel_case(
+    tmp_path: Path,
+) -> None:
+    """P005 inspects both modelSettings and model_settings when both exist."""
+    app_dir = tmp_path / "dual_case_app"
+    (app_dir / "agents" / "r").mkdir(parents=True)
+    (app_dir / "guardrails" / "g1").mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "r"}),
+        encoding="utf-8",
+    )
+    (app_dir / "agents" / "r" / "r.json").write_text(
+        json.dumps(
+            {
+                "displayName": "r",
+                "modelSettings": {"model": "gemini-3.5-flash"},
+                "model_settings": {"model": "gemini-2.0-flash"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "guardrails" / "g1" / "g1.json").write_text(
+        json.dumps(
+            {
+                "displayName": "g1",
+                "llmPolicy": {
+                    "modelSettings": {"model": "gemini-3.5-flash"},
+                    "model_settings": {"model": "gemini-2.0-flash"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(app_dir)
+    p005 = [r for r in rep.results if r.rule_id == "P005"]
+    assert {r.file for r in p005} == {
+        "agents/r/r.json",
+        "guardrails/g1/g1.json",
+    }
+    assert all("gemini-2.0-flash" in r.message for r in p005)
+
+
 def test_cli_e2e_build_lint_and_list_rules(tmp_path: Path) -> None:
     """Real CLI subprocess E2E: cxas build -> cxas lint clean (0), violations
     (1), and cxas lint --list-rules reports >= 109 rules including P001-P005."""

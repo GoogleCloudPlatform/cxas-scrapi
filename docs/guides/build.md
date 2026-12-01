@@ -1,8 +1,9 @@
 # Profile-Based Build and Packaging
 
-> **Experimental feature:** `cxas build`, `cxas package`, and
-> `cxas push --archive` are gated behind the `CXAS_EXPERIMENTAL_PROFILES`
-> environment variable (`1`, `true`, or `yes`):
+> **Experimental feature:** `cxas build`, `cxas package`,
+> `cxas push --archive`, and `cxas apps lock` / `cxas apps unlock` are gated
+> behind the `CXAS_EXPERIMENTAL_PROFILES` environment variable (`1`, `true`,
+> or `yes`):
 >
 > ```bash
 > export CXAS_EXPERIMENTAL_PROFILES=1
@@ -65,6 +66,11 @@ Environment templates (`{profile}`, `{profile_slug}`, `{env}`, `{channel}`, `{se
 
 ```yaml
 environment: prod
+locked: true
+models:
+  agent: gemini-3.5-flash
+  guardrail: gemini-3.5-flash-lite
+  data_store: gemini-3.5-flash-lite
 templates:
   gcp_project: example-prod-{profile_slug}-{env}
   api: https://api.example.com/{env}/{service}
@@ -75,11 +81,27 @@ app:
   audioProcessingConfig: { inactivityTimeout: 300s }
 ```
 
+- **`models:`** (optional) pins explicit model IDs across the three slots CES
+  applies (`agent` for `app.json` and agent configs, `guardrail` for
+  `llmPolicy` and `llmPromptSecurity.customPolicy` judges, and `data_store` for
+  data-store tool rewriter and summarizer configs). When `models.agent` is
+  set, `app:` cannot set or null `modelSettings.model` (non-`model` subfields
+  such as `temperature` remain allowed; pins are applied last). The applied
+  pins are recorded as `model_pins` in `.cxas-build-manifest.json`.
+- **`locked: true|false`** (optional) declares the governed lock policy. The
+  build never writes `locked` into `app.json`; it records
+  `lock_policy: {"locked": ...}` in `.cxas-build-manifest.json`, and
+  `cxas push --archive <zip> --governed-lock` applies it: a locked target is
+  unlocked for import, the archive is uploaded verbatim, and the app is
+  re-locked via `UpdateApp` (or left unlocked for `locked: false`). If the
+  import fails, the previous lock is restored.
+
 Full CES `App` proto/schema linting is `cxas lint`'s responsibility. `build_app` and `build_all` validate manifest schemas, token resolution, `rootAgent` alignment (rejecting top-level `snake_case` `root_agent` and forbidden server-managed keys), shipped `brand.*` Python references, and cross-profile identity leaks. When `app:` is present, overlays apply in order (later layers win):
 
 1. `core/app.{json,yaml,yml}` (after token/conditional rendering)
 2. `envs/<env>.yaml` `app:` (tokens and conditionals rendered before merging)
 3. Profile-derived settings (`rootAgent` from channel `entry_agent`, `audioProcessingConfig.synthesizeSpeechConfigs`, `languageSettings`)
+4. `envs/<env>.yaml` `models:` pins (applied after `app:` overrides, preserving sibling `modelSettings` fields)
 
 Merge semantics for `app:`: nested mappings deep-merge recursively (so `audioProcessingConfig.inactivityTimeout` does not clobber `synthesizeSpeechConfigs`); lists replace wholesale; scalars replace; explicit `null` deletes the key at any depth; use canonical camelCase CES `App` keys (`timeZoneSettings`, `audioProcessingConfig`, `rootAgent`).
 
@@ -137,10 +159,19 @@ cxas package \
 
 Upload a packaged archive verbatim (the sibling `.artifact.json` descriptor is
 required and its SHA-256 is checked before any API call), optionally pinning a
-deployment to the created version:
+deployment to the created version or applying the archive manifest's
+`lock_policy` (`--governed-lock`):
 
 ```bash
-cxas push --archive dist/profile_1_web.zip --to my-ces-app [--deployment <id>]
+cxas push --archive dist/profile_1_web.zip --to my-ces-app \
+  [--deployment <id>] [--governed-lock]
+```
+
+Lock or unlock a CES app directly (sets `App.locked` via `UpdateApp`):
+
+```bash
+cxas apps lock my-ces-app --project-id <project> --location <location>
+cxas apps unlock projects/<project>/locations/<location>/apps/<app_id>
 ```
 
 **YAML parsing and serialization**: `cxas build` parses manifests and rendered

@@ -22,6 +22,7 @@ import hashlib
 import os
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -43,12 +44,16 @@ from cxas_scrapi.build.staging import is_build_output, stage_ignore
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
+    MANIFEST_LOCKED_KEY,
     BuildManifest,
     MemberSpec,
     ProvenanceEntry,
     ProvenanceKind,
     SourceInfo,
 )
+
+if TYPE_CHECKING:
+    from cxas_scrapi.build.manifests import EnvManifest
 
 __all__ = ["write_build_manifest", "write_deployment_manifest"]
 
@@ -239,6 +244,20 @@ def _collect_output_hashes(staging_dir: Path) -> dict[str, str]:
     return hashes
 
 
+def _manifest_model_pins(env: EnvManifest) -> dict[str, Any] | None:
+    """Pinned model slots recorded in the build manifest (``None`` if unset)."""
+    if env.models is None:
+        return None
+    return env.models.model_dump(exclude_none=True) or None
+
+
+def _manifest_lock_policy(env: EnvManifest) -> dict[str, Any] | None:
+    """Governed lock declaration applied by ``cxas push --governed-lock``."""
+    if env.locked is None:
+        return None
+    return {MANIFEST_LOCKED_KEY: env.locked}
+
+
 def write_build_manifest(ctx: StagingContext) -> Path:
     outputs = _collect_output_hashes(ctx.staging_dir)
     provenance: dict[str, tuple[ProvenanceEntry, ...]] = {}
@@ -270,6 +289,8 @@ def write_build_manifest(ctx: StagingContext) -> Path:
         tokens=dict(sorted(ctx.renderer.replacements.items())),
         brand_variables=dict(sorted(ctx.brand_variables.items())),
         provenance=provenance,
+        model_pins=_manifest_model_pins(ctx.env_manifest),
+        lock_policy=_manifest_lock_policy(ctx.env_manifest),
         python_lib=ctx.python_lib,
     )
     manifest_path = ctx.staging_dir / BUILD_MANIFEST_FILENAME
