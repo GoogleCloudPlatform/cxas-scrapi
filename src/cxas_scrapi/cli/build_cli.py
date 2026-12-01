@@ -31,24 +31,9 @@ from cxas_scrapi.build.builder import (
 from cxas_scrapi.build.manifests import ManifestError
 from cxas_scrapi.core.contracts import descriptor_path_for_archive
 from cxas_scrapi.core.packaging import package_app_archive
-from cxas_scrapi.utils.feature_flags import (
-    ENV_EXPERIMENTAL_PROFILES,
-    is_profiles_enabled,
-)
 
 if TYPE_CHECKING:
     import argparse
-
-
-def require_profiles_enabled(command: str) -> None:
-    """Exit with an opt-in hint when experimental profile commands are off."""
-    if not is_profiles_enabled():
-        print(
-            f"Error: 'cxas {command}' is an experimental feature. "
-            f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
 
 
 def _print_build_report(report: BuildReport) -> None:
@@ -98,7 +83,6 @@ def _run_single_build(args: argparse.Namespace) -> None:
 
 def app_build(args: argparse.Namespace) -> None:
     """Build one target or the full profile/channel matrix and emit reports."""
-    require_profiles_enabled("build")
     try:
         if args.all:
             _run_all_builds(args)
@@ -111,7 +95,6 @@ def app_build(args: argparse.Namespace) -> None:
 
 def app_package(args: argparse.Namespace) -> None:
     """Package a CES app directory into a deterministic ZIP archive."""
-    require_profiles_enabled("package")
     raw_app_dir = Path(args.app_dir)
     raw_env_file = Path(args.env_file) if args.env_file else None
     # Collapse ``..`` lexically without following a symlinked ``--app-dir``

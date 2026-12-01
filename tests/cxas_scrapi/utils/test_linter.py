@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
+from cxas_scrapi.utils.env_vars import is_openapi_schema_file
 from cxas_scrapi.utils.lint_rules.schema import _resolve_paths
 from cxas_scrapi.utils.linter import (
     Discovery,
@@ -33,6 +34,7 @@ from cxas_scrapi.utils.linter import (
     RuleRegistry,
     Severity,
     _extract_variable_schema,
+    _scan_category_manifests,
     build_context,
     build_registry,
     get_toolset_tools,
@@ -1675,3 +1677,137 @@ def test_discover_tools_skips_flat_openapi_schema_document(
         "other": tools_dir / "other.yaml",
         "search": tools_dir / "search" / "search.yaml",
     }
+
+
+def test_toolset_custom_openapi_schema_path_passes_s002(tmp_path: Path) -> None:
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "Demo", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "instruction": "agents/root_agent/instruction.txt",
+                "toolsets": [{"toolset": "catalog"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (agent_dir / "instruction.txt").write_text(
+        "Use {@TOOL: catalog_lookup} to query items.\n", encoding="utf-8"
+    )
+    ts_dir = tmp_path / "toolsets" / "catalog"
+    ts_dir.mkdir(parents=True)
+    (ts_dir / "catalog.json").write_text(
+        json.dumps(
+            {
+                "displayName": "catalog",
+                "openApiToolset": {
+                    "openApiSchema": "toolsets/catalog/api.yaml"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ts_dir / "api.yaml").write_text(
+        "openapi: '3.0.0'\n"
+        "info:\n  title: Catalog\n  version: '1.0.0'\n"
+        "paths:\n"
+        "  /items:\n"
+        "    get:\n"
+        "      operationId: lookup\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          description: ok\n",
+        encoding="utf-8",
+    )
+
+    config = LintConfig()
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S002"},
+    )
+    assert [r for r in report.results if r.rule_id == "S002"] == []
+
+
+def test_flat_tool_missing_openapi_schema_fails_s012(tmp_path: Path) -> None:
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "Demo", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "lookup.json").write_text(
+        json.dumps(
+            {
+                "displayName": "lookup",
+                "openApiTool": {
+                    "url": "https://lookup.example.com",
+                    "openApiSchema": "schemas/missing.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = LintConfig()
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S012"},
+    )
+    s012 = [r for r in report.results if r.rule_id == "S012"]
+    assert len(s012) == 1
+    assert "schemas/missing.yaml" in s012[0].message
+
+
+def test_flat_openapi_schema_classified_consistently_across_linter_and_env_vars(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "Demo", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir(parents=True)
+    schema_path = tools_dir / "api.yaml"
+    schema_path.write_text(
+        "openapi: '3.0.0'\ninfo:\n  title: Shared\npaths: {}\n",
+        encoding="utf-8",
+    )
+    tool_path = tools_dir / "lookup.json"
+    tool_path.write_text(
+        json.dumps(
+            {
+                "displayName": "lookup",
+                "openApiTool": {
+                    "url": "https://lookup.example.com",
+                    "openApiSchema": "tools/api.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert is_openapi_schema_file(schema_path) is True
+    assert is_openapi_schema_file(tool_path) is False
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    assert set(discovery.discover_tools()) == {"lookup"}
+    assert set(discovery.discover_tool_configs()) == {"lookup"}
+    assert set(_scan_category_manifests(tmp_path, "tools")) == {"lookup"}

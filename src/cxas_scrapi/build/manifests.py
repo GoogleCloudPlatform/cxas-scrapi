@@ -44,7 +44,7 @@ from pydantic import (
     model_validator,
 )
 
-from cxas_scrapi.utils.yaml_utils import UniqueKeyYaml12SafeLoader
+from cxas_scrapi.utils.yaml_utils import load_yaml_12
 
 _SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _JSON_SCALAR_TYPES = (str, bool, int, float, type(None))
@@ -394,7 +394,7 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError) as exc:
         raise ManifestError(f"{path}: cannot read manifest: {exc}") from exc
     try:
-        data = yaml.load(text, Loader=UniqueKeyYaml12SafeLoader)
+        data = load_yaml_12(text, unique_keys=True)
     except yaml.YAMLError as exc:
         raise ManifestError(f"{path}: invalid YAML: {exc}") from exc
     if data is None:

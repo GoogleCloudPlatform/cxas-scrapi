@@ -602,7 +602,7 @@ def preserve_env_var_placeholders_on_pull(
 
 _TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
 
-_TOOL_NAME_CONTAINERS: tuple[str, ...] = (
+TOOL_NAME_CONTAINERS: tuple[str, ...] = (
     "openApiTool",
     "open_api_tool",
     "connectorTool",
@@ -829,7 +829,7 @@ def _get_resource_candidate_keys(
             keys.append(val.strip())
 
     if category == "tools":
-        for container_key in _TOOL_NAME_CONTAINERS:
+        for container_key in TOOL_NAME_CONTAINERS:
             sub = data.get(container_key)
             if isinstance(sub, dict):
                 sub_name = sub.get("name")
@@ -1123,7 +1123,7 @@ def is_openapi_schema_document(data: object) -> bool:
     if not isinstance(data, dict):
         return False
     if any(
-        k in data for k in (*_RESOURCE_MANIFEST_KEYS, *_TOOL_NAME_CONTAINERS)
+        k in data for k in (*_RESOURCE_MANIFEST_KEYS, *TOOL_NAME_CONTAINERS)
     ):
         return False
     return any(k in data for k in _OPENAPI_DOCUMENT_KEYS)

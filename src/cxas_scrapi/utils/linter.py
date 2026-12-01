@@ -35,7 +35,11 @@ from pathlib import Path
 
 import yaml
 
-from cxas_scrapi.utils.env_vars import is_openapi_schema_file
+from cxas_scrapi.utils.env_vars import (
+    extract_openapi_schema_file_ref,
+    is_openapi_schema_file,
+    resolve_confined_manifest_ref,
+)
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
@@ -127,7 +131,13 @@ def _scan_category_manifests(
                     _load_dict_config_file(cfg_path),
                 )
         elif (
-            entry.is_file() and entry.suffix in CONFIG_EXTENSIONS and entry.stem
+            entry.is_file()
+            and entry.suffix.lower() in CONFIG_EXTENSIONS
+            and entry.stem
+            and not (
+                category in ("tools", "toolsets")
+                and is_openapi_schema_file(entry)
+            )
         ):
             manifests.setdefault(
                 entry.stem, (entry, _load_dict_config_file(entry))
@@ -528,7 +538,13 @@ class LintContext:
     def get_resource_config(
         self, category: str, resource_dir: Path
     ) -> tuple[dict[str, typing.Any] | None, Path | None]:
-        """Return ``(parsed_dict, config_path)`` for one resource directory."""
+        """Return ``(parsed_dict, config_path)`` for one resource path."""
+        if resource_dir.is_file():
+            if category in self.resource_manifests:
+                entry = self.resource_manifests[category].get(resource_dir.stem)
+                if entry is not None and entry[0] == resource_dir:
+                    return entry[1], entry[0]
+            return _load_dict_config_file(resource_dir), resource_dir
         if category in self.resource_manifests:
             entry = self.resource_manifests[category].get(resource_dir.name)
             if entry is not None:
@@ -968,6 +984,25 @@ class Discovery:
             return {}
         return {d.name: d for d in sorted(parent.iterdir()) if d.is_dir()}
 
+    def discover_tool_configs(self) -> dict[str, Path]:
+        """Return ``{name: dir_or_file_path}`` for tool dirs and flat tools."""
+        result = self._discover_resource_dirs("tools")
+        if not self.app_root:
+            return result
+        tools_dir = self.app_root / "tools"
+        if not tools_dir.is_dir():
+            return result
+        for entry in sorted(tools_dir.iterdir()):
+            if (
+                not entry.name.startswith(".")
+                and entry.is_file()
+                and entry.suffix.lower() in CONFIG_EXTENSIONS
+                and entry.stem
+                and not is_openapi_schema_file(entry)
+            ):
+                result.setdefault(entry.stem, entry)
+        return result
+
     def discover_toolsets(self) -> dict[str, Path]:
         return self._discover_resource_dirs("toolsets")
 
@@ -1045,6 +1080,29 @@ def _extract_openapi_tool_names(
     return tools
 
 
+def _resolve_toolset_openapi_schema(
+    app_root: Path, toolset_dir: Path, config: dict[str, typing.Any]
+) -> Path | None:
+    """Resolve an OpenAPI toolset's schema path (custom ref, then default)."""
+    ref = extract_openapi_schema_file_ref(config)
+    if ref is not None:
+        try:
+            resolved = resolve_confined_manifest_ref(app_root, ref, toolset_dir)
+        except ValueError:
+            resolved = None
+        if resolved is not None:
+            return resolved
+    schema_dir = toolset_dir / "open_api_toolset"
+    return next(
+        (
+            cand
+            for ext in YAML_EXTENSIONS
+            if (cand := schema_dir / f"open_api_schema{ext}").exists()
+        ),
+        None,
+    )
+
+
 def get_toolset_tools(
     app_root: Path,
     toolset_name: str,
@@ -1067,14 +1125,8 @@ def get_toolset_tools(
 
     # Handle OpenAPI toolset strictly
     if "openApiToolset" in config or "open_api_toolset" in config:
-        schema_dir = toolset_dir / "open_api_toolset"
-        schema_file = next(
-            (
-                cand
-                for ext in YAML_EXTENSIONS
-                if (cand := schema_dir / f"open_api_schema{ext}").exists()
-            ),
-            None,
+        schema_file = _resolve_toolset_openapi_schema(
+            app_root, toolset_dir, config
         )
         if schema_file is None:
             return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
@@ -1325,11 +1377,13 @@ def run_rules(
     # Rules with a ``target`` property get matched to discovered files.
     target_dispatched = _get_rules("structure") + _get_rules("schema")
     if target_dispatched:
+        tool_dirs = discovery._discover_resource_dirs("tools")
+        tool_configs = discovery.discover_tool_configs()
         target_files = {
             "app_config": {},
             "instruction": instruction_files,
             "agent_config": discovery.discover_agent_configs(),
-            "tool_config": discovery._discover_resource_dirs("tools"),
+            "tool_config": tool_configs,
             "toolset_config": discovery.discover_toolsets(),
             "guardrail_config": discovery.discover_guardrails(),
             "evaluation_config": discovery.discover_evaluations(),
@@ -1346,6 +1400,14 @@ def run_rules(
             by_target.setdefault(r.target, []).append(r)
 
         for target_name, rules in by_target.items():
+            if target_name == "tool_config":
+                struct_rules = [r for r in rules if r.category != "schema"]
+                schema_rules = [r for r in rules if r.category == "schema"]
+                if struct_rules and tool_configs:
+                    _lint_files(struct_rules, tool_configs)
+                if schema_rules and tool_dirs:
+                    _lint_files(schema_rules, tool_dirs)
+                continue
             files = target_files.get(target_name, {})
             if files:
                 _lint_files(rules, files)

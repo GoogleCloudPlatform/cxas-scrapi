@@ -344,7 +344,7 @@ class StrictToolPathLayout(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        tool_name = file_path.name
+        tool_name = file_path.name if file_path.is_dir() else file_path.stem
         config_data, target_path = context.get_resource_config(
             "tools", file_path
         )
@@ -716,7 +716,7 @@ class ToolFileReferences(Rule):
     ) -> list[LintResult]:
         tool_dir = file_path if file_path.is_dir() else file_path.parent
         config_data, target_path = context.get_resource_config(
-            "tools", tool_dir
+            "tools", file_path
         )
         if not config_data or not target_path:
             return []

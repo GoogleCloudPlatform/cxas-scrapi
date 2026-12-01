@@ -32,11 +32,14 @@ from cxas_scrapi.build.template_engine import (
     BuildRenderer,
     matches_resource_ref,
 )
-from cxas_scrapi.utils.env_vars import is_openapi_schema_file
+from cxas_scrapi.utils.env_vars import (
+    TOOL_NAME_CONTAINERS,
+    is_openapi_schema_file,
+)
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
-    UniqueKeyYaml12SafeLoader,
     Yaml12SafeLoader,
+    load_yaml_12,
 )
 
 if TYPE_CHECKING:
@@ -49,38 +52,6 @@ _IDENTITY_COND_ERR = (
 )
 _IDENTITY_KEYS = frozenset({"displayName", "display_name", "name"})
 _DISPLAY_NAME_KEYS = ("displayName", "display_name")
-# CES tool sub-containers whose ``name`` identifies a tool that has no
-# top-level displayName (mirrors ``env_vars._TOOL_NAME_CONTAINERS``).
-_TOOL_NAME_CONTAINERS = (
-    "openApiTool",
-    "open_api_tool",
-    "connectorTool",
-    "connector_tool",
-    "mcpTool",
-    "mcp_tool",
-    "dataStoreTool",
-    "data_store_tool",
-    "fileSearchTool",
-    "file_search_tool",
-    "remoteAgentTool",
-    "remote_agent_tool",
-    "applicationIntegrationTool",
-    "application_integration_tool",
-    "enterpriseAgentTool",
-    "enterprise_agent_tool",
-    "googleSearchTool",
-    "google_search_tool",
-    "pythonFunction",
-    "python_function",
-    "clientFunction",
-    "client_function",
-    "widgetTool",
-    "widget_tool",
-    "agentTool",
-    "agent_tool",
-    "systemTool",
-    "system_tool",
-)
 # ``systemTool.name`` names the built-in system tool being wrapped, so it is
 # only used as an identity when the tool declares no displayName.
 _SYSTEM_TOOL_CONTAINERS = frozenset({"systemTool", "system_tool"})
@@ -130,7 +101,7 @@ def _parse_yaml_with_conditionals(
     try:
         if has_tokens and ("{@start" in text or "{@end" in text):
             text = renderer.process_conditional_blocks(text)
-        return yaml.load(text, Loader=UniqueKeyYaml12SafeLoader)
+        return load_yaml_12(text, unique_keys=True)
     except (yaml.YAMLError, BuildError) as exc:
         raise BuildError(f"{path}: {exc}") from exc
 
@@ -145,7 +116,7 @@ def read_config_data(path: Path, renderer: BuildRenderer | None = None) -> Any:
         raise BuildError(f"{path}: invalid YAML: {exc}") from exc
     if renderer is None:
         try:
-            return yaml.load(text, Loader=UniqueKeyYaml12SafeLoader)
+            return load_yaml_12(text, unique_keys=True)
         except yaml.YAMLError as exc:
             raise BuildError(f"{path}: invalid YAML: {exc}") from exc
     has_cond = "{@start" in text or "{@end" in text
@@ -154,7 +125,7 @@ def read_config_data(path: Path, renderer: BuildRenderer | None = None) -> Any:
             stripped = renderer.with_predicates(
                 lambda _: False, lambda _: False
             ).process_conditional_blocks(text)
-            base_data = yaml.load(stripped, Loader=UniqueKeyYaml12SafeLoader)
+            base_data = load_yaml_12(stripped, unique_keys=True)
             _verify_yaml_dynamic_blocks(text, base_data, stripped, renderer)
         except (yaml.YAMLError, BuildError) as exc:
             raise BuildError(f"{path}: {exc}") from exc
@@ -180,7 +151,7 @@ def _tool_container_names(
 ) -> tuple[tuple[str, Any], ...]:
     return tuple(
         (k, render_val(name) if render_val else name)
-        for k in _TOOL_NAME_CONTAINERS
+        for k in TOOL_NAME_CONTAINERS
         if isinstance(sub := data.get(k), Mapping)
         and (name := sub.get("name")) is not None
     )
@@ -238,7 +209,7 @@ def _verify_branch_identity(
         raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
     branch_data: Any = None
     with contextlib.suppress(yaml.YAMLError):
-        branch_data = yaml.load(branch_text, Loader=Yaml12SafeLoader)
+        branch_data = load_yaml_12(branch_text)
     if not isinstance(branch_data, dict):
         if not ignore_yaml_error:
             raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))

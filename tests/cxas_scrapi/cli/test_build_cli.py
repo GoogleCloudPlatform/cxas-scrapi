@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import subprocess
@@ -308,7 +307,7 @@ def test_cli_hides_and_blocks_when_flag_disabled(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+    core_dir, _ = _setup_cli_workspace(tmp_path)
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
 
     help_text = get_parser().format_help()
@@ -328,7 +327,7 @@ def test_cli_hides_and_blocks_when_flag_disabled(
             main()
         assert exc.value.code == 2
         err = capsys.readouterr().err
-        assert "invalid choice" in err
+        assert expected_hint in err
         assert "Traceback" not in err
 
     monkeypatch.setattr(sys, "argv", ["cxas", "--help", "build"])
@@ -337,40 +336,11 @@ def test_cli_hides_and_blocks_when_flag_disabled(
     assert exc_help.value.code == 0
     assert "usage:" in capsys.readouterr().out
 
-    # Direct Python handler guards
-    with pytest.raises(SystemExit) as exc_b:
-        app_build(
-            argparse.Namespace(
-                core_dir=str(core_dir),
-                manifests_dir=str(manifests_dir),
-                profile="profile_1",
-                channel="WEB",
-                env="prod",
-                out=str(tmp_path / "blocked"),
-                all=False,
-                zip=False,
-                json=False,
-            )
-        )
-    assert exc_b.value.code == 1
-    assert expected_hint in capsys.readouterr().err
-
-    with pytest.raises(SystemExit) as exc_p:
-        app_package(
-            argparse.Namespace(
-                app_dir=str(core_dir),
-                zip=str(tmp_path / "blocked.zip"),
-                env_file=None,
-            )
-        )
-    assert exc_p.value.code == 1
-    assert expected_hint in capsys.readouterr().err
-
 
 def test_cli_subprocess_e2e_flag_off_and_flag_on(tmp_path: Path) -> None:
     core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
 
-    # Flag OFF: hidden from --help and rejected by argparse as invalid choice
+    # Flag OFF: hidden from --help and rejected with one-line opt-in hint
     help_off = _run_cli(["--help"], env_override=None)
     assert help_off.returncode == 0
     assert ",build," not in help_off.stdout
@@ -380,10 +350,11 @@ def test_cli_subprocess_e2e_flag_off_and_flag_on(tmp_path: Path) -> None:
     assert help_before_cmd.returncode == 0
     assert "usage:" in help_before_cmd.stdout
 
+    expected_hint = f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it."
     for cmd in ("build", "package"):
         blocked = _run_cli([cmd], env_override=None)
         assert blocked.returncode == 2
-        assert "invalid choice" in blocked.stderr
+        assert expected_hint in blocked.stderr
         assert "Traceback" not in blocked.stderr
 
     # Flag ON: build --zip + package with env resolution end-to-end

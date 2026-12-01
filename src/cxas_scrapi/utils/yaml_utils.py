@@ -33,13 +33,20 @@ APP_CONFIG_FILENAMES: tuple[str, ...] = tuple(
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 
 
+def load_yaml_12(text: str, *, unique_keys: bool = False) -> Any:
+    """Parse YAML ``text`` with YAML 1.2 boolean semantics."""
+    loader = UniqueKeyYaml12SafeLoader if unique_keys else Yaml12SafeLoader
+    return yaml.load(text, Loader=loader)
+
+
 def load_config_text(
     path: Path | str, text: str, *, yaml12: bool = False
 ) -> Any:
     """Parse ``text`` as YAML for ``.yaml``/``.yml`` paths, else JSON."""
     if Path(path).suffix.lower() in YAML_EXTENSIONS:
-        loader = Yaml12SafeLoader if yaml12 else yaml.SafeLoader
-        return yaml.load(text, Loader=loader)
+        if yaml12:
+            return load_yaml_12(text)
+        return yaml.load(text, Loader=yaml.SafeLoader)
     return json.loads(text)
 
 
