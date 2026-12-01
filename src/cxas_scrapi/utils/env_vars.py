@@ -795,7 +795,7 @@ def _get_field_validator(
 
 
 def iter_category_manifests(
-    app_dir: Path, category: str
+    app_dir: Path, category: str, *, all_extensions: bool = False
 ) -> list[tuple[str, Path]]:
     """Yield ``(entry_stem, manifest_path)`` under ``<app_dir>/<category>``."""
     cat_dir = app_dir / category
@@ -808,7 +808,8 @@ def iter_category_manifests(
                 candidate = child / f"{child.name}{ext}"
                 if candidate.is_file():
                     manifests.append((child.name, candidate))
-                    break
+                    if not all_extensions:
+                        break
         elif (
             child.is_file() and child.suffix in CONFIG_EXTENSIONS and child.stem
         ):
@@ -1349,6 +1350,7 @@ def validate_tool_and_toolset_env_vars(
     env_label: str = "environment.json",
     *,
     yaml12: bool = False,
+    skip_schema_documents: bool = True,
 ) -> tuple[
     list[tuple[ResourceEnvPlaceholder, Any]],
     list[str],
@@ -1360,7 +1362,7 @@ def validate_tool_and_toolset_env_vars(
     Returns ``(resolutions, resolved_labels, issues)``.
     """
     placeholders = collect_tool_and_toolset_env_var_placeholders(
-        app_dir, yaml12=yaml12, skip_schema_documents=True
+        app_dir, yaml12=yaml12, skip_schema_documents=skip_schema_documents
     )
     if not placeholders:
         return [], [], []
@@ -1548,13 +1550,14 @@ def resolve_tool_and_toolset_env_vars_in_dir(
     app_dir: str | Path,
     *,
     yaml12: bool = False,
+    skip_schema_documents: bool = True,
 ) -> list[str]:
     """Resolve ``"$env_var"`` placeholders across staged ``tools/`` and
     ``toolsets/`` manifests (and OpenAPI schemas) from ``environment.json``.
     """
     root = Path(app_dir)
     placeholders = collect_tool_and_toolset_env_var_placeholders(
-        root, yaml12=yaml12, skip_schema_documents=True
+        root, yaml12=yaml12, skip_schema_documents=skip_schema_documents
     )
     if not placeholders:
         return []
@@ -1581,7 +1584,10 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         raise ValueError(f"Invalid JSON in environment.json: {e}") from e
 
     resolutions, resolved_labels, issues = validate_tool_and_toolset_env_vars(
-        root, env_data, yaml12=yaml12
+        root,
+        env_data,
+        yaml12=yaml12,
+        skip_schema_documents=skip_schema_documents,
     )
     if issues:
         raise ValueError("; ".join(i.message for i in issues))
@@ -2032,7 +2038,9 @@ def has_bool_env_var_placeholders(
 
     for category in _COMPONENT_CATEGORIES:
         cat_desc = _RESOURCE_DESCRIPTORS[category]
-        for _, mpath in iter_category_manifests(root, category):
+        for _, mpath in iter_category_manifests(
+            root, category, all_extensions=True
+        ):
             try:
                 comp_data = _load_config_file(mpath, yaml12=yaml12)
             except _CONFIG_IO_ERRORS:
@@ -2153,6 +2161,13 @@ def resolve_env_booleans_for_lint(
         _merge_env_booleans_into_dict(data, spec, desc)
 
 
+def _write_bool_config_file(path: Path, data: dict[str, Any]) -> None:
+    if path.suffix in YAML_EXTENSIONS:
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    else:
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
 def _resolve_app_file_booleans(
     fpath: Path,
     env_data: dict[str, Any],
@@ -2189,7 +2204,7 @@ def _resolve_app_file_booleans(
         app_mod |= t_mod
         env_mod |= e_mod
         if app_mod:
-            _write_config_file(fpath, app_data)
+            _write_bool_config_file(fpath, app_data)
         return app_mod, env_mod
     except _CONFIG_IO_ERRORS as e:
         logger.warning(f"Failed to resolve booleans in {fpath}: {e}")
@@ -2206,7 +2221,9 @@ def _resolve_component_booleans(
     cat_desc = _RESOURCE_DESCRIPTORS[category]
     any_mod = False
     env_mod = False
-    for entry, mpath in iter_category_manifests(root, category):
+    for entry, mpath in iter_category_manifests(
+        root, category, all_extensions=True
+    ):
         try:
             comp_data = _load_config_file(mpath, yaml12=yaml12)
             if not isinstance(comp_data, dict) or _is_flat_schema_manifest(
@@ -2224,7 +2241,7 @@ def _resolve_component_booleans(
             )
             env_mod |= e_mod
             if t_mod:
-                _write_config_file(mpath, comp_data)
+                _write_bool_config_file(mpath, comp_data)
                 any_mod = True
         except _CONFIG_IO_ERRORS as e:
             logger.warning(f"Failed to resolve booleans in {mpath}: {e}")
@@ -2275,7 +2292,7 @@ def resolve_env_booleans_in_dir(
     if env_modified:
         try:
             env_path.write_text(
-                json.dumps(env_data, indent=2) + "\n", encoding="utf-8"
+                json.dumps(env_data, indent=2), encoding="utf-8"
             )
             any_modified = True
         except OSError as e:

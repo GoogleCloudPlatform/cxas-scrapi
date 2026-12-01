@@ -37,7 +37,18 @@ from cxas_scrapi.utils.env_vars import (
     ENV_VAR_PLACEHOLDER,
     _coerce_bool,
     _resolve_proto_field,
+    has_bool_env_var_placeholders,
+    resolve_env_booleans_for_lint,
+    resolve_env_booleans_in_dir,
 )
+
+__all__ = [
+    "ENV_VAR_PLACEHOLDER",
+    "AppConfig",
+    "has_bool_env_var_placeholders",
+    "resolve_env_booleans_for_lint",
+    "resolve_env_booleans_in_dir",
+]
 
 logger = logging.getLogger(__name__)
 

@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
 from tests.cxas_scrapi.build_fixtures import make_app_dir as _make_app
@@ -995,18 +994,4 @@ def test_package_flat_openapi_schema_resolves_through_referencing_tool(
         "other.openApiTool.url",
         "search.openApiTool.url",
     ]
-    _assert_flat_schema_zip(zip_path)
-
-
-def test_push_packaging_flat_openapi_schema_resolves_through_referencing_tool(
-    tmp_path: Path,
-) -> None:
-    app_dir, env_file = _make_app(
-        tmp_path, files=_FLAT_SCHEMA_FILES, env=_FLAT_SCHEMA_ENV
-    )
-
-    zip_bytes = cli_app._package_app_for_push(str(app_dir), str(env_file))
-
-    zip_path = tmp_path / "pushed.zip"
-    zip_path.write_bytes(zip_bytes)
     _assert_flat_schema_zip(zip_path)

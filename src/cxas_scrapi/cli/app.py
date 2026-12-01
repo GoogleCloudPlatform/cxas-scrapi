@@ -27,10 +27,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from cxas_scrapi.build.builder import is_build_output
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
-from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.core.versions import Versions
 from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
@@ -39,6 +37,9 @@ from cxas_scrapi.utils.env_vars import (
     has_bool_env_var_placeholders,
     preserve_env_var_placeholders_on_pull,
     preserve_tool_and_toolset_env_vars_on_pull,
+    resolve_app_env_variables_in_dir,
+    resolve_env_booleans_in_dir,
+    resolve_tool_and_toolset_env_vars_in_dir,
 )
 
 logger = logging.getLogger(__name__)
@@ -436,79 +437,6 @@ def app_push(args: argparse.Namespace) -> str | None:
     )
 
 
-def _resolve_push_env_file(
-    app_dir: str, env_file: str | None, *, yaml12: bool = False
-) -> Path | None:
-    """Resolve an optional ``--env-file`` for ``cxas push``.
-
-    Warns and skips when missing and the app contains no ``$env_var``
-    placeholders; fails fast with ``FileNotFoundError`` when placeholders exist.
-    ``yaml12`` selects the same YAML loader the push packaging step uses.
-    """
-    if not env_file:
-        return None
-    if os.path.exists(env_file):
-        return Path(env_file)
-    print(f"Warning: Custom environment file '{env_file}' not found. Skipping.")
-    if (
-        collect_env_var_declaration_names(app_dir, yaml12=yaml12)
-        or collect_tool_and_toolset_env_var_placeholders(app_dir, yaml12=yaml12)
-        or has_bool_env_var_placeholders(app_dir, yaml12=yaml12)
-    ):
-        raise FileNotFoundError(
-            f"Custom environment file '{env_file}' not found; required to "
-            "resolve '$env_var' placeholders"
-        )
-    return None
-
-
-def _package_app_for_push(app_dir: str, env_file: str | None) -> bytes:
-    """Stage, resolve ``$env_var`` placeholders, and ZIP ``app_dir`` for push.
-
-    ``cxas build`` output was validated under YAML 1.2, so it is packaged with
-    the YAML 1.2 loader (matching ``cxas build --zip``); standalone apps keep
-    the legacy YAML 1.1 loader.
-    """
-    yaml12 = is_build_output(Path(app_dir))
-    env_path = _resolve_push_env_file(app_dir, env_file, yaml12=yaml12)
-    resolved_vars: list[str] = []
-    resolved_resources: list[str] = []
-    with tempfile.TemporaryDirectory() as tmp:
-        temp_zip = Path(tmp) / "app.zip"
-        package_app_archive(
-            Path(app_dir),
-            temp_zip,
-            env_path,
-            wrapper_dir="agent",
-            yaml12=yaml12,
-            resolved_env_vars=resolved_vars,
-            resolved_tool_env_vars=resolved_resources,
-        )
-        app_content = temp_zip.read_bytes()
-
-    if yaml12:
-        print(
-            "Detected 'cxas build' output (.cxas-build-output); parsing YAML "
-            "with YAML 1.2 boolean rules"
-        )
-    if env_path is not None:
-        print(
-            f"Included custom environment file from {env_file} as environment.json"
-        )
-    if resolved_vars:
-        print(
-            f"Resolved {len(resolved_vars)} '$env_var' variable "
-            f"default(s) from environment.json: {', '.join(resolved_vars)}"
-        )
-    if resolved_resources:
-        print(
-            f"Resolved {len(resolved_resources)} '$env_var' "
-            "tool/toolset field(s) from environment.json: "
-            f"{', '.join(resolved_resources)}"
-        )
-    return app_content
-
-
 def _app_push(
     app_dir: str,
     apps_client: Apps = None,
@@ -519,8 +447,104 @@ def _app_push(
     args: argparse.Namespace | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
+    temp_dir = tempfile.mkdtemp()
+    temp_zip = tempfile.mktemp(suffix=".zip")
+    inner_dir = os.path.join(temp_dir, "agent")
+    os.makedirs(inner_dir)
+
+    valid_roots = [
+        "app.yaml",
+        "app.json",
+        "global_instruction.txt",
+        "environment.json",
+        "agents",
+        "tools",
+        "examples",
+        "guardrails",
+        "toolsets",
+        "evaluations",
+        "evaluationDatasets",
+        "evaluationExpectations",
+        ".github/workflows",
+    ]
+
     try:
-        app_content = _package_app_for_push(app_dir, env_file)
+        for item in valid_roots:
+            src_path = os.path.join(app_dir, item)
+            if os.path.exists(src_path):
+                dst_path = os.path.join(inner_dir, item)
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+                if os.path.isdir(src_path):
+                    shutil.copytree(src_path, dst_path)
+                else:
+                    shutil.copy2(src_path, dst_path)
+
+        # Inject explicit env_file if provided
+        env_file_missing = False
+        if env_file:
+            if os.path.exists(env_file):
+                dst_path = os.path.join(inner_dir, "environment.json")
+                shutil.copy2(env_file, dst_path)
+                print(
+                    f"Included custom environment file "
+                    f"from {env_file} as environment.json"
+                )
+            else:
+                env_file_missing = True
+                print(
+                    f"Warning: Custom environment file "
+                    f"'{env_file}' not found. Skipping."
+                )
+
+        if env_file_missing and (
+            collect_env_var_declaration_names(inner_dir)
+            or collect_tool_and_toolset_env_var_placeholders(inner_dir)
+            or has_bool_env_var_placeholders(inner_dir)
+        ):
+            raise FileNotFoundError(
+                f"Custom environment file '{env_file}' not found; required to "
+                "resolve '$env_var' placeholders"
+            )
+
+        resolved_vars = resolve_app_env_variables_in_dir(inner_dir)
+        if resolved_vars:
+            print(
+                f"Resolved {len(resolved_vars)} '$env_var' variable "
+                f"default(s) from environment.json: {', '.join(resolved_vars)}"
+            )
+
+        # Resolve boolean $env_var placeholders and boolean environment
+        # overrides in the staged inner_dir before creating the zip archive.
+        resolve_env_booleans_in_dir(inner_dir)
+
+        resolved_resources = resolve_tool_and_toolset_env_vars_in_dir(
+            inner_dir, skip_schema_documents=False
+        )
+        if resolved_resources:
+            print(
+                f"Resolved {len(resolved_resources)} '$env_var' "
+                "tool/toolset field(s) from environment.json: "
+                f"{', '.join(resolved_resources)}"
+            )
+
+        # ZIP does not support timestamps before 1980.
+        # Touch files and directories in temp_dir with timestamps before 1980.
+        limit_time = time.mktime((1980, 1, 1, 0, 0, 0, 0, 0, 0))
+        for root, dirs, files in os.walk(temp_dir):
+            for name in files:
+                path = os.path.join(root, name)
+                if os.path.getmtime(path) < limit_time:
+                    os.utime(path, None)
+            for name in dirs:
+                path = os.path.join(root, name)
+                if os.path.getmtime(path) < limit_time:
+                    os.utime(path, None)
+
+        # Zip the filtered agent directory
+        shutil.make_archive(temp_zip.replace(".zip", ""), "zip", temp_dir)
+
+        with open(temp_zip, "rb") as f:
+            app_content = f.read()
 
         # If no target is specified, the SDK creates a new app with the
         # provided display_name.
@@ -572,6 +596,11 @@ def _app_push(
     except Exception as e:
         print(f"Failed to push app: {e}")
         sys.exit(1)
+    finally:
+        if os.path.exists(temp_zip):
+            os.remove(temp_zip)
+        if os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def app_create(args: argparse.Namespace) -> None:

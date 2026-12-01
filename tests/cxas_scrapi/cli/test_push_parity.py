@@ -22,9 +22,12 @@ Every fixture runs against both the vendored ``5278cea8`` oracle and the live
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -39,7 +42,6 @@ from tests.oracle.push_5278cea8 import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
 _PROFILES_FLAG = "CXAS_EXPERIMENTAL_PROFILES"
 _EXISTING_APP_NAME = "projects/test-proj/locations/us/apps/app-existing"
@@ -561,3 +563,68 @@ def test_parity_version_creation_and_target_modes(
         profiles_env,
         lambda d: _build_version_mode_fixture(d, spec),
     )
+
+
+def test_cli_app_has_no_build_or_packaging_imports() -> None:
+    """``cli/app.py`` must stay decoupled from ``cxas_scrapi.build`` and ``package_app_archive``."""
+    assert app_mod.__file__ is not None
+    tree = ast.parse(Path(app_mod.__file__).read_text(encoding="utf-8"))
+    build_imports: list[str] = []
+    packaging_refs: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "cxas_scrapi.build" or alias.name.startswith(
+                    "cxas_scrapi.build."
+                ):
+                    build_imports.append(alias.name)
+                if alias.name == "package_app_archive":
+                    packaging_refs.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "cxas_scrapi.build" or mod.startswith(
+                "cxas_scrapi.build."
+            ):
+                build_imports.append(mod)
+            for alias in node.names:
+                if alias.name == "package_app_archive":
+                    packaging_refs.append(f"{mod}.{alias.name}")
+        elif isinstance(node, ast.Name) and node.id == "package_app_archive":
+            packaging_refs.append(node.id)
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr == "package_app_archive"
+        ):
+            packaging_refs.append(node.attr)
+
+    assert build_imports == []
+    assert packaging_refs == []
+
+
+def test_ordinary_push_does_not_import_build_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running ordinary ``_app_push`` must never load ``cxas_scrapi.build``."""
+    for mod_name in list(sys.modules):
+        if mod_name == "cxas_scrapi.build" or mod_name.startswith(
+            "cxas_scrapi.build."
+        ):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    app_dir = tmp_path / "ordinary_app"
+    _write_json(app_dir / "app.json", {"displayName": "Ordinary App"})
+    client = RecordingAppsClient()
+    spec = _PushInvocation()
+    outcome = _invoke_push(
+        app_mod._app_push, app_dir, client, spec, _make_namespace(spec)
+    )
+
+    assert outcome.exc_type is None
+    assert outcome.returned == client.imported_app_name
+    loaded_build_mods = [
+        name
+        for name in sys.modules
+        if name == "cxas_scrapi.build" or name.startswith("cxas_scrapi.build.")
+    ]
+    assert loaded_build_mods == []
