@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.core.python_bundler import (
     BUNDLE_SENTINEL_NAME,
@@ -41,6 +41,9 @@ from cxas_scrapi.utils.linter import (
     build_registry,
     run_rules,
 )
+
+if TYPE_CHECKING:
+    import pytest
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> Path:
@@ -483,7 +486,10 @@ def test_c025_native_env_namespace_subpackage_and_unsafe_manifest_paths(
     )
 
 
-def test_sample_support_agent_clean_with_c025_registered() -> None:
+def test_sample_support_agent_clean_with_c025_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
     repo_root = Path(__file__).resolve().parents[3]
     template_root = (
         repo_root

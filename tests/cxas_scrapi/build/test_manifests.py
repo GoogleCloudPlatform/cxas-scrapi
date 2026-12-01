@@ -26,6 +26,7 @@ from cxas_scrapi.build.manifests import (
     BuildChannel,
     ContentBlockCatalog,
     ManifestError,
+    ProfileIdentity,
     load_manifests,
 )
 from cxas_scrapi.build.tokens import BuildError
@@ -234,3 +235,16 @@ def test_env_manifest_directory_raises_manifest_error(tmp_path: Path) -> None:
     _write_min(tmp_path)
     (tmp_path / "envs/broken.yaml").mkdir(parents=True)
     _raises_manifest(tmp_path, r"broken\.yaml: cannot read manifest")
+
+
+def test_profile_identity_accepts_forbidden_tokens_for_p001() -> None:
+    identity = ProfileIdentity(
+        profile_id="brand_1",
+        display_name="Brand One",
+        forbidden_tokens=["LegacyBrand", "SisterSecret"],
+    )
+    assert identity.forbidden_tokens == ["LegacyBrand", "SisterSecret"]
+    assert (
+        ProfileIdentity(profile_id="b2", display_name="B").forbidden_tokens
+        == []
+    )
