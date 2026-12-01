@@ -56,7 +56,6 @@ RESOURCE_DESCRIPTORS: dict[str, Descriptor] = {
     "evaluations": ces_types.Evaluation.pb().DESCRIPTOR,
     "evaluationExpectations": ces_types.EvaluationExpectation.pb().DESCRIPTOR,
 }
-_RESOURCE_DESCRIPTORS = RESOURCE_DESCRIPTORS
 
 # Top-level keys of an OpenAPI/Swagger document.
 _OPENAPI_DOCUMENT_KEYS: tuple[str, ...] = ("openapi", "swagger")
@@ -68,7 +67,7 @@ _RESOURCE_MANIFEST_KEYS: frozenset[str] = frozenset(
     | {
         name
         for category in ("tools", "toolsets")
-        for oneof in _RESOURCE_DESCRIPTORS[category].oneofs
+        for oneof in RESOURCE_DESCRIPTORS[category].oneofs
         for proto_field in oneof.fields
         for name in (proto_field.name, proto_field.camelcase_name)
     }
@@ -738,11 +737,6 @@ class ResourceEnvPlaceholder:
     openapi_schema_inline: bool = False
 
 
-def is_valid_connection_resource_name(value: Any) -> bool:
-    """Return True if ``value`` matches Integration Connectors Connection."""
-    return isinstance(value, str) and bool(CONNECTION_NAME_RE.match(value))
-
-
 def _sanitize_resource_key(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9-_]", "_", name)
 
@@ -873,10 +867,6 @@ def coerce_bool(value: Any) -> bool | None:
     return None
 
 
-_resolve_proto_field = resolve_proto_field
-_coerce_bool = coerce_bool
-
-
 def _collect_placeholders_from_dict(
     node: dict[str, Any],
     desc: Descriptor | None,
@@ -884,7 +874,7 @@ def _collect_placeholders_from_dict(
     out: list[tuple[tuple[str | int, ...], bool]],
 ) -> None:
     for key, val in node.items():
-        proto_field = _resolve_proto_field(desc, key)
+        proto_field = resolve_proto_field(desc, key)
         if (
             proto_field is not None
             and proto_field.type == FieldDescriptor.TYPE_BOOL
@@ -1168,7 +1158,7 @@ def collect_tool_and_toolset_env_var_placeholders(
     found: list[ResourceEnvPlaceholder] = []
 
     for category in _TOOL_AND_TOOLSET_CATEGORIES:
-        cat_desc = _RESOURCE_DESCRIPTORS.get(category)
+        cat_desc = RESOURCE_DESCRIPTORS.get(category)
         for entry, mpath in iter_category_manifests(root, category):
             try:
                 data = _load_config_file(mpath, yaml12=yaml12)
@@ -1814,7 +1804,7 @@ def _merge_bool_map_entry(
     env_modified = False
     if val_field.type == FieldDescriptor.TYPE_BOOL:
         for map_key, map_env_val in list(env_val.items()):
-            coerced = _coerce_bool(map_env_val)
+            coerced = coerce_bool(map_env_val)
             if coerced is None:
                 continue
             if env_val[map_key] is not coerced:
@@ -1900,7 +1890,7 @@ def _apply_scalar_bool_override(
     key: str,
     env_val: Any,
 ) -> tuple[bool, bool]:
-    coerced = _coerce_bool(env_val)
+    coerced = coerce_bool(env_val)
     if coerced is None:
         return False, False
     env_mod = env_node[key] is not coerced
@@ -1928,7 +1918,7 @@ def _merge_env_booleans_into_dict(
     for key, env_val in list(env_node.items()):
         if key in skip_keys:
             continue
-        proto_field = _resolve_proto_field(desc, key)
+        proto_field = resolve_proto_field(desc, key)
         if proto_field is None:
             continue
         target_key = next(
@@ -2002,7 +1992,7 @@ def _dict_has_bool_placeholders(
     for key, val in target.items():
         if key in skip_keys:
             continue
-        proto_field = _resolve_proto_field(desc, key)
+        proto_field = resolve_proto_field(desc, key)
         if proto_field is None:
             continue
         if (
@@ -2025,7 +2015,7 @@ def has_bool_env_var_placeholders(
     ``"$env_var"`` placeholder.
     """
     root = Path(agent_dir)
-    app_desc = _RESOURCE_DESCRIPTORS["app"]
+    app_desc = RESOURCE_DESCRIPTORS["app"]
     for fname in APP_CONFIG_FILENAMES:
         fpath = root / fname
         if not fpath.is_file():
@@ -2042,7 +2032,7 @@ def has_bool_env_var_placeholders(
                 return True
 
     for category in _COMPONENT_CATEGORIES:
-        cat_desc = _RESOURCE_DESCRIPTORS[category]
+        cat_desc = RESOURCE_DESCRIPTORS[category]
         for _, mpath in iter_category_manifests(
             root, category, all_extensions=True
         ):
@@ -2096,7 +2086,7 @@ def _replace_bool_placeholders_with_default(
 ) -> None:
     """Replace literal ``"$env_var"`` on proto bool fields with ``False``."""
     for key, val in list(target.items()):
-        proto_field = _resolve_proto_field(desc, key)
+        proto_field = resolve_proto_field(desc, key)
         if proto_field is None:
             continue
         if (
@@ -2117,7 +2107,7 @@ def resolve_env_booleans_for_lint(
     env_file: Path | None = None,
 ) -> None:
     """Resolve boolean ``$env_var`` placeholders in-memory for ``cxas lint``."""
-    desc = _RESOURCE_DESCRIPTORS.get(category)
+    desc = RESOURCE_DESCRIPTORS.get(category)
     if desc is None or not isinstance(data, dict):
         return
 
@@ -2223,7 +2213,7 @@ def _resolve_component_booleans(
     *,
     yaml12: bool,
 ) -> tuple[bool, bool]:
-    cat_desc = _RESOURCE_DESCRIPTORS[category]
+    cat_desc = RESOURCE_DESCRIPTORS[category]
     any_mod = False
     env_mod = False
     for entry, mpath in iter_category_manifests(
@@ -2274,7 +2264,7 @@ def resolve_env_booleans_in_dir(
 
     any_modified = False
     env_modified = False
-    app_desc = _RESOURCE_DESCRIPTORS["app"]
+    app_desc = RESOURCE_DESCRIPTORS["app"]
 
     for fname in APP_CONFIG_FILENAMES:
         fpath = root / fname

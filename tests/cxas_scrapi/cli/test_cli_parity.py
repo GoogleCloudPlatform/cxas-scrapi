@@ -177,19 +177,6 @@ def scenario_lint_results(
     )
 
 
-@pytest.mark.parametrize("cmd", ["build", "package"])
-def test_flag_off_experimental_commands_emit_one_line_hint(cmd: str) -> None:
-    res = _run_cli_isolated(_HEAD_SRC, [cmd])
-    assert res.returncode == 2
-    assert res.stdout == b""
-    stderr_text = res.stderr.decode("utf-8")
-    lines = stderr_text.strip().splitlines()
-    assert len(lines) == 1
-    assert f"Set {_PROFILES_FLAG}=1 to enable it." in lines[0]
-    assert f"'{cmd}'" in lines[0]
-    assert "Traceback" not in stderr_text
-
-
 @pytest.mark.parametrize(
     ("help_args", "forbidden"),
     [

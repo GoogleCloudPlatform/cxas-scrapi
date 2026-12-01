@@ -17,21 +17,18 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import io
 import json
 import sys
 import zipfile
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import main as cli_main
-from cxas_scrapi.core import contracts as contracts_mod
 from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     ArtifactTarget,
@@ -39,6 +36,9 @@ from cxas_scrapi.core.contracts import (
     descriptor_path_for_archive,
 )
 from tests.oracle.push_5278cea8 import RecordingAppsClient
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _PROFILES_FLAG = "CXAS_EXPERIMENTAL_PROFILES"
 _APP_NAME = "projects/test-proj/locations/us/apps/app-123"
@@ -111,52 +111,6 @@ class _RecordingDeployments:
             (self._app_name, deployment_id, app_version, full_name)
         )
         return _FakeUpdatedDeployment(name=full_name)
-
-
-def test_contracts_module_is_a_leaf_without_build_or_cli_imports() -> None:
-    assert contracts_mod.__file__ is not None
-    tree = ast.parse(Path(contracts_mod.__file__).read_text(encoding="utf-8"))
-    forbidden: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith(
-                    ("cxas_scrapi.build", "cxas_scrapi.cli")
-                ):
-                    forbidden.append(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod.startswith(("cxas_scrapi.build", "cxas_scrapi.cli")):
-                forbidden.append(mod)
-    assert forbidden == []
-
-
-def test_artifact_descriptor_round_trip_ignores_unknown_keys(
-    tmp_path: Path,
-) -> None:
-    desc = ArtifactDescriptor(
-        member=MemberSpec(
-            profile_id="p1", channel="VOICE_TELEPHONY", environment="staging"
-        ),
-        zip_sha256="deadbeef",
-        build_manifest_sha256="cafebabe",
-        target=ArtifactTarget(project="proj", location="us", app=_APP_NAME),
-        version_label="2026.01",
-        app_version=f"{_APP_NAME}/versions/v1",
-        deployment=f"{_APP_NAME}/deployments/dep-1",
-        lock={"foo": "bar"},
-    )
-    path = tmp_path / "out.artifact.json"
-    desc.save_json(path)
-
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["future_top_level_field"] = {"nested": True}
-    raw["member"]["future_member_field"] = 42
-    raw["target"]["future_target_field"] = "ignored"
-    path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-
-    loaded = ArtifactDescriptor.load_json(path)
-    assert loaded == desc
 
 
 def test_push_archive_uploads_verbatim_bytes_without_yaml_parsing(

@@ -337,17 +337,6 @@ class ContentBlockCatalog(_StrictModel):
         except KeyError:
             return None
 
-    def missing_tuples(
-        self, profile_id: str, countries: list[str], langs: list[str]
-    ) -> list[tuple[str, str, str]]:
-        """List ``(profile, country, lang)`` tuples without any block."""
-        return [
-            (profile_id, country, lang)
-            for country in countries
-            for lang in langs
-            if not self.blocks_for(profile_id, country, lang)
-        ]
-
 
 def _lookup_known(
     mapping: Mapping[str, _T], key: str, kind: str, known_label: str

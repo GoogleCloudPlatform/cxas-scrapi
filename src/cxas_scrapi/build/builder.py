@@ -87,7 +87,6 @@ __all__ = [
     "BuildReport",
     "build_all",
     "build_app",
-    "compute_brand_variables",
     "is_build_output",
     "merge_app_config",
 ]

@@ -69,13 +69,6 @@ def test_load_manifests_happy_path_and_template_shorthand(
     assert manifests.content_blocks.blocks_for("profile_1", "US", "en") == {
         "greeting": "Hello"
     }
-    assert manifests.content_blocks.missing_tuples(
-        "profile_1", ["US", "CA"], ["en", "fr"]
-    ) == [
-        ("profile_1", "US", "fr"),
-        ("profile_1", "CA", "en"),
-        ("profile_1", "CA", "fr"),
-    ]
 
 
 def test_channel_profile_types_match_supported_ces_channels() -> None:
