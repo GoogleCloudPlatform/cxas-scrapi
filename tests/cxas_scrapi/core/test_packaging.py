@@ -20,7 +20,7 @@ import hashlib
 import json
 import os
 import zipfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _SCHEMA_WITH_ENV_URL = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
-_SYMLINK_ERR = "Symlinks are not permitted"
+_SYMLINK_ERR = r"(?i)symlink"
 _ERP_CONNECTION = "projects/demo/locations/us-central1/connections/erp-prod"
 
 
@@ -193,32 +193,87 @@ def test_package_fails_fast_on_bad_inputs(tmp_path: Path) -> None:
     assert not (tmp_path / "out.zip").exists()
 
 
-def test_package_rejects_symlinks_everywhere(tmp_path: Path) -> None:
+def test_package_allows_confined_in_app_symlinks_and_symlinked_env_file(
+    tmp_path: Path,
+) -> None:
+    shared_inst = "Shared agent prompt.\n"
+    shared_sub = "Nested shared content.\n"
+    shared_schema = "openapi: 3.0.0\ninfo:\n  title: Shared\n"
+    app_dir, real_env = _make_app(
+        tmp_path,
+        "symlink_app",
+        files={
+            "shared/inst.txt": shared_inst,
+            "shared_dir/sub/prompt.txt": shared_sub,
+            "schemas/real.yaml": shared_schema,
+            "tools/api/api.json": _tool(
+                "api", url="$env_var", openApiSchema="schemas/link.yaml"
+            ),
+        },
+        env=_tools_env(api="https://api.prod.example.com"),
+    )
+    assert real_env is not None
+
+    # In-app symlinked file
+    inst_link = app_dir / "agents/a1/instruction.txt"
+    inst_link.parent.mkdir(parents=True, exist_ok=True)
+    inst_link.symlink_to(app_dir / "shared/inst.txt")
+
+    # Two in-app symlinks to the same directory (DAG, not a cycle)
+    (app_dir / "agents/linked_dir").symlink_to(app_dir / "shared_dir")
+    (app_dir / "agents/linked_dir_copy").symlink_to(app_dir / "shared_dir")
+
+    # In-app symlinked OpenAPI schema referenced by a tool manifest
+    (app_dir / "schemas/link.yaml").symlink_to(app_dir / "schemas/real.yaml")
+
+    # Symlinked env_file (e.g., Kubernetes secret mount chain outside app_dir)
+    secret_dir = tmp_path / "k8s_secret"
+    secret_dir.mkdir()
+    data_link = secret_dir / "..data"
+    data_link.symlink_to(real_env.parent)
+    env_link = secret_dir / "environment.json"
+    env_link.symlink_to(data_link / real_env.name)
+
+    out_zip = package_app_archive(app_dir, tmp_path / "linked.zip", env_link)
+    assert _zip_text(out_zip, "agents/a1/instruction.txt") == shared_inst
+    assert _zip_text(out_zip, "agents/linked_dir/sub/prompt.txt") == shared_sub
+    assert (
+        _zip_text(out_zip, "agents/linked_dir_copy/sub/prompt.txt")
+        == shared_sub
+    )
+    assert _zip_text(out_zip, "schemas/link.yaml") == shared_schema
+    tool = json.loads(_zip_text(out_zip, "tools/api/api.json"))
+    assert tool["openApiTool"]["url"] == "https://api.prod.example.com"
+
+
+def test_package_rejects_unsafe_symlinks(tmp_path: Path) -> None:
     outside = tmp_path / "secret.txt"
     outside.write_text("do not overwrite", encoding="utf-8")
     outside_dir = tmp_path / "outside_dir"
     outside_dir.mkdir()
     real_app, _ = _make_app(tmp_path, "real_app")
 
-    # (app_dir, output_zip, env_file) triples where exactly one path is a link
-    cases: list[tuple[Path, Path, Path | None]] = []
-    (tmp_path / "link_app").symlink_to(real_app)
-    cases.append((tmp_path / "link_app", tmp_path / "o.zip", None))
-    (tmp_path / "link_env.json").symlink_to(outside)
-    cases.append((real_app, tmp_path / "o.zip", tmp_path / "link_env.json"))
+    cases: list[tuple[Path, Path]] = []
+
+    # Symlinked output_zip and symlinked sibling artifact descriptor
     (tmp_path / "link_out.zip").symlink_to(outside)
-    cases.append((real_app, tmp_path / "link_out.zip", None))
-    in_app_links = {
+    cases.append((real_app, tmp_path / "link_out.zip"))
+    desc_out = tmp_path / "desc_target.zip"
+    desc_out.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).symlink_to(outside)
+    cases.append((real_app, desc_out))
+
+    # Escaping symlinks inside app_dir (files, dirs, manifest, schema)
+    escaping_links = {
         "app.json": outside,
         "agents/a1/leak.txt": outside,
         "agents/linked": outside_dir,
         BUILD_MANIFEST_FILENAME: outside,
         "schemas/link.yaml": outside,
     }
-    for idx, (rel, target) in enumerate(in_app_links.items()):
+    for idx, (rel, target) in enumerate(escaping_links.items()):
         app, _ = _make_app(
             tmp_path,
-            f"app{idx}",
+            f"escape_app{idx}",
             files={"tools/t/t.json": _tool("t", openApiSchema=f"../../{rel}")},
         )
         link = app / rel
@@ -226,13 +281,47 @@ def test_package_rejects_symlinks_everywhere(tmp_path: Path) -> None:
         if link.exists():
             link.unlink()
         link.symlink_to(target)
-        cases.append((app, tmp_path / f"o{idx}.zip", None))
+        cases.append((app, tmp_path / f"escape{idx}.zip"))
 
-    for app_dir, out_zip, env_file in cases:
+    # Broken symlink inside app_dir
+    broken_app, _ = _make_app(tmp_path, "broken_app")
+    (broken_app / "agents/a1").mkdir(parents=True)
+    (broken_app / "agents/a1/dangling.txt").symlink_to(
+        broken_app / "does_not_exist.txt"
+    )
+    cases.append((broken_app, tmp_path / "broken.zip"))
+
+    # File symlink loop inside app_dir
+    loop_app, _ = _make_app(tmp_path, "loop_app")
+    (loop_app / "agents/a1").mkdir(parents=True)
+    (loop_app / "agents/a1/a.txt").symlink_to(loop_app / "agents/a1/b.txt")
+    (loop_app / "agents/a1/b.txt").symlink_to(loop_app / "agents/a1/a.txt")
+    cases.append((loop_app, tmp_path / "loop.zip"))
+
+    # Directory symlink cycle inside app_dir
+    dir_loop_app, _ = _make_app(tmp_path, "dir_loop_app")
+    (dir_loop_app / "agents/a1").mkdir(parents=True)
+    (dir_loop_app / "agents/a1/back").symlink_to(dir_loop_app / "agents")
+    cases.append((dir_loop_app, tmp_path / "dir_loop.zip"))
+
+    # Symlink inside app_dir pointing to a hidden dotfile
+    hidden_link_app, _ = _make_app(
+        tmp_path,
+        "hidden_link_app",
+        files={".secrets/creds.json": '{"token": "secret"}\n'},
+    )
+    (hidden_link_app / "agents/a1").mkdir(parents=True)
+    (hidden_link_app / "agents/a1/leak.json").symlink_to(
+        hidden_link_app / ".secrets/creds.json"
+    )
+    cases.append((hidden_link_app, tmp_path / "hidden_link.zip"))
+
+    for app_dir, out_zip in cases:
         with pytest.raises(ValueError, match=_SYMLINK_ERR):
-            package_app_archive(app_dir, out_zip, env_file)
+            package_app_archive(app_dir, out_zip)
         assert out_zip.is_symlink() or not out_zip.exists()
-        assert not out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).exists()
+        desc = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+        assert desc.is_symlink() or not desc.exists()
     assert outside.read_text("utf-8") == "do not overwrite"
 
 
@@ -465,6 +554,34 @@ def test_package_app_archive_stages_yaml12_unquoted_extensionless_schema(
     assert not missing_zip.exists()
 
 
+def test_package_yaml_unquoted_no_verbatim_vs_env_var_rewrite(
+    tmp_path: Path,
+) -> None:
+    verbatim_yaml = "displayName: static_no\ncountry: NO\n"
+    env_yaml = (
+        "displayName: env_no\ncountry: NO\nopenApiTool:\n  url: $env_var\n"
+    )
+    app_dir, env_file = _make_app(
+        tmp_path,
+        files={
+            "tools/static_no/static_no.yaml": verbatim_yaml,
+            "tools/env_no/env_no.yaml": env_yaml,
+        },
+        env=_tools_env(env_no="https://no.prod.example.com"),
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "yaml_no.zip", env_file)
+
+    # Files without `$env_var` stay byte-verbatim in the ZIP (`country: NO`).
+    assert _zip_text(out_zip, "tools/static_no/static_no.yaml") == verbatim_yaml
+
+    # Manifests with `$env_var` are rewritten by the shared `utils/env_vars`
+    # YAML 1.1 resolver (matching `cxas push`, where unquoted `NO` becomes
+    # `false`). Threading YAML 1.2 into `utils/env_vars` is a separate follow-up.
+    rewritten = _zip_text(out_zip, "tools/env_no/env_no.yaml")
+    assert "https://no.prod.example.com" in rewritten
+    assert "country: false" in rewritten
+
+
 def test_package_app_archive_resolve_env_false_skips_resolution(
     tmp_path: Path,
 ) -> None:
@@ -526,74 +643,153 @@ def test_package_rejects_malformed_or_non_object_env_file(
     assert not out_zip.exists()
 
 
-def test_package_app_archive_stages_referenced_dot_files_and_rejects_missing(
+@pytest.mark.parametrize(
+    ("app_cfg", "extra_files"),
+    [
+        (
+            {"globalInstruction": ".secrets/creds.json"},
+            {".secrets/creds.json": '{"token": "secret"}\n'},
+        ),
+        (
+            {"globalInstruction": ".global.txt"},
+            {".global.txt": "Global prompt.\n"},
+        ),
+        (
+            {},
+            {
+                "agents/root/root.json": json.dumps(
+                    {
+                        "displayName": "root",
+                        "instruction": ".secrets/creds.json",
+                    }
+                ),
+                ".secrets/creds.json": '{"token": "secret"}\n',
+            },
+        ),
+        (
+            {},
+            {
+                "agents/root/root.json": json.dumps(
+                    {
+                        "displayName": "root",
+                        "instruction": "agents/root/.prompt.txt",
+                    }
+                ),
+                "agents/root/.prompt.txt": "Agent prompt.\n",
+            },
+        ),
+        (
+            {},
+            {
+                "agents/root/root.json": json.dumps(
+                    {
+                        "displayName": "root",
+                        "beforeAgentCallbacks": [
+                            {"pythonCode": "agents/root/.cb.py"}
+                        ],
+                    }
+                ),
+                "agents/root/.cb.py": "def cb(ctx):\n    pass\n",
+            },
+        ),
+        (
+            {},
+            {
+                "tools/search/search.json": json.dumps(
+                    {
+                        "displayName": "search",
+                        "pythonFunction": {
+                            "pythonCode": "tools/search/.generated.py"
+                        },
+                    }
+                ),
+                "tools/search/.generated.py": "def search():\n    return {}\n",
+            },
+        ),
+        (
+            {},
+            {
+                "tools/api/api.json": _tool(
+                    "api", openApiSchema=".secrets/creds.json"
+                ),
+                ".secrets/creds.json": '{"token": "secret"}\n',
+            },
+        ),
+        (
+            {},
+            {
+                "tools/api/api.json": _tool(
+                    "api", openApiSchema="tools/api/.schema.yaml"
+                ),
+                "tools/api/.schema.yaml": "openapi: 3.0.0\npaths: {}\n",
+            },
+        ),
+        (
+            {},
+            {
+                "guardrails/g1/g1.json": json.dumps(
+                    {
+                        "displayName": "g1",
+                        "codeCallback": {
+                            "beforeAgentCallback": {
+                                "pythonCode": "guardrails/g1/.hidden_cb.py"
+                            }
+                        },
+                    }
+                ),
+                "guardrails/g1/.hidden_cb.py": "def cb(ctx):\n    return None\n",
+            },
+        ),
+    ],
+    ids=[
+        "app_secrets_dir",
+        "app_dotfile",
+        "agent_instruction_secrets_dir",
+        "agent_instruction_dotfile",
+        "agent_callback_dotfile",
+        "tool_python_dotfile",
+        "tool_openapi_secrets_dir",
+        "tool_openapi_dotfile",
+        "guardrail_callback_dotfile",
+    ],
+)
+def test_package_rejects_hidden_dotfile_manifest_references(
+    tmp_path: Path,
+    app_cfg: dict[str, Any],
+    extra_files: dict[str, str],
+) -> None:
+    app_dir, _ = _make_app(tmp_path, app_cfg=app_cfg, files=extra_files)
+    out_zip = tmp_path / "dot_ref.zip"
+    with pytest.raises(ValueError, match=r"hidden dotfiles or dot-directories"):
+        package_app_archive(app_dir, out_zip)
+    assert not out_zip.exists()
+    assert not out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).exists()
+
+
+def test_package_rejects_env_var_resolved_hidden_dotfile_schema(
     tmp_path: Path,
 ) -> None:
-    app_dir, _ = _make_app(
+    app_dir, env_file = _make_app(
         tmp_path,
-        app_cfg={"globalInstruction": ".global.txt"},
         files={
-            ".global.txt": "Global prompt.\n",
-            ".DS_Store": "junk",
-            "agents/root/root.json": json.dumps(
-                {
-                    "displayName": "root",
-                    "instruction": "agents/root/.prompt.txt",
-                    "beforeAgentCallbacks": [
-                        {"pythonCode": "agents/root/.cb.py"}
-                    ],
+            ".secrets/creds.yaml": "secret: value\n",
+            "tools/orders/orders.json": _tool(
+                "orders", openApiSchema="$env_var"
+            ),
+        },
+        env={
+            "tools": {
+                "orders": {
+                    "openApiTool": {"openApiSchema": ".secrets/creds.yaml"}
                 }
-            ),
-            "agents/root/.prompt.txt": "Agent prompt.\n",
-            "agents/root/.cb.py": "def cb(ctx):\n    pass\n",
-            "tools/search/search.json": json.dumps(
-                {
-                    "displayName": "search",
-                    "pythonFunction": {
-                        "pythonCode": "tools/search/.generated.py"
-                    },
-                }
-            ),
-            "tools/search/.generated.py": "def search():\n    return {}\n",
-            "tools/search/.unreferenced.py": "unused\n",
-            "tools/api/api.json": _tool(
-                "api", openApiSchema="tools/api/.schema.yaml"
-            ),
-            "tools/api/.schema.yaml": "openapi: 3.0.0\npaths: {}\n",
-            "guardrails/g1/g1.json": json.dumps(
-                {
-                    "displayName": "g1",
-                    "codeCallback": {
-                        "beforeAgentCallback": {
-                            "pythonCode": "guardrails/g1/.hidden_cb.py"
-                        }
-                    },
-                }
-            ),
-            "guardrails/g1/.hidden_cb.py": "def cb(ctx):\n    return None\n",
+            }
         },
     )
-    names = set(_zip_names(package_app_archive(app_dir, tmp_path / "a.zip")))
-    assert {
-        ".global.txt",
-        "agents/root/.prompt.txt",
-        "agents/root/.cb.py",
-        "tools/search/.generated.py",
-        "tools/api/.schema.yaml",
-        "guardrails/g1/.hidden_cb.py",
-    }.issubset(names)
-    assert ".DS_Store" not in names
-    assert "tools/search/.unreferenced.py" not in names
-
-    # Missing referenced dot-prefixed file fails fast
-    (app_dir / "tools/search/.generated.py").unlink()
-    missing_zip = tmp_path / "dot_missing.zip"
-    with pytest.raises(
-        ValueError,
-        match=r"tools/search/\.generated\.py.*tools/search/search\.json",
-    ):
-        package_app_archive(app_dir, missing_zip)
-    assert not missing_zip.exists()
+    out_zip = tmp_path / "env_dot.zip"
+    with pytest.raises(ValueError, match=r"hidden dotfiles or dot-directories"):
+        package_app_archive(app_dir, out_zip, env_file)
+    assert not out_zip.exists()
+    assert not out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).exists()
 
 
 def test_package_flat_openapi_schema_matches_push_semantics(
@@ -668,18 +864,124 @@ def test_package_includes_build_manifest_and_writes_artifact_descriptor(
         profile_id="brand_alpha", channel="WEB", environment="prod"
     )
 
-    # Without a build manifest, descriptor still writes and round-trips
+
+def test_package_without_build_manifest_omits_descriptor_member(
+    tmp_path: Path,
+) -> None:
     plain_app, _ = _make_app(tmp_path, "plain_app")
     plain_zip = package_app_archive(plain_app, tmp_path / "dist/plain.zip")
-    plain_desc = ArtifactDescriptor.load_json(
-        plain_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-    )
+    plain_desc_path = plain_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    plain_desc = ArtifactDescriptor.load_json(plain_desc_path)
     assert (
         plain_desc.zip_sha256
         == hashlib.sha256(plain_zip.read_bytes()).hexdigest()
     )
     assert plain_desc.build_manifest_sha256 == ""
-    assert plain_desc.member.profile_id == "plain_app"
+    assert plain_desc.member is None
+    assert "member" not in json.loads(plain_desc_path.read_text("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "bad_manifest",
+    [
+        "{not valid json",
+        json.dumps({"schema_version": "1.0"}),
+        json.dumps(
+            {
+                "schema_version": "9.0",
+                "member": {
+                    "profile_id": "brand_alpha",
+                    "channel": "WEB",
+                    "environment": "prod",
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "member": {
+                    "profile_id": "brand_alpha",
+                    "channel": "WEB",
+                    "environment": "prod",
+                },
+                "provenance": {
+                    "app.json": [
+                        {
+                            "locator": "*",
+                            "source_path": "core/app.json",
+                            "kind": "not_a_real_kind",
+                        }
+                    ]
+                },
+            }
+        ),
+    ],
+    ids=["corrupt_json", "missing_member", "unsupported_major", "bad_kind"],
+)
+def test_package_rejects_corrupt_or_invalid_build_manifest(
+    tmp_path: Path, bad_manifest: str
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path, files={BUILD_MANIFEST_FILENAME: bad_manifest}
+    )
+    out_zip = tmp_path / "dist/corrupt.zip"
+    with pytest.raises(ValueError, match=r"\.cxas-build-manifest\.json"):
+        package_app_archive(app_dir, out_zip)
+    assert not out_zip.exists()
+    assert not out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).exists()
+
+
+def test_package_atomic_rerun_failure_preserves_existing_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        files={
+            "agents/a1/instruction.txt": "Hello v1\n",
+            "tools/t1/t1.json": "{}",
+        },
+    )
+    out_zip = tmp_path / "dist/app.zip"
+    desc_path = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    package_app_archive(app_dir, out_zip)
+    orig_zip_bytes = out_zip.read_bytes()
+    orig_desc_bytes = desc_path.read_bytes()
+
+    # Failure 1: mid-ZIP write crash leaves existing ZIP + descriptor intact
+    # and removes temp sibling files.
+    real_writestr = zipfile.ZipFile.writestr
+    calls = 0
+
+    def _failing_writestr(
+        self: zipfile.ZipFile, *args: Any, **kwargs: Any
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise OSError("simulated disk full")
+        real_writestr(self, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", _failing_writestr)
+    with pytest.raises(OSError, match="simulated disk full"):
+        package_app_archive(app_dir, out_zip)
+    assert out_zip.read_bytes() == orig_zip_bytes
+    assert desc_path.read_bytes() == orig_desc_bytes
+    assert sorted(p.name for p in out_zip.parent.iterdir()) == [
+        desc_path.name,
+        out_zip.name,
+    ]
+    monkeypatch.undo()
+
+    # Failure 2: corrupt manifest on re-run leaves existing artifacts intact.
+    (app_dir / BUILD_MANIFEST_FILENAME).write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\.cxas-build-manifest\.json"):
+        package_app_archive(app_dir, out_zip)
+    assert out_zip.read_bytes() == orig_zip_bytes
+    assert desc_path.read_bytes() == orig_desc_bytes
+    assert sorted(p.name for p in out_zip.parent.iterdir()) == [
+        desc_path.name,
+        out_zip.name,
+    ]
 
 
 def test_package_env_var_openapi_schema_staged_resolved_and_protected(

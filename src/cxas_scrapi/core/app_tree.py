@@ -15,8 +15,8 @@
 """Read-only helpers for walking an exported CES app directory tree.
 
 Used by ``core/packaging.py`` and ``build/`` to enumerate category manifests,
-resolve manifest-relative file references inside the app root, and tell
-OpenAPI schema documents apart from tool/toolset manifests.
+discover and resolve manifest-relative file references inside the app root,
+and tell OpenAPI schema documents apart from tool/toolset manifests.
 """
 
 from __future__ import annotations
@@ -30,13 +30,12 @@ from typing import Any
 import yaml
 from google.cloud.ces_v1beta import types as ces_types
 
+from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     load_config_text,
     resolve_confined_path,
 )
-
-ENV_VAR_PLACEHOLDER = "$env_var"
 
 _CONFIG_IO_ERRORS = (
     OSError,
@@ -102,6 +101,54 @@ _OPENAPI_SECTIONS: tuple[str, ...] = (
     "open_api_toolset",
 )
 _OPENAPI_SCHEMA_KEYS: tuple[str, ...] = ("openApiSchema", "open_api_schema")
+_CALLBACK_LIST_KEYS: tuple[str, ...] = (
+    "beforeAgentCallbacks",
+    "before_agent_callbacks",
+    "afterAgentCallbacks",
+    "after_agent_callbacks",
+    "beforeModelCallbacks",
+    "before_model_callbacks",
+    "afterModelCallbacks",
+    "after_model_callbacks",
+    "beforeToolCallbacks",
+    "before_tool_callbacks",
+    "afterToolCallbacks",
+    "after_tool_callbacks",
+)
+_GUARDRAIL_CALLBACK_KEYS: tuple[str, ...] = (
+    "beforeAgentCallback",
+    "before_agent_callback",
+    "afterAgentCallback",
+    "after_agent_callback",
+    "beforeModelCallback",
+    "before_model_callback",
+    "afterModelCallback",
+    "after_model_callback",
+    "beforeToolCallback",
+    "before_tool_callback",
+    "afterToolCallback",
+    "after_tool_callback",
+)
+_FILE_REF_EXTENSIONS: tuple[str, ...] = (
+    ".py",
+    ".txt",
+    ".md",
+    ".yaml",
+    ".yml",
+    ".json",
+)
+
+
+def _find_child_manifest(child: Path) -> tuple[str, Path] | None:
+    if child.is_dir():
+        for ext in CONFIG_EXTENSIONS:
+            candidate = child / f"{child.name}{ext}"
+            if candidate.is_file():
+                return (child.name, candidate)
+        return None
+    if child.is_file() and child.suffix in CONFIG_EXTENSIONS and child.stem:
+        return (child.stem, child)
+    return None
 
 
 def iter_category_manifests(
@@ -113,16 +160,9 @@ def iter_category_manifests(
         return []
     manifests: list[tuple[str, Path]] = []
     for child in sorted(cat_dir.iterdir()):
-        if child.is_dir():
-            for ext in CONFIG_EXTENSIONS:
-                candidate = child / f"{child.name}{ext}"
-                if candidate.is_file():
-                    manifests.append((child.name, candidate))
-                    break
-        elif (
-            child.is_file() and child.suffix in CONFIG_EXTENSIONS and child.stem
-        ):
-            manifests.append((child.stem, child))
+        found = _find_child_manifest(child)
+        if found is not None:
+            manifests.append(found)
     return manifests
 
 
@@ -147,6 +187,21 @@ def _normalize_manifest_rel(manifest_rel_dir: Path, ref: str) -> str | None:
     return joined
 
 
+def _resolve_manifest_rel_norm(
+    root: Path, manifest_dir: Path | None, ref: str
+) -> str | None:
+    if manifest_dir is None:
+        return None
+    with contextlib.suppress(ValueError):
+        return _normalize_manifest_rel(manifest_dir.relative_to(root), ref)
+    return None
+
+
+def _try_resolve_existing(root: Path, rel: str, label: str) -> Path | None:
+    candidate = resolve_confined_path(root, rel, label=label)
+    return candidate if candidate.is_file() else None
+
+
 def resolve_confined_manifest_ref(
     root: Path,
     ref: str,
@@ -160,23 +215,16 @@ def resolve_confined_manifest_ref(
     """Resolve a manifest file ref app-root-first, then manifest-relative.
 
     Normalizes ``..`` segments relative to ``manifest_dir`` while enforcing
-    strict confinement inside ``root`` and rejecting symlinks along the path.
+    strict confinement inside ``root`` (allowing symlinks only when their
+    resolved targets remain inside ``root``).
     """
     is_direct = _is_direct_confined_rel(ref)
-    if is_direct:
-        direct = resolve_confined_path(root, ref, label=label)
-        if direct.is_file():
-            return direct
-    manifest_norm: str | None = None
-    if manifest_dir is not None:
-        with contextlib.suppress(ValueError):
-            manifest_norm = _normalize_manifest_rel(
-                manifest_dir.relative_to(root), ref
-            )
+    if is_direct and (found := _try_resolve_existing(root, ref, label)):
+        return found
+    manifest_norm = _resolve_manifest_rel_norm(root, manifest_dir, ref)
     if manifest_norm is not None:
-        nested = resolve_confined_path(root, manifest_norm, label=label)
-        if nested.is_file():
-            return nested
+        if found := _try_resolve_existing(root, manifest_norm, label):
+            return found
     elif reject_escape and not is_direct:
         ctx = f" in '{label}'" if label else ""
         raise ValueError(
@@ -188,7 +236,7 @@ def resolve_confined_manifest_ref(
     return None
 
 
-def parse_openapi_schema_file_ref(val: object) -> str | None:
+def parse_openapi_schema_file_ref(val: Any) -> str | None:
     """Return a cleaned OpenAPI schema file path ref, or ``None`` for
     non-strings, inline specs, URLs, or ``$env_var`` placeholders."""
     if not isinstance(val, str) or any(c in val for c in "\n\r\t"):
@@ -203,34 +251,130 @@ def parse_openapi_schema_file_ref(val: object) -> str | None:
     return stripped
 
 
+def _extract_openapi_from_section(oa: dict[str, Any]) -> str | None:
+    for schema_key in _OPENAPI_SCHEMA_KEYS:
+        if schema_key not in oa:
+            continue
+        return parse_openapi_schema_file_ref(oa.get(schema_key))
+    return None
+
+
 def extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
     """Extract a file-path OpenAPI schema ref from a tool/toolset mapping."""
     for oa_key in _OPENAPI_SECTIONS:
         oa = data.get(oa_key)
         if not isinstance(oa, dict):
             continue
-        for schema_key in _OPENAPI_SCHEMA_KEYS:
-            if schema_key in oa:
-                ref = parse_openapi_schema_file_ref(oa.get(schema_key))
-                if ref is not None:
-                    return ref
-                break
+        ref = _extract_openapi_from_section(oa)
+        if ref is not None:
+            return ref
     return None
 
 
-def is_openapi_schema_document(data: object) -> bool:
+def _is_file_path_ref(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and "://" not in value
+        and "\n" not in value
+        and not any(ch.isspace() for ch in value)
+        and value.lower().endswith(_FILE_REF_EXTENSIONS)
+    )
+
+
+def _callback_python_code(cb: Any) -> str | None:
+    if not isinstance(cb, dict):
+        return None
+    code = cb.get("pythonCode") or cb.get("python_code")
+    return code if _is_file_path_ref(code) else None
+
+
+def _extract_app_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    val = data.get("globalInstruction") or data.get("global_instruction")
+    return [(val, "file", False)] if _is_file_path_ref(val) else []
+
+
+def _extract_agent_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    refs: list[tuple[str, str, bool]] = []
+    inst = data.get("instruction")
+    if _is_file_path_ref(inst):
+        refs.append((inst, "file", False))
+    for cb_key in _CALLBACK_LIST_KEYS:
+        cb_list = data.get(cb_key)
+        if not isinstance(cb_list, list):
+            continue
+        refs.extend(
+            (code, "pythonCode file", True)
+            for cb in cb_list
+            if (code := _callback_python_code(cb)) is not None
+        )
+    return refs
+
+
+def _extract_guardrail_refs(
+    data: dict[str, Any],
+) -> list[tuple[str, str, bool]]:
+    cb_container = data.get("codeCallback") or data.get("code_callback")
+    if not isinstance(cb_container, dict):
+        return []
+    return [
+        (code, "pythonCode file", True)
+        for cb_key in _GUARDRAIL_CALLBACK_KEYS
+        if (code := _callback_python_code(cb_container.get(cb_key))) is not None
+    ]
+
+
+def _extract_tool_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    refs: list[tuple[str, str, bool]] = []
+    openapi_ref = extract_openapi_schema_file_ref(data)
+    if openapi_ref is not None:
+        refs.append((openapi_ref, "OpenAPI schema", True))
+    py_fn = data.get("pythonFunction") or data.get("python_function")
+    code = _callback_python_code(py_fn)
+    if code is not None:
+        refs.append((code, "pythonCode file", True))
+    return refs
+
+
+def _extract_toolset_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    openapi_ref = extract_openapi_schema_file_ref(data)
+    return (
+        [(openapi_ref, "OpenAPI schema", True)]
+        if openapi_ref is not None
+        else []
+    )
+
+
+_CATEGORY_REF_EXTRACTORS = {
+    "app": _extract_app_refs,
+    "agents": _extract_agent_refs,
+    "guardrails": _extract_guardrail_refs,
+    "tools": _extract_tool_refs,
+    "toolsets": _extract_toolset_refs,
+}
+
+
+def extract_manifest_file_refs(
+    category: str, data: dict[str, Any]
+) -> list[tuple[str, str, bool]]:
+    """Return ``(ref, kind, required)`` file references from a manifest dict."""
+    extractor = _CATEGORY_REF_EXTRACTORS.get(category)
+    return extractor(data) if extractor is not None else []
+
+
+def is_openapi_schema_document(data: Any) -> bool:
     """Return True if ``data`` is an OpenAPI/Swagger document, not a resource.
 
     The top level must have ``openapi`` or ``swagger`` and none of the
     tool/toolset manifest keys (display names or tool/toolset bodies).
     """
-    if not isinstance(data, dict):
-        return False
-    if any(
-        k in data for k in (*_RESOURCE_MANIFEST_KEYS, *TOOL_NAME_CONTAINERS)
-    ):
-        return False
-    return any(k in data for k in _OPENAPI_DOCUMENT_KEYS)
+    return (
+        isinstance(data, dict)
+        and not any(
+            k in data for k in (*_RESOURCE_MANIFEST_KEYS, *TOOL_NAME_CONTAINERS)
+        )
+        and any(k in data for k in _OPENAPI_DOCUMENT_KEYS)
+    )
 
 
 def is_openapi_schema_file(path: Path, *, yaml12: bool = False) -> bool:

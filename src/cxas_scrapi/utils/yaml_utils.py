@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared YAML 1.2 parsing and confined-path helpers."""
+"""Shared YAML parsing (YAML 1.2 boolean rules) and confined-path helpers."""
 
 from __future__ import annotations
 
@@ -34,7 +34,13 @@ _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 
 
 def load_yaml_12(text: str, *, unique_keys: bool = False) -> Any:
-    """Parse YAML ``text`` with YAML 1.2 boolean semantics."""
+    """Parse YAML ``text`` using PyYAML SafeLoader with YAML 1.2 boolean rules.
+
+    Overrides only PyYAML's YAML 1.1 implicit boolean resolver (so only
+    ``true``/``false`` resolve to ``bool``, not ``yes``/``no``/``on``/``off``)
+    while retaining the rest of PyYAML's ``SafeLoader`` behavior; this is not
+    a full YAML 1.2 spec parser.
+    """
     loader = UniqueKeyYaml12SafeLoader if unique_keys else Yaml12SafeLoader
     return yaml.load(text, Loader=loader)
 
@@ -50,9 +56,25 @@ def load_config_text(
     return json.loads(text)
 
 
-def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
-    """Resolve ``raw_rel`` within ``root``, rejecting traversal and symlinks."""
-    ctx = f" in '{label}'" if label else ""
+def _check_confined_symlink(
+    path: Path, resolved_root: Path, raw_rel: str, ctx: str
+) -> Path:
+    try:
+        target = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Invalid symlink in referenced path '{raw_rel}'{ctx} "
+            "(broken or loop)."
+        ) from exc
+    if not target.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Symlink in referenced path '{raw_rel}'{ctx} "
+            "escapes app directory."
+        )
+    return target
+
+
+def _parse_confined_rel_parts(raw_rel: str, ctx: str) -> tuple[str, ...]:
     normalized = raw_rel.replace("\\", "/")
     posix = PurePosixPath(normalized)
     if (
@@ -64,29 +86,37 @@ def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
         raise ValueError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
-    cur = root
-    for part in posix.parts:
-        if part in ("", "."):
-            continue
+    return tuple(part for part in posix.parts if part not in ("", "."))
+
+
+def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
+    """Resolve ``raw_rel`` within ``root``, rejecting traversal and bad links.
+
+    Allows symlinks whose fully resolved targets stay inside ``root`` and
+    rejects broken symlinks, symlink loops, and symlinks escaping ``root``.
+    """
+    ctx = f" in '{label}'" if label else ""
+    parts = _parse_confined_rel_parts(raw_rel, ctx)
+    resolved_root = root.resolve()
+    cur = resolved_root
+    for part in parts:
         cur = cur / part
         if cur.is_symlink():
-            raise ValueError(
-                f"Symlinks are not permitted in referenced path "
-                f"'{raw_rel}'{ctx}."
-            )
-    resolved = cur.resolve()
-    if not resolved.is_relative_to(root.resolve()):
+            _check_confined_symlink(cur, resolved_root, raw_rel, ctx)
+    if not cur.resolve().is_relative_to(resolved_root):
         raise ValueError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
-    return resolved
+    return cur
 
 
 class Yaml12SafeLoader(yaml.SafeLoader):
-    """YAML 1.2-compatible SafeLoader (only ``true``/``false`` are booleans).
+    """PyYAML SafeLoader overriding implicit booleans to YAML 1.2 rules.
 
-    Prevents YAML 1.1 implicit boolean coercion on values such as country code
-    ``NO`` (Norway) or ``ON`` / ``OFF`` / ``YES``.
+    Replaces PyYAML 1.1's implicit boolean resolver so only ``true``/``false``
+    variants resolve to ``bool`` (preventing coercion of values such as country
+    code ``NO`` or ``ON`` / ``OFF`` / ``YES``), while keeping the rest of
+    PyYAML's ``SafeLoader`` behavior (not a full YAML 1.2 spec parser).
     """
 
 
@@ -105,11 +135,12 @@ for _bool_lead in "tTfF":
 
 
 class UniqueKeyYaml12SafeLoader(Yaml12SafeLoader):
-    """YAML 1.2 SafeLoader rejecting duplicate explicit mapping keys.
+    """``Yaml12SafeLoader`` subclass rejecting duplicate explicit mapping keys.
 
-    Allows standard ``<<: *anchor`` merge-key overrides and nested anchors
-    while failing fast on explicit duplicate keys (including inside inline
-    merge targets).
+    Inherits the YAML 1.2 boolean override on top of PyYAML's ``SafeLoader``
+    (not a full YAML 1.2 spec parser). Allows standard ``<<: *anchor``
+    merge-key overrides and nested anchors while failing fast on explicit
+    duplicate keys (including inside inline merge targets).
     """
 
     def __init__(self, stream: Any) -> None:

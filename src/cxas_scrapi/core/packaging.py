@@ -25,12 +25,12 @@ import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from cxas_scrapi.core.app_tree import (
-    extract_openapi_schema_file_ref,
+    extract_manifest_file_refs,
     iter_category_manifests,
     resolve_confined_manifest_ref,
 )
@@ -38,6 +38,7 @@ from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
+    BuildManifest,
     MemberSpec,
 )
 from cxas_scrapi.utils.env_vars import (
@@ -53,6 +54,9 @@ from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     load_config_text,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
     {
@@ -91,6 +95,32 @@ def _reject_symlink(path: Path, label: str) -> None:
         raise ValueError(f"Symlinks are not permitted in {label}: {path}")
 
 
+def _is_hidden_rel_path(rel: Path) -> bool:
+    if rel.as_posix() == BUILD_MANIFEST_FILENAME:
+        return False
+    parts = rel.parts
+    if len(parts) >= 2 and parts[:2] == (".github", "workflows"):
+        parts = parts[2:]
+    return any(p.startswith(".") for p in parts)
+
+
+def _resolve_confined_entry(path: Path, app_dir: Path, label: str) -> Path:
+    """Resolve ``path`` and verify any symlink stays confined in ``app_dir``."""
+    if not path.is_symlink():
+        return path
+    try:
+        target = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Invalid symlink in {label} (broken or loop): {path}"
+        ) from exc
+    if not target.is_relative_to(app_dir):
+        raise ValueError(f"Symlink in {label} escapes app directory: {path}")
+    if _is_hidden_rel_path(target.relative_to(app_dir)):
+        raise ValueError(f"Symlink in {label} targets hidden dot path: {path}")
+    return target
+
+
 def _is_same_path(a: Path, b: Path) -> bool:
     try:
         return os.path.samefile(a, b)
@@ -111,71 +141,71 @@ def _validate_wrapper_dir(wrapper_dir: str) -> PurePosixPath:
     return posix
 
 
-def _copy_filtered_tree(src: Path, dst: Path, staged: _StagedInputs) -> None:
+def _stage_tree_file(
+    entry: Path, target: Path, dst_f: Path, staged: _StagedInputs
+) -> None:
+    staged.files.append(entry)
+    if target != entry:
+        staged.files.append(target)
+    dst_f.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(target, dst_f)
+
+
+def _copy_tree_entry(
+    entry: Path,
+    dst: Path,
+    app_dir: Path,
+    staged: _StagedInputs,
+    active: frozenset[Path],
+) -> None:
+    name = entry.name
+    if name.startswith(".") or name == "__pycache__":
+        return
+    target = _resolve_confined_entry(entry, app_dir, "archive source")
+    if target.is_dir():
+        if target in active:
+            raise ValueError(
+                f"Symlink loop detected in archive source: {entry}"
+            )
+        _copy_filtered_tree(entry, dst / name, app_dir, staged, active)
+    elif target.is_file() and not name.endswith((".pyc", ".pyo")):
+        _stage_tree_file(entry, target, dst / name, staged)
+
+
+def _copy_filtered_tree(
+    src: Path,
+    dst: Path,
+    app_dir: Path,
+    staged: _StagedInputs,
+    ancestors: frozenset[Path] | None = None,
+) -> None:
+    resolved_src = src.resolve(strict=True)
+    if resolved_src == app_dir:
+        raise ValueError(f"Symlink loop detected in archive source: {src}")
+    active = (
+        ancestors | {resolved_src}
+        if ancestors is not None
+        else frozenset({app_dir, resolved_src})
+    )
     staged.dirs.append(src)
-    for root, dirs, files in os.walk(src, followlinks=False):
-        rpath, rel_root = Path(root), Path(root).relative_to(src)
-        dirs[:] = sorted(
-            d for d in dirs if not d.startswith(".") and d != "__pycache__"
-        )
-        for d in dirs:
-            _reject_symlink(rpath / d, "archive source")
-            staged.dirs.append(rpath / d)
-        for fname in sorted(files):
-            if fname.startswith(".") or fname.endswith((".pyc", ".pyo")):
-                continue
-            src_f, dst_f = rpath / fname, dst / rel_root / fname
-            _reject_symlink(src_f, "archive source")
-            staged.files.append(src_f)
-            dst_f.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_f, dst_f)
+    if resolved_src != src:
+        staged.dirs.append(resolved_src)
+    for entry in sorted(src.iterdir(), key=lambda p: p.name):
+        _copy_tree_entry(entry, dst, app_dir, staged, active)
 
 
-_CALLBACK_LIST_KEYS: tuple[str, ...] = (
-    "beforeAgentCallbacks",
-    "before_agent_callbacks",
-    "afterAgentCallbacks",
-    "after_agent_callbacks",
-    "beforeModelCallbacks",
-    "before_model_callbacks",
-    "afterModelCallbacks",
-    "after_model_callbacks",
-    "beforeToolCallbacks",
-    "before_tool_callbacks",
-    "afterToolCallbacks",
-    "after_tool_callbacks",
-)
-_FILE_REF_EXTENSIONS: tuple[str, ...] = (
-    ".py",
-    ".txt",
-    ".md",
-    ".yaml",
-    ".yml",
-    ".json",
-)
-
-
-def _load_manifest_dict(path: Path, *, yaml12: bool) -> dict[str, Any] | None:
+def _load_manifest_dict(path: Path) -> dict[str, Any] | None:
     if path.suffix.lower() not in CONFIG_EXTENSIONS:
         return None
     try:
+        # Read-only inspection uses YAML 1.2 boolean rules so unquoted values
+        # like `openApiSchema: NO` are discovered as strings, not `False`.
         data = load_config_text(
-            path, path.read_text(encoding="utf-8"), yaml12=yaml12
+            path, path.read_text(encoding="utf-8"), yaml12=True
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def _is_file_path_ref(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and bool(value.strip())
-        and "://" not in value
-        and "\n" not in value
-        and not any(ch.isspace() for ch in value)
-        and value.lower().endswith(_FILE_REF_EXTENSIONS)
-    )
 
 
 def _has_dot_segment(ref: str) -> bool:
@@ -186,93 +216,51 @@ def _has_dot_segment(ref: str) -> bool:
 def _copy_staged_ref(
     app_dir: Path, temp_dir: Path, resolved: Path, staged: _StagedInputs
 ) -> bool:
-    if resolved not in staged.schemas:
-        staged.schemas.append(resolved)
+    physical = resolved.resolve()
+    staged.schemas.extend(
+        p for p in (resolved, physical) if p not in staged.schemas
+    )
     dst = temp_dir / resolved.relative_to(app_dir)
-    if not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(resolved, dst)
-        staged.files.append(resolved)
-        return True
-    return False
+    if dst.exists():
+        return False
+    _stage_tree_file(resolved, physical, dst, staged)
+    return True
 
 
-def _extract_agent_file_refs(
-    data: dict[str, Any],
-) -> list[tuple[str, str, bool]]:
-    refs: list[tuple[str, str, bool]] = []
-    inst = data.get("instruction")
-    if _is_file_path_ref(inst):
-        refs.append((inst, "file", _has_dot_segment(inst)))
-    for cb_key in _CALLBACK_LIST_KEYS:
-        cb_list = data.get(cb_key)
-        if not isinstance(cb_list, list):
-            continue
-        for cb in cb_list:
-            code = (
-                (cb.get("pythonCode") or cb.get("python_code"))
-                if isinstance(cb, dict)
-                else None
-            )
-            if _is_file_path_ref(code):
-                refs.append((code, "pythonCode file", True))
-    return refs
-
-
-_GUARDRAIL_CALLBACK_KEYS: tuple[str, ...] = (
-    "beforeAgentCallback",
-    "before_agent_callback",
-    "afterAgentCallback",
-    "after_agent_callback",
-    "beforeModelCallback",
-    "before_model_callback",
-    "afterModelCallback",
-    "after_model_callback",
-    "beforeToolCallback",
-    "before_tool_callback",
-    "afterToolCallback",
-    "after_tool_callback",
-)
-
-
-def _extract_guardrail_file_refs(
-    data: dict[str, Any],
-) -> list[tuple[str, str, bool]]:
-    cb_container = data.get("codeCallback") or data.get("code_callback")
-    if not isinstance(cb_container, dict):
-        return []
-    refs: list[tuple[str, str, bool]] = []
-    for cb_key in _GUARDRAIL_CALLBACK_KEYS:
-        cb = cb_container.get(cb_key)
-        code = (
-            (cb.get("pythonCode") or cb.get("python_code"))
-            if isinstance(cb, dict)
-            else None
+def _stage_resolved_ref(
+    app_dir: Path,
+    temp_dir: Path,
+    ref: str,
+    src_manifest_dir: Path,
+    rel_label: str,
+    kind: str,
+    *,
+    required: bool,
+    staged: _StagedInputs,
+) -> bool:
+    if _has_dot_segment(ref):
+        raise ValueError(
+            f"Referenced {kind} '{ref}' in '{rel_label}' cannot reference "
+            "hidden dotfiles or dot-directories."
         )
-        if _is_file_path_ref(code):
-            refs.append((code, "pythonCode file", True))
-    return refs
-
-
-def _extract_non_openapi_refs(
-    category: str, data: dict[str, Any]
-) -> list[tuple[str, str, bool]]:
-    if category == "app":
-        val = data.get("globalInstruction") or data.get("global_instruction")
-        if _is_file_path_ref(val):
-            return [(val, "file", _has_dot_segment(val))]
-        return []
-    if category == "agents":
-        return _extract_agent_file_refs(data)
-    if category == "guardrails":
-        return _extract_guardrail_file_refs(data)
-    if category == "tools":
-        py_fn = data.get("pythonFunction") or data.get("python_function")
-        if isinstance(py_fn, dict):
-            code = py_fn.get("pythonCode") or py_fn.get("python_code")
-            if _is_file_path_ref(code):
-                return [(code, "pythonCode file", True)]
-    return []
+    resolved = resolve_confined_manifest_ref(
+        app_dir,
+        ref,
+        src_manifest_dir,
+        label=rel_label,
+        kind=kind,
+        required=required,
+        reject_escape=True,
+    )
+    if resolved is None:
+        return False
+    rel_target = resolved.resolve().relative_to(app_dir)
+    if _is_hidden_rel_path(rel_target):
+        raise ValueError(
+            f"Referenced {kind} '{ref}' in '{rel_label}' resolves to hidden "
+            f"dot path '{rel_target.as_posix()}'."
+        )
+    return _copy_staged_ref(app_dir, temp_dir, resolved, staged)
 
 
 def _stage_single_manifest_refs(
@@ -281,66 +269,78 @@ def _stage_single_manifest_refs(
     category: str,
     fpath: Path,
     staged: _StagedInputs,
-    *,
-    yaml12: bool,
 ) -> bool:
-    data = _load_manifest_dict(fpath, yaml12=yaml12)
+    data = _load_manifest_dict(fpath)
     if data is None:
         return False
     manifest_rel = fpath.relative_to(temp_dir)
     src_manifest_dir = app_dir / manifest_rel.parent
     rel_label = manifest_rel.as_posix()
     added = False
-    if category in ("tools", "toolsets"):
-        openapi_ref = extract_openapi_schema_file_ref(data)
-        if openapi_ref is not None:
-            resolved = resolve_confined_manifest_ref(
-                app_dir,
-                openapi_ref,
-                src_manifest_dir,
-                label=rel_label,
-                kind="OpenAPI schema",
-                required=True,
-                reject_escape=True,
-            )
-            if resolved is not None and _copy_staged_ref(
-                app_dir, temp_dir, resolved, staged
-            ):
-                added = True
-    for ref, kind, required in _extract_non_openapi_refs(category, data):
-        resolved = resolve_confined_manifest_ref(
+    for ref, kind, required in extract_manifest_file_refs(category, data):
+        if _stage_resolved_ref(
             app_dir,
+            temp_dir,
             ref,
             src_manifest_dir,
-            label=rel_label,
-            kind=kind,
+            rel_label,
+            kind,
             required=required,
-            reject_escape=True,
-        )
-        if resolved is not None and _copy_staged_ref(
-            app_dir, temp_dir, resolved, staged
+            staged=staged,
         ):
             added = True
     return added
 
 
 def _stage_manifest_references(
-    app_dir: Path, temp_dir: Path, staged: _StagedInputs, *, yaml12: bool
+    app_dir: Path, temp_dir: Path, staged: _StagedInputs
 ) -> bool:
     added = False
     for app_name in APP_CONFIG_FILENAMES:
         app_cfg = temp_dir / app_name
         if app_cfg.is_file() and _stage_single_manifest_refs(
-            app_dir, temp_dir, "app", app_cfg, staged, yaml12=yaml12
+            app_dir, temp_dir, "app", app_cfg, staged
         ):
             added = True
     for cat in ("agents", "tools", "toolsets", "guardrails"):
         for _, fpath in iter_category_manifests(temp_dir, cat):
             if _stage_single_manifest_refs(
-                app_dir, temp_dir, cat, fpath, staged, yaml12=yaml12
+                app_dir, temp_dir, cat, fpath, staged
             ):
                 added = True
     return added
+
+
+def _resolve_root_entry(
+    app_dir: Path, root_name: str
+) -> tuple[Path, Path] | None:
+    cur = app_dir
+    for part in PurePosixPath(root_name).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            _resolve_confined_entry(cur, app_dir, "archive source")
+        elif not cur.exists():
+            return None
+    target = _resolve_confined_entry(cur, app_dir, "archive source")
+    return cur, target
+
+
+def _stage_optional_build_manifest(
+    app_dir: Path, temp_dir: Path, staged: _StagedInputs
+) -> None:
+    manifest_src = app_dir / BUILD_MANIFEST_FILENAME
+    if not (manifest_src.exists() or manifest_src.is_symlink()):
+        return
+    manifest_target = _resolve_confined_entry(
+        manifest_src, app_dir, "archive source"
+    )
+    if manifest_target.is_file():
+        _stage_tree_file(
+            manifest_src,
+            manifest_target,
+            temp_dir / BUILD_MANIFEST_FILENAME,
+            staged,
+        )
 
 
 def _stage_archive_dir(
@@ -348,26 +348,17 @@ def _stage_archive_dir(
 ) -> _StagedInputs:
     staged = _StagedInputs()
     for root_name in sorted(VALID_ARCHIVE_ROOTS):
-        cur = app_dir
-        for part in PurePosixPath(root_name).parts:
-            cur = cur / part
-            _reject_symlink(cur, "archive source")
-        if not cur.exists():
+        resolved_root = _resolve_root_entry(app_dir, root_name)
+        if resolved_root is None:
             continue
+        cur, target = resolved_root
         dst = temp_dir / root_name
-        if cur.is_dir():
-            _copy_filtered_tree(cur, dst, staged)
-        elif cur.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(cur, dst)
-            staged.files.append(cur)
+        if target.is_dir():
+            _copy_filtered_tree(cur, dst, app_dir, staged)
+        elif target.is_file():
+            _stage_tree_file(cur, target, dst, staged)
 
-    manifest_src = app_dir / BUILD_MANIFEST_FILENAME
-    _reject_symlink(manifest_src, "archive source")
-    if manifest_src.is_file():
-        shutil.copy2(manifest_src, temp_dir / BUILD_MANIFEST_FILENAME)
-        staged.files.append(manifest_src)
-
+    _stage_optional_build_manifest(app_dir, temp_dir, staged)
     if env_file is not None:
         shutil.copy2(env_file, temp_dir / "environment.json")
         staged.files.append(env_file)
@@ -384,9 +375,10 @@ def _validate_output_zip_within_app_dir(
         raise ValueError(f"output_zip '{output_zip}' aliases app_dir.")
     rel_l = rel.as_posix().lower()
     protected = set(_ROOTS_LOWER) | {
-        s.resolve().relative_to(app_dir).as_posix().lower()
-        for s in schemas
-        if s.resolve().is_relative_to(app_dir)
+        candidate.relative_to(app_dir).as_posix().lower()
+        for schema in schemas
+        for candidate in (schema, schema.resolve())
+        if candidate.is_relative_to(app_dir)
     }
     if rel.parts[0].lower() in _ROOTS_LOWER or any(
         rel_l == r or rel_l.startswith(f"{r}/") or r.startswith(f"{rel_l}/")
@@ -402,13 +394,12 @@ def _validate_output_zip_target(
     output_zip: Path, app_dir: Path, staged: _StagedInputs
 ) -> None:
     _validate_output_zip_within_app_dir(output_zip, app_dir, staged.schemas)
-    if output_zip.parent.exists() and any(
-        _is_same_path(output_zip.parent, d) for d in staged.dirs
-    ):
-        raise ValueError(
-            f"output_zip '{output_zip}' cannot be placed inside an archived "
-            "directory."
-        )
+    for staged_dir in staged.dirs:
+        if output_zip.is_relative_to(staged_dir.resolve()):
+            raise ValueError(
+                f"output_zip '{output_zip}' cannot be placed inside an "
+                "archived directory."
+            )
     if output_zip.exists():
         for src in (app_dir, *staged.files, *staged.dirs, *staged.schemas):
             if _is_same_path(output_zip, src):
@@ -436,8 +427,6 @@ def _resolve_staged_env(
     temp_dir: Path,
     resolved_env_vars: list[str] | None,
     resolved_tool_env_vars: list[str] | None = None,
-    *,
-    yaml12: bool = True,
 ) -> None:
     resolved = resolve_app_env_variables_in_dir(temp_dir)
     if resolved_env_vars is not None:
@@ -453,9 +442,29 @@ def _resolve_staged_env(
         resolved_tool_env_vars.extend(resolved_tools)
 
 
+@contextlib.contextmanager
+def _atomic_write_target(target: Path) -> Iterator[Path]:
+    """Yield a sibling temp path and atomically replace ``target`` on exit."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        yield tmp_path
+        os.replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
 def _write_deterministic_zip(
     output_zip: Path, temp_dir: Path, prefix: PurePosixPath | None
-) -> None:
+) -> str:
     entries = sorted(
         (
             (prefix / rel if prefix else rel).as_posix(),
@@ -465,67 +474,58 @@ def _write_deterministic_zip(
         if p.is_file()
         for rel in (PurePosixPath(p.relative_to(temp_dir).as_posix()),)
     )
-    output_zip.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(
-        output_zip, "w", compression=zipfile.ZIP_DEFLATED
-    ) as zf:
-        for arcname, fpath in entries:
-            info = zipfile.ZipInfo(filename=arcname, date_time=_ZIP_EPOCH)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            zf.writestr(info, fpath.read_bytes())
+    with _atomic_write_target(output_zip) as tmp_zip:
+        with zipfile.ZipFile(
+            tmp_zip, "w", compression=zipfile.ZIP_DEFLATED
+        ) as zf:
+            for arcname, fpath in entries:
+                info = zipfile.ZipInfo(filename=arcname, date_time=_ZIP_EPOCH)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                zf.writestr(info, fpath.read_bytes())
+        zip_sha256 = hashlib.sha256(tmp_zip.read_bytes()).hexdigest()
+    return zip_sha256
 
 
-def _extract_build_manifest_metadata(app_dir: Path) -> tuple[MemberSpec, str]:
-    default_member = MemberSpec(
-        profile_id=app_dir.name or "default",
-        channel="default",
-        environment="default",
-    )
+def _load_build_manifest_metadata(
+    app_dir: Path,
+) -> tuple[MemberSpec | None, str]:
     manifest_path = app_dir / BUILD_MANIFEST_FILENAME
+    if manifest_path.is_symlink():
+        _resolve_confined_entry(manifest_path, app_dir, "archive source")
+    if not manifest_path.exists():
+        return None, ""
     if not manifest_path.is_file():
-        return default_member, ""
-    raw_bytes = manifest_path.read_bytes()
-    manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        raise ValueError(
+            f"Invalid {BUILD_MANIFEST_FILENAME}: expected a regular file."
+        )
     try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return default_member, manifest_sha256
-    if not isinstance(payload, dict) or not isinstance(
-        payload.get("member"), dict
-    ):
-        return default_member, manifest_sha256
-    try:
-        member = MemberSpec.from_dict(payload["member"])
-    except ValueError:
-        return default_member, manifest_sha256
-    return member, manifest_sha256
+        raw_bytes = manifest_path.read_bytes()
+        manifest = BuildManifest.load_json(manifest_path)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+    ) as exc:
+        raise ValueError(f"Invalid {BUILD_MANIFEST_FILENAME}: {exc}") from exc
+    return manifest.member, hashlib.sha256(raw_bytes).hexdigest()
 
 
-def _write_artifact_descriptor(output_zip: Path, app_dir: Path) -> Path:
-    zip_sha256 = hashlib.sha256(output_zip.read_bytes()).hexdigest()
-    member, build_manifest_sha256 = _extract_build_manifest_metadata(app_dir)
+def _write_artifact_descriptor(
+    output_zip: Path,
+    zip_sha256: str,
+    member: MemberSpec | None,
+    build_manifest_sha256: str,
+) -> Path:
     descriptor = ArtifactDescriptor(
         member=member,
         zip_sha256=zip_sha256,
         build_manifest_sha256=build_manifest_sha256,
     )
     desc_path = output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-    desc_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{desc_path.name}.",
-        suffix=".tmp",
-        dir=desc_path.parent,
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(descriptor.to_json())
-        os.replace(tmp_path, desc_path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
+    with _atomic_write_target(desc_path) as tmp_desc:
+        tmp_desc.write_text(descriptor.to_json(), encoding="utf-8")
     return desc_path
 
 
@@ -536,14 +536,11 @@ def _stage_and_resolve(
     resolved_env_file: Path | None,
     *,
     resolve_env: bool,
-    yaml12: bool,
     resolved_env_vars: list[str] | None,
     resolved_tool_env_vars: list[str] | None,
 ) -> _StagedInputs:
     staged = _stage_archive_dir(resolved_app_dir, temp_dir, resolved_env_file)
-    _stage_manifest_references(
-        resolved_app_dir, temp_dir, staged, yaml12=yaml12
-    )
+    _stage_manifest_references(resolved_app_dir, temp_dir, staged)
     _validate_output_zip_target(output_zip, resolved_app_dir, staged)
     _validate_staged_env_file(temp_dir)
     if resolve_env:
@@ -551,11 +548,8 @@ def _stage_and_resolve(
             temp_dir,
             resolved_env_vars,
             resolved_tool_env_vars,
-            yaml12=yaml12,
         )
-        if _stage_manifest_references(
-            resolved_app_dir, temp_dir, staged, yaml12=yaml12
-        ):
+        if _stage_manifest_references(resolved_app_dir, temp_dir, staged):
             _validate_output_zip_target(output_zip, resolved_app_dir, staged)
             extra = resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
             if resolved_tool_env_vars is not None:
@@ -566,6 +560,46 @@ def _stage_and_resolve(
     return staged
 
 
+def _resolve_strict_path(
+    path: Path, *, missing_label: str, invalid_label: str
+) -> Path:
+    try:
+        return Path(path).resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"{missing_label} not found: {path}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Invalid {invalid_label} path: {path}") from exc
+
+
+def _resolve_input_app_dir(app_dir: Path) -> Path:
+    resolved = _resolve_strict_path(
+        app_dir, missing_label="App directory", invalid_label="app_dir"
+    )
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"App directory not found: {resolved}")
+    for name in APP_CONFIG_FILENAMES:
+        candidate = resolved / name
+        if candidate.is_symlink():
+            _resolve_confined_entry(candidate, resolved, "archive source")
+    if not any((resolved / name).is_file() for name in APP_CONFIG_FILENAMES):
+        names = ", ".join(APP_CONFIG_FILENAMES)
+        raise ValueError(
+            f"No recognized app manifest ({names}) found in {resolved}."
+        )
+    return resolved
+
+
+def _resolve_input_env_file(env_file: Path | None) -> Path | None:
+    if env_file is None:
+        return None
+    resolved = _resolve_strict_path(
+        env_file, missing_label="Environment file", invalid_label="env_file"
+    )
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Environment file not found: {resolved}")
+    return resolved
+
+
 def package_app_archive(
     app_dir: Path,
     output_zip: Path,
@@ -573,40 +607,33 @@ def package_app_archive(
     *,
     wrapper_dir: str | None = None,
     resolve_env: bool = True,
-    yaml12: bool = True,
     resolved_env_vars: list[str] | None = None,
     resolved_tool_env_vars: list[str] | None = None,
 ) -> Path:
-    """Create a deterministic ZIP archive and sibling ``.artifact.json``."""
-    _reject_symlink(Path(app_dir), "app_dir")
-    _reject_symlink(Path(output_zip), "output_zip")
-    resolved_app_dir = Path(app_dir).resolve()
-    output_zip = Path(output_zip).resolve()
+    """Create a deterministic ZIP archive and sibling ``.artifact.json``.
+
+    Files without ``$env_var`` placeholders are copied into the archive
+    byte-verbatim. When ``resolve_env`` is True, manifests containing
+    ``$env_var`` placeholders are rewritten via the existing
+    ``cxas_scrapi.utils.env_vars`` and boolean YAML 1.1 resolvers
+    (matching ``cxas push``).
+    """
+    raw_output_zip = Path(output_zip)
+    _reject_symlink(raw_output_zip, "output_zip")
+    _reject_symlink(
+        raw_output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX),
+        "artifact descriptor",
+    )
+    resolved_app_dir = _resolve_input_app_dir(app_dir)
+    output_zip = raw_output_zip.resolve()
     _reject_symlink(
         output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX),
         "artifact descriptor",
     )
-    if not resolved_app_dir.is_dir():
-        raise FileNotFoundError(f"App directory not found: {resolved_app_dir}")
-    for name in APP_CONFIG_FILENAMES:
-        _reject_symlink(resolved_app_dir / name, "archive source")
-    if not any(
-        (resolved_app_dir / name).is_file() for name in APP_CONFIG_FILENAMES
-    ):
-        names = ", ".join(APP_CONFIG_FILENAMES)
-        raise ValueError(
-            f"No recognized app manifest ({names}) found in {resolved_app_dir}."
-        )
-
-    resolved_env_file: Path | None = None
-    if env_file is not None:
-        _reject_symlink(Path(env_file), "env_file")
-        resolved_env_file = Path(env_file).resolve()
-        if not resolved_env_file.is_file():
-            raise FileNotFoundError(
-                f"Environment file not found: {resolved_env_file}"
-            )
-
+    resolved_env_file = _resolve_input_env_file(env_file)
+    member, build_manifest_sha256 = _load_build_manifest_metadata(
+        resolved_app_dir
+    )
     prefix = (
         _validate_wrapper_dir(wrapper_dir) if wrapper_dir is not None else None
     )
@@ -619,10 +646,11 @@ def package_app_archive(
             temp_dir,
             resolved_env_file,
             resolve_env=resolve_env,
-            yaml12=yaml12,
             resolved_env_vars=resolved_env_vars,
             resolved_tool_env_vars=resolved_tool_env_vars,
         )
-        _write_deterministic_zip(output_zip, temp_dir, prefix)
-    _write_artifact_descriptor(output_zip, resolved_app_dir)
+        zip_sha256 = _write_deterministic_zip(output_zip, temp_dir, prefix)
+    _write_artifact_descriptor(
+        output_zip, zip_sha256, member, build_manifest_sha256
+    )
     return output_zip
