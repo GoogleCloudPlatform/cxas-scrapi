@@ -57,6 +57,22 @@ _RESOURCE_DESCRIPTORS: dict[str, Descriptor] = {
     "evaluationExpectations": ces_types.EvaluationExpectation.pb().DESCRIPTOR,
 }
 
+# Top-level keys of an OpenAPI/Swagger document.
+_OPENAPI_DOCUMENT_KEYS: tuple[str, ...] = ("openapi", "swagger")
+# Top-level keys that mark a mapping as a tool/toolset manifest: display names
+# plus every ``Tool.tool_type`` / ``Toolset.toolset_type`` oneof body
+# (snake_case and camelCase).
+_RESOURCE_MANIFEST_KEYS: frozenset[str] = frozenset(
+    {"displayName", "display_name"}
+    | {
+        name
+        for category in ("tools", "toolsets")
+        for oneof in _RESOURCE_DESCRIPTORS[category].oneofs
+        for proto_field in oneof.fields
+        for name in (proto_field.name, proto_field.camelcase_name)
+    }
+)
+
 _ENV_CATEGORY_KEYS: frozenset[str] = frozenset(
     {
         "app",
@@ -1092,13 +1108,55 @@ def _detect_openapi_schema_placeholder(
     return None
 
 
+def is_openapi_schema_document(data: object) -> bool:
+    """Return True if ``data`` is an OpenAPI/Swagger document, not a resource.
+
+    The top level must have ``openapi`` or ``swagger`` and none of the
+    tool/toolset manifest keys (display names or tool/toolset bodies).
+    """
+    if not isinstance(data, dict):
+        return False
+    if any(
+        k in data for k in (*_RESOURCE_MANIFEST_KEYS, *_TOOL_NAME_CONTAINERS)
+    ):
+        return False
+    return any(k in data for k in _OPENAPI_DOCUMENT_KEYS)
+
+
+def is_openapi_schema_file(path: Path, *, yaml12: bool = False) -> bool:
+    """``is_openapi_schema_document`` for a file; unreadable or unparsable
+    files are not treated as schema documents.
+    """
+    try:
+        data = _load_config_file(path, yaml12=yaml12)
+    except _CONFIG_IO_ERRORS:
+        return False
+    return is_openapi_schema_document(data)
+
+
+def _is_flat_schema_manifest(
+    root: Path, category: str, mpath: Path, data: object
+) -> bool:
+    """True for an OpenAPI document placed directly in ``<root>/<category>``.
+
+    Directory-form entries (``tools/api/api.yaml``) are never skipped.
+    """
+    return mpath.parent == root / category and is_openapi_schema_document(data)
+
+
 def collect_tool_and_toolset_env_var_placeholders(
     app_dir: str | Path,
     *,
     yaml12: bool = False,
+    skip_schema_documents: bool = False,
 ) -> list[ResourceEnvPlaceholder]:
     """Return all non-boolean ``"$env_var"`` placeholders across ``tools/``
     and ``toolsets/`` manifests (including OpenAPI schemas with ``$env_var``).
+
+    With ``skip_schema_documents``, OpenAPI documents placed directly in
+    ``tools/`` / ``toolsets/`` are not treated as resources; their
+    placeholders resolve through the tool or toolset that references them.
+    The default keeps them (``cxas pull`` relies on that).
     """
     root = Path(app_dir)
     found: list[ResourceEnvPlaceholder] = []
@@ -1110,7 +1168,10 @@ def collect_tool_and_toolset_env_var_placeholders(
                 data = _load_config_file(mpath, yaml12=yaml12)
             except _CONFIG_IO_ERRORS:
                 continue
-            if not isinstance(data, dict):
+            if not isinstance(data, dict) or (
+                skip_schema_documents
+                and _is_flat_schema_manifest(root, category, mpath, data)
+            ):
                 continue
 
             label, cand_keys = _get_resource_candidate_keys(
@@ -1299,7 +1360,7 @@ def validate_tool_and_toolset_env_vars(
     Returns ``(resolutions, resolved_labels, issues)``.
     """
     placeholders = collect_tool_and_toolset_env_var_placeholders(
-        app_dir, yaml12=yaml12
+        app_dir, yaml12=yaml12, skip_schema_documents=True
     )
     if not placeholders:
         return [], [], []
@@ -1493,7 +1554,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
     """
     root = Path(app_dir)
     placeholders = collect_tool_and_toolset_env_var_placeholders(
-        root, yaml12=yaml12
+        root, yaml12=yaml12, skip_schema_documents=True
     )
     if not placeholders:
         return []
@@ -1976,8 +2037,12 @@ def has_bool_env_var_placeholders(
                 comp_data = _load_config_file(mpath, yaml12=yaml12)
             except _CONFIG_IO_ERRORS:
                 continue
-            if isinstance(comp_data, dict) and _dict_has_bool_placeholders(
-                comp_data, cat_desc
+            if (
+                isinstance(comp_data, dict)
+                and not _is_flat_schema_manifest(
+                    root, category, mpath, comp_data
+                )
+                and _dict_has_bool_placeholders(comp_data, cat_desc)
             ):
                 return True
     return False
@@ -2144,7 +2209,9 @@ def _resolve_component_booleans(
     for entry, mpath in iter_category_manifests(root, category):
         try:
             comp_data = _load_config_file(mpath, yaml12=yaml12)
-            if not isinstance(comp_data, dict):
+            if not isinstance(comp_data, dict) or _is_flat_schema_manifest(
+                root, category, mpath, comp_data
+            ):
                 continue
             disp = comp_data.get("displayName") or comp_data.get("display_name")
             spec = (

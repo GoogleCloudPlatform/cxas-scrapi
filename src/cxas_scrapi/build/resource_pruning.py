@@ -32,6 +32,7 @@ from cxas_scrapi.build.template_engine import (
     _BuildRenderer,
     _matches_resource_ref,
 )
+from cxas_scrapi.utils.env_vars import is_openapi_schema_file
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     UniqueKeyYaml12SafeLoader,
@@ -560,7 +561,13 @@ def _prune_resource_dir(
         if not p.name.startswith(".")
         and (
             p.is_dir()
-            or (p.is_file() and p.suffix in CONFIG_EXTENSIONS and p.stem)
+            or (
+                p.is_file()
+                and p.suffix in CONFIG_EXTENSIONS
+                and p.stem
+                # Flat OpenAPI schemas are referenced files, not resources.
+                and not is_openapi_schema_file(p, yaml12=True)
+            )
         )
     )
     for entry in candidates:

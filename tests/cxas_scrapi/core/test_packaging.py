@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
+from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
 from tests.cxas_scrapi.build_fixtures import make_app_dir as _make_app
@@ -938,3 +939,74 @@ def test_package_stages_and_resolves_parent_relative_confined_openapi_schema(
         package_app_archive(app_dir, sym_zip, env_file)
     assert not sym_zip.exists()
     assert outside.read_text("utf-8") == outside_orig
+
+
+_FLAT_SCHEMA_FILES = {
+    "tools/api.yaml": (
+        "openapi: 3.0.0\ninfo:\n  title: Shared\nservers:\n  - url: $env_var\n"
+    ),
+    "tools/search/search.json": json.dumps(
+        {
+            "displayName": "search",
+            "openApiTool": {
+                "url": "$env_var",
+                "openApiSchema": "tools/api.yaml",
+            },
+        }
+    ),
+    "tools/other.yaml": ("displayName: other\nopenApiTool:\n  url: $env_var\n"),
+}
+_FLAT_SCHEMA_ENV = {
+    "tools": {
+        "search": {"openApiTool": {"url": "https://search.example.com"}},
+        "other": {"openApiTool": {"url": "https://other.example.com"}},
+    }
+}
+
+
+def _assert_flat_schema_zip(zip_path: Path) -> None:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        schema = zf.read("agent/tools/api.yaml").decode("utf-8")
+        search = json.loads(zf.read("agent/tools/search/search.json"))
+        other = yaml.safe_load(zf.read("agent/tools/other.yaml"))
+    assert "https://search.example.com" in schema
+    assert "$env_var" not in schema
+    assert search["openApiTool"]["url"] == "https://search.example.com"
+    assert other["openApiTool"]["url"] == "https://other.example.com"
+
+
+def test_package_flat_openapi_schema_resolves_through_referencing_tool(
+    tmp_path: Path,
+) -> None:
+    app_dir, env_file = _make_app(
+        tmp_path, files=_FLAT_SCHEMA_FILES, env=_FLAT_SCHEMA_ENV
+    )
+    resolved_tools: list[str] = []
+
+    zip_path = package_app_archive(
+        app_dir,
+        tmp_path / "flat.zip",
+        env_file,
+        wrapper_dir="agent",
+        resolved_tool_env_vars=resolved_tools,
+    )
+
+    assert resolved_tools == [
+        "other.openApiTool.url",
+        "search.openApiTool.url",
+    ]
+    _assert_flat_schema_zip(zip_path)
+
+
+def test_push_packaging_flat_openapi_schema_resolves_through_referencing_tool(
+    tmp_path: Path,
+) -> None:
+    app_dir, env_file = _make_app(
+        tmp_path, files=_FLAT_SCHEMA_FILES, env=_FLAT_SCHEMA_ENV
+    )
+
+    zip_bytes = cli_app._package_app_for_push(str(app_dir), str(env_file))
+
+    zip_path = tmp_path / "pushed.zip"
+    zip_path.write_bytes(zip_bytes)
+    _assert_flat_schema_zip(zip_path)

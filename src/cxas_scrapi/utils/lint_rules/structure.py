@@ -27,6 +27,12 @@ from pathlib import Path
 
 import yaml
 
+from cxas_scrapi.utils.env_vars import (
+    extract_openapi_schema_file_ref,
+    is_openapi_schema_file,
+    iter_category_manifests,
+    resolve_confined_manifest_ref,
+)
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -37,7 +43,7 @@ from cxas_scrapi.utils.linter import (
     get_toolset_tools,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import load_config_text
+from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS, load_config_text
 
 
 def _parse_config_dict(file_path: Path, content: str) -> dict | None:
@@ -841,3 +847,81 @@ class ToolsetFileReferences(Rule):
             )
 
         return results
+
+
+_SCHEMA_PLACEMENT_DIRS = ("tools", "toolsets")
+_TOOLS_SCHEMA_FIX = (
+    "Move it to a schema directory such as schemas/ and update the "
+    "referencing openApiSchema path."
+)
+
+
+def _toolsets_referencing(app_root: Path, schema: Path) -> list[str]:
+    """Names of directory-form toolsets whose openApiSchema is ``schema``."""
+    names: list[str] = []
+    for name, mpath in iter_category_manifests(app_root, "toolsets"):
+        if mpath.parent == app_root / "toolsets":
+            continue
+        try:
+            data = _parse_config_dict(mpath, mpath.read_text(encoding="utf-8"))
+            ref = extract_openapi_schema_file_ref(data) if data else None
+            target = (
+                resolve_confined_manifest_ref(app_root, ref, mpath.parent)
+                if ref
+                else None
+            )
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if target is not None and target == schema.resolve():
+            names.append(name)
+    return names
+
+
+def _schema_placement_fix(subdir: str, app_root: Path, schema: Path) -> str:
+    if subdir == "tools":
+        return _TOOLS_SCHEMA_FIX
+    dirs = ", ".join(
+        f"toolsets/{n}/" for n in _toolsets_referencing(app_root, schema)
+    )
+    return (
+        "Move it into the referencing toolset's directory "
+        f"({dirs or 'toolsets/<toolset_name>/'}) and update the "
+        "openApiSchema path."
+    )
+
+
+@rule("structure")
+class OpenApiSchemaInResourceDir(Rule):
+    """OpenAPI schema files must not sit directly under tools/ or toolsets/."""
+
+    id = "S014"
+    name = "openapi-schema-in-resource-dir"
+    description = (
+        "OpenAPI/Swagger schema documents must not sit directly under tools/ "
+        "or toolsets/ (tools: schemas/; toolsets: toolsets/<toolset_name>/)"
+    )
+    default_severity = Severity.ERROR
+    target = "app_config"
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        app_root = context.resolve_app_root(file_path) or file_path.parent
+        return [
+            self.make_result(
+                str(schema),
+                (
+                    f"'{schema.relative_to(app_root).as_posix()}' is an "
+                    f"OpenAPI schema placed in the {subdir}/ resource "
+                    "directory, so it is not a resource."
+                ),
+                fix=_schema_placement_fix(subdir, app_root, schema),
+            )
+            for subdir in _SCHEMA_PLACEMENT_DIRS
+            if (app_root / subdir).is_dir()
+            for schema in sorted((app_root / subdir).iterdir())
+            if schema.is_file()
+            and not schema.name.startswith(".")
+            and schema.suffix.lower() in CONFIG_EXTENSIONS
+            and is_openapi_schema_file(schema)
+        ]

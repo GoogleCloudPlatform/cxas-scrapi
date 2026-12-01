@@ -1248,3 +1248,211 @@ def test_collect_and_resolve_parent_relative_confined_openapi_schema(
     assert "https://api.prod.example.com" in schema_file.read_text("utf-8")
     assert "$env_var" not in schema_file.read_text("utf-8")
     assert outside.read_text("utf-8") == outside_orig
+
+
+_FLAT_SCHEMA_TEXT = (
+    "openapi: 3.0.0\ninfo:\n  title: Shared\nservers:\n  - url: {url}\n"
+)
+
+
+def _write_flat_schema_app(app_dir: Path, url: str = "$env_var") -> None:
+    """``tools/api.yaml`` schema referenced by ``tools/search`` plus a
+    standalone flat ``tools/other.yaml`` tool."""
+    (app_dir / "tools/search").mkdir(parents=True, exist_ok=True)
+    (app_dir / "app.json").write_text("{}", encoding="utf-8")
+    (app_dir / "tools/api.yaml").write_text(
+        _FLAT_SCHEMA_TEXT.format(url=url), encoding="utf-8"
+    )
+    (app_dir / "tools/search/search.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search",
+                "openApiTool": {
+                    "url": url,
+                    "openApiSchema": "tools/api.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "tools/other.yaml").write_text(
+        "displayName: other\nopenApiTool:\n  url: $env_var\n",
+        encoding="utf-8",
+    )
+
+
+def test_collect_placeholders_can_skip_flat_openapi_schema_documents(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    _write_flat_schema_app(app_dir)
+
+    placeholders = collect_tool_and_toolset_env_var_placeholders(
+        app_dir, skip_schema_documents=True
+    )
+
+    by_entry = {(p.entry, p.field_path) for p in placeholders}
+    assert "api" not in {p.entry for p in placeholders}
+    assert ("other", ("openApiTool", "url")) in by_entry
+    schema_hits = [p for p in placeholders if p.openapi_schema_path]
+    assert [p.entry for p in schema_hits] == ["search"]
+    assert schema_hits[0].openapi_schema_path.name == "api.yaml"
+
+
+def test_collect_placeholders_default_still_reports_flat_schema_entry(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    _write_flat_schema_app(app_dir)
+
+    placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
+
+    assert ("api", ("servers", 0, "url")) in {
+        (p.entry, p.field_path) for p in placeholders
+    }
+
+
+def test_resolve_tool_env_vars_keeps_flat_tool_with_stray_openapi_key(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "tools").mkdir(parents=True)
+    (app_dir / "app.json").write_text("{}", encoding="utf-8")
+    (app_dir / "tools/other.yaml").write_text(
+        "displayName: other\nopenapi: 3.0.0\nopenApiTool:\n  url: $env_var\n",
+        encoding="utf-8",
+    )
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {"tools": {"other": {"openApiTool": {"url": "https://o.example"}}}}
+        ),
+        encoding="utf-8",
+    )
+
+    resolved = resolve_tool_and_toolset_env_vars_in_dir(app_dir)
+
+    assert resolved == ["other.openApiTool.url"]
+    other = yaml.safe_load((app_dir / "tools/other.yaml").read_text("utf-8"))
+    assert other["openApiTool"]["url"] == "https://o.example"
+
+
+def test_resolve_tool_env_vars_keeps_flat_tool_referenced_as_schema(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "tools/search").mkdir(parents=True)
+    (app_dir / "app.json").write_text("{}", encoding="utf-8")
+    (app_dir / "tools/other.yaml").write_text(
+        "displayName: other\nopenApiTool:\n  url: $env_var\n",
+        encoding="utf-8",
+    )
+    (app_dir / "tools/search/search.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search",
+                "openApiTool": {
+                    "url": "https://s.example",
+                    "openApiSchema": "tools/other.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "other": {"openApiTool": {"url": "https://o.example"}},
+                    "search": {"openApiTool": {"url": "https://s.example"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    resolved = resolve_tool_and_toolset_env_vars_in_dir(app_dir)
+
+    assert "other.openApiTool.url" in resolved
+    other = yaml.safe_load((app_dir / "tools/other.yaml").read_text("utf-8"))
+    assert other["openApiTool"]["url"] == "https://o.example"
+
+
+def test_pull_preservation_of_flat_openapi_schema_is_unchanged(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    dev_url = "https://dev.example.com"
+    _write_flat_schema_app(app_dir)
+    (app_dir / "tools/other.yaml").unlink()
+    previous = collect_tool_and_toolset_env_var_placeholders(app_dir)
+    _write_flat_schema_app(app_dir, url=dev_url)
+    (app_dir / "tools/other.yaml").unlink()
+
+    preserved = preserve_tool_and_toolset_env_vars_on_pull(
+        app_dir,
+        previous,
+        previous_env_data={
+            "tools": {"search": {"openApiTool": {"url": dev_url}}}
+        },
+    )
+
+    assert preserved == ["api.servers[0].url", "search.openApiTool.url"]
+    assert (app_dir / "tools/api.yaml").read_text("utf-8") == (
+        "openapi: 3.0.0\ninfo:\n  title: Shared\nservers:\n- url: $env_var\n"
+    )
+    assert json.loads((app_dir / "environment.json").read_text("utf-8")) == {
+        "tools": {
+            "api": {"servers": [{"url": dev_url}]},
+            "search": {"openApiTool": {"url": dev_url}},
+        }
+    }
+    search = json.loads(
+        (app_dir / "tools/search/search.json").read_text("utf-8")
+    )
+    assert search["openApiTool"]["url"] == "$env_var"
+
+
+def test_directory_form_openapi_schema_still_resolves_as_its_own_tool_entry(
+    tmp_path: Path,
+) -> None:
+    """``tools/api/api.yaml`` is a directory-form resource, not a flat file:
+    the schema skip is documented for files *directly* under ``tools/``
+    only, so ``tools.api.servers[0].url`` must still be honoured."""
+    app_dir = tmp_path / "app"
+    (app_dir / "tools/api").mkdir(parents=True)
+    (app_dir / "tools/search").mkdir(parents=True)
+    (app_dir / "app.json").write_text("{}", encoding="utf-8")
+    (app_dir / "tools/api/api.yaml").write_text(
+        _FLAT_SCHEMA_TEXT.format(url="$env_var"), encoding="utf-8"
+    )
+    (app_dir / "tools/search/search.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search",
+                "openApiTool": {
+                    "url": "$env_var",
+                    "openApiSchema": "tools/api/api.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    env_data = {
+        "tools": {
+            "search": {"openApiTool": {"url": "https://tool.example.com"}},
+            "api": {"servers": [{"url": "https://schema.example.com"}]},
+        }
+    }
+    (app_dir / "environment.json").write_text(
+        json.dumps(env_data), encoding="utf-8"
+    )
+
+    _, labels, issues = validate_tool_and_toolset_env_vars(app_dir, env_data)
+    assert issues == []
+    assert labels == ["api.servers[0].url", "search.openApiTool.url"]
+
+    resolved = resolve_tool_and_toolset_env_vars_in_dir(app_dir)
+
+    assert resolved == ["api.servers[0].url", "search.openApiTool.url"]
+    schema = yaml.safe_load((app_dir / "tools/api/api.yaml").read_text("utf-8"))
+    assert schema["servers"][0]["url"] == "https://schema.example.com"

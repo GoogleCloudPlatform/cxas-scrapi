@@ -2938,3 +2938,26 @@ def test_is_build_output_requires_regular_non_symlink_marker_file(
     assert not is_build_output(missing)
     assert not is_build_output(directory)
     assert not is_build_output(symlinked)
+
+
+def test_build_does_not_prune_flat_openapi_schema_as_a_tool(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("tools/api.yaml", "openapi: 3.0.0\ninfo:\n  title: Shared\n")
+    ws.w(
+        "tools/search/search.json",
+        {
+            "displayName": "search",
+            "openApiTool": {
+                "url": "https://search.example.com",
+                "openApiSchema": "tools/api.yaml",
+            },
+        },
+    )
+    ws.w("tools/api_tool/api_tool.json", {"displayName": "api"})
+
+    rep = ws.build("out_flat_schema", ch="DIGITAL_APP")
+
+    assert (rep.out_dir / "tools/api.yaml").is_file()
+    assert (rep.out_dir / "tools/api_tool/api_tool.json").is_file()

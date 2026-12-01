@@ -247,7 +247,7 @@ def test_reset_registry() -> None:
 
     registry_restored = build_registry()
     assert len(registry_restored.all_rules()) == initial_count
-    assert len(registry_restored.all_rules()) == 107  # noqa: PLR2004
+    assert len(registry_restored.all_rules()) == 108  # noqa: PLR2004
 
 
 # ── LintConfig ───────────────────────────────────────────────────────────
@@ -549,7 +549,7 @@ def test_discovery_filtering(tmp_path: typing.Any) -> None:
 def test_build_registry_all_rules() -> None:
     registry = build_registry()
     all_rules = registry.all_rules()
-    assert len(all_rules) == 107  # noqa: PLR2004
+    assert len(all_rules) == 108  # noqa: PLR2004
 
 
 def test_build_context(tmp_path: typing.Any) -> None:
@@ -1643,3 +1643,35 @@ def test_resolve_app_root_infers_root_for_nested_tool_and_callback_files(
     )
     assert ctx.resolve_app_root(tool_py) == app_b
     assert ctx.resolve_app_root(cb_py) == app_b
+
+
+def test_discover_tools_skips_flat_openapi_schema_document(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.yaml").write_text(
+        "displayName: Demo\nrootAgent: root_agent\n", encoding="utf-8"
+    )
+    tools_dir = tmp_path / "tools"
+    (tools_dir / "search").mkdir(parents=True)
+    (tools_dir / "api.yaml").write_text(
+        "openapi: 3.0.0\ninfo:\n  title: Shared\npaths: {}\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "search" / "search.yaml").write_text(
+        "displayName: search\n"
+        "openApiTool:\n"
+        "  url: https://search.example.com\n"
+        "  openApiSchema: tools/api.yaml\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "other.yaml").write_text(
+        "displayName: other\nopenApiTool:\n  url: https://o.example.com\n",
+        encoding="utf-8",
+    )
+
+    discovered = Discovery(tmp_path, tmp_path / "evals").discover_tools()
+
+    assert discovered == {
+        "other": tools_dir / "other.yaml",
+        "search": tools_dir / "search" / "search.yaml",
+    }

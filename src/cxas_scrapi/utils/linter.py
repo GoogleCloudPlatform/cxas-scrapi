@@ -35,6 +35,7 @@ from pathlib import Path
 
 import yaml
 
+from cxas_scrapi.utils.env_vars import is_openapi_schema_file
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
@@ -834,6 +835,7 @@ class Discovery:
                 and entry.suffix.lower() in CONFIG_EXTENSIONS
                 and entry.stem
                 and (self.limit_tools is None or entry.stem in self.limit_tools)
+                and not is_openapi_schema_file(entry)
             ):
                 result.setdefault(entry.stem, entry)
         return result

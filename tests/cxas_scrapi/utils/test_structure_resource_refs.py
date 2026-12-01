@@ -334,3 +334,143 @@ def test_child_agent_references_ignores_non_string_entries(
         )
         == []
     )
+
+
+def _write_flat_schema_layout(app_root: Path) -> None:
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root_agent"})
+    )
+    agent_dir = app_root / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "instruction": "agents/root_agent/instruction.txt",
+                "tools": ["search", "other"],
+            }
+        )
+    )
+    (agent_dir / "instruction.txt").write_text("Help the user.\n")
+    (app_root / "tools" / "search").mkdir(parents=True)
+    (app_root / "tools" / "api.yaml").write_text(
+        "openapi: 3.0.0\ninfo:\n  title: Shared\npaths: {}\n"
+    )
+    (app_root / "tools" / "search" / "search.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search",
+                "openApiTool": {
+                    "url": "https://search.example.com",
+                    "openApiSchema": "tools/api.yaml",
+                },
+            }
+        )
+    )
+    (app_root / "tools" / "other.yaml").write_text(
+        "displayName: other\nopenApiTool:\n  url: https://o.example.com\n"
+    )
+    (app_root / "toolsets").mkdir()
+    (app_root / "toolsets" / "crm.json").write_text(
+        json.dumps({"swagger": "2.0", "info": {"title": "CRM"}, "paths": {}})
+    )
+
+
+def test_s014_flags_flat_openapi_schema_in_resource_dirs_via_run_rules(
+    tmp_path: Path,
+) -> None:
+    _write_flat_schema_layout(tmp_path)
+    registry = build_registry()
+    config = LintConfig()
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    context = build_context(tmp_path, config, discovery)
+    report = LintReport()
+
+    run_rules(registry, config, context, discovery, report)
+
+    s014 = sorted(
+        (Path(r.file).name, r.message, r.fix_suggestion)
+        for r in report.results
+        if r.rule_id == "S014"
+    )
+    assert [name for name, _, _ in s014] == ["api.yaml", "crm.json"]
+    for _, message, fix in s014:
+        assert "OpenAPI schema" in message
+        assert (
+            "schemas/" if "'tools/" in message else "toolsets/<toolset_name>/"
+        ) in fix
+        assert "openApiSchema" in fix
+    api_rules = {
+        r.rule_id for r in report.results if Path(r.file).name == "api.yaml"
+    }
+    assert api_rules == {"S014"}
+    assert not any(
+        r.rule_id == "S014" and Path(r.file).name == "other.yaml"
+        for r in report.results
+    )
+
+
+def _run_structure_rules(app_root: Path) -> LintReport:
+    registry = build_registry()
+    config = LintConfig()
+    discovery = Discovery(app_root, app_root / "evals")
+    context = build_context(app_root, config, discovery)
+    report = LintReport()
+    run_rules(registry, config, context, discovery, report)
+    return report
+
+
+def test_s014_fix_for_toolset_schema_points_inside_toolset_dir(
+    tmp_path: Path,
+) -> None:
+    """S013 requires toolset schemas under ``toolsets/<name>/``; the S014
+    fix for a flat ``toolsets/`` schema must not steer users to ``schemas/``,
+    which S013 rejects."""
+    (tmp_path / "app.json").write_text(json.dumps({"displayName": "App"}))
+    toolset_dir = tmp_path / "toolsets" / "orders"
+    toolset_dir.mkdir(parents=True)
+    (tmp_path / "toolsets" / "api.yaml").write_text(
+        "openapi: 3.0.0\ninfo:\n  title: Orders\npaths: {}\n"
+    )
+    (toolset_dir / "orders.json").write_text(
+        json.dumps(
+            {
+                "displayName": "orders",
+                "openApiToolset": {
+                    "url": "https://orders.example.com",
+                    "openApiSchema": "toolsets/api.yaml",
+                },
+            }
+        )
+    )
+
+    report = _run_structure_rules(tmp_path)
+
+    s013 = [r for r in report.results if r.rule_id == "S013"]
+    s014 = [r for r in report.results if r.rule_id == "S014"]
+    assert len(s013) == 1
+    assert len(s014) == 1
+    assert "toolsets/orders/" in s013[0].message
+    assert "toolsets/orders/" in (s014[0].fix_suggestion or "")
+    assert "schemas/" not in (s014[0].fix_suggestion or "")
+
+
+def test_s014_ignores_non_config_extensions_in_tools_dir(
+    tmp_path: Path,
+) -> None:
+    """Files that are not ``.json``/``.yaml``/``.yml`` are never resources
+    (``iter_category_manifests``, ``Discovery``, build pruning all skip them),
+    so S014 must not flag them."""
+    (tmp_path / "app.json").write_text(json.dumps({"displayName": "App"}))
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "api.yaml.bak").write_text(json.dumps({"openapi": "3.0.0"}))
+    (tools / "openapi.txt").write_text(json.dumps({"swagger": "2.0"}))
+    (tools / "get_order").mkdir()
+    (tools / "get_order" / "get_order.json").write_text(
+        json.dumps({"displayName": "get_order"})
+    )
+
+    report = _run_structure_rules(tmp_path)
+
+    assert [r.file for r in report.results if r.rule_id == "S014"] == []
