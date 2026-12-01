@@ -381,7 +381,7 @@ def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
-def _deployment_metadata(app_root: Path) -> tuple[str | None, str | None]:
+def read_deployment_metadata(app_root: Path) -> tuple[str | None, str | None]:
     for dep in sorted(app_root.glob("deployments/*.yaml")):
         try:
             data = (
@@ -477,7 +477,7 @@ def _resolve_profile_context_checked(
         return None, explicit_profile, None, chan_err
 
     app_root = context.app_root or context.project_root
-    dep_profile, dep_channel = _deployment_metadata(app_root)
+    dep_profile, dep_channel = read_deployment_metadata(app_root)
     profile = explicit_profile or dep_profile
     channel = explicit_channel or dep_channel
 
