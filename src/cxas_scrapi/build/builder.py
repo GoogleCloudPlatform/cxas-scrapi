@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -69,7 +70,9 @@ from cxas_scrapi.build.tokens import (
 )
 from cxas_scrapi.core.app_tree import is_openapi_schema_document
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, ProvenanceKind
+from cxas_scrapi.core.hooks import PackageHook, PackageHookError
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.core.python_bundler import python_lib_hook
 from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS
 
 if TYPE_CHECKING:
@@ -94,6 +97,7 @@ _APP_YAML_FILES = (Path("app.yaml"), Path("app.yml"))
 _AGENTS_DIRNAME = "agents"
 _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 _PYTHON_EXTENSION = ".py"
+MAX_TOTAL_ARCHIVE_BYTES = 32 * 1024 * 1024
 
 
 class BuildReport(BaseModel):
@@ -367,8 +371,29 @@ def _prepare_staging_context(
     return hooks.prepare_staging(ctx)
 
 
+def _check_zip_archive_size(zip_path: Path) -> None:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        total_bytes = sum(info.file_size for info in zf.infolist())
+    if total_bytes > MAX_TOTAL_ARCHIVE_BYTES:
+        raise BuildError(
+            f"Archive {zip_path.name} exceeds total archive budget: "
+            f"{total_bytes} bytes > {MAX_TOTAL_ARCHIVE_BYTES} bytes."
+        )
+
+
+def _run_package_hooks(ctx: StagingContext, hooks: list[PackageHook]) -> None:
+    """Run post-stage hooks; merge their reports into the build manifest."""
+    for hook in hooks:
+        try:
+            report = hook(ctx.staging_dir)
+        except PackageHookError as exc:
+            raise BuildError(f"Package hook failed: {exc}") from exc
+        if report:
+            ctx.python_lib = {**(ctx.python_lib or {}), **dict(report)}
+
+
 def _run_staging_build(
-    ctx: StagingContext, *, package_zip: bool
+    ctx: StagingContext, *, package_zip: bool, native_python_env: bool = False
 ) -> tuple[list[str], str]:
     warnings: list[str] = []
     for root, dirs, files in os.walk(ctx.staging_dir):
@@ -383,6 +408,9 @@ def _run_staging_build(
         warnings.extend(_render_single_file(fpath, ctx))
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
+    _run_package_hooks(
+        ctx, [python_lib_hook(native_python_env=native_python_env)]
+    )
     (ctx.staging_dir / BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
     write_build_manifest(ctx)
     if package_zip:
@@ -395,6 +423,7 @@ def _run_staging_build(
             raise BuildError(
                 f"Failed to package {staged_zip.name}: {exc}"
             ) from exc
+        _check_zip_archive_size(staged_zip)
     return warnings, slug
 
 
@@ -407,13 +436,16 @@ def _stage_target(
     *,
     package_zip: bool,
     hooks: RenderHooks,
+    native_python_env: bool = False,
 ) -> tuple[Path, BuildReport]:
     pid, ch, env = target
     try:
         ctx = _prepare_staging_context(
             core_dir, staging, manifests, target, hooks
         )
-        warnings, slug = _run_staging_build(ctx, package_zip=package_zip)
+        warnings, slug = _run_staging_build(
+            ctx, package_zip=package_zip, native_python_env=native_python_env
+        )
     except BuildError as exc:
         # Report source paths, never the temporary staging dir.
         raise BuildError(str(exc).replace(str(staging), str(core_dir))) from exc
@@ -449,6 +481,7 @@ def _build_targets(
     *,
     package_zip: bool = False,
     hooks: RenderHooks,
+    native_python_env: bool = False,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -482,6 +515,7 @@ def _build_targets(
                     staging_dir,
                     package_zip=package_zip,
                     hooks=hooks,
+                    native_python_env=native_python_env,
                 )
             )
         for idx, (staging, report) in enumerate(staged):
@@ -511,6 +545,7 @@ def build_app(
     *,
     package_zip: bool = False,
     hooks: RenderHooks | None = None,
+    native_python_env: bool = False,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -523,6 +558,7 @@ def build_app(
         [(tgt, out)],
         package_zip=package_zip,
         hooks=hooks or default_hooks(),
+        native_python_env=native_python_env,
     )[0]
 
 
@@ -534,6 +570,7 @@ def build_all(
     *,
     package_zip: bool = False,
     hooks: RenderHooks | None = None,
+    native_python_env: bool = False,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -557,6 +594,7 @@ def build_all(
         targets,
         package_zip=package_zip,
         hooks=hooks or default_hooks(),
+        native_python_env=native_python_env,
     )
     prune_stale_build_outputs(
         out_root_path, {out_dir.resolve() for _, out_dir in targets}

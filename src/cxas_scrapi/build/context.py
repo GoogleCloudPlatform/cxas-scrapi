@@ -127,6 +127,7 @@ class StagingContext:
         default_factory=dict
     )
     provenance: dict[str, list[ProvenanceEntry]] = field(default_factory=dict)
+    python_lib: dict[str, Any] | None = None
 
 
 def record_provenance(

@@ -336,3 +336,15 @@ def test_artifact_descriptor_app_version_and_deployment_round_trip() -> None:
         ArtifactDescriptor.from_dict({**bare.to_dict(), "app_version": 123})
     with pytest.raises(ValueError, match="deployment"):
         ArtifactDescriptor.from_dict({**bare.to_dict(), "deployment": []})
+
+
+def test_build_manifest_python_lib_deep_frozen_and_round_trip() -> None:
+    manifest = BuildManifest(
+        member=MemberSpec("b", "WEB", "prod"),
+        python_lib={"modules": ["python_lib.a"], "meta": {"count": 1}},
+    )
+    assert manifest.python_lib is not None
+    assert isinstance(manifest.python_lib["modules"], tuple)
+    with pytest.raises(TypeError):
+        manifest.python_lib["meta"]["count"] = 2  # type: ignore[index]
+    assert BuildManifest.from_dict(manifest.to_dict()) == manifest
