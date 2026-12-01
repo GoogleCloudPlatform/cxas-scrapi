@@ -32,13 +32,18 @@ from cxas_scrapi.build.app_config import (
     validate_final_app_configs,
 )
 from cxas_scrapi.build.brand_variables import compute_brand_variables
-from cxas_scrapi.build.config_io import read_json_strict, read_yaml_text
-from cxas_scrapi.build.context import StagingContext, record_provenance
+from cxas_scrapi.build.config_io import read_json_strict
+from cxas_scrapi.build.context import (
+    RenderHooks,
+    StagingContext,
+    record_provenance,
+)
 from cxas_scrapi.build.manifest_writer import (
     write_build_manifest,
     write_deployment_manifest,
 )
 from cxas_scrapi.build.manifests import Manifests, load_manifests
+from cxas_scrapi.build.pruning_hooks import pruning_hooks
 from cxas_scrapi.build.staging import (
     BUILD_MARKER_FILE,
     collect_manifest_referenced_files,
@@ -65,7 +70,7 @@ from cxas_scrapi.build.tokens import (
 from cxas_scrapi.core.app_tree import is_openapi_schema_document
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, ProvenanceKind
 from cxas_scrapi.core.packaging import package_app_archive
-from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS, load_yaml_12
+from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS
 
 if TYPE_CHECKING:
     from cxas_scrapi.build.manifests import ChannelCapabilities, ChannelPolicy
@@ -73,8 +78,10 @@ if TYPE_CHECKING:
 __all__ = [
     "BuildError",
     "BuildReport",
+    "RenderHooks",
     "build_all",
     "build_app",
+    "default_hooks",
     "is_build_output",
     "merge_app_config",
 ]
@@ -102,8 +109,17 @@ class BuildReport(BaseModel):
     brand_variables: dict[str, Any] = Field(default_factory=dict)
 
 
+def default_hooks() -> RenderHooks:
+    """Return the render-pipeline hooks used when none are supplied."""
+    return pruning_hooks()
+
+
 def _resolve_channel_caps(
-    pol: ChannelPolicy, profile_id: str, channel: str
+    pol: ChannelPolicy,
+    profile_id: str,
+    channel: str,
+    *,
+    allow_pruning: bool,
 ) -> ChannelCapabilities:
     try:
         caps = pol.channels[channel]
@@ -111,7 +127,7 @@ def _resolve_channel_caps(
         raise BuildError(
             f"Channel {channel} not permitted for profile {profile_id}."
         ) from exc
-    if caps.disabled_agents or caps.disabled_tools:
+    if not allow_pruning and (caps.disabled_agents or caps.disabled_tools):
         raise BuildError(
             f"Channel '{channel}' for profile '{profile_id}' declares "
             "disabled_agents/disabled_tools, which require pruning support "
@@ -126,20 +142,22 @@ def _prepare_env_json(data: Any, path: Path, ctx: StagingContext) -> Any:
             f"{path}: expected a JSON object at the top level, "
             f"got {type(data).__name__}."
         )
-    return (
+    prepared = (
         merge_app_config(data, ctx.env_manifest.overrides, delete_none=False)
         if ctx.env_manifest.overrides
         else data
     )
+    return ctx.hooks.prepare_env_json(prepared, path, ctx)
 
 
 def _record_text_transform_provenance(
     ctx: StagingContext, rel_posix: str, raw_text: str
 ) -> None:
+    src_path = f"core/{rel_posix}"
     if "@@" in raw_text:
-        record_provenance(
-            ctx, rel_posix, f"core/{rel_posix}", ProvenanceKind.TOKEN
-        )
+        record_provenance(ctx, rel_posix, src_path, ProvenanceKind.TOKEN)
+    for kind in ctx.hooks.text_provenance_kinds(raw_text):
+        record_provenance(ctx, rel_posix, src_path, kind)
 
 
 def _render_config_data(path: Path, data: Any, ctx: StagingContext) -> Any:
@@ -169,12 +187,17 @@ def _render_json_file(path: Path, ctx: StagingContext) -> None:
         record_provenance(
             ctx, rel_posix, f"core/{rel_posix}", ProvenanceKind.TOKEN
         )
+    refs_pruned = (
+        False
+        if is_env
+        else ctx.hooks.finish_resource_config(rendered, rel_path, ctx)
+    )
     app_modified = False
     if rel_path == _APP_JSON_FILE and isinstance(rendered, dict):
         rendered, app_modified = finalize_app_config(
             rendered, rel_path.name, ctx
         )
-    if not (env_changed or app_modified or rendered != data):
+    if not (env_changed or refs_pruned or app_modified or rendered != data):
         return
     try:
         payload = json.dumps(
@@ -192,20 +215,22 @@ def _read_utf8_text(path: Path) -> str:
         raise BuildError(f"{path}: cannot read UTF-8 text: {exc}") from exc
 
 
-def _render_text_file(path: Path, ctx: StagingContext) -> None:
+def _render_text_file(path: Path, ctx: StagingContext) -> list[str]:
     rel_path = path.relative_to(ctx.staging_dir)
     rel_posix = rel_path.as_posix()
-    text = _read_utf8_text(path)
-    _record_text_transform_provenance(ctx, rel_posix, text)
+    raw_text = _read_utf8_text(path)
+    _record_text_transform_provenance(ctx, rel_posix, raw_text)
     is_global = rel_path == _GLOBAL_INSTRUCTION_FILE
     # Split around the identity placeholder so the verbatim identity block
     # is inserted after rendering and never parsed as template syntax.
     try:
+        text = ctx.renderer.prepare_text(raw_text)
         segments = text.split(_IDENTITY_BLOCK_TOKEN) if is_global else [text]
         parts = [ctx.renderer.substitute_tokens(part) for part in segments]
     except BuildError as exc:
         raise BuildError(f"{path}: {exc}") from exc
     template = _IDENTITY_BLOCK_TOKEN.join(parts)
+    warnings = ctx.hooks.text_warnings(template, rel_path, ctx)
     validate_modalities(template, rel_path)
     if is_global:
         id_block = build_identity_block(ctx.manifests, ctx.renderer.profile_id)
@@ -220,35 +245,40 @@ def _render_text_file(path: Path, ctx: StagingContext) -> None:
             f"manifests/profiles/{ctx.profile.profile_id}/identity.yaml",
             ProvenanceKind.MERGED,
         )
-    elif template == text:
-        return
+    elif template == raw_text:
+        return warnings
     path.write_bytes(template.encode("utf-8"))
+    return warnings
 
 
 def _render_yaml_file(path: Path, ctx: StagingContext) -> None:
     text = _read_utf8_text(path)
-    data = read_yaml_text(path, text)
     rel = path.relative_to(ctx.staging_dir)
-    has_tokens = "@@" in text
     is_app = rel in _APP_YAML_FILES
-    if not (has_tokens or is_app):
+    hook_needs_render = ctx.hooks.yaml_needs_render(text, rel, ctx)
+    needs_render = "@@" in text or hook_needs_render
+    needs_inspect = ctx.hooks.yaml_needs_inspection(text, rel, ctx)
+    data = ctx.hooks.load_yaml(path, text, ctx)
+    if not (needs_render or is_app or needs_inspect):
         return
-    token_changed = False
-    if has_tokens:
+    rel_posix = rel.as_posix()
+    for kind in ctx.hooks.text_provenance_kinds(text):
+        record_provenance(ctx, rel_posix, f"core/{rel_posix}", kind)
+    data_changed = hook_needs_render
+    if needs_render:
         rendered = _render_config_data(path, data, ctx)
         token_changed = rendered != data
         data = rendered
         if token_changed:
-            rel_posix = rel.as_posix()
             record_provenance(
                 ctx, rel_posix, f"core/{rel_posix}", ProvenanceKind.TOKEN
             )
-    modified = False
-    if is_app:
-        data = {} if data is None else data
-        if isinstance(data, dict):
-            data, modified = finalize_app_config(data, rel.name, ctx)
-    if token_changed or modified:
+        data_changed = data_changed or token_changed
+    modified = ctx.hooks.finish_resource_config(data, rel, ctx)
+    if is_app and isinstance(data, (dict, type(None))):
+        data, app_updated = finalize_app_config(data or {}, rel.name, ctx)
+        modified = modified or app_updated
+    if data_changed or modified:
         path.write_text(
             yaml.safe_dump(data, sort_keys=False, allow_unicode=True), "utf-8"
         )
@@ -258,7 +288,11 @@ def _render_extensionless_openapi(path: Path, ctx: StagingContext) -> bool:
     try:
         text = path.read_text("utf-8")
         is_json = text.lstrip().startswith("{")
-        data = json.loads(text) if is_json else load_yaml_12(text)
+        data = (
+            json.loads(text)
+            if is_json
+            else ctx.hooks.load_yaml(path, text, ctx)
+        )
     except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
         return False
     if not is_openapi_schema_document(data):
@@ -287,20 +321,21 @@ def _check_unrendered_tokens(path: Path) -> None:
         )
 
 
-def _render_single_file(path: Path, ctx: StagingContext) -> None:
+def _render_single_file(path: Path, ctx: StagingContext) -> list[str]:
     suffix = path.suffix.lower()
     if suffix == ".json":
         _render_json_file(path, ctx)
     elif suffix in _TEXT_EXTENSIONS:
-        _render_text_file(path, ctx)
+        return _render_text_file(path, ctx)
     elif suffix in YAML_EXTENSIONS:
         _render_yaml_file(path, ctx)
     elif suffix == _PYTHON_EXTENSION or (
         not suffix and _render_extensionless_openapi(path, ctx)
     ):
-        return
+        return []
     else:
         _check_unrendered_tokens(path)
+    return []
 
 
 def _prepare_staging_context(
@@ -308,6 +343,7 @@ def _prepare_staging_context(
     staging_dir: Path,
     manifests: Manifests,
     target: tuple[str, str, str],
+    hooks: RenderHooks,
 ) -> StagingContext:
     pid, ch, env = target
     p, pol, env_m = (
@@ -315,7 +351,9 @@ def _prepare_staging_context(
         manifests.policy(pid),
         manifests.env(env),
     )
-    caps = _resolve_channel_caps(pol, pid, ch)
+    caps = _resolve_channel_caps(
+        pol, pid, ch, allow_pruning=hooks.allow_pruning
+    )
     shutil.copytree(
         core_dir,
         staging_dir,
@@ -328,7 +366,7 @@ def _prepare_staging_context(
     env_lbl = str(manifests.root / "envs" / f"{env}.yaml")
     layers = ((env_lbl, env_m.app),) if env_m.app is not None else ()
     agents_dir = staging_dir / _AGENTS_DIRNAME
-    return StagingContext(
+    ctx = StagingContext(
         core_dir=core_dir,
         staging_dir=staging_dir,
         manifests=manifests,
@@ -341,22 +379,27 @@ def _prepare_staging_context(
         channel_caps=caps,
         env_source_label=env_lbl,
         app_layers=layers,
+        hooks=hooks,
         has_agents=agents_dir.is_dir() and any(agents_dir.iterdir()),
         brand_variables=compute_brand_variables(p, ch, env),
     )
+    return hooks.prepare_staging(ctx)
 
 
-def _run_staging_build(ctx: StagingContext, *, package_zip: bool) -> str:
+def _run_staging_build(
+    ctx: StagingContext, *, package_zip: bool
+) -> tuple[list[str], str]:
+    warnings: list[str] = []
     for root, dirs, files in os.walk(ctx.staging_dir):
         dirs.sort()
         root_path = Path(root)
         for fname in sorted(files):
             fpath = root_path / fname
             if is_in_archive_roots(fpath.relative_to(ctx.staging_dir)):
-                _render_single_file(fpath, ctx)
+                warnings.extend(_render_single_file(fpath, ctx))
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
-        _render_single_file(fpath, ctx)
+        warnings.extend(_render_single_file(fpath, ctx))
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
     (ctx.staging_dir / BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
@@ -371,7 +414,7 @@ def _run_staging_build(ctx: StagingContext, *, package_zip: bool) -> str:
             raise BuildError(
                 f"Failed to package {staged_zip.name}: {exc}"
             ) from exc
-    return slug
+    return warnings, slug
 
 
 def _stage_target(
@@ -382,11 +425,14 @@ def _stage_target(
     staging: Path,
     *,
     package_zip: bool,
+    hooks: RenderHooks,
 ) -> tuple[Path, BuildReport]:
     pid, ch, env = target
     try:
-        ctx = _prepare_staging_context(core_dir, staging, manifests, target)
-        slug = _run_staging_build(ctx, package_zip=package_zip)
+        ctx = _prepare_staging_context(
+            core_dir, staging, manifests, target, hooks
+        )
+        warnings, slug = _run_staging_build(ctx, package_zip=package_zip)
     except BuildError as exc:
         # Report source paths, never the temporary staging dir.
         raise BuildError(str(exc).replace(str(staging), str(core_dir))) from exc
@@ -397,6 +443,7 @@ def _stage_target(
         out_dir=out_dir,
         zip_path=out_dir / f"{pid}_{slug}.zip" if package_zip else None,
         manifest_path=out_dir / BUILD_MANIFEST_FILENAME,
+        warnings=warnings,
         brand_variables=dict(ctx.brand_variables),
     )
     return staging, report
@@ -420,6 +467,7 @@ def _build_targets(
     targets: list[tuple[tuple[str, str, str], Path]],
     *,
     package_zip: bool = False,
+    hooks: RenderHooks,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -428,7 +476,9 @@ def _build_targets(
     for (pid, ch, env), out_dir in targets:
         manifests.profile(pid)
         manifests.env(env)
-        _resolve_channel_caps(manifests.policy(pid), pid, ch)
+        _resolve_channel_caps(
+            manifests.policy(pid), pid, ch, allow_pruning=hooks.allow_pruning
+        )
         validate_build_paths(core_dir, manifests.root, out_dir)
     if not targets:
         return []
@@ -450,6 +500,7 @@ def _build_targets(
                     out_dir,
                     staging_dir,
                     package_zip=package_zip,
+                    hooks=hooks,
                 )
             )
         for idx, (staging, report) in enumerate(staged):
@@ -478,6 +529,7 @@ def build_app(
     out_dir: str | Path,
     *,
     package_zip: bool = False,
+    hooks: RenderHooks | None = None,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -489,6 +541,7 @@ def build_app(
         load_manifests(mpath),
         [(tgt, out)],
         package_zip=package_zip,
+        hooks=hooks or default_hooks(),
     )[0]
 
 
@@ -499,6 +552,7 @@ def build_all(
     environment: str,
     *,
     package_zip: bool = False,
+    hooks: RenderHooks | None = None,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -521,6 +575,7 @@ def build_all(
         manifests,
         targets,
         package_zip=package_zip,
+        hooks=hooks or default_hooks(),
     )
     prune_stale_build_outputs(
         out_root_path, {out_dir.resolve() for _, out_dir in targets}

@@ -36,7 +36,7 @@ tts_voices:
 
 ### `profiles/profile_1/channel_policy.yaml`
 
-Platform-owned channel capabilities, entry agent, API routing, and ISO-3166 alpha-2 countries (`disabled_agents`/`disabled_tools` are accepted in the schema and fail closed until pruning is enabled):
+Platform-owned channel capabilities, agent/tool pruning, API routing, and supported ISO-3166 alpha-2 countries:
 
 ```yaml
 profile_id: profile_1
@@ -44,7 +44,11 @@ supported_countries: ["US", "CA"]
 api_routing: { core_api: https://api.profile1.example.com }
 channels:
   WEB: { supported_modalities: ["TEXT"], deeplink_widgets: true }
-  VOICE_TELEPHONY: { entry_agent: voice_entry, supported_modalities: ["AUDIO"] }
+  VOICE_TELEPHONY:
+    entry_agent: voice_entry
+    disabled_agents: [web_only_agent]
+    disabled_tools: [rich_card_tool]
+    supported_modalities: ["AUDIO"]
 ```
 
 ### `envs/prod.yaml`
@@ -65,9 +69,9 @@ app:
 
 Full CES `App` proto/schema linting is `cxas lint`'s responsibility. `build_app` and `build_all` validate manifest schemas, token resolution, `rootAgent` alignment (rejecting top-level `snake_case` `root_agent` and forbidden server-managed keys), shipped `brand.*` Python references, and cross-profile identity leaks. When `app:` is present, overlays apply in order (later layers win):
 
-1. `core/app.{json,yaml,yml}` (after token rendering)
-2. `envs/<env>.yaml` `app:` (tokens rendered before merging)
-3. Profile-derived settings (`rootAgent` from `entry_agent`, `audioProcessingConfig.synthesizeSpeechConfigs`, `languageSettings`)
+1. `core/app.{json,yaml,yml}` (after token/conditional rendering)
+2. `envs/<env>.yaml` `app:` (tokens and conditionals rendered before merging)
+3. Profile-derived settings (`rootAgent` from channel `entry_agent`, `audioProcessingConfig.synthesizeSpeechConfigs`, `languageSettings`)
 
 Merge semantics for `app:`: nested mappings deep-merge recursively (so `audioProcessingConfig.inactivityTimeout` does not clobber `synthesizeSpeechConfigs`); lists replace wholesale; scalars replace; explicit `null` deletes the key at any depth; use canonical camelCase CES `App` keys (`timeZoneSettings`, `audioProcessingConfig`, `rootAgent`).
 
@@ -102,11 +106,11 @@ Output is staged and swapped atomically so failed builds never leave half-writte
 
 **YAML parsing and serialization**: every YAML file under the archive roots (`agents/`, `tools/`, `toolsets/`, `guardrails/`) and `app.{yaml,yml}`, as well as manifests, is validated with unique-key `Yaml12SafeLoader` (rejecting duplicate keys, multi-document streams, and custom tags; only `true`/`false` are booleans, so unquoted `NO`/`no`/`yes`/`on`/`off` stay strings). Unmodified YAML files stay byte-verbatim; rewritten YAML files use `yaml.safe_dump` (dropping comments/block-scalar styles). With `package_zip=True`, YAML files containing `$env_var` are re-serialized under PyYAML 1.1 rules (matching `cxas push`), so unquoted `NO` becomes `false` in the ZIP; quote such values.
 
-## Placeholders
+## Placeholders and Conditional Blocks
 
 Tokens resolve across `.json`, `.yaml`/`.yml`, `.txt`/`.md` (under the archive roots, where `.txt` and `.md` files are rendered and modality-checked), and extensionless OpenAPI schema files, and fail fast if any `@@...@@` token remains in any shipped non-`.py` file. Quote `@@...@@` YAML scalars (e.g. `url: "@@routing.api_base@@"`).
 
-Python (`.py`) files are **copied verbatim** without token substitution; read build-injected `brand.*` app variables at runtime instead:
+Python (`.py`) files are **copied verbatim** without token substitution or conditional block stripping; read build-injected `brand.*` app variables at runtime instead:
 
 ```python
 brand_name = context.get_variable("brand.display_name")
@@ -120,12 +124,20 @@ The build merges typed `brand.*` entries into `variableDeclarations` (`brand.pro
 - **Routing & build metadata**: `@@routing.<key>@@`, `@@build.channel@@`, `@@build.environment@@`
 - **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@`
 
+Conditional blocks let shared prompts and config files branch cleanly by
+channel, profile, or active resource without runtime branching:
+
+- `{@startChannel_<CHANNEL>} ... {@endChannel_<CHANNEL>}`
+- `{@startProfile_<PROFILE_ID>} ... {@endProfile_<PROFILE_ID>}`
+- `{@startAgentEnabled_<AGENT>} ... {@endAgentEnabled_<AGENT>}`
+- `{@startToolEnabled_<TOOL>} ... {@endToolEnabled_<TOOL>}`
+
 ## Output Artifacts
 
 Each built app directory includes:
 
-- `agents/` and `tools/` copied from `core/` with tokens rendered
-- Updated `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to `entry_agent`)
+- Pruned `agents/` and `tools/` (and cleaned `childAgents` / `tools` references, plus warnings for stale `{@AGENT: ...}` or `{@TOOL: ...}` mentions in surviving `.txt` files)
+- Updated `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to any configured `entry_agent`—which must match a surviving agent under `agents/`)
 - Merged `environment.json`
 - Generated `deployments/<channel-slug>.yaml` **build metadata** (`profileId`, `channelProfile`, countries, languages, modalities, `entryAgent`; local metadata excluded from ZIPs, **not** a live CES Deployment)
 - `.cxas-build-manifest.json` (source, tokens, brand variables, per-file provenance)
