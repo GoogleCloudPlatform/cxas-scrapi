@@ -37,10 +37,13 @@ from pydantic import BaseModel, Field
 from cxas_scrapi.build.manifests import (
     CHANNEL_PROFILE_TYPES,
     FIELD_ENV_APP,
+    FIELD_MODEL,
+    MODEL_SETTINGS_KEYS,
     ChannelCapabilities,
     ChannelPolicy,
     EnvManifest,
     Manifests,
+    ModelPins,
     ProfileIdentity,
     load_manifests,
     validate_app_overlay_mapping,
@@ -79,7 +82,9 @@ from cxas_scrapi.core.python_bundler import python_lib_hook
 from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
+    CONFIG_EXTENSIONS,
     YAML_EXTENSIONS,
+    UniqueKeyYaml12SafeLoader,
 )
 
 ConfigMap: TypeAlias = dict[str, Any]
@@ -376,6 +381,9 @@ def _apply_app_layers(
     data: ConfigMap, ctx: _StagingContext
 ) -> tuple[ConfigMap, tuple[str, bool] | None]:
     merged, root_agent_source = data, None
+    has_agent_pin = bool(
+        ctx.env_manifest.models and ctx.env_manifest.models.agent
+    )
     for source_label, layer in ctx.app_layers:
         try:
             rendered_layer = ctx.renderer.render_data(
@@ -384,7 +392,9 @@ def _apply_app_layers(
         except BuildError as exc:
             raise BuildError(f"{source_label}: {exc}") from exc
         try:
-            validate_app_overlay_mapping(rendered_layer)
+            validate_app_overlay_mapping(
+                rendered_layer, forbid_agent_model=has_agent_pin
+            )
         except ValueError as exc:
             raise BuildError(f"{source_label}: {exc}") from exc
         if _KEY_ROOT_AGENT in rendered_layer:
@@ -942,6 +952,235 @@ def _stage_ignore(
     return _ignore
 
 
+_LLM_POLICY_KEYS: tuple[str, str] = ("llmPolicy", "llm_policy")
+_LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
+    "llmPromptSecurity",
+    "llm_prompt_security",
+)
+_CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
+_DATA_STORE_TOOL_KEYS: tuple[str, str] = ("dataStoreTool", "data_store_tool")
+_MODALITY_CONFIGS_KEYS: tuple[str, str] = (
+    "modalityConfigs",
+    "modality_configs",
+)
+_REWRITER_CONFIG_KEYS: tuple[str, str] = ("rewriterConfig", "rewriter_config")
+_SUMMARIZATION_CONFIG_KEYS: tuple[str, str] = (
+    "summarizationConfig",
+    "summarization_config",
+)
+_FIELD_DISABLED: str = "disabled"
+_FIELD_LOCKED: str = "locked"
+
+
+def _get_field(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
+def _read_config_strict(path: Path) -> Any:
+    try:
+        text = path.read_text("utf-8")
+        if path.suffix.lower() in YAML_EXTENSIONS:
+            return yaml.load(text, Loader=UniqueKeyYaml12SafeLoader)
+        return json.loads(text)
+    except (json.JSONDecodeError, yaml.YAMLError, OSError) as exc:
+        raise BuildError(f"{path}: invalid config: {exc}") from exc
+
+
+def _write_config(path: Path, data: dict[str, Any]) -> None:
+    if path.suffix.lower() in YAML_EXTENSIONS:
+        path.write_text(
+            yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+    else:
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _find_app_config(out_dir: Path) -> Path | None:
+    for name in APP_CONFIG_FILENAMES:
+        candidate = out_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _find_dir_resource_config(res_dir: Path) -> Path | None:
+    for suffix in CONFIG_EXTENSIONS:
+        candidate = res_dir / f"{res_dir.name}{suffix}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _iter_resource_configs(out_dir: Path, subdir: str) -> list[Path]:
+    base = out_dir / subdir
+    if not base.is_dir():
+        return []
+    found: list[Path] = []
+    for entry in sorted(base.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.is_dir():
+            cfg = _find_dir_resource_config(entry)
+            if cfg is not None:
+                found.append(cfg)
+        elif (
+            entry.is_file()
+            and entry.suffix.lower() in CONFIG_EXTENSIONS
+            and entry.stem
+        ):
+            found.append(entry)
+    return found
+
+
+def _iter_guardrail_configs(out_dir: Path) -> list[Path]:
+    base = out_dir / "guardrails"
+    if not base.is_dir():
+        return []
+    found: list[Path] = []
+    for entry in sorted(base.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.is_dir():
+            found.extend(
+                p
+                for p in sorted(entry.iterdir())
+                if not p.name.startswith(".")
+                and p.is_file()
+                and p.suffix.lower() in CONFIG_EXTENSIONS
+            )
+        elif (
+            entry.is_file()
+            and entry.suffix.lower() in CONFIG_EXTENSIONS
+            and entry.stem
+        ):
+            found.append(entry)
+    return found
+
+
+def _set_model(holder: dict[str, Any], model: str) -> None:
+    ms_key = next(
+        (k for k in MODEL_SETTINGS_KEYS if k in holder),
+        MODEL_SETTINGS_KEYS[0],
+    )
+    settings = holder.get(ms_key)
+    if settings is None:
+        settings = {}
+    elif not isinstance(settings, dict):
+        raise BuildError(
+            f"Expected '{ms_key}' to be an object/mapping, got "
+            f"{type(settings).__name__}."
+        )
+    settings[FIELD_MODEL] = model
+    holder[ms_key] = settings
+
+
+def _rewrite_config(
+    path: Path, mutator: Callable[[dict[str, Any]], bool]
+) -> None:
+    data = _read_config_strict(path)
+    if not isinstance(data, dict):
+        return
+    try:
+        changed = mutator(data)
+    except BuildError as exc:
+        raise BuildError(f"{path}: {exc}") from exc
+    if changed:
+        _write_config(path, data)
+
+
+def _pin_agent_doc(data: dict[str, Any], model: str) -> bool:
+    _set_model(data, model)
+    return True
+
+
+def _pin_agent_models(out_dir: Path, model: str) -> None:
+    app_cfg = _find_app_config(out_dir)
+    if app_cfg is not None:
+        _rewrite_config(app_cfg, lambda d: _pin_agent_doc(d, model))
+    for agent_cfg in _iter_resource_configs(out_dir, "agents"):
+        _rewrite_config(agent_cfg, lambda d: _pin_agent_doc(d, model))
+
+
+def _pin_guardrail_doc(data: dict[str, Any], model: str) -> bool:
+    changed = False
+    llm_policy = _get_field(data, _LLM_POLICY_KEYS)
+    if isinstance(llm_policy, dict):
+        _set_model(llm_policy, model)
+        changed = True
+    sec = _get_field(data, _LLM_PROMPT_SECURITY_KEYS)
+    custom = (
+        _get_field(sec, _CUSTOM_POLICY_KEYS) if isinstance(sec, dict) else None
+    )
+    if isinstance(custom, dict):
+        _set_model(custom, model)
+        changed = True
+    return changed
+
+
+def _pin_guardrail_models(out_dir: Path, model: str) -> None:
+    for path in _iter_guardrail_configs(out_dir):
+        _rewrite_config(path, lambda d: _pin_guardrail_doc(d, model))
+
+
+def _pin_modality_config(cfg: Any, model: str) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    changed = False
+    for key_pair in (_REWRITER_CONFIG_KEYS, _SUMMARIZATION_CONFIG_KEYS):
+        sub = _get_field(cfg, key_pair)
+        if isinstance(sub, dict) and sub.get(_FIELD_DISABLED) is not True:
+            _set_model(sub, model)
+            changed = True
+    return changed
+
+
+def _pin_data_store_doc(data: dict[str, Any], model: str) -> bool:
+    ds = _get_field(data, _DATA_STORE_TOOL_KEYS)
+    if not isinstance(ds, dict):
+        return False
+    modality_configs = _get_field(ds, _MODALITY_CONFIGS_KEYS)
+    if not isinstance(modality_configs, list):
+        return False
+    changed = False
+    for cfg in modality_configs:
+        if _pin_modality_config(cfg, model):
+            changed = True
+    return changed
+
+
+def _pin_data_store_models(out_dir: Path, model: str) -> None:
+    for tool_cfg in _iter_resource_configs(out_dir, "tools"):
+        _rewrite_config(tool_cfg, lambda d: _pin_data_store_doc(d, model))
+
+
+def _apply_model_pins(out_dir: Path, pins: ModelPins | None) -> None:
+    """Pins the 3 model slots CES applies (agent, guardrail, data_store)."""
+    if pins is None:
+        return
+    if pins.agent:
+        _pin_agent_models(out_dir, pins.agent)
+    if pins.guardrail:
+        _pin_guardrail_models(out_dir, pins.guardrail)
+    if pins.data_store:
+        _pin_data_store_models(out_dir, pins.data_store)
+
+
+def _apply_lock_policy(out_dir: Path, locked: bool | None) -> None:
+    """Declares the governed lock in app config (applied by ``cxas push``)."""
+    app_cfg = _find_app_config(out_dir)
+    if locked is None or app_cfg is None:
+        return
+    data = _read_config_strict(app_cfg)
+    if not isinstance(data, dict):
+        raise BuildError(f"{app_cfg}: expected mapping at top level")
+    data[_FIELD_LOCKED] = bool(locked)
+    _write_config(app_cfg, data)
+
+
 def _prepare_staging_context(
     core_dir: Path,
     staging_dir: Path,
@@ -1151,6 +1390,8 @@ def _run_staging_build(
         root_path = Path(root)
         for fname in sorted(files):
             warnings.extend(_render_single_file(root_path / fname, ctx))
+    _apply_model_pins(ctx.staging_dir, ctx.env_manifest.models)
+    _apply_lock_policy(ctx.staging_dir, ctx.env_manifest.locked)
     _validate_final_app_configs(ctx)
     slug = _write_deployment_manifest(ctx)
     _run_package_hooks(

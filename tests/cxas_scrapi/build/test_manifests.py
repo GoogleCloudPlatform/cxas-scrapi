@@ -19,12 +19,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import ValidationError
 
 from cxas_scrapi.build.manifests import (
     CHANNEL_PROFILE_TYPES,
     FORBIDDEN_APP_KEYS,
     ContentBlockCatalog,
+    EnvManifest,
     ManifestError,
+    ModelPins,
     load_manifests,
 )
 from tests.cxas_scrapi.build_fixtures import (
@@ -391,4 +394,151 @@ def test_env_manifest_directory_and_bare_template_key_raise_manifest_error(
     with pytest.raises(
         ManifestError, match=r"(?s)prod\.yaml:.*Invalid key '_template'"
     ):
+        load_manifests(tmp_path)
+
+
+def test_model_pins_validation_and_whitespace_stripping() -> None:
+    pins = ModelPins.model_validate(
+        {
+            "agent": "  gemini-3.5-flash  ",
+            "guardrail": "\tgemini-3.5-flash-lite\n",
+            "data_store": " gemini-3.5-flash-lite ",
+        }
+    )
+    assert pins.agent == "gemini-3.5-flash"
+    assert pins.guardrail == "gemini-3.5-flash-lite"
+    assert pins.data_store == "gemini-3.5-flash-lite"
+
+    for bad in (
+        {"agent": ""},
+        {"guardrail": "   "},
+        {"data_store": "\t\n"},
+        {"agent": 123},
+        {"agent": True},
+        {"unknown_slot": "gemini-3.5-flash"},
+    ):
+        with pytest.raises(ValidationError):
+            ModelPins.model_validate(bad)
+
+
+@pytest.mark.parametrize("locked_val", ["true", "false", "null"])
+def test_env_manifest_app_rejects_locked_values(
+    tmp_path: Path, locked_val: str
+) -> None:
+    _write_minimal_profile(tmp_path)
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    (envs_dir / "prod.yaml").write_text(
+        f"environment: prod\napp:\n  locked: {locked_val}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        ManifestError, match=r"(?s)prod\.yaml:.*Forbidden key 'app\.locked'"
+    ):
+        load_manifests(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "app_yaml",
+    [
+        "  modelSettings:\n    model: gemini-3.5-pro\n",
+        "  model_settings:\n    model: gemini-3.5-pro\n",
+        "  modelSettings: null\n",
+        "  model_settings: null\n",
+        "  modelSettings:\n    model: null\n",
+        "  model_settings:\n    model: null\n",
+    ],
+)
+def test_env_manifest_rejects_app_model_conflict_when_agent_pin_set(
+    tmp_path: Path, app_yaml: str
+) -> None:
+    _write_minimal_profile(tmp_path)
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    (envs_dir / "prod.yaml").write_text(
+        "environment: prod\n"
+        "models:\n"
+        "  agent: gemini-3.5-flash\n"
+        f"app:\n{app_yaml}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        ManifestError,
+        match=r"(?s)prod\.yaml:.*Conflicting key 'app\.model.*models\.agent",
+    ):
+        load_manifests(tmp_path)
+
+
+def test_env_manifest_allows_non_model_settings_and_unpinned_agent_model() -> (
+    None
+):
+    with_temp = EnvManifest.model_validate(
+        {
+            "environment": "prod",
+            "models": {"agent": "gemini-3.5-flash"},
+            "app": {"modelSettings": {"temperature": 0.2}},
+        }
+    )
+    assert with_temp.app == {"modelSettings": {"temperature": 0.2}}
+    assert with_temp.models is not None
+    assert with_temp.models.agent == "gemini-3.5-flash"
+
+    guardrail_only = EnvManifest.model_validate(
+        {
+            "environment": "prod",
+            "models": {"guardrail": "gemini-3.5-flash-lite"},
+            "app": {"modelSettings": {"model": "gemini-3.5-flash"}},
+        }
+    )
+    assert guardrail_only.app == {
+        "modelSettings": {"model": "gemini-3.5-flash"}
+    }
+
+
+@pytest.mark.parametrize(
+    "app_yaml",
+    [
+        '  modelSettings: "garbage"\n',
+        "  modelSettings: [1, 2]\n",
+        "  modelSettings: 42\n",
+        "  modelSettings: true\n",
+        '  model_settings: "garbage"\n',
+    ],
+)
+def test_env_manifest_rejects_non_mapping_model_settings_when_agent_pin_set(
+    tmp_path: Path, app_yaml: str
+) -> None:
+    _write_minimal_profile(tmp_path)
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    (envs_dir / "prod.yaml").write_text(
+        "environment: prod\n"
+        "models:\n"
+        "  agent: gemini-3.5-flash\n"
+        f"app:\n{app_yaml}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ManifestError, match=r"(?s)prod\.yaml:.*model"):
+        load_manifests(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "raw_locked",
+    ["yes", "no", '"true"', '"false"', "1", "0"],
+)
+def test_env_manifest_locked_rejects_non_boolean_yaml_values(
+    tmp_path: Path, raw_locked: str
+) -> None:
+    _write_minimal_profile(tmp_path)
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    (envs_dir / "prod.yaml").write_text(
+        f"environment: prod\nlocked: {raw_locked}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ManifestError, match=r"(?s)prod\.yaml:.*locked"):
         load_manifests(tmp_path)

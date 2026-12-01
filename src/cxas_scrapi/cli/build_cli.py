@@ -20,7 +20,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.build.builder import (
     BuildError,
@@ -28,10 +28,11 @@ from cxas_scrapi.build.builder import (
     build_all,
     build_app,
 )
-from cxas_scrapi.build.manifests import ManifestError
+from cxas_scrapi.build.manifests import ManifestError, load_manifests
 from cxas_scrapi.core.contracts import descriptor_path_for_archive
 from cxas_scrapi.core.hooks import PackageHookError
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.utils.lint_rules.polymorphic import read_deployment_metadata
 
 if TYPE_CHECKING:
     import argparse
@@ -165,3 +166,77 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--env-file", help="Custom environment.json file."
     )
     parser_package.set_defaults(func=app_package)
+
+
+def _check_channel_context_error(
+    loaded: Any,
+    profile_id: str | None,
+    channel: str | None,
+    app_root: Path,
+) -> str | None:
+    if channel is None:
+        return None
+    if not channel.strip():
+        return "Channel must be a non-empty string."
+    eff_profile = profile_id
+    if not eff_profile:
+        eff_profile, _ = read_deployment_metadata(app_root)
+    policy = loaded.policies.get(eff_profile) if eff_profile else None
+    if policy is not None and channel not in policy.channels:
+        return (
+            f"Unknown channel '{channel}' for profile '{eff_profile}'. "
+            f"Known channels: {sorted(policy.channels)}"
+        )
+    return None
+
+
+def _check_manifests_context_error(
+    manifests_dir: Path,
+    profile_id: str | None,
+    channel: str | None,
+    app_root: Path,
+) -> str | None:
+    if not manifests_dir.is_dir():
+        return f"Manifests directory not found: {manifests_dir}"
+    try:
+        loaded = load_manifests(manifests_dir)
+    except ManifestError as exc:
+        return f"Failed to load manifests from '{manifests_dir}': {exc}"
+    if profile_id is not None:
+        if not profile_id.strip():
+            return "Profile ID must be a non-empty string."
+        if profile_id not in loaded.profiles:
+            return (
+                f"Unknown profile '{profile_id}'. Known profiles: "
+                f"{sorted(loaded.profiles)}"
+            )
+    return _check_channel_context_error(loaded, profile_id, channel, app_root)
+
+
+def validate_lint_profile_context(
+    context: Any, app_root: Path, *, json_output: bool
+) -> None:
+    """Validate ``--manifests-dir``/``--profile``/``--channel`` for ``cxas lint``."""
+    if context.manifests_dir is None:
+        return
+    manifests_err = _check_manifests_context_error(
+        context.manifests_dir, context.profile_id, context.channel, app_root
+    )
+    if not manifests_err:
+        return
+    if json_output:
+        print(
+            json.dumps(
+                [
+                    {
+                        "file": str(context.manifests_dir),
+                        "severity": "error",
+                        "rule_id": "SETUP",
+                        "message": manifests_err,
+                    }
+                ]
+            )
+        )
+    else:
+        print(f"ERROR: {manifests_err}", file=sys.stderr)
+    sys.exit(1)

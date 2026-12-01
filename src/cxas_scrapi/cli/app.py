@@ -29,6 +29,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.core.contracts import (
@@ -47,6 +49,12 @@ from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
     resolve_env_booleans_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
+)
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    YAML_EXTENSIONS,
+    load_config_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -632,6 +640,98 @@ def app_push(args: argparse.Namespace) -> str | None:
     )
 
 
+def _find_app_config_file(app_dir: Path) -> Path | None:
+    """Return the app's root config file (app.json, app.yaml, or app.yml)."""
+    for name in APP_CONFIG_FILENAMES:
+        candidate = app_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _bundle_lock_policy(app_dir: str) -> bool | None:
+    """Return explicit governed lock policy (`True`/`False`) or `None`."""
+    cfg = _find_app_config_file(Path(app_dir))
+    if cfg is None:
+        return None
+    try:
+        data = load_config_text(
+            cfg, cfg.read_text(encoding="utf-8"), yaml12=True
+        )
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_locked = data.get("locked")
+    return raw_locked if isinstance(raw_locked, bool) else None
+
+
+def _clear_staged_app_lock(staged_dir: Path) -> None:
+    """Set ``locked: false`` in staged ``app.json`` / ``app.yaml`` for import."""
+    cfg = _find_app_config_file(staged_dir)
+    if cfg is None:
+        return
+    text = cfg.read_text(encoding="utf-8")
+    staged_data = load_config_text(cfg, text, yaml12=True)
+    if not isinstance(staged_data, dict):
+        return
+    staged_data["locked"] = False
+    if cfg.suffix.lower() in YAML_EXTENSIONS:
+        cfg.write_text(
+            yaml.safe_dump(staged_data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+    else:
+        cfg.write_text(
+            json.dumps(staged_data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+
+def _is_app_locked(apps_client: Apps | None, app_name: str) -> bool:
+    """True when the remote CES app currently has locked=True."""
+    if apps_client is None:
+        return False
+    try:
+        return getattr(apps_client.get_app(app_name), "locked", False) is True
+    except Exception as e:  # noqa: BLE001
+        print(f"Warning: could not read lock state of {app_name}: {e}")
+        return False
+
+
+def _unlock_live_app_for_import(
+    apps_client: Apps,
+    target_app_name: str | None,
+    desired_lock: bool | None,
+    was_locked: bool,
+) -> str | None:
+    if not (was_locked and target_app_name):
+        return None
+    reason = (
+        "unlocking it (bundle declares locked=false)..."
+        if desired_lock is False
+        else "unlocking it for import (it will be re-locked afterwards)..."
+    )
+    print(f"Target app {target_app_name} is locked; {reason}")
+    apps_client.update_app(target_app_name, locked=False)
+    return target_app_name
+
+
+def _restore_push_lock(
+    apps_client: Apps | None, relock_target: str | None
+) -> None:
+    if not (relock_target and apps_client is not None):
+        return
+    print(f"Push did not complete; restoring lock on {relock_target}...")
+    try:
+        apps_client.update_app(relock_target, locked=True)
+    except Exception as relock_err:  # noqa: BLE001
+        print(
+            f"ERROR: failed to restore lock on {relock_target}: {relock_err}",
+            file=sys.stderr,
+        )
+
+
 def _app_push(
     app_dir: str,
     apps_client: Apps = None,
@@ -652,6 +752,8 @@ def _app_push(
             "YAML 1.2 and deterministic uploads, use 'cxas package' + "
             "'cxas push --archive <zip>'."
         )
+    desired_lock = _bundle_lock_policy(app_dir)
+    relock_target: str | None = None
     temp_dir = tempfile.mkdtemp()
     temp_zip = tempfile.mktemp(suffix=".zip")
     inner_dir = os.path.join(temp_dir, "agent")
@@ -683,6 +785,13 @@ def _app_push(
                     shutil.copytree(src_path, dst_path)
                 else:
                     shutil.copy2(src_path, dst_path)
+
+        if desired_lock is True:
+            print(
+                "Bundle declares locked=true (governed lock): importing with "
+                "locked=false and applying the lock after import."
+            )
+            _clear_staged_app_lock(Path(inner_dir))
 
         # Inject explicit env_file if provided
         env_file_missing = False
@@ -751,6 +860,14 @@ def _app_push(
         with open(temp_zip, "rb") as f:
             app_content = f.read()
 
+        # Package and validate the local bundle before mutating remote lock.
+        was_locked = bool(target_app_name) and _is_app_locked(
+            apps_client, target_app_name
+        )
+        relock_target = _unlock_live_app_for_import(
+            apps_client, target_app_name, desired_lock, was_locked
+        )
+
         # If no target is specified, the SDK creates a new app with the
         # provided display_name.
         print("Uploading to CES...")
@@ -773,6 +890,11 @@ def _app_push(
         app_name = _handle_import_result(
             result, "pushed to" if identifier else "pushed"
         )
+        should_lock_after = desired_lock is True or (
+            desired_lock is None and was_locked
+        )
+        if should_lock_after and app_name:
+            relock_target = app_name
 
         if args and getattr(args, "create_version", False) and app_name:
             print(f"Creating version for {app_name}...")
@@ -796,6 +918,14 @@ def _app_push(
             )
             args.created_version_name = version_name
 
+        if should_lock_after and app_name:
+            print(f"Locking app {app_name} (locked=true)...")
+            relock_target = None
+            apps_client.update_app(app_name, locked=True)
+            print(f"App {app_name} is locked.")
+        else:
+            relock_target = None
+
         return app_name
 
     except Exception as e:
@@ -806,6 +936,7 @@ def _app_push(
             os.remove(temp_zip)
         if os.path.exists(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
+        _restore_push_lock(apps_client, relock_target)
 
 
 def app_create(args: argparse.Namespace) -> None:
@@ -959,6 +1090,27 @@ def apps_get(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _configure_lint_profile_context(
+    context: Any,
+    args: argparse.Namespace,
+    app_root: Path,
+    *,
+    json_output: bool,
+) -> None:
+    """Populate profile/channel lint context; validation is injected by main."""
+    if not is_profiles_enabled():
+        return
+    manifests_arg = getattr(args, "manifests_dir", None)
+    context.manifests_dir = (
+        Path(manifests_arg).resolve() if manifests_arg else None
+    )
+    context.profile_id = getattr(args, "profile", None)
+    context.channel = getattr(args, "channel", None)
+    validate = getattr(args, "validate_lint_profile_context", None)
+    if validate is not None:
+        validate(context, app_root, json_output=json_output)
+
+
 def app_lint(args: argparse.Namespace) -> None:
     """Handles the 'lint' command."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
@@ -1040,8 +1192,6 @@ def app_lint(args: argparse.Namespace) -> None:
                 "Use --app-dir to specify the app location."
             )
         else:
-            import json  # noqa: PLC0415
-
             print(
                 json.dumps(
                     [
@@ -1067,6 +1217,9 @@ def app_lint(args: argparse.Namespace) -> None:
         discovery,
         model_override=model_override,
         env_file=resolved_env_file,
+    )
+    _configure_lint_profile_context(
+        context, args, discovery.app_root, json_output=json_output
     )
 
     if not json_output:

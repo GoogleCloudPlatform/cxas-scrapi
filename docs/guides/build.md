@@ -66,6 +66,8 @@ tts_voices:
   en:
     voice: en-US-Standard-A
     speaking_rate: 1.0
+forbidden_tokens:
+  - LegacyProfile
 ```
 
 ### `profiles/profile_1/channel_policy.yaml`
@@ -97,6 +99,11 @@ config overrides (`app:`). Template values may use `{profile}`,
 
 ```yaml
 environment: prod
+locked: true
+models:
+  agent: gemini-3.5-flash
+  guardrail: gemini-3.5-flash-lite
+  data_store: gemini-3.5-flash-lite
 templates:
   gcp_project: example-prod-{profile_slug}-{env}
   api: https://api.example.com/{env}/{service}
@@ -111,6 +118,18 @@ app:
     inactivityTimeout: 300s
 ```
 
+- **`models:`** (optional) pins explicit GA model IDs across the three slots
+  CES applies (`agent` for `app.json` and agent configs, `guardrail` for LLM
+  policy and prompt-security judges, and `data_store` for enabled data-store
+  rewriter/summarizer configs). When `models.agent` is set, `app:` cannot set
+  or null `modelSettings.model` (non-`model` subfields such as `temperature`
+  remain allowed, and `models:` pins are applied last).
+- **`locked: true`** (optional) declares governed lock policy in built
+  `app.json`. When pushing a locked bundle (or pushing to an already-locked
+  CES app), `cxas push` unlocks the target if needed, imports with
+  `locked=false`, creates an optional version, and applies `locked=true` via
+  `UpdateApp` (restoring the lock if import fails).
+
 `cxas build` always validates the final `app.{json,yaml,yml}` config against the
 CES `App` proto schema (`V001`), attributing errors to `core/app.*` or
 `envs/<env>.yaml`. Canonical camelCase CES `App` field names are required (for
@@ -123,6 +142,9 @@ deterministic order (later layers win):
    before merging)
 3. Profile-derived settings (`rootAgent` from channel `entry_agent`,
    `audioProcessingConfig.synthesizeSpeechConfigs`, and `languageSettings`)
+4. `envs/<env>.yaml` `models:` pins (applied after `app:` overrides, preserving
+   sibling `modelSettings` fields)
+5. `envs/<env>.yaml` `locked:` policy (applied before final `V001` validation)
 
 Merge semantics for `app:`:
 
@@ -199,6 +221,16 @@ as `NO`, `no`, `yes`, `on`, and `off` stay strings). Ordinary `cxas push` and
 ordinary `cxas push` detects a `cxas build` output directory
 (`.cxas-build-output`), it prints a hint to use `cxas package` +
 `cxas push --archive <zip>` for YAML 1.2 and deterministic uploads.
+
+Lint a built profile/channel app with polymorphic rules `P001`–`P005` (requires `CXAS_EXPERIMENTAL_PROFILES=1` for `P001`–`P005` and the `--manifests-dir`, `--profile`, and `--channel` flags):
+
+```bash
+CXAS_EXPERIMENTAL_PROFILES=1 cxas lint \
+  --app-dir dist/profile_1/web \
+  --manifests-dir manifests/
+```
+
+Pass `--profile` and `--channel` to override the metadata in `deployments/*.yaml`.
 
 ## Placeholders and Conditional Blocks
 

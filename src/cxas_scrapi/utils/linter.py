@@ -160,6 +160,13 @@ def _collect_identifiers_from_dict(
         known.add(cfg_name.rsplit("/", 1)[-1])
 
 
+# CES built-in system tools: referenced by name in an agent's ``tools`` list,
+# with no ``tools/<name>/`` directory in the export (CES exports them the same
+# way). Single source of truth for lint's known-tool checks (A005, S002, P004).
+CES_PLATFORM_SYSTEM_TOOLS: frozenset[str] = frozenset(
+    {"end_session", "customize_response"}
+)
+
 # ── Severity ─────────────────────────────────────────────────────────────
 
 
@@ -317,6 +324,7 @@ class Rule(ABC):
     target: str = ""
     models: list[str] | None = None
     experimental: bool = False
+    requires_profiles: bool = False
 
     def is_applicable_for_model(self, model: str | None) -> bool:
         """Check if this rule is applicable for the given model.
@@ -410,9 +418,18 @@ def rule(
     return decorator
 
 
+def _is_rule_active(rule_obj: Rule) -> bool:
+    """Return True when a rule is active under current feature flags."""
+    return not rule_obj.requires_profiles or is_profiles_enabled()
+
+
 def get_registered_rules() -> dict[str, list[Rule]]:
-    """Return all auto-registered rules, keyed by category."""
-    return dict(_RULE_REGISTRY)
+    """Return all active auto-registered rules, keyed by category."""
+    return {
+        cat: active
+        for cat, rules in _RULE_REGISTRY.items()
+        if (active := [r for r in rules if _is_rule_active(r)])
+    }
 
 
 def reset_registry() -> None:
@@ -438,7 +455,7 @@ class LintContext:
     all_tool_names: set = field(default_factory=set)
     all_tool_dirs: dict = field(default_factory=dict)
     platform_tools: set = field(
-        default_factory=lambda: {"end_session", "customize_response"}
+        default_factory=lambda: set(CES_PLATFORM_SYSTEM_TOOLS)
     )
     options: dict = field(default_factory=dict)
     bypass_tool_prefixes: set = field(default_factory=set)
@@ -452,6 +469,12 @@ class LintContext:
     resource_manifests: dict[
         str, dict[str, tuple[Path, dict[str, typing.Any] | None]]
     ] = field(default_factory=dict)
+    # Profile-Based Build context for polymorphic rules (P001-P005). Profile and
+    # channel default to the built bundle's deployments/*.yaml written by
+    # `cxas build`; manifests_dir points at the build manifests root.
+    manifests_dir: Path | None = None
+    profile_id: str | None = None
+    channel: str | None = None
 
     @property
     def all_known_tools(self) -> set:
@@ -619,12 +642,18 @@ class RuleRegistry:
 
     def get(self, rule_id: str) -> Rule | None:
         for (rid, _cat), r in self._rules.items():
-            if rid == rule_id:
+            if rid == rule_id and _is_rule_active(r):
                 return r
         return None
 
     def all_rules(self) -> list[Rule]:
-        return sorted(self._rules.values(), key=lambda r: (r.id, r.category))
+        return [
+            r
+            for r in sorted(
+                self._rules.values(), key=lambda r: (r.id, r.category)
+            )
+            if _is_rule_active(r)
+        ]
 
     def rules_for_category(self, category: str) -> list[Rule]:
         return [r for r in self.all_rules() if r.category == category]
@@ -1318,6 +1347,8 @@ def run_rules(
     """Run lint rules against discovered files."""
 
     def should_run(rule_obj: typing.Any) -> bool:
+        if not _is_rule_active(rule_obj):
+            return False
         if rule_obj.experimental and not is_profiles_enabled():
             return False
         if specific_rules and rule_obj.id not in specific_rules:
@@ -1454,3 +1485,34 @@ def run_rules(
             files = target_files.get(target_name, {})
             if files:
                 _lint_files(rules, files)
+
+
+def collect_lint_report(
+    app_dir: Path,
+    *,
+    manifests_dir: Path | None = None,
+    profile: str | None = None,
+    channel: str | None = None,
+    rule_options: dict[str, dict] | None = None,
+) -> "LintReport":
+    """Runs every registered lint rule on ``app_dir`` and returns the report.
+
+    Mirrors the full-app path of ``cxas lint`` (loading ``cxaslint.yaml`` if
+    present) with optional Profile-Based Build context for ``P001``-``P005``.
+    """
+    project_root = Path(app_dir).resolve()
+    config = LintConfig.load(project_root)
+    if rule_options:
+        config.options = {**config.options, **rule_options}
+    discovery = Discovery(
+        project_root / config.app_dir, project_root / config.evals_dir
+    )
+    context = build_context(project_root, config, discovery)
+    context.manifests_dir = (
+        Path(manifests_dir).resolve() if manifests_dir else None
+    )
+    context.profile_id = profile
+    context.channel = channel
+    report = LintReport()
+    run_rules(build_registry(), config, context, discovery, report)
+    return report
