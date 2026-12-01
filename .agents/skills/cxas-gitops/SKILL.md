@@ -88,6 +88,11 @@ title lint, `profile validate` and `cxas lint` for everyone, but the `evals`
 job (GCP auth + `ci-test`) only runs for same-repo PRs. GitLab runs
 `pr_snapshot_evals` only when the pipeline runs in the target project.
 
+### Required GitHub Secrets (`--provider github`)
+
+- `GCP_WORKLOAD_IDENTITY_PROVIDER` & `GCP_SERVICE_ACCOUNT`: Required for GCP OIDC auth in `cxas_ci.yml` (`evals`), `cxas_release.yml`, and `cxas_cleanup.yml` (also add both as Dependabot secrets so bump PRs pass `evals`).
+- `CXAS_PROMOTE_TOKEN` (`--model branches` only): Fine-grained PAT (`Contents: Read`, `Pull requests: Read & write`) or GitHub App token so `cxas_promote.yml` opens promotion PRs that auto-trigger `cxas_ci.yml` (falls back to `GITHUB_TOKEN` with a notice if unset).
+
 ## 4. Protected Release & Instant Rollback
 
 ```bash
@@ -103,7 +108,7 @@ cxas push \
 cxas deployments promote --profile prod --version v1.2.0
 
 # Instant rollback if production regresses
-cxas rollback --profile prod --deployment live --version v1.1.0 --allow-protected
+cxas rollback --profile prod --deployment primary --version v1.1.0 --allow-protected
 ```
 
 ## Troubleshooting

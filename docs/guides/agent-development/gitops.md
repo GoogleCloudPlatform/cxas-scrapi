@@ -65,6 +65,16 @@ This creates:
 - **Fork PRs/MRs:** Pull requests from forks get no OIDC token or repository secrets, so the GitHub PR gate is split into a credential-free `lint` job (PR title lint, `cxas profile validate`, `cxas lint`, `contents: read` only) that runs for every PR, and an `evals` job (`id-token: write`, GCP auth + `cxas ci-test` snapshot evals) that runs only when `github.event.pull_request.head.repo.full_name == github.repository`. Fork PRs get a `::notice::` explaining that a maintainer must run the authenticated evals (for example by pushing the branch to the main repo). The cleanup workflow skips fork PR closes the same way. On GitLab, `pr_snapshot_evals` only runs when the MR pipeline runs in the target project (`$CI_PROJECT_ID == $CI_MERGE_REQUEST_PROJECT_ID`), so maintainers can still [run the pipeline in the parent project](https://docs.gitlab.com/ee/ci/pipelines/merge_request_pipelines.html#run-pipelines-in-the-parent-project) for fork MRs. Dependabot PRs on GitHub only see [Dependabot secrets](https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions#accessing-secrets), so add `GCP_WORKLOAD_IDENTITY_PROVIDER` / `GCP_SERVICE_ACCOUNT` there too if you rely on the default secret references.
 - **Opt-in contract & variable governance:** Uncomment `require_agent_contracts: true` (rule `S021`) or `allowed_variable_prefixes` (rule `V107`) in `cxaslint.yaml` when your team is ready to enforce sub-agent contract docs or session variable naming conventions. Both rules are completely silent by default.
 
+### Required GitHub Secrets (`--provider github`)
+
+Add these under **Settings → Secrets and variables → Actions** (and also under **Dependabot secrets** for the two GCP secrets so Dependabot PRs pass `evals`):
+
+| Secret | Used By | Setup / Permissions |
+|--------|---------|---------------------|
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | `cxas_ci.yml` (`evals`), `cxas_release.yml`, `cxas_cleanup.yml` | GCP Workload Identity Pool OIDC provider trusting `https://token.actions.githubusercontent.com` for this repo. |
+| `GCP_SERVICE_ACCOUNT` | Same as above | GCP service account with CES access bound to the Workload Identity provider (`roles/iam.workloadIdentityUser`). |
+| `CXAS_PROMOTE_TOKEN` | `cxas_promote.yml` (`--model branches` only) | Fine-grained PAT (`Contents: Read`, `Pull requests: Read and write` scoped to this repo) or GitHub App token so weekly promotion PRs auto-trigger `cxas_ci.yml`. Falls back to `GITHUB_TOKEN` with a notice if unset. |
+
 ---
 
 ## 2. Zero-Stash Developer Loop (`--profile` & `workspace`)
