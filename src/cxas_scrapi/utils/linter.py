@@ -35,130 +35,6 @@ from pathlib import Path
 
 import yaml
 
-from cxas_scrapi.utils.env_vars import (
-    extract_openapi_schema_file_ref,
-    is_openapi_schema_file,
-    resolve_confined_manifest_ref,
-)
-from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
-    CONFIG_EXTENSIONS,
-    YAML_EXTENSIONS,
-    load_config_text,
-)
-
-_CONFIG_PARSE_ERRORS = (
-    OSError,
-    UnicodeDecodeError,
-    json.JSONDecodeError,
-    yaml.YAMLError,
-)
-_RESOURCE_CATEGORIES: tuple[str, ...] = (
-    "agents",
-    "tools",
-    "toolsets",
-    "guardrails",
-)
-
-
-def _find_resource_config_file(resource_dir: Path) -> Path | None:
-    """Return ``<dir>/<dir>.{json,yaml,yml}`` in precedence order, or None."""
-    for ext in CONFIG_EXTENSIONS:
-        candidate = resource_dir / f"{resource_dir.name}{ext}"
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _load_dict_config_file(path: Path) -> dict[str, typing.Any] | None:
-    """Load ``path`` via ``load_config_text``, returning a dict or ``None``."""
-    try:
-        data = load_config_text(path, path.read_text(encoding="utf-8"))
-    except _CONFIG_PARSE_ERRORS:
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def as_list(value: typing.Any) -> list[typing.Any]:
-    """Return ``value`` if it is a list, else ``[]``.
-
-    Malformed configs (``tools: 3``, YAML ``tools:`` -> ``None``) are reported
-    by the schema rules; structural helpers must not crash on them.
-    """
-    return value if isinstance(value, list) else []
-
-
-def _extract_variable_schema(
-    app_cfg: dict[str, typing.Any],
-) -> dict[str, dict[str, typing.Any]]:
-    """Extract ``{var_name: schema_dict}`` from parsed app config."""
-    decls = [
-        *as_list(
-            app_cfg.get("variableDeclarations")
-            or app_cfg.get("variable_declarations")
-        ),
-        *as_list(
-            app_cfg.get("predefinedVariableDeclarations")
-            or app_cfg.get("predefined_variable_declarations")
-        ),
-    ]
-    schema: dict[str, dict[str, typing.Any]] = {}
-    for decl in decls:
-        if not isinstance(decl, dict):
-            continue
-        name, decl_schema = decl.get("name"), decl.get("schema")
-        if isinstance(name, str) and name:
-            schema[name] = decl_schema if isinstance(decl_schema, dict) else {}
-    return schema
-
-
-def _scan_category_manifests(
-    app_root: Path, category: str
-) -> dict[str, tuple[Path, dict[str, typing.Any] | None]]:
-    """Return ``{name: (config_path, parsed_dict)}`` under ``category``."""
-    parent = app_root / category
-    if not parent.is_dir():
-        return {}
-    manifests: dict[str, tuple[Path, dict[str, typing.Any] | None]] = {}
-    for entry in sorted(parent.iterdir()):
-        if entry.name.startswith("."):
-            continue
-        if entry.is_dir():
-            cfg_path = _find_resource_config_file(entry)
-            if cfg_path is not None:
-                manifests[entry.name] = (
-                    cfg_path,
-                    _load_dict_config_file(cfg_path),
-                )
-        elif (
-            entry.is_file()
-            and entry.suffix.lower() in CONFIG_EXTENSIONS
-            and entry.stem
-            and not (
-                category in ("tools", "toolsets")
-                and is_openapi_schema_file(entry)
-            )
-        ):
-            manifests.setdefault(
-                entry.stem, (entry, _load_dict_config_file(entry))
-            )
-    return manifests
-
-
-def _collect_identifiers_from_dict(
-    cfg: dict[str, typing.Any] | None, known: set[str]
-) -> None:
-    if not isinstance(cfg, dict):
-        return
-    disp = cfg.get("displayName") or cfg.get("display_name")
-    if isinstance(disp, str) and disp:
-        known.add(disp)
-    cfg_name = cfg.get("name")
-    if isinstance(cfg_name, str) and cfg_name:
-        known.add(cfg_name)
-        known.add(cfg_name.rsplit("/", 1)[-1])
-
-
 # ── Severity ─────────────────────────────────────────────────────────────
 
 
@@ -445,135 +321,10 @@ class LintContext:
     agent_to_parents: dict[str, set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
-    app_config: dict[str, typing.Any] | None = None
-    variable_schema: dict[str, dict[str, typing.Any]] | None = None
-    resource_manifests: dict[
-        str, dict[str, tuple[Path, dict[str, typing.Any] | None]]
-    ] = field(default_factory=dict)
 
     @property
     def all_known_tools(self) -> set:
         return self.all_tool_names | self.platform_tools
-
-    def resolve_app_root(self, file_path: Path | None = None) -> Path | None:
-        """Resolve the app root directory for this context."""
-        if self.app_root is not None and self.app_root.exists():
-            return self.app_root
-        # A direct app config wins, then the file's own app root, and only
-        # then a (sorted) scan of app_dir children: in multi-app workspaces
-        # a sibling app must never shadow ``file_path``'s app.
-        found = (
-            self._direct_app_dir_root()
-            or self._infer_root_from_path(file_path)
-            or self._scan_app_dir_children()
-        )
-        if found is not None:
-            return found
-        return self.app_dir if file_path is not None else None
-
-    @staticmethod
-    def _has_app_config(directory: Path) -> bool:
-        return any((directory / n).exists() for n in APP_CONFIG_FILENAMES)
-
-    def _direct_app_dir_root(self) -> Path | None:
-        if self.app_dir is None or not self.app_dir.exists():
-            return None
-        return self.app_dir if self._has_app_config(self.app_dir) else None
-
-    def _scan_app_dir_children(self) -> Path | None:
-        if self.app_dir is None or not self.app_dir.is_dir():
-            return None
-        for child in sorted(self.app_dir.iterdir()):
-            if (
-                child.is_dir()
-                and not child.name.startswith(".")
-                and self._has_app_config(child)
-            ):
-                return child
-        return None
-
-    def _infer_root_from_path(self, file_path: Path | None) -> Path | None:
-        if file_path is None:
-            return None
-        if file_path.name in APP_CONFIG_FILENAMES:
-            return file_path.parent
-        for parent in file_path.parents:
-            if self.app_dir is not None and parent == self.app_dir:
-                break
-            if self._has_app_config(parent):
-                return parent
-            if parent.name in _RESOURCE_CATEGORIES:
-                return parent.parent
-        return None
-
-    def get_app_config(self) -> dict[str, typing.Any]:
-        """Return parsed app config dict (from catalog or disk fallback)."""
-        if self.app_config is not None:
-            return self.app_config
-        root = self.resolve_app_root()
-        if root is not None:
-            for name in APP_CONFIG_FILENAMES:
-                cfg_path = root / name
-                if cfg_path.exists():
-                    return _load_dict_config_file(cfg_path) or {}
-        return {}
-
-    def get_variable_schema(self) -> dict[str, dict[str, typing.Any]]:
-        """Return ``{var_name: schema_dict}`` (from catalog or disk)."""
-        if self.variable_schema is not None:
-            return self.variable_schema
-        return _extract_variable_schema(self.get_app_config())
-
-    def get_category_manifests(
-        self, category: str, file_path: Path | None = None
-    ) -> dict[str, tuple[Path, dict[str, typing.Any] | None]]:
-        """Return ``{name: (path, parsed_dict)}`` for a resource category."""
-        if category in self.resource_manifests:
-            return self.resource_manifests[category]
-        root = self.resolve_app_root(file_path)
-        return (
-            _scan_category_manifests(root, category) if root is not None else {}
-        )
-
-    def get_resource_config(
-        self, category: str, resource_dir: Path
-    ) -> tuple[dict[str, typing.Any] | None, Path | None]:
-        """Return ``(parsed_dict, config_path)`` for one resource path."""
-        if resource_dir.is_file():
-            if category in self.resource_manifests:
-                entry = self.resource_manifests[category].get(resource_dir.stem)
-                if entry is not None and entry[0] == resource_dir:
-                    return entry[1], entry[0]
-            return _load_dict_config_file(resource_dir), resource_dir
-        if category in self.resource_manifests:
-            entry = self.resource_manifests[category].get(resource_dir.name)
-            if entry is not None:
-                cfg_path, cfg_data = entry
-                if cfg_path.parent == resource_dir:
-                    return cfg_data, cfg_path
-        cfg_path = _find_resource_config_file(resource_dir)
-        if cfg_path is None:
-            return None, None
-        return _load_dict_config_file(cfg_path), cfg_path
-
-    def known_resource_names(
-        self, category: str, file_path: Path | None = None
-    ) -> set[str]:
-        """Return valid identifiers (dir, stem, displayName, name)."""
-        known: set[str] = set()
-        manifests = self.get_category_manifests(category, file_path)
-        for entry_name, (_cfg_path, cfg_data) in manifests.items():
-            known.add(entry_name)
-            known.add(entry_name.replace("_", " "))
-            _collect_identifiers_from_dict(cfg_data, known)
-        root = self.resolve_app_root(file_path)
-        parent = (root / category) if root is not None else None
-        if parent is not None and parent.is_dir():
-            for entry in parent.iterdir():
-                if not entry.name.startswith(".") and entry.is_dir():
-                    known.add(entry.name)
-                    known.add(entry.name.replace("_", " "))
-        return known
 
     def get_model_for_agent(self, agent_name: str) -> str | None:
         """Get agent-configured model (or fallback to app-level model)."""
@@ -759,25 +510,22 @@ class Discovery:
         self.limit_tools = limit_tools
         self.app_root = self._find_app_root()
 
-    _APP_CONFIG_NAMES = APP_CONFIG_FILENAMES
-
     def _find_app_root(self) -> Path | None:
         """Find the actual app root directory.
 
         Handles two layouts:
-        - Direct: ``app_dir`` itself contains ``app.json``, ``app.yaml``,
-          or ``app.yml``
+        - Direct: ``app_dir`` itself contains ``app.json``/``app.yaml``
         - Nested: ``app_dir/<name>/`` contains the app (gecx-skills convention)
         """
         if not self.app_dir.exists():
             return None
-        if any(
-            (self.app_dir / name).exists() for name in self._APP_CONFIG_NAMES
-        ):
+        if (self.app_dir / "app.json").exists() or (
+            self.app_dir / "app.yaml"
+        ).exists():
             return self.app_dir
         for d in self.app_dir.iterdir():
             if d.is_dir() and not d.name.startswith("."):  # noqa: SIM102
-                if any((d / name).exists() for name in self._APP_CONFIG_NAMES):
+                if (d / "app.json").exists() or (d / "app.yaml").exists():
                     return d
         return None
 
@@ -807,53 +555,33 @@ class Discovery:
                 if inst.exists():
                     result[d.name] = inst
                 else:
-                    cfg_file = _find_resource_config_file(d)
-                    if cfg_file is not None:
-                        result[d.name] = cfg_file
+                    json_file = d / f"{d.name}.json"
+                    if json_file.exists():
+                        result[d.name] = json_file
         return result
 
-    @staticmethod
-    def _resolve_tool_dir_entry(tool_dir: Path) -> Path | None:
-        code = tool_dir / "python_function" / "python_code.py"
-        if code.exists():
-            return code
-        cfg = _find_resource_config_file(tool_dir)
-        if cfg is not None:
-            return cfg
-        for ext in CONFIG_EXTENSIONS:
-            matches = sorted(tool_dir.glob(f"*{ext}"))
-            if matches:
-                return matches[0]
-        return None
-
     def discover_tools(self) -> dict[str, Path]:
-        """Return ``{tool_name: code_or_manifest_path}`` for all tools."""
+        """Return ``{tool_name: code_path}`` for all tools."""
         if not self.app_root:
             return {}
         tools_dir = self.app_root / "tools"
         if not tools_dir.exists():
             return {}
-        result: dict[str, Path] = {}
-        for entry in sorted(tools_dir.iterdir()):
-            if entry.name.startswith("."):
-                continue
-            if entry.is_dir():
+        result = {}
+        for d in sorted(tools_dir.iterdir()):
+            if d.is_dir():
                 if (
                     self.limit_tools is not None
-                    and entry.name not in self.limit_tools
+                    and d.name not in self.limit_tools
                 ):
                     continue
-                target = self._resolve_tool_dir_entry(entry)
-                if target is not None:
-                    result[entry.name] = target
-            elif (
-                entry.is_file()
-                and entry.suffix.lower() in CONFIG_EXTENSIONS
-                and entry.stem
-                and (self.limit_tools is None or entry.stem in self.limit_tools)
-                and not is_openapi_schema_file(entry)
-            ):
-                result.setdefault(entry.stem, entry)
+                code = d / "python_function" / "python_code.py"
+                if code.exists():
+                    result[d.name] = code
+                else:
+                    json_files = list(d.glob("*.json"))
+                    if json_files:
+                        result[d.name] = json_files[0]
         return result
 
     def discover_callbacks(self) -> list[tuple[str, str, str, Path]]:
@@ -915,10 +643,10 @@ class Discovery:
         return result
 
     def discover_app_config(self) -> Path | None:
-        """Return path to ``app.json``, ``app.yaml``, or ``app.yml``."""
+        """Return path to ``app.json`` or ``app.yaml``."""
         if not self.app_root:
             return None
-        for name in self._APP_CONFIG_NAMES:
+        for name in ("app.json", "app.yaml"):
             p = self.app_root / name
             if p.exists():
                 return p
@@ -929,16 +657,23 @@ class Discovery:
         app_cfg = self.discover_app_config()
         if not app_cfg or not app_cfg.exists():
             return None
-        data = _load_dict_config_file(app_cfg) or {}
-        model_settings = (
-            data.get("modelSettings") or data.get("model_settings") or {}
-        )
-        if isinstance(model_settings, dict):
-            return model_settings.get("model")
+        try:
+            content = app_cfg.read_text()
+            if app_cfg.suffix == ".json":
+                data = json.loads(content)
+            else:
+                data = yaml.safe_load(content) or {}
+            model_settings = (
+                data.get("modelSettings") or data.get("model_settings") or {}
+            )
+            if isinstance(model_settings, dict):
+                return model_settings.get("model")
+        except Exception:
+            pass
         return None
 
     def discover_agent_configs(self) -> dict[str, Path]:
-        """Return ``{agent_name: config_path}`` for all agent configs."""
+        """Return ``{agent_name: json_path}`` for all agent configs."""
         if not self.app_root:
             return {}
         agents_dir = self.app_root / "agents"
@@ -952,9 +687,9 @@ class Discovery:
                     and d.name not in self.limit_agents
                 ):
                     continue
-                cfg_file = _find_resource_config_file(d)
-                if cfg_file is not None:
-                    result[d.name] = cfg_file
+                json_file = d / f"{d.name}.json"
+                if json_file.exists():
+                    result[d.name] = json_file
         return result
 
     def discover_agent_models(self) -> dict[str, str]:
@@ -962,14 +697,19 @@ class Discovery:
         configs = self.discover_agent_configs()
         result = {}
         for name, path in configs.items():
-            data = _load_dict_config_file(path)
-            if not data:
-                continue
-            model_settings = (
-                data.get("modelSettings") or data.get("model_settings") or {}
-            )
-            if isinstance(model_settings, dict) and model_settings.get("model"):
-                result[name] = model_settings["model"]
+            try:
+                data = json.loads(path.read_text())
+                model_settings = (
+                    data.get("modelSettings")
+                    or data.get("model_settings")
+                    or {}
+                )
+                if isinstance(model_settings, dict) and model_settings.get(
+                    "model"
+                ):
+                    result[name] = model_settings["model"]
+            except Exception:
+                pass
         return result
 
     def _discover_resource_dirs(self, subdir: str) -> dict[str, Path]:
@@ -984,25 +724,6 @@ class Discovery:
             return {}
         return {d.name: d for d in sorted(parent.iterdir()) if d.is_dir()}
 
-    def discover_tool_configs(self) -> dict[str, Path]:
-        """Return ``{name: dir_or_file_path}`` for tool dirs and flat tools."""
-        result = self._discover_resource_dirs("tools")
-        if not self.app_root:
-            return result
-        tools_dir = self.app_root / "tools"
-        if not tools_dir.is_dir():
-            return result
-        for entry in sorted(tools_dir.iterdir()):
-            if (
-                not entry.name.startswith(".")
-                and entry.is_file()
-                and entry.suffix.lower() in CONFIG_EXTENSIONS
-                and entry.stem
-                and not is_openapi_schema_file(entry)
-            ):
-                result.setdefault(entry.stem, entry)
-        return result
-
     def discover_toolsets(self) -> dict[str, Path]:
         return self._discover_resource_dirs("toolsets")
 
@@ -1013,7 +734,7 @@ class Discovery:
         return self._discover_resource_dirs("evaluations")
 
     def discover_evaluation_expectations(self) -> dict[str, Path]:
-        return self._discover_resource_dirs("evaluationExpectations")
+        return self._discover_resource_dirs("evaluation_expectations")
 
     def dir_name_to_display(self, dir_name: str) -> str:
         """Convert directory name to display name."""
@@ -1049,60 +770,6 @@ def build_registry() -> RuleRegistry:
     return registry
 
 
-_OPENAPI_HTTP_METHODS: frozenset[str] = frozenset(
-    {"get", "post", "put", "delete", "patch", "options", "head", "trace"}
-)
-
-
-def _extract_openapi_tool_names(
-    schema_file: Path,
-    toolset_name: str,
-    allowed_tool_ids: list[str] | None,
-) -> list[str]:
-    """Parse an OpenAPI YAML file and return prefixed operation names."""
-    schema = _load_dict_config_file(schema_file) or {}
-    paths = schema.get("paths")
-    tools: list[str] = []
-    for path_str, methods in (paths if isinstance(paths, dict) else {}).items():
-        if not isinstance(methods, dict):
-            continue
-        for method_name, details in methods.items():
-            if not isinstance(details, dict):
-                continue
-            op_id = details.get("operationId")
-            if not op_id and str(method_name).lower() in _OPENAPI_HTTP_METHODS:
-                sanitized = re.sub(
-                    r"[^A-Za-z0-9_]", "_", str(path_str).strip("/")
-                )
-                op_id = f"{str(method_name).upper()}_{sanitized}"
-            if op_id and (not allowed_tool_ids or op_id in allowed_tool_ids):
-                tools.append(f"{toolset_name}_{op_id}")
-    return tools
-
-
-def _resolve_toolset_openapi_schema(
-    app_root: Path, toolset_dir: Path, config: dict[str, typing.Any]
-) -> Path | None:
-    """Resolve an OpenAPI toolset's schema path (custom ref, then default)."""
-    ref = extract_openapi_schema_file_ref(config)
-    if ref is not None:
-        try:
-            resolved = resolve_confined_manifest_ref(app_root, ref, toolset_dir)
-        except ValueError:
-            resolved = None
-        if resolved is not None:
-            return resolved
-    schema_dir = toolset_dir / "open_api_toolset"
-    return next(
-        (
-            cand
-            for ext in YAML_EXTENSIONS
-            if (cand := schema_dir / f"open_api_schema{ext}").exists()
-        ),
-        None,
-    )
-
-
 def get_toolset_tools(
     app_root: Path,
     toolset_name: str,
@@ -1118,23 +785,56 @@ def get_toolset_tools(
         return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
 
     toolset_dir = app_root / "toolsets" / toolset_name
-    cfg_file = _find_resource_config_file(toolset_dir)
-    config = _load_dict_config_file(cfg_file) if cfg_file is not None else None
-    if config is None:
+    json_file = toolset_dir / f"{toolset_name}.json"
+    if not json_file.exists():
+        return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
+
+    try:
+        config = json.loads(json_file.read_text())
+    except Exception:
         return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
 
     # Handle OpenAPI toolset strictly
     if "openApiToolset" in config or "open_api_toolset" in config:
-        schema_file = _resolve_toolset_openapi_schema(
-            app_root, toolset_dir, config
-        )
-        if schema_file is None:
+        schema_file = toolset_dir / "open_api_toolset" / "open_api_schema.yaml"
+        if not schema_file.exists():
             return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
+
+        http_methods = {
+            "get",
+            "post",
+            "put",
+            "delete",
+            "patch",
+            "options",
+            "head",
+            "trace",
+        }
+        tools = []
+        try:
+            schema = yaml.safe_load(schema_file.read_text()) or {}
+            for path_str, methods in (schema.get("paths") or {}).items():
+                if not isinstance(methods, dict):
+                    continue
+                for method_name, details in methods.items():
+                    if not isinstance(details, dict):
+                        continue
+                    op_id = details.get("operationId")
+                    if not op_id and str(method_name).lower() in http_methods:
+                        sanitized = re.sub(
+                            r"[^A-Za-z0-9_]",
+                            "_",
+                            str(path_str).strip("/"),
+                        )
+                        op_id = f"{str(method_name).upper()}_{sanitized}"
+                    if op_id:
+                        if allowed_tool_ids and op_id not in allowed_tool_ids:
+                            continue
+                        tools.append(f"{toolset_name}_{op_id}")
+        except Exception:
+            pass
         return ToolsetResolution(
-            behavior=ToolsetValidationBehavior.STRICT,
-            tools=_extract_openapi_tool_names(
-                schema_file, toolset_name, allowed_tool_ids
-            ),
+            behavior=ToolsetValidationBehavior.STRICT, tools=tools
         )
 
     # Default for all other toolsets (MCP, Connector, etc.)
@@ -1142,75 +842,6 @@ def get_toolset_tools(
     # We return BYPASS to signal that this prefix should bypass
     # strict operation checks.
     return ToolsetResolution(behavior=ToolsetValidationBehavior.BYPASS)
-
-
-def _build_agent_graph(
-    agents: dict[str, Path],
-    agent_manifests: dict[str, tuple[Path, dict[str, typing.Any] | None]],
-    discovery: Discovery,
-) -> tuple[dict[str, set[str]], dict[str, str]]:
-    """Derive parent-child agent links and per-agent models from manifests."""
-    display_to_agent = {
-        discovery.dir_name_to_display(name): name for name in agents
-    }
-    for name, (_cfg_path, cfg) in agent_manifests.items():
-        if isinstance(cfg, dict):
-            disp = cfg.get("displayName") or cfg.get("display_name")
-            if isinstance(disp, str) and disp:
-                display_to_agent[disp] = name
-
-    agent_to_parents: dict[str, set[str]] = defaultdict(set)
-    agent_models: dict[str, str] = {}
-    for parent_name, (_cfg_path, agent_config) in agent_manifests.items():
-        if (
-            discovery.limit_agents is not None
-            and parent_name not in discovery.limit_agents
-        ) or not agent_config:
-            continue
-        model_settings = (
-            agent_config.get("modelSettings")
-            or agent_config.get("model_settings")
-            or {}
-        )
-        if isinstance(model_settings, dict) and model_settings.get("model"):
-            agent_models[parent_name] = model_settings["model"]
-        for child_ref in as_list(agent_config.get("childAgents")):
-            if not isinstance(child_ref, str):
-                continue
-            child_name = (
-                child_ref
-                if child_ref in agents
-                else display_to_agent.get(child_ref)
-            )
-            if child_name:
-                agent_to_parents[child_name].add(parent_name)
-    return agent_to_parents, agent_models
-
-
-def _collect_known_tool_names(
-    tools: dict[str, Path],
-    tool_manifests: dict[str, tuple[Path, dict[str, typing.Any] | None]],
-    toolsets: dict[str, Path],
-    app_root: Path | None,
-    limit_tools: set[str] | None,
-) -> tuple[set[str], set[str]]:
-    """Collect tool identifiers and bypass prefixes for ``LintContext``."""
-    all_tool_names = set(tools.keys())
-    for tool_name, (_cfg_path, tool_cfg) in tool_manifests.items():
-        if limit_tools is not None and tool_name not in limit_tools:
-            continue
-        _collect_identifiers_from_dict(tool_cfg, all_tool_names)
-
-    bypass_tool_prefixes: set[str] = set()
-    if app_root:
-        for ts_name in toolsets:
-            res = get_toolset_tools(app_root, ts_name)
-            if res.behavior == ToolsetValidationBehavior.BYPASS:
-                # MCP/Connector toolset -> bypass validation of operation suffix
-                bypass_tool_prefixes.add(f"{ts_name}_")
-            elif res.tools:
-                all_tool_names.update(res.tools)
-    return all_tool_names, bypass_tool_prefixes
 
 
 def build_context(
@@ -1224,49 +855,49 @@ def build_context(
     agents = discovery.discover_agents()
     tools = discovery.discover_tools()
     toolsets = discovery.discover_toolsets()
+
+    all_tool_names = set(tools.keys())
+    bypass_tool_prefixes = set()
     app_root = discovery.app_root
 
-    # Pre-populate parsed app config and category manifests once per lint run
-    app_cfg_path = discovery.discover_app_config()
-    parsed_app_cfg = (
-        (_load_dict_config_file(app_cfg_path) or {})
-        if app_cfg_path is not None
-        else {}
-    )
-    resource_manifests: dict[
-        str, dict[str, tuple[Path, dict[str, typing.Any] | None]]
-    ] = (
-        {
-            cat: _scan_category_manifests(app_root, cat)
-            for cat in _RESOURCE_CATEGORIES
-        }
-        if app_root is not None
-        else {}
-    )
+    if app_root:
+        for ts_name in toolsets:
+            res = get_toolset_tools(app_root, ts_name)
+            if res.behavior == ToolsetValidationBehavior.BYPASS:
+                # MCP/Connector toolset -> bypass validation of operation suffix
+                bypass_tool_prefixes.add(f"{ts_name}_")
+            elif res.tools:
+                all_tool_names.update(res.tools)
 
-    all_tool_names, bypass_tool_prefixes = _collect_known_tool_names(
-        tools,
-        resource_manifests.get("tools", {}),
-        toolsets,
-        app_root,
-        discovery.limit_tools,
-    )
+    # Discover agent configs to build parent-child map
+    agent_configs = discovery.discover_agent_configs()
+    display_to_agent = {
+        discovery.dir_name_to_display(name): name for name in agents
+    }
+    agent_to_parents = defaultdict(set)
 
-    agent_to_parents, agent_models = _build_agent_graph(
-        agents, resource_manifests.get("agents", {}), discovery
-    )
+    for parent_name, config_path in agent_configs.items():
+        try:
+            content = config_path.read_text()
+            agent_config = json.loads(content)
+            child_agents = agent_config.get("childAgents", [])
+            for child_ref in child_agents:
+                # Resolve child_ref to agent_name
+                child_name = None
+                if child_ref in agents:
+                    child_name = child_ref
+                elif child_ref in display_to_agent:
+                    child_name = display_to_agent[child_ref]
 
-    app_model_settings = (
-        parsed_app_cfg.get("modelSettings")
-        or parsed_app_cfg.get("model_settings")
-        or {}
+                if child_name:
+                    agent_to_parents[child_name].add(parent_name)
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+    resolved_model = (
+        model_override or config.model or discovery.discover_app_model()
     )
-    app_model = (
-        app_model_settings.get("model")
-        if isinstance(app_model_settings, dict)
-        else None
-    )
-    resolved_model = model_override or config.model or app_model
+    agent_models = discovery.discover_agent_models()
 
     return LintContext(
         project_root=project_root,
@@ -1285,9 +916,6 @@ def build_context(
         app_root=app_root,
         env_file=env_file,
         agent_to_parents=agent_to_parents,
-        app_config=parsed_app_cfg,
-        variable_schema=_extract_variable_schema(parsed_app_cfg),
-        resource_manifests=resource_manifests,
     )
 
 
@@ -1377,13 +1005,11 @@ def run_rules(
     # Rules with a ``target`` property get matched to discovered files.
     target_dispatched = _get_rules("structure") + _get_rules("schema")
     if target_dispatched:
-        tool_dirs = discovery._discover_resource_dirs("tools")
-        tool_configs = discovery.discover_tool_configs()
         target_files = {
             "app_config": {},
             "instruction": instruction_files,
             "agent_config": discovery.discover_agent_configs(),
-            "tool_config": tool_configs,
+            "tool_config": discovery._discover_resource_dirs("tools"),
             "toolset_config": discovery.discover_toolsets(),
             "guardrail_config": discovery.discover_guardrails(),
             "evaluation_config": discovery.discover_evaluations(),
@@ -1400,14 +1026,6 @@ def run_rules(
             by_target.setdefault(r.target, []).append(r)
 
         for target_name, rules in by_target.items():
-            if target_name == "tool_config":
-                struct_rules = [r for r in rules if r.category != "schema"]
-                schema_rules = [r for r in rules if r.category == "schema"]
-                if struct_rules and tool_configs:
-                    _lint_files(struct_rules, tool_configs)
-                if schema_rules and tool_dirs:
-                    _lint_files(schema_rules, tool_dirs)
-                continue
             files = target_files.get(target_name, {})
             if files:
                 _lint_files(rules, files)

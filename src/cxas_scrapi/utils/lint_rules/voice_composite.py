@@ -24,9 +24,12 @@ CXAS Best Practices Guide (§1.2, §2.5, Appendix A Traps #24-#26):
 """
 
 import ast
+import json
 import re
 import warnings
 from pathlib import Path
+
+import yaml
 
 from cxas_scrapi.utils.linter import (
     LintContext,
@@ -34,10 +37,6 @@ from cxas_scrapi.utils.linter import (
     Rule,
     Severity,
     rule,
-)
-from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
-    load_config_text,
 )
 
 COMPOSITE_V2_MODELS = ["gemini-composite-v2"]
@@ -236,11 +235,15 @@ class CompositeV2SpeechInstruction(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in APP_CONFIG_FILENAMES:
+        if file_path.name not in ("app.json", "app.yaml"):
             return []
         rel = str(file_path.relative_to(context.project_root))
         try:
-            data = load_config_text(file_path, content)
+            data = (
+                json.loads(content)
+                if file_path.suffix == ".json"
+                else (yaml.safe_load(content) or {})
+            )
         except Exception:
             return []
         if not isinstance(data, dict):
