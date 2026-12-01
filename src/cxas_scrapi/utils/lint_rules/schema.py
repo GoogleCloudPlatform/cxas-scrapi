@@ -21,11 +21,9 @@ Ported from ``utils/validator.py`` — the linter is now the single
 validation tool.
 """
 
-import copy
 import json
 import re
 import typing
-from collections.abc import Mapping
 from pathlib import Path
 
 import proto
@@ -33,7 +31,6 @@ import yaml
 from google.cloud.ces_v1beta import types
 from google.protobuf import json_format
 
-from cxas_scrapi.utils.env_vars import resolve_env_booleans_for_lint
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -41,37 +38,25 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import (
-    CONFIG_EXTENSIONS,
-    load_config_text,
-    resolve_confined_path,
-)
 
 # ── Shared helpers (ported from Validator) ───────────────────────────────
 
 
 def _load_json_or_yaml(directory: Path, file_name: str) -> typing.Any:
-    """Load config from ``.json``, ``.yaml``, or ``.yml``."""
-    for ext in CONFIG_EXTENSIONS:
-        path = directory / f"{file_name}{ext}"
-        if path.exists():
-            return load_config_text(path, path.read_text(encoding="utf-8"))
-    raise FileNotFoundError(
-        f"Missing {file_name}.json, {file_name}.yaml, or "
-        f"{file_name}.yml in {directory}"
-    )
+    """Load config from ``<file_name>.yaml`` or ``<file_name>.json``."""
+    yaml_path = directory / f"{file_name}.yaml"
+    json_path = directory / f"{file_name}.json"
 
-
-def _load_resource_config(
-    directory: Path, file_name: str
-) -> tuple[typing.Any, str | None]:
-    """Return ``(data, error)``; malformed files become an error string."""
-    try:
-        return _load_json_or_yaml(directory, file_name), None
-    except FileNotFoundError as e:
-        return None, f"Missing config: {e}"
-    except (json.JSONDecodeError, yaml.YAMLError, UnicodeDecodeError) as e:
-        return None, f"Invalid config: {e}"
+    if yaml_path.exists():
+        with open(yaml_path) as f:
+            return yaml.safe_load(f)
+    elif json_path.exists():
+        with open(json_path) as f:
+            return json.load(f)
+    else:
+        raise FileNotFoundError(
+            f"Missing {file_name}.yaml or {file_name}.json in {directory}"
+        )
 
 
 _NON_PATH_KEYS: frozenset[str] = frozenset(
@@ -80,7 +65,6 @@ _NON_PATH_KEYS: frozenset[str] = frozenset(
         "description",
         "displayName",
         "display_name",
-        "metadata",
         "name",
         "prompt",
         "text",
@@ -92,35 +76,10 @@ _NON_PATH_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _resolve_confined_file(base_path: str | Path, data: str) -> Path:
-    candidate = resolve_confined_path(Path(base_path), data)
-    if not candidate.is_file():
-        raise FileNotFoundError(f"Referenced file not found: {data}")
-    return candidate
-
-
-def _resolve_unconfined_file(
-    data: str, extra_prefixes: typing.Any, base_path: typing.Any
-) -> Path:
-    if base_path and (alt := Path(base_path) / data).exists():
-        return alt
-    for prefix in extra_prefixes or ():
-        if data.startswith(prefix) and base_path and prefix in base_path:
-            parts = base_path.rsplit(prefix, 1)
-            if parts and (alt := Path(parts[0]) / data).exists():
-                return alt
-    candidate = Path(data)
-    if candidate.exists():
-        return candidate
-    raise FileNotFoundError(f"Referenced file not found: {data}")
-
-
 def _resolve_paths(
     data: typing.Any,
     extra_prefixes: typing.Any = (),
     base_path: typing.Any = None,
-    *,
-    confine_to_base: bool = False,
 ) -> typing.Any:
     """Recursively replace file-path strings with their contents."""
     if isinstance(data, dict):
@@ -128,56 +87,50 @@ def _resolve_paths(
             k: (
                 v
                 if k in _NON_PATH_KEYS
-                else _resolve_paths(
-                    v,
-                    extra_prefixes,
-                    base_path,
-                    confine_to_base=confine_to_base,
-                )
+                else _resolve_paths(v, extra_prefixes, base_path)
             )
             for k, v in data.items()
         }
-    if isinstance(data, list):
+    elif isinstance(data, list):
         return [
-            _resolve_paths(
-                item,
-                extra_prefixes,
-                base_path,
-                confine_to_base=confine_to_base,
-            )
-            for item in data
+            _resolve_paths(item, extra_prefixes, base_path) for item in data
         ]
-    if (
+    elif (
         isinstance(data, str)
         and "://" not in data
         and not any(c.isspace() for c in data)
-        and data.endswith((".txt", ".py", ".yaml", ".yml", ".json"))
+        and data.endswith((".txt", ".py", ".yaml", ".json"))
     ):
-        target = (
-            _resolve_confined_file(base_path, data)
-            if confine_to_base and base_path is not None
-            else _resolve_unconfined_file(data, extra_prefixes, base_path)
-        )
-        return target.read_text(encoding="utf-8")
+        path_to_check = Path(data)
+        resolved = False
+
+        if base_path:
+            alt = Path(base_path) / data
+            if alt.exists():
+                path_to_check = alt
+                resolved = True
+
+        if not resolved and extra_prefixes:
+            for prefix in extra_prefixes:
+                if (
+                    data.startswith(prefix)
+                    and base_path
+                    and prefix in base_path
+                ):
+                    parts = base_path.rsplit(prefix, 1)
+                    if parts:
+                        alt = Path(parts[0]) / data
+                        if alt.exists():
+                            path_to_check = alt
+                            resolved = True
+                            break
+
+        if resolved or path_to_check.exists():
+            with open(path_to_check) as f:
+                return f.read()
+        else:
+            raise FileNotFoundError(f"Referenced file not found: {data}")
     return data
-
-
-def _non_string_key_error(
-    data: typing.Mapping[typing.Any, typing.Any],
-) -> str | None:
-    bad = sorted(repr(k) for k in data if not isinstance(k, str))
-    if not bad:
-        return None
-    return (
-        "Top-level keys must be strings; got non-string key(s): "
-        + ", ".join(bad)
-    )
-
-
-def _config_shape_error(data: typing.Any) -> str | None:
-    if not isinstance(data, dict):
-        return f"Expected a JSON/YAML object, got {type(data).__name__}"
-    return _non_string_key_error(data)
 
 
 def _to_camel_case(snake_str: str) -> str:
@@ -400,135 +353,6 @@ def _strip_v1main_only_fields(data: typing.Any, target: str) -> None:
         )
 
 
-_PROTO_STRUCT_TYPES: frozenset[str] = frozenset(
-    {"google.protobuf.Struct", "google.protobuf.Value"}
-)
-
-
-def _iter_nested_proto_items(
-    val: typing.Any, field: typing.Any, sub_path: str
-) -> list[tuple[Mapping[str, typing.Any], typing.Any, str]]:
-    msg_type = field.message_type
-    if msg_type is None or msg_type.full_name in _PROTO_STRUCT_TYPES:
-        return []
-    if msg_type.GetOptions().map_entry:
-        vf = msg_type.fields_by_name.get("value")
-        if (
-            vf is None
-            or vf.message_type is None
-            or not isinstance(val, Mapping)
-        ):
-            return []
-        return [
-            (mv, vf.message_type, f"{sub_path}.{mk}")
-            for mk, mv in val.items()
-            if isinstance(mv, Mapping)
-        ]
-    if isinstance(val, list):
-        return [
-            (item, msg_type, f"{sub_path}[{idx}]")
-            for idx, item in enumerate(val)
-            if isinstance(item, Mapping)
-        ]
-    return [(val, msg_type, sub_path)] if isinstance(val, Mapping) else []
-
-
-def _find_snake_case_proto_keys(
-    data: Mapping[str, typing.Any],
-    descriptor: typing.Any,
-    path: str = "app",
-) -> list[str]:
-    """Reject snake_case protobuf field names in CES App configs."""
-    if descriptor is None or descriptor.full_name in _PROTO_STRUCT_TYPES:
-        return []
-    errors: list[str] = []
-    for field in descriptor.fields:
-        if field.name != field.json_name and field.name in data:
-            errors.append(
-                f"Field '{path}.{field.name}' uses snake_case; "
-                f"CES App configs require camelCase '{field.json_name}'."
-            )
-        val = data.get(field.json_name, data.get(field.name))
-        if val is not None:
-            for sub_val, sub_desc, sub_path in _iter_nested_proto_items(
-                val, field, f"{path}.{field.json_name}"
-            ):
-                errors.extend(
-                    _find_snake_case_proto_keys(sub_val, sub_desc, sub_path)
-                )
-    return errors
-
-
-def _pop_legacy_app_tools(payload: dict[str, typing.Any]) -> str | None:
-    """Remove app-level custom ``tools`` and validate legacy remote tools."""
-    if "tools" not in payload:
-        return None
-    embedded_tools = payload.pop("tools")
-    if getattr(types, "RemoteAgentTool", None) is not None or not isinstance(
-        embedded_tools, list
-    ):
-        return None
-    for item in embedded_tools:
-        if isinstance(item, dict):
-            err = _validate_legacy_remote_agent_tool(item)
-            if err is not None:
-                return err
-    return None
-
-
-def validate_app_config_data(
-    data: Mapping[str, typing.Any],
-    app_root: Path,
-    *,
-    env_file: Path | None = None,
-) -> list[str]:
-    """Validate an in-memory App config dict against ``types.App`` (V001).
-
-    Returns a list of error strings (empty if valid). Does not mutate ``data``.
-    """
-    if (key_err := _non_string_key_error(data)) is not None:
-        return [key_err]
-    payload: dict[str, typing.Any] = copy.deepcopy(dict(data))
-    try:
-        payload = _resolve_paths(
-            payload, (), str(app_root), confine_to_base=True
-        )
-    except FileNotFoundError as exc:
-        return [f"Missing referenced file: {exc}"]
-    except ValueError as exc:
-        return [str(exc)]
-
-    tool_err = _pop_legacy_app_tools(payload)
-    if tool_err is not None:
-        return [tool_err]
-
-    for key in [k for k in payload if k.startswith("_comment_")]:
-        payload.pop(key)
-
-    snake_errors = _find_snake_case_proto_keys(
-        payload, types.App.pb().DESCRIPTOR
-    )
-    if snake_errors:
-        return snake_errors
-
-    try:
-        _validate_fields(payload, types.App, path="app")
-    except ValueError as exc:
-        return [str(exc)]
-
-    _strip_v1main_only_fields(payload, "app_config")
-    resolve_env_booleans_for_lint(
-        payload, "app", app_root.name, app_root, env_file=env_file
-    )
-
-    try:
-        obj = types.App()
-        json_format.ParseDict(payload, obj._pb, ignore_unknown_fields=False)
-    except (json_format.ParseError, ValueError, TypeError) as exc:
-        return [f"Proto schema validation failed: {exc}"]
-    return []
-
-
 # ── Schema validation rule ───────────────────────────────────────────────
 
 # Each tuple: (rule_id, name, description, target, proto_type,
@@ -643,12 +467,18 @@ class SchemaValid(Rule):
         config_name = self._config_name or resource_dir.name
         rel = str(resource_dir)
 
-        data, load_err = _load_resource_config(resource_dir, config_name)
-        if load_err is not None:
-            return [self.make_result(rel, load_err)]
+        try:
+            data = _load_json_or_yaml(resource_dir, config_name)
+        except FileNotFoundError as e:
+            return [self.make_result(rel, f"Missing config: {e}")]
 
-        if (shape_err := _config_shape_error(data)) is not None:
-            return [self.make_result(rel, shape_err)]
+        if not isinstance(data, dict):
+            return [
+                self.make_result(
+                    rel,
+                    f"Expected a JSON/YAML object, got {type(data).__name__}",
+                )
+            ]
 
         if self._do_resolve:
             try:
@@ -713,6 +543,10 @@ class SchemaValid(Rule):
             return [self.make_result(rel, str(e))]
 
         _strip_v1main_only_fields(data, self.target)
+
+        from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
+            resolve_env_booleans_for_lint,
+        )
 
         target_to_category = {
             "app_config": "app",

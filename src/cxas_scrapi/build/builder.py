@@ -73,7 +73,6 @@ from cxas_scrapi.core.contracts import (
     SourceInfo,
 )
 from cxas_scrapi.core.packaging import package_app_archive
-from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     YAML_EXTENSIONS,
@@ -149,7 +148,6 @@ class _StagingContext:
     expected_resource_ids: dict[Path, ResourceIdentity]
     surviving_agents: frozenset[str]
     brand_variables: dict[str, Any] = field(default_factory=dict)
-    core_app_snapshots: dict[str, ConfigMap] = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(
         default_factory=dict
     )
@@ -481,8 +479,6 @@ def _record_provenance(
 def _finalize_app_config(
     data: ConfigMap, rel_name: str, ctx: _StagingContext
 ) -> tuple[ConfigMap, bool]:
-    if rel_name:
-        ctx.core_app_snapshots[rel_name] = copy.deepcopy(data)
     layered = bool(ctx.app_layers)
     if ctx.app_layers:
         data, root_agent_source = _apply_app_layers(data, ctx)
@@ -691,53 +687,19 @@ def _render_single_file(path: Path, ctx: _StagingContext) -> list[str]:
     return []
 
 
-def _format_app_validation_error(
-    errs: list[str], core_app: Path, src_lbl: str, base_errs: set[str] | None
-) -> str:
-    if base_errs is None:
-        return f"{core_app}: invalid App config: {'; '.join(errs)}"
-    core_errs = [e for e in errs if e in base_errs]
-    overlay_errs = [e for e in errs if e not in base_errs]
-    parts: list[str] = []
-    if core_errs:
-        parts.append(f"{core_app}: invalid App config: {'; '.join(core_errs)}")
-    if overlay_errs:
-        parts.append(
-            f"{src_lbl} (merged into {core_app.name}): invalid "
-            f"App config: {'; '.join(overlay_errs)}"
-        )
-    return "; ".join(parts)
-
-
 def _validate_single_app_config(
     app_cfg_path: Path, ctx: _StagingContext
 ) -> None:
     data = read_config_data(app_cfg_path)
-    errors = (
-        validate_app_config_data(data, ctx.staging_dir)
-        if isinstance(data, Mapping)
-        else [f"expected a mapping, got {type(data).__name__}"]
-    )
     core_app = ctx.core_dir / app_cfg_path.name
-    if errors:
-        snap = ctx.core_app_snapshots.get(app_cfg_path.name)
-        base: set[str] | None = None
-        if ctx.app_layers and snap is not None:
-            base_data = copy.deepcopy(snap)
-            if ctx.channel_caps.entry_agent:
-                base_data[_KEY_ROOT_AGENT] = ctx.channel_caps.entry_agent
-            with contextlib.suppress(BuildError):
-                _apply_profile_sections(base_data, ctx.profile)
-            base = set(validate_app_config_data(base_data, ctx.staging_dir))
+    if not isinstance(data, Mapping):
         raise BuildError(
-            _format_app_validation_error(
-                errors, core_app, ctx.env_source_label, base
-            )
+            f"{core_app}: invalid App config: expected a mapping, "
+            f"got {type(data).__name__}"
         )
-    if isinstance(data, Mapping):
-        _validate_final_root_agent(
-            data, core_app, ctx, ctx.root_agent_sources.get(app_cfg_path.name)
-        )
+    _validate_final_root_agent(
+        data, core_app, ctx, ctx.root_agent_sources.get(app_cfg_path.name)
+    )
 
 
 def _collect_declared_variable_names(app_paths: list[Path]) -> set[str]:

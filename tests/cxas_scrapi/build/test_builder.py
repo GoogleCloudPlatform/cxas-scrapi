@@ -39,7 +39,6 @@ from cxas_scrapi.core.contracts import (
     CONTRACT_SCHEMA_VERSION,
     BuildManifest,
 )
-from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.linter import (
     Discovery,
     LintConfig,
@@ -1535,89 +1534,9 @@ def test_env_app_block_parity_across_json_yaml_yml_and_anchors(
     ]
 
 
-@pytest.mark.parametrize(
-    ("app_snippet", "profile", "ch", "match"),
-    [
-        ("  unknownTopField: 123\n", _P1, _D, r"prod\.yaml.*unknownTopField"),
-        (
-            "  timeZoneSettings:\n    badKey: UTC\n",
-            _P1,
-            _D,
-            r"prod\.yaml.*badKey",
-        ),
-        (
-            "  audioProcessingConfig:\n    inactivityTimeout: bad\n",
-            _P1,
-            _D,
-            r"prod\.yaml.*inactivityTimeout|duration",
-        ),
-        ("  displayName: null\n", _P1, _D, r"prod\.yaml.*display_name"),
-        ("  root_agent: pruned_agent_dir\n", _P1, _D, r"rootAgent"),
-        ("  root_agent: pruned_agent_dir\n", _P1, _V, r"rootAgent"),
-        (
-            "  audio_processing_config:\n    inactivity_timeout: 300s\n  language_settings:\n    default_language_code: fr\n",
-            _P1,
-            _V,
-            r"audioProcessingConfig|languageSettings",
-        ),
-        (
-            "  audioProcessingConfig:\n    inactivity_timeout: 300s\n",
-            _P2,
-            _D,
-            "inactivityTimeout",
-        ),
-        (
-            "  audioProcessingConfig:\n    synthesizeSpeechConfigs:\n      en:\n        voice: en-US-Standard-A\n        speaking_rate: 1.0\n",
-            _P2,
-            _D,
-            "speakingRate",
-        ),
-        (
-            '  languageSettings: "not_a_dict"\n',
-            _P1,
-            _D,
-            r"languageSettings.*mapping",
-        ),
-        (
-            "  audioProcessingConfig: [1, 2]\n",
-            _P1,
-            _D,
-            r"audioProcessingConfig.*mapping",
-        ),
-        (
-            '  globalInstruction: "../manifests/envs/prod.yaml"\n',
-            _P1,
-            _D,
-            "escapes app directory",
-        ),
-    ],
-)
-def test_env_app_block_validation_errors(
-    tmp_path: Path, app_snippet: str, profile: str, ch: str, match: str
-) -> None:
-    ws = _ws(tmp_path)
-    ws.w("app.json", {"displayName": "Valid App", "rootAgent": "default_agent"})
-    ws.env_prod(app=app_snippet)
-    with pytest.raises(BuildError, match=match):
-        ws.build("out", profile=profile, ch=ch)
-
-
-def test_dual_app_configs_both_validated(tmp_path: Path) -> None:
-    ws = _ws(tmp_path)
-    ws.w(
-        "app.yaml",
-        "displayName: Y\nrootAgent: default_agent\nbogusYamlField: 1\n",
-    )
-    ws.env_prod(app={"description": "Merged"})
-    with pytest.raises(BuildError, match=r"app\.yaml.*bogusYamlField"):
-        ws.build()
-
-
 # Cluster 3: rootAgent & App config blame attribution
 _APP_OK = "displayName: App\nrootAgent: default_agent\n"
 _CORE, _ENV = ("core/app.yaml",), ("envs/prod.yaml",)
-_SNAKE_INC = ("core/app.yaml", "root_agent", "snake_case", "rootAgent")
-_SNAKE_EXC = ("missing 'rootAgent'", "envs/prod.yaml")
 _NO_SURV = "does not match any surviving agent"
 
 
@@ -1658,37 +1577,6 @@ _NO_SURV = "does not match any surviving agent"
             _D,
             ("core/app.yaml", _NO_SURV),
             _ENV,
-        ),
-        (
-            "displayName: App\nroot_agent: default_agent\n",
-            None,
-            _D,
-            _SNAKE_INC,
-            _SNAKE_EXC,
-        ),
-        (
-            "display_name: App\nroot_agent: default_agent\n",
-            None,
-            _D,
-            _SNAKE_INC,
-            _SNAKE_EXC,
-        ),
-        (f"{_APP_OK}root_agent: default_agent\n", None, _V, _CORE, _ENV),
-        (
-            f"{_APP_OK}root_agent: default_agent\n",
-            "  description: Ok\n",
-            _V,
-            _CORE,
-            _ENV,
-        ),
-        ("rootAgent: default_agent\n", "  description: Ok\n", _D, _CORE, _ENV),
-        (_APP_OK, "  displayName: null\n", _D, _ENV, _CORE),
-        (
-            _APP_OK,
-            "  time_zone_settings:\n    timeZone: UTC\n",
-            _D,
-            _ENV,
-            _CORE,
         ),
     ],
 )
@@ -1785,34 +1673,6 @@ def test_docs_build_guide_env_app_example_passes_cxas_lint(
     run_rules(reg, cfg, build_context(out, cfg, disc), disc, rep)
     errors = [r for r in rep.results if r.severity == Severity.ERROR]
     assert errors == [], f"Unexpected lint errors: {errors}"
-
-
-def test_validate_app_config_data_does_not_read_cwd_or_symlinks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    leaked = _write(tmp_path / "outside/cwd_leak.txt", "SECRET FROM CWD\n")
-    app_root = tmp_path / "app"
-    app_root.mkdir()
-    monkeypatch.chdir(leaked.parent)
-
-    errors = validate_app_config_data(
-        {"displayName": "Valid App", "globalInstruction": "cwd_leak.txt"},
-        app_root,
-    )
-    assert any("Missing referenced file" in e for e in errors)
-
-    (app_root / "sym_instruction.txt").symlink_to(leaked)
-    sym_errors = validate_app_config_data(
-        {
-            "displayName": "Valid App",
-            "globalInstruction": "sym_instruction.txt",
-        },
-        app_root,
-    )
-    assert any(
-        "Symlinks are not permitted" in e or "escapes app directory" in e
-        for e in sym_errors
-    )
 
 
 def test_build_zip_rejects_external_openapi_schema_without_mutating_it(
@@ -2711,7 +2571,6 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
 
     rep = ws.build("out_brand_json", ch="VOICE_TELEPHONY")
     app_data = _rj(rep.out_dir / "app.json")
-    assert validate_app_config_data(app_data, rep.out_dir) == []
 
     by_name = {d["name"]: d for d in app_data["variableDeclarations"]}
     assert by_name["API_KEY"]["schema"]["default"] == "$env_var"
@@ -2751,7 +2610,6 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
     yaml_app = yaml.safe_load(
         (rep_yaml.out_dir / "app.yaml").read_text("utf-8")
     )
-    assert validate_app_config_data(yaml_app, rep_yaml.out_dir) == []
     yaml_by_name = {d["name"]: d for d in yaml_app["variableDeclarations"]}
     assert yaml_by_name["brand.channel"]["schema"]["default"] == "DIGITAL_APP"
     assert yaml_by_name["brand.urls.support"]["schema"]["default"] == (
