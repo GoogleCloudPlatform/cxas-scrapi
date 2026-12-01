@@ -305,7 +305,7 @@ def test_push_archive_deployment_with_create_version_pins_and_persists(
 
 @pytest.mark.parametrize(
     "bad_version",
-    [None, "", "-", f"{_APP_NAME}/versions/-"],
+    [None, "", "-", "versions/-", f"{_APP_NAME}/versions/-"],
 )
 def test_push_archive_refuses_deployment_pin_without_concrete_version(
     tmp_path: Path,
@@ -422,3 +422,28 @@ def test_push_cli_archive_and_deployment_flags_are_feature_gated(
     )
     assert parsed.archive == "a.zip"
     assert parsed.deployment == "dep-1"
+
+
+def test_ordinary_push_rejects_deployment_flag_without_archive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    app_dir = tmp_path / "plain_app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Plain App"}), encoding="utf-8"
+    )
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod._app_push(
+            app_dir=str(app_dir),
+            apps_client=client,
+            display_name="Plain App",
+            args=argparse.Namespace(
+                overwrite=False, create_version=False, deployment="prod-web"
+            ),
+        )
+
+    assert exc_info.value.code == 1
+    assert client.calls == []
+    assert "--deployment requires --archive" in capsys.readouterr().out

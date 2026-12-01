@@ -759,6 +759,19 @@ def _profile_identity_values(profile: ProfileIdentity) -> set[str]:
     return vals
 
 
+def _collect_config_strings(node: Any, out: list[str]) -> None:
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, Mapping):
+        for k, v in node.items():
+            if isinstance(k, str):
+                out.append(k)
+            _collect_config_strings(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_config_strings(item, out)
+
+
 def _check_cross_profile_identity_leaks(
     app_paths: list[Path], ctx: _StagingContext
 ) -> None:
@@ -768,17 +781,20 @@ def _check_cross_profile_identity_leaks(
         if other_id == ctx.profile.profile_id:
             continue
         for val in sorted(_profile_identity_values(other)):
-            if len(val) >= _MIN_LEAK_TOKEN_LEN and val not in own_values:
+            if len(val) >= _MIN_LEAK_TOKEN_LEN and not any(
+                val in own for own in own_values
+            ):
                 foreign_tokens.append((other_id, val))
     if not foreign_tokens:
         return
     for app_path in app_paths:
-        text = app_path.read_text("utf-8")
+        strings: list[str] = []
+        _collect_config_strings(_read_config_data(app_path), strings)
         for other_id, val in foreign_tokens:
-            if val in text:
+            if any(val in s for s in strings):
                 raise BuildError(
-                    f"{app_path.name}: leaked identity value '{val}' "
-                    f"from profile '{other_id}'."
+                    f"{app_path.name}: leaked identity value {val!r} "
+                    f"from profile {other_id!r}."
                 )
 
 

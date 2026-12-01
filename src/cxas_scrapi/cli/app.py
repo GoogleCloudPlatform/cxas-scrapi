@@ -426,7 +426,7 @@ def _validate_pinnable_app_version(app_version: str | None) -> str:
             "with a concrete app_version)."
         )
     normalized = app_version.strip()
-    if normalized == "-" or normalized.endswith("/versions/-"):
+    if normalized in ("-", "versions/-") or normalized.endswith("/versions/-"):
         raise ValueError(
             f"Refusing to pin --deployment to draft version '{normalized}'; "
             "CES serves the mutable draft at 'versions/-'. Pass "
@@ -642,6 +642,9 @@ def _app_push(
     args: argparse.Namespace | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
+    if args is not None and getattr(args, "deployment", None):
+        print("Error: --deployment requires --archive.")
+        sys.exit(1)
     marker_path = Path(app_dir) / _BUILD_OUTPUT_MARKER
     if not marker_path.is_symlink() and marker_path.is_file():
         print(

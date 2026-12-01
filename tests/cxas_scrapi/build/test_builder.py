@@ -2830,3 +2830,56 @@ def test_cross_profile_identity_leak_in_app_config_raises_build_error(
         match=r"leaked identity value 'Rival Holdings LLC' from profile 'profile_2'",
     ):
         ws.build("out_leaked_brand", profile="profile_1")
+
+
+def test_cross_profile_identity_check_allows_prefix_brand_names(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d.update(
+            {
+                "display_name": "Acme Plus",
+                "legal_entity": "Acme Corp UK",
+                "urls": {"support": "https://acme.example.com/uk"},
+            }
+        ),
+    )
+    ws.edit_m(
+        "profiles/profile_2/identity.yaml",
+        lambda d: d.update(
+            {
+                "display_name": "Acme",
+                "legal_entity": "Acme Corp",
+                "urls": {"support": "https://acme.example.com"},
+            }
+        ),
+    )
+
+    rep = ws.build("out_prefix_brand", profile="profile_1")
+    assert rep.out_dir.is_dir()
+
+
+def test_cross_profile_identity_leak_catches_non_ascii_values_in_app_json(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_2/identity.yaml",
+        lambda d: d.update({"display_name": "Müller Bank"}),
+    )
+    ws.w(
+        "app.json",
+        {
+            "displayName": "@@profile.display_name@@",
+            "description": "Formerly Müller Bank",
+            "rootAgent": "default_agent",
+        },
+    )
+
+    with pytest.raises(
+        BuildError,
+        match=r"leaked identity value 'Müller Bank' from profile 'profile_2'",
+    ):
+        ws.build("out_non_ascii_leak", profile="profile_1")

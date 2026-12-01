@@ -192,13 +192,13 @@ cxas package \
   --zip dist/profile_1_web.zip
 ```
 
-**YAML parsing semantics**: `cxas build`, `cxas package`, and `cxas push` of a
-`cxas build` output directory (detected by its `.cxas-build-output` marker
-file) parse YAML with YAML 1.2 boolean rules (only `true`/`false` are booleans;
-unquoted values such as `NO`, `no`, `yes`, `on`, and `off` stay strings).
-`cxas push` of any other directory and `cxas lint` keep standard YAML 1.1
-parsing for backward compatibility. Copying a build output without its
-dotfiles drops the marker, so `cxas push` falls back to YAML 1.1.
+**YAML parsing semantics**: `cxas build` and `cxas package` parse YAML with
+YAML 1.2 boolean rules (only `true`/`false` are booleans; unquoted values such
+as `NO`, `no`, `yes`, `on`, and `off` stay strings). Ordinary `cxas push` and
+`cxas lint` keep standard YAML 1.1 parsing for backward compatibility; when
+ordinary `cxas push` detects a `cxas build` output directory
+(`.cxas-build-output`), it prints a hint to use `cxas package` +
+`cxas push --archive <zip>` for YAML 1.2 and deterministic uploads.
 
 ## Placeholders and Conditional Blocks
 
