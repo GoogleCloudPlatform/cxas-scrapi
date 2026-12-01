@@ -37,18 +37,18 @@ _CondFrame: TypeAlias = tuple[str, str, bool]
 _ALLOWED_ENV_TEMPLATE_VARS = frozenset(
     {"profile", "profile_slug", "env", "channel", "service"}
 )
-_TAG_RE = re.compile(r"\{@(start|end)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}")
+TAG_RE = re.compile(r"\{@(start|end)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}")
 _TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
 _TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
 _MENTION_RE = re.compile(r"\{@(AGENT|TOOL):\s*([^}]+?)\s*\}")
-_DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
+DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
 
 
 class BuildError(Exception):
     """Raised when building a profile/channel app fails."""
 
 
-def _matches_resource_ref(
+def matches_resource_ref(
     ref: Any, names: frozenset[str], collection: str
 ) -> bool:
     if not isinstance(ref, str):
@@ -61,7 +61,7 @@ def _matches_resource_ref(
     return f"/{collection}/" in ref and ref.rsplit("/", 1)[-1] in names
 
 
-def _render_env_template(
+def render_env_template(
     key: str, template: str, values: Mapping[str, str]
 ) -> str:
     try:
@@ -102,7 +102,7 @@ def _find_dangling_tokens(text: str) -> list[str]:
 
 
 @dataclass(frozen=True)
-class _BuildRenderer:
+class BuildRenderer:
     """Evaluates build-time conditional blocks and ``@@...@@`` tokens."""
 
     profile_id: str
@@ -124,7 +124,7 @@ class _BuildRenderer:
         env: str,
         *,
         allow_resource_conditionals: bool = True,
-    ) -> _BuildRenderer:
+    ) -> BuildRenderer:
         reps: dict[str, str] = {
             "@@profile.profile_id@@": p.profile_id,
             "@@profile.display_name@@": p.display_name,
@@ -146,7 +146,7 @@ class _BuildRenderer:
         }
         tpls: dict[str, str] = {}
         for k, v in sorted(env_m.templates.items()):
-            rendered = _render_env_template(k, v, tv)
+            rendered = render_env_template(k, v, tv)
             reps[f"@@env.{k}@@"] = rendered.replace("{service}", "")
             tpls[k] = rendered
         preds: dict[str, Callable[[str], bool]] = {
@@ -173,7 +173,7 @@ class _BuildRenderer:
         *,
         disabled_agents: frozenset[str] | None = None,
         disabled_tools: frozenset[str] | None = None,
-    ) -> _BuildRenderer:
+    ) -> BuildRenderer:
         da = (
             self.disabled_agents if disabled_agents is None else disabled_agents
         )
@@ -192,7 +192,7 @@ class _BuildRenderer:
         )
 
     def _eval_cond(self, kind: str, arg: str) -> bool:
-        if not self.allow_resource_conditionals and kind in _DYNAMIC_COND_KINDS:
+        if not self.allow_resource_conditionals and kind in DYNAMIC_COND_KINDS:
             raise BuildError(
                 f"Conditional tag kind '{kind}' is not allowed inside resource "
                 "identity fields (displayName/name) or resource-config block "
@@ -219,7 +219,7 @@ class _BuildRenderer:
         inline_stack: list[_CondFrame] = []
         parts: list[str] = []
         pos = 0
-        for match in _TAG_RE.finditer(line):
+        for match in TAG_RE.finditer(line):
             if match.group(2) == "Modality":
                 continue
             if outer_active and all(item[2] for item in inline_stack):
@@ -249,7 +249,7 @@ class _BuildRenderer:
         stack: list[_CondFrame] = []
         for idx, line in enumerate(content.split("\n"), start=1):
             stripped = line.strip()
-            match = _TAG_RE.fullmatch(stripped)
+            match = TAG_RE.fullmatch(stripped)
             if match is not None and match.group(2) != "Modality":
                 self._apply_cond_tag(
                     match,
@@ -352,7 +352,7 @@ def validate_modalities(content: str, path: Path) -> None:
     modality_tags = (
         (line_no, line, match)
         for line_no, line in enumerate(content.split("\n"), start=1)
-        for match in _TAG_RE.finditer(line)
+        for match in TAG_RE.finditer(line)
         if match.group(2) == "Modality"
     )
     for line_no, line, match in modality_tags:
@@ -375,7 +375,7 @@ def validate_modalities(content: str, path: Path) -> None:
         raise BuildError(f"{path}: Unbalanced modality tags remain: {stack}")
 
 
-def _build_identity_block(manifests: Manifests, profile_id: str) -> str:
+def build_identity_block(manifests: Manifests, profile_id: str) -> str:
     p, pol = manifests.profile(profile_id), manifests.policy(profile_id)
     lines = [
         f"# Profile: {p.display_name}",
@@ -405,8 +405,8 @@ def _build_identity_block(manifests: Manifests, profile_id: str) -> str:
     return "\n".join(lines)
 
 
-def _collect_pruned_mentions(
-    text: str, rel_path: Path, renderer: _BuildRenderer
+def collect_pruned_mentions(
+    text: str, rel_path: Path, renderer: BuildRenderer
 ) -> list[str]:
     disabled_by_tag = {
         "AGENT": ("agent", renderer.disabled_agents),
@@ -415,7 +415,7 @@ def _collect_pruned_mentions(
     found: set[tuple[str, str]] = set()
     for match in _MENTION_RE.finditer(text):
         label, disabled = disabled_by_tag[match.group(1)]
-        if _matches_resource_ref(match.group(2), disabled, f"{label}s"):
+        if matches_resource_ref(match.group(2), disabled, f"{label}s"):
             found.add((label, match.group(2)))
     return [
         f"{rel_path} mentions pruned {label} {name}"

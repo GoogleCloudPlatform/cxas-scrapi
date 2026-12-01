@@ -33,13 +33,13 @@ from typing import Any
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 
 from cxas_scrapi.utils.env_vars import (
-    _RESOURCE_DESCRIPTORS,
     ENV_VAR_PLACEHOLDER,
-    _coerce_bool,
-    _resolve_proto_field,
+    RESOURCE_DESCRIPTORS,
+    coerce_bool,
     has_bool_env_var_placeholders,
     resolve_env_booleans_for_lint,
     resolve_env_booleans_in_dir,
+    resolve_proto_field,
 )
 
 __all__ = [
@@ -60,7 +60,7 @@ def _is_proto_bool_path(desc: Descriptor | None, path: tuple[str, ...]) -> bool:
     cur: Descriptor | None = desc
     idx = 0
     while idx < len(path) - 1:
-        field = _resolve_proto_field(cur, path[idx])
+        field = resolve_proto_field(cur, path[idx])
         if (
             field is None
             or field.type != FieldDescriptor.TYPE_MESSAGE
@@ -88,7 +88,7 @@ def _is_proto_bool_path(desc: Descriptor | None, path: tuple[str, ...]) -> bool:
             cur = field.message_type
         idx += 1
 
-    leaf_field = _resolve_proto_field(cur, path[-1])
+    leaf_field = resolve_proto_field(cur, path[-1])
     return (
         leaf_field is not None
         and not leaf_field.is_repeated
@@ -211,27 +211,37 @@ class AppConfig:
                 return node
         return None
 
-    def _get(self, dotted_key: str) -> Any:
-        parts = dotted_key.split(".")
+    def _resolve_root_node(
+        self, parts: list[str]
+    ) -> tuple[Any, tuple[str, ...]] | None:
         if parts[0] == "app":
             if not isinstance(self._app.get("app"), dict):
                 return None
-            node: Any = self._app["app"]
-            rel_parts = tuple(parts[1:])
-        else:
-            if (
-                isinstance(self._app.get("app"), dict)
-                and parts[0] not in self._app
-            ):
-                return None
-            node = self._app
-            rel_parts = tuple(parts)
+            return self._app["app"], tuple(parts[1:])
+        if isinstance(self._app.get("app"), dict) and parts[0] not in self._app:
+            return None
+        return self._app, tuple(parts)
 
+    def _resolve_bool_field(self, dotted_key: str, resolved: Any) -> Any:
+        if self._env:
+            env_override = self._lookup_env(dotted_key)
+            if env_override is not None:
+                coerced = coerce_bool(env_override)
+                if coerced is not None:
+                    return coerced
+        coerced_res = coerce_bool(resolved)
+        return coerced_res if coerced_res is not None else resolved
+
+    def _get(self, dotted_key: str) -> Any:
+        root_and_parts = self._resolve_root_node(dotted_key.split("."))
+        if root_and_parts is None:
+            return None
+        node, rel_parts = root_and_parts
         if not rel_parts:
             return None
 
         is_bool_field = _is_proto_bool_path(
-            _RESOURCE_DESCRIPTORS["app"], rel_parts
+            RESOURCE_DESCRIPTORS["app"], rel_parts
         )
 
         missing = False
@@ -246,20 +256,12 @@ class AppConfig:
             if is_bool_field and self._env:
                 env_val = self._lookup_env(dotted_key)
                 if env_val is not None:
-                    return _coerce_bool(env_val)
+                    return coerce_bool(env_val)
             return None
 
         resolved = self._resolve(node[leaf_key], key_hint=dotted_key)
         if is_bool_field:
-            if self._env:
-                env_override = self._lookup_env(dotted_key)
-                if env_override is not None:
-                    coerced = _coerce_bool(env_override)
-                    if coerced is not None:
-                        return coerced
-            coerced_res = _coerce_bool(resolved)
-            if coerced_res is not None:
-                return coerced_res
+            return self._resolve_bool_field(dotted_key, resolved)
         return resolved
 
     def _logging_gcs_bucket(self, config_key: str) -> str | None:
@@ -307,7 +309,7 @@ class AppConfig:
                 f"enableCloudLogging"
             )
             if v is not None:
-                coerced = _coerce_bool(v)
+                coerced = coerce_bool(v)
                 return coerced if coerced is not None else bool(v)
         return False
 
@@ -324,7 +326,7 @@ class AppConfig:
             )
             if project or dataset or enabled is not None:
                 coerced_enabled = (
-                    _coerce_bool(enabled) if enabled is not None else None
+                    coerce_bool(enabled) if enabled is not None else None
                 )
                 return {
                     "project": project,

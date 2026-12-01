@@ -19,9 +19,11 @@ from __future__ import annotations
 import ast
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -43,25 +45,32 @@ from cxas_scrapi.build.manifests import (
     validate_app_overlay_mapping,
 )
 from cxas_scrapi.build.resource_pruning import (
-    _AGENT_PRUNE_MARKERS,
-    _assert_rendered_resource_not_disabled,
-    _is_resource_config_file,
-    _prune_agent_config_refs,
-    _prune_env_section,
-    _prune_resource_dir,
-    _read_config_data,
-    _read_json_strict,
-    _ResourceIdentity,
-    _validate_entry_agent,
+    AGENT_PRUNE_MARKERS,
+    ResourceIdentity,
+    assert_rendered_resource_not_disabled,
+    is_resource_config_file,
+    prune_agent_config_refs,
+    prune_env_section,
+    prune_resource_dir,
+    read_config_data,
+    read_json_strict,
+    validate_entry_agent,
 )
 from cxas_scrapi.build.template_engine import (
     BuildError,
-    _build_identity_block,
-    _BuildRenderer,
-    _collect_pruned_mentions,
-    _matches_resource_ref,
-    _render_env_template,
+    BuildRenderer,
+    build_identity_block,
+    collect_pruned_mentions,
+    matches_resource_ref,
     validate_modalities,
+)
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    BuildManifest,
+    MemberSpec,
+    ProvenanceEntry,
+    PrunedResources,
+    SourceInfo,
 )
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
@@ -76,10 +85,6 @@ AppLayer: TypeAlias = tuple[str, Mapping[str, Any]]
 __all__ = [
     "BuildError",
     "BuildReport",
-    "_build_identity_block",
-    "_reject_symlinks",
-    "_render_env_template",
-    "_swap_staging_dir",
     "build_all",
     "build_app",
     "compute_brand_variables",
@@ -121,6 +126,7 @@ class BuildReport(BaseModel):
     environment: str
     out_dir: Path
     zip_path: Path | None = None
+    manifest_path: Path | None = None
     warnings: list[str] = Field(default_factory=list)
     brand_variables: dict[str, Any] = Field(default_factory=dict)
 
@@ -132,7 +138,7 @@ class _StagingContext:
     core_dir: Path
     staging_dir: Path
     manifests: Manifests
-    renderer: _BuildRenderer
+    renderer: BuildRenderer
     profile: ProfileIdentity
     policy: ChannelPolicy
     env_manifest: EnvManifest
@@ -141,13 +147,14 @@ class _StagingContext:
     channel_caps: ChannelCapabilities
     env_source_label: str
     app_layers: tuple[AppLayer, ...]
-    expected_resource_ids: dict[Path, _ResourceIdentity]
+    expected_resource_ids: dict[Path, ResourceIdentity]
     surviving_agents: frozenset[str]
     brand_variables: dict[str, Any] = field(default_factory=dict)
     core_app_snapshots: dict[str, ConfigMap] = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(
         default_factory=dict
     )
+    provenance: dict[str, list[ProvenanceEntry]] = field(default_factory=dict)
 
 
 def _merge_into(
@@ -297,7 +304,7 @@ def _validate_existing_root_agent(
             f"{owner_label}: rootAgent cannot be empty or null for channel "
             f"'{ctx.channel}' when no replacement entry_agent is configured."
         )
-    if _matches_resource_ref(
+    if matches_resource_ref(
         current_root, ctx.renderer.disabled_agents, "agents"
     ):
         raise BuildError(
@@ -305,7 +312,7 @@ def _validate_existing_root_agent(
             f"channel '{ctx.channel}' and no replacement entry_agent is "
             "configured."
         )
-    if not _matches_resource_ref(current_root, ctx.surviving_agents, "agents"):
+    if not matches_resource_ref(current_root, ctx.surviving_agents, "agents"):
         raise BuildError(
             f"{owner_label}: rootAgent '{current_root}' does not match any "
             f"surviving agent for channel '{ctx.channel}'."
@@ -459,6 +466,19 @@ def _merge_brand_variable_declarations(
     return True
 
 
+def _record_provenance(
+    ctx: _StagingContext,
+    rel_posix: str,
+    source_path: str,
+    kind: str,
+    locator: str = "*",
+) -> None:
+    entry = ProvenanceEntry(locator=locator, source_path=source_path, kind=kind)
+    entries = ctx.provenance.setdefault(rel_posix, [])
+    if entry not in entries:
+        entries.append(entry)
+
+
 def _finalize_app_config(
     data: ConfigMap, rel_name: str, ctx: _StagingContext
 ) -> tuple[ConfigMap, bool]:
@@ -467,8 +487,15 @@ def _finalize_app_config(
     layered = bool(ctx.app_layers)
     if ctx.app_layers:
         data, root_agent_source = _apply_app_layers(data, ctx)
-        if rel_name and root_agent_source is not None:
-            ctx.root_agent_sources[rel_name] = root_agent_source
+        if rel_name:
+            _record_provenance(
+                ctx,
+                rel_name,
+                f"manifests/envs/{ctx.environment}.yaml",
+                "overlay",
+            )
+            if root_agent_source is not None:
+                ctx.root_agent_sources[rel_name] = root_agent_source
     entry = ctx.channel_caps.entry_agent
     root_changed = bool(entry) and data.get(_KEY_ROOT_AGENT) != entry
     if entry:
@@ -477,6 +504,18 @@ def _finalize_app_config(
     brand_changed = _merge_brand_variable_declarations(
         data, ctx.brand_variables
     )
+    if rel_name:
+        id_src = f"manifests/profiles/{ctx.profile.profile_id}/identity.yaml"
+        if prof_changed or root_changed:
+            _record_provenance(ctx, rel_name, id_src, "merged")
+        if brand_changed:
+            _record_provenance(
+                ctx,
+                rel_name,
+                id_src,
+                "generated",
+                locator=_KEY_VAR_DECLS_CAMEL,
+            )
     return data, layered or prof_changed or root_changed or brand_changed
 
 
@@ -509,23 +548,41 @@ def _prepare_env_json(data: Any, path: Path, ctx: _StagingContext) -> Any:
         except BuildError as exc:
             raise BuildError(f"{path}: {exc}") from exc
         if isinstance(rk, str) and rk in active:
-            prepared[raw_k] = _prune_env_section(raw_v, rk, path, ctx.renderer)
+            prepared[raw_k] = prune_env_section(raw_v, rk, path, ctx.renderer)
     return prepared
+
+
+def _record_text_transform_provenance(
+    ctx: _StagingContext, rel_posix: str, raw_text: str
+) -> None:
+    src_path = f"core/{rel_posix}"
+    if "@@" in raw_text:
+        _record_provenance(ctx, rel_posix, src_path, "token")
+    if "{@start" in raw_text:
+        _record_provenance(ctx, rel_posix, src_path, "conditional_kept")
 
 
 def _render_json_file(path: Path, ctx: _StagingContext) -> None:
     rel_path = path.relative_to(ctx.staging_dir)
+    rel_posix = rel_path.as_posix()
     is_env = rel_path == Path("environment.json")
-    data = _read_json_strict(path)
+    data = read_json_strict(path)
     if is_env:
         data = _prepare_env_json(data, path, ctx)
+        _record_provenance(
+            ctx, rel_posix, f"manifests/envs/{ctx.environment}.yaml", "env"
+        )
+    else:
+        _record_text_transform_provenance(
+            ctx, rel_posix, path.read_text("utf-8")
+        )
     try:
         rendered = ctx.renderer.render_data(data)
     except BuildError as exc:
         raise BuildError(f"{path}: {exc}") from exc
-    if not is_env and _is_resource_config_file(rel_path, "agents"):
-        _prune_agent_config_refs(rendered, ctx.renderer)
-    _assert_rendered_resource_not_disabled(
+    if not is_env and is_resource_config_file(rel_path, "agents"):
+        prune_agent_config_refs(rendered, ctx.renderer)
+    assert_rendered_resource_not_disabled(
         rendered,
         rel_path,
         ctx.renderer,
@@ -550,7 +607,9 @@ def _read_utf8_text(path: Path) -> str:
 
 def _render_text_file(path: Path, ctx: _StagingContext) -> list[str]:
     rel_path = path.relative_to(ctx.staging_dir)
+    rel_posix = rel_path.as_posix()
     text = _read_utf8_text(path)
+    _record_text_transform_provenance(ctx, rel_posix, text)
     try:
         text = ctx.renderer.process_conditional_blocks(text)
     except BuildError as exc:
@@ -564,14 +623,20 @@ def _render_text_file(path: Path, ctx: _StagingContext) -> list[str]:
     except BuildError as exc:
         raise BuildError(f"{path}: {exc}") from exc
     template = _IDENTITY_BLOCK_TOKEN.join(parts)
-    warnings = _collect_pruned_mentions(template, rel_path, ctx.renderer)
+    warnings = collect_pruned_mentions(template, rel_path, ctx.renderer)
     validate_modalities(template, rel_path)
     if is_global:
-        id_block = _build_identity_block(ctx.manifests, ctx.renderer.profile_id)
+        id_block = build_identity_block(ctx.manifests, ctx.renderer.profile_id)
         template = (
             id_block.join(parts)
             if len(parts) > 1
             else f"{id_block}\n\n{template}"
+        )
+        _record_provenance(
+            ctx,
+            rel_posix,
+            f"manifests/profiles/{ctx.profile.profile_id}/identity.yaml",
+            "merged",
         )
     path.write_text(template, "utf-8")
     return warnings
@@ -583,26 +648,28 @@ def _render_yaml_file(path: Path, ctx: _StagingContext) -> None:
     except UnicodeDecodeError as exc:
         raise BuildError(f"{path}: file is not valid UTF-8: {exc}") from exc
     rel = path.relative_to(ctx.staging_dir)
+    rel_posix = rel.as_posix()
     has_tokens = "@@" in text or "{@start" in text or "{@end" in text
     is_app = rel in (Path("app.yaml"), Path("app.yml"))
-    is_agent_cfg = _is_resource_config_file(rel, "agents")
+    is_agent_cfg = is_resource_config_file(rel, "agents")
     needs_prune = (
         is_agent_cfg
         and bool(ctx.renderer.disabled_agents or ctx.renderer.disabled_tools)
-        and any(k in text for k in _AGENT_PRUNE_MARKERS)
+        and any(k in text for k in AGENT_PRUNE_MARKERS)
     )
     if not (has_tokens or is_app or needs_prune):
         return
-    data = _read_config_data(path, ctx.renderer)
+    _record_text_transform_provenance(ctx, rel_posix, text)
+    data = read_config_data(path, ctx.renderer)
     if has_tokens:
         try:
             data = ctx.renderer.render_data(data, evaluate_conditionals=False)
         except BuildError as exc:
             raise BuildError(f"{path}: {exc}") from exc
-    _assert_rendered_resource_not_disabled(
+    assert_rendered_resource_not_disabled(
         data, rel, ctx.renderer, ctx.expected_resource_ids, ctx.channel
     )
-    modified = is_agent_cfg and _prune_agent_config_refs(data, ctx.renderer)
+    modified = is_agent_cfg and prune_agent_config_refs(data, ctx.renderer)
     if is_app and data is None:
         data = {}
     if is_app and isinstance(data, dict):
@@ -646,7 +713,7 @@ def _format_app_validation_error(
 def _validate_single_app_config(
     app_cfg_path: Path, ctx: _StagingContext
 ) -> None:
-    data = _read_config_data(app_cfg_path)
+    data = read_config_data(app_cfg_path)
     errors = (
         validate_app_config_data(data, ctx.staging_dir)
         if isinstance(data, Mapping)
@@ -677,7 +744,7 @@ def _validate_single_app_config(
 def _collect_declared_variable_names(app_paths: list[Path]) -> set[str]:
     declared: set[str] = set()
     for p in app_paths:
-        data = _read_config_data(p)
+        data = read_config_data(p)
         if not isinstance(data, Mapping):
             continue
         for key in (_KEY_VAR_DECLS_CAMEL, _KEY_VAR_DECLS_SNAKE):
@@ -789,7 +856,7 @@ def _check_cross_profile_identity_leaks(
         return
     for app_path in app_paths:
         strings: list[str] = []
-        _collect_config_strings(_read_config_data(app_path), strings)
+        _collect_config_strings(read_config_data(app_path), strings)
         for other_id, val in foreign_tokens:
             if any(val in s for s in strings):
                 raise BuildError(
@@ -840,6 +907,12 @@ def _write_deployment_manifest(ctx: _StagingContext) -> str:
         dep_data["entryAgent"] = ctx.channel_caps.entry_agent
     with open(dep_dir / f"{slug}.yaml", "w", encoding="utf-8") as fh:
         yaml.safe_dump(dep_data, fh, sort_keys=False, allow_unicode=True)
+    _record_provenance(
+        ctx,
+        f"deployments/{slug}.yaml",
+        f"manifests/profiles/{ctx.profile.profile_id}/channel_policy.yaml",
+        "generated",
+    )
     return slug
 
 
@@ -891,23 +964,23 @@ def _prepare_staging_context(
     )
     if env_m.overrides and not (staging_dir / "environment.json").exists():
         (staging_dir / "environment.json").write_text("{}\n", "utf-8")
-    prelim = _BuildRenderer.from_context(
+    prelim = BuildRenderer.from_context(
         p, pol, env_m, ch, env, allow_resource_conditionals=False
     )
-    exp: dict[Path, _ResourceIdentity] = {}
-    dis_t, _ = _prune_resource_dir(
+    exp: dict[Path, ResourceIdentity] = {}
+    dis_t, _ = prune_resource_dir(
         staging_dir, set(caps.disabled_tools), "tools", prelim, exp
     )
-    dis_a, surv = _prune_resource_dir(
+    dis_a, surv = prune_resource_dir(
         staging_dir, set(caps.disabled_agents), "agents", prelim, exp
     )
     renderer = prelim.with_predicates(
-        lambda a: not _matches_resource_ref(a, dis_a, "agents"),
-        lambda a: not _matches_resource_ref(a, dis_t, "tools"),
+        lambda a: not matches_resource_ref(a, dis_a, "agents"),
+        lambda a: not matches_resource_ref(a, dis_t, "tools"),
         disabled_agents=dis_a,
         disabled_tools=dis_t,
     )
-    _validate_entry_agent(caps.entry_agent, ch, dis_a, surv)
+    validate_entry_agent(caps.entry_agent, ch, dis_a, surv)
     env_lbl = str(manifests.root / "envs" / f"{env}.yaml")
     layers = ((env_lbl, env_m.app),) if env_m.app is not None else ()
     return _StagingContext(
@@ -929,6 +1002,115 @@ def _prepare_staging_context(
     )
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _collect_git_source_info(root: Path) -> SourceInfo:
+    try:
+        sha_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
+            return SourceInfo()
+        status_proc = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        dirty = (
+            bool(status_proc.stdout.strip())
+            if status_proc.returncode == 0
+            else None
+        )
+        return SourceInfo(git_sha=sha_proc.stdout.strip(), dirty=dirty)
+    except (OSError, subprocess.SubprocessError):
+        return SourceInfo()
+
+
+def _collect_input_hashes(ctx: _StagingContext) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    ignore_fn = _stage_ignore(ctx.core_dir, ctx.manifests.root)
+    for dirpath, dirnames, filenames in os.walk(ctx.core_dir):
+        ignored = ignore_fn(dirpath, [*dirnames, *filenames])
+        dirnames[:] = sorted(d for d in dirnames if d not in ignored)
+        base = Path(dirpath)
+        for fname in sorted(f for f in filenames if f not in ignored):
+            fpath = base / fname
+            if fpath.is_file():
+                rel = fpath.relative_to(ctx.core_dir).as_posix()
+                hashes[f"core/{rel}"] = _sha256_file(fpath)
+
+    pid = ctx.profile.profile_id
+    manifest_candidates = (
+        Path("profiles") / pid / "identity.yaml",
+        Path("profiles") / pid / "channel_policy.yaml",
+        Path("envs") / f"{ctx.environment}.yaml",
+        Path("content_blocks.yaml"),
+    )
+    for rel_m in manifest_candidates:
+        mpath = ctx.manifests.root / rel_m
+        if mpath.is_file():
+            hashes[f"manifests/{rel_m.as_posix()}"] = _sha256_file(mpath)
+    return dict(sorted(hashes.items()))
+
+
+def _collect_output_hashes(staging_dir: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for fpath in sorted(staging_dir.rglob("*")):
+        if not fpath.is_file():
+            continue
+        rel = fpath.relative_to(staging_dir)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        hashes[rel.as_posix()] = _sha256_file(fpath)
+    return hashes
+
+
+def _write_build_manifest(ctx: _StagingContext) -> Path:
+    outputs = _collect_output_hashes(ctx.staging_dir)
+    provenance: dict[str, tuple[ProvenanceEntry, ...]] = {}
+    for rel_posix in outputs:
+        recorded = ctx.provenance.get(rel_posix)
+        if recorded:
+            provenance[rel_posix] = tuple(recorded)
+        else:
+            provenance[rel_posix] = (
+                ProvenanceEntry(
+                    locator="*",
+                    source_path=f"core/{rel_posix}",
+                    kind="verbatim",
+                ),
+            )
+
+    manifest = BuildManifest(
+        member=MemberSpec(
+            profile_id=ctx.profile.profile_id,
+            channel=ctx.channel,
+            environment=ctx.environment,
+        ),
+        source=_collect_git_source_info(ctx.core_dir),
+        inputs=_collect_input_hashes(ctx),
+        outputs=outputs,
+        pruned=PrunedResources(
+            agents=tuple(sorted(ctx.renderer.disabled_agents)),
+            tools=tuple(sorted(ctx.renderer.disabled_tools)),
+        ),
+        tokens=dict(sorted(ctx.renderer.replacements.items())),
+        brand_variables=dict(sorted(ctx.brand_variables.items())),
+        provenance=provenance,
+    )
+    manifest_path = ctx.staging_dir / BUILD_MANIFEST_FILENAME
+    manifest.save_json(manifest_path)
+    return manifest_path
+
+
 def _run_staging_build(
     ctx: _StagingContext, *, package_zip: bool
 ) -> tuple[list[str], str]:
@@ -941,6 +1123,7 @@ def _run_staging_build(
     _validate_final_app_configs(ctx)
     slug = _write_deployment_manifest(ctx)
     (ctx.staging_dir / _BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
+    _write_build_manifest(ctx)
     if package_zip:
         staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
         try:
@@ -991,6 +1174,7 @@ def _stage_target(
         environment=env,
         out_dir=out_dir,
         zip_path=out_dir / f"{pid}_{slug}.zip" if package_zip else None,
+        manifest_path=out_dir / BUILD_MANIFEST_FILENAME,
         warnings=warnings,
         brand_variables=dict(ctx.brand_variables),
     )

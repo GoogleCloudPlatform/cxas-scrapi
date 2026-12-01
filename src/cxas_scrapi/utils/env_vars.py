@@ -47,7 +47,7 @@ _CONFIG_IO_ERRORS = (
 
 ENV_VAR_PLACEHOLDER = "$env_var"
 
-_RESOURCE_DESCRIPTORS: dict[str, Descriptor] = {
+RESOURCE_DESCRIPTORS: dict[str, Descriptor] = {
     "app": ces_types.App.pb().DESCRIPTOR,
     "agents": ces_types.Agent.pb().DESCRIPTOR,
     "tools": ces_types.Tool.pb().DESCRIPTOR,
@@ -56,6 +56,7 @@ _RESOURCE_DESCRIPTORS: dict[str, Descriptor] = {
     "evaluations": ces_types.Evaluation.pb().DESCRIPTOR,
     "evaluationExpectations": ces_types.EvaluationExpectation.pb().DESCRIPTOR,
 }
+_RESOURCE_DESCRIPTORS = RESOURCE_DESCRIPTORS
 
 # Top-level keys of an OpenAPI/Swagger document.
 _OPENAPI_DOCUMENT_KEYS: tuple[str, ...] = ("openapi", "swagger")
@@ -845,7 +846,7 @@ def _get_resource_candidate_keys(
     return keys[0], tuple(keys)
 
 
-def _resolve_proto_field(
+def resolve_proto_field(
     desc: Descriptor | None, key: str
 ) -> FieldDescriptor | None:
     """Find a field on ``desc`` matching ``key`` (snake_case or camelCase)."""
@@ -857,7 +858,7 @@ def _resolve_proto_field(
     return None
 
 
-def _coerce_bool(value: Any) -> bool | None:
+def coerce_bool(value: Any) -> bool | None:
     """Coerce a boolean, 0/1 integer, or stringified boolean to ``bool``."""
     if isinstance(value, bool):
         return value
@@ -870,6 +871,10 @@ def _coerce_bool(value: Any) -> bool | None:
         if norm in ("false", "0", "no"):
             return False
     return None
+
+
+_resolve_proto_field = resolve_proto_field
+_coerce_bool = coerce_bool
 
 
 def _collect_placeholders_from_dict(

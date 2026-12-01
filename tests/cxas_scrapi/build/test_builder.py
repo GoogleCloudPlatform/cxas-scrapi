@@ -34,6 +34,11 @@ from cxas_scrapi.build.builder import (
     merge_app_config,
 )
 from cxas_scrapi.build.manifests import ManifestError
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    CONTRACT_SCHEMA_VERSION,
+    BuildManifest,
+)
 from cxas_scrapi.utils.lint_rules.schema import validate_app_config_data
 from cxas_scrapi.utils.linter import (
     Discovery,
@@ -2830,6 +2835,37 @@ def test_cross_profile_identity_leak_in_app_config_raises_build_error(
         match=r"leaked identity value 'Rival Holdings LLC' from profile 'profile_2'",
     ):
         ws.build("out_leaked_brand", profile="profile_1")
+
+
+def test_build_emits_cxas_build_manifest_with_hashes_and_provenance(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    rep = ws.build("out_manifest", ch="VOICE_TELEPHONY")
+
+    manifest_path = rep.out_dir / BUILD_MANIFEST_FILENAME
+    assert rep.manifest_path == manifest_path
+    assert manifest_path.is_file()
+
+    manifest = BuildManifest.load_json(manifest_path)
+    assert manifest.schema_version == CONTRACT_SCHEMA_VERSION
+    assert manifest.member.profile_id == "profile_1"
+    assert manifest.member.channel == "VOICE_TELEPHONY"
+    assert manifest.member.environment == "prod"
+    assert "core/app.json" in manifest.inputs
+    assert "manifests/profiles/profile_1/identity.yaml" in manifest.inputs
+    assert "app.json" in manifest.outputs
+    assert BUILD_MANIFEST_FILENAME not in manifest.outputs
+    assert ".cxas-build-output" not in manifest.outputs
+    assert manifest.brand_variables["brand.display_name"] == "Profile One"
+    assert manifest.brand_variables["brand.channel"] == "VOICE_TELEPHONY"
+    assert "secret_tool_disabled" in manifest.pruned.tools
+
+    py_rel = "tools/active_tool/python_function/python_code.py"
+    assert py_rel in manifest.outputs
+    assert {e.kind for e in manifest.provenance[py_rel]} == {"verbatim"}
+    assert "generated" in {e.kind for e in manifest.provenance["app.json"]}
+    assert {e.kind for e in manifest.provenance["environment.json"]} == {"env"}
 
 
 def test_cross_profile_identity_check_allows_prefix_brand_names(

@@ -25,6 +25,12 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    ArtifactDescriptor,
+    MemberSpec,
+    descriptor_path_for_archive,
+)
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
 from tests.cxas_scrapi.build_fixtures import make_app_dir as _make_app
@@ -995,3 +1001,141 @@ def test_package_flat_openapi_schema_resolves_through_referencing_tool(
         "search.openApiTool.url",
     ]
     _assert_flat_schema_zip(zip_path)
+
+
+def test_package_includes_build_manifest_and_writes_artifact_descriptor(
+    tmp_path: Path,
+) -> None:
+    manifest_payload = {
+        "schema_version": "1.0",
+        "member": {
+            "profile_id": "brand_alpha",
+            "channel": "WEB",
+            "environment": "prod",
+        },
+        "inputs": {},
+        "outputs": {},
+    }
+    manifest_text = json.dumps(manifest_payload, indent=2) + "\n"
+    app_dir, _ = _make_app(
+        tmp_path,
+        "built_member_app",
+        files={
+            BUILD_MANIFEST_FILENAME: manifest_text,
+            ".cxas-build-output": "cxas-build\n",
+            ".hidden-junk": "skip\n",
+        },
+    )
+
+    out_zip = package_app_archive(
+        app_dir, tmp_path / "dist/brand_alpha_web.zip", wrapper_dir="agent"
+    )
+    desc_path = descriptor_path_for_archive(out_zip)
+    assert desc_path.is_file()
+
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+        assert f"agent/{BUILD_MANIFEST_FILENAME}" in names
+        assert "agent/.cxas-build-output" not in names
+        assert "agent/.hidden-junk" not in names
+        assert zf.read(f"agent/{BUILD_MANIFEST_FILENAME}") == (
+            manifest_text.encode("utf-8")
+        )
+
+    loaded = ArtifactDescriptor.load_json(desc_path)
+    assert loaded.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
+    assert (
+        loaded.build_manifest_sha256
+        == hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
+    )
+    assert loaded.member == MemberSpec(
+        profile_id="brand_alpha", channel="WEB", environment="prod"
+    )
+
+    # Without a build manifest, descriptor still writes and round-trips cleanly
+    plain_app, _ = _make_app(tmp_path, "plain_app")
+    plain_zip = package_app_archive(plain_app, tmp_path / "dist/plain.zip")
+    plain_desc = ArtifactDescriptor.load_json(
+        descriptor_path_for_archive(plain_zip)
+    )
+    assert (
+        plain_desc.zip_sha256
+        == hashlib.sha256(plain_zip.read_bytes()).hexdigest()
+    )
+    assert plain_desc.build_manifest_sha256 == ""
+    assert plain_desc.member.profile_id == "plain_app"
+
+    # Symlinked .cxas-build-manifest.json is rejected
+    outside = tmp_path / "outside_manifest.json"
+    outside.write_text(manifest_text, encoding="utf-8")
+    sym_app, _ = _make_app(tmp_path, "sym_manifest_app")
+    (sym_app / BUILD_MANIFEST_FILENAME).symlink_to(outside)
+    sym_zip = tmp_path / "dist/sym.zip"
+    with pytest.raises(ValueError, match="Symlinks are not permitted"):
+        package_app_archive(sym_app, sym_zip)
+    assert not sym_zip.exists()
+    assert not descriptor_path_for_archive(sym_zip).exists()
+
+
+def test_package_env_var_openapi_schema_staged_resolved_and_protected(
+    tmp_path: Path,
+) -> None:
+    schema_orig = (
+        "openapi: 3.0.0\n"
+        "info:\n  title: Dynamic Schema\n"
+        "servers:\n  - url: $env_var\n"
+    )
+    app_dir, env_file = _make_app(
+        tmp_path,
+        "env_schema_app",
+        files={
+            "schemas/api.yaml": schema_orig,
+            "tools/orders/orders.json": json.dumps(
+                {
+                    "displayName": "orders",
+                    "openApiTool": {
+                        "url": "$env_var",
+                        "openApiSchema": "$env_var",
+                    },
+                }
+            ),
+        },
+        env={
+            "tools": {
+                "orders": {
+                    "openApiTool": {
+                        "url": "https://orders.prod.example.com",
+                        "openApiSchema": "schemas/api.yaml",
+                    }
+                }
+            }
+        },
+    )
+    schema_file = app_dir / "schemas/api.yaml"
+
+    # Passing the $env_var-resolved schema path as output_zip must fail
+    # without overwriting the schema file or writing a sibling descriptor.
+    for target in (schema_file, app_dir / "SCHEMAS/API.YAML"):
+        with pytest.raises(ValueError, match="output_zip"):
+            package_app_archive(app_dir, target, env_file)
+        assert schema_file.read_text("utf-8") == schema_orig
+        assert not descriptor_path_for_archive(target).exists()
+
+    # Normal packaging stages schemas/api.yaml and resolves its internal $env_var.
+    resolved_tools: list[str] = []
+    out_zip = package_app_archive(
+        app_dir,
+        tmp_path / "env_schema.zip",
+        env_file,
+        resolved_tool_env_vars=resolved_tools,
+    )
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        assert "schemas/api.yaml" in zf.namelist()
+        staged_schema = zf.read("schemas/api.yaml").decode("utf-8")
+        staged_tool = json.loads(zf.read("tools/orders/orders.json"))
+    assert staged_tool["openApiTool"]["openApiSchema"] == "schemas/api.yaml"
+    assert "https://orders.prod.example.com" in staged_schema
+    assert "$env_var" not in staged_schema
+    assert schema_file.read_text("utf-8") == schema_orig
+    assert "orders.openApiTool.openApiSchema" in resolved_tools
+    assert "orders.openApiTool.url" in resolved_tools

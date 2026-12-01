@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -27,6 +29,12 @@ from typing import Any
 
 import yaml
 
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    ArtifactDescriptor,
+    MemberSpec,
+    descriptor_path_for_archive,
+)
 from cxas_scrapi.utils.env_vars import (
     extract_openapi_schema_file_ref,
     has_bool_env_var_placeholders,
@@ -61,7 +69,9 @@ VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
         "pythonEnvFiles",
     }
 )
-_ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS)
+_ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS) | {
+    BUILD_MANIFEST_FILENAME.lower()
+}
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 
 
@@ -171,13 +181,16 @@ def _has_dot_segment(ref: str) -> bool:
 
 def _copy_staged_ref(
     app_dir: Path, temp_dir: Path, resolved: Path, staged: _StagedInputs
-) -> None:
-    staged.schemas.append(resolved)
+) -> bool:
+    if resolved not in staged.schemas:
+        staged.schemas.append(resolved)
     dst = temp_dir / resolved.relative_to(app_dir)
     if not dst.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(resolved, dst)
         staged.files.append(resolved)
+        return True
+    return False
 
 
 def _extract_agent_file_refs(
@@ -266,13 +279,14 @@ def _stage_single_manifest_refs(
     staged: _StagedInputs,
     *,
     yaml12: bool,
-) -> None:
+) -> bool:
     data = _load_manifest_dict(fpath, yaml12=yaml12)
     if data is None:
-        return
+        return False
     manifest_rel = fpath.relative_to(temp_dir)
     src_manifest_dir = app_dir / manifest_rel.parent
     rel_label = manifest_rel.as_posix()
+    added = False
     if category in ("tools", "toolsets"):
         openapi_ref = extract_openapi_schema_file_ref(data)
         if openapi_ref is not None:
@@ -285,8 +299,10 @@ def _stage_single_manifest_refs(
                 required=True,
                 reject_escape=True,
             )
-            if resolved is not None:
-                _copy_staged_ref(app_dir, temp_dir, resolved, staged)
+            if resolved is not None and _copy_staged_ref(
+                app_dir, temp_dir, resolved, staged
+            ):
+                added = True
     for ref, kind, required in _extract_non_openapi_refs(category, data):
         resolved = resolve_confined_manifest_ref(
             app_dir,
@@ -297,28 +313,34 @@ def _stage_single_manifest_refs(
             required=required,
             reject_escape=True,
         )
-        if resolved is not None:
-            _copy_staged_ref(app_dir, temp_dir, resolved, staged)
+        if resolved is not None and _copy_staged_ref(
+            app_dir, temp_dir, resolved, staged
+        ):
+            added = True
+    return added
 
 
 def _stage_manifest_references(
     app_dir: Path, temp_dir: Path, staged: _StagedInputs, *, yaml12: bool
-) -> None:
+) -> bool:
+    added = False
     for app_name in APP_CONFIG_FILENAMES:
         app_cfg = temp_dir / app_name
-        if app_cfg.is_file():
-            _stage_single_manifest_refs(
-                app_dir, temp_dir, "app", app_cfg, staged, yaml12=yaml12
-            )
+        if app_cfg.is_file() and _stage_single_manifest_refs(
+            app_dir, temp_dir, "app", app_cfg, staged, yaml12=yaml12
+        ):
+            added = True
     for cat in ("agents", "tools", "toolsets", "guardrails"):
         for _, fpath in iter_category_manifests(temp_dir, cat):
-            _stage_single_manifest_refs(
+            if _stage_single_manifest_refs(
                 app_dir, temp_dir, cat, fpath, staged, yaml12=yaml12
-            )
+            ):
+                added = True
+    return added
 
 
 def _stage_archive_dir(
-    app_dir: Path, temp_dir: Path, env_file: Path | None, *, yaml12: bool
+    app_dir: Path, temp_dir: Path, env_file: Path | None
 ) -> _StagedInputs:
     staged = _StagedInputs()
     for root_name in sorted(VALID_ARCHIVE_ROOTS):
@@ -336,7 +358,12 @@ def _stage_archive_dir(
             shutil.copy2(cur, dst)
             staged.files.append(cur)
 
-    _stage_manifest_references(app_dir, temp_dir, staged, yaml12=yaml12)
+    manifest_src = app_dir / BUILD_MANIFEST_FILENAME
+    _reject_symlink(manifest_src, "archive source")
+    if manifest_src.is_file():
+        shutil.copy2(manifest_src, temp_dir / BUILD_MANIFEST_FILENAME)
+        staged.files.append(manifest_src)
+
     if env_file is not None:
         shutil.copy2(env_file, temp_dir / "environment.json")
         staged.files.append(env_file)
@@ -447,6 +474,98 @@ def _write_deterministic_zip(
             zf.writestr(info, fpath.read_bytes())
 
 
+def _extract_build_manifest_metadata(app_dir: Path) -> tuple[MemberSpec, str]:
+    default_member = MemberSpec(
+        profile_id=app_dir.name or "default",
+        channel="default",
+        environment="default",
+    )
+    manifest_path = app_dir / BUILD_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return default_member, ""
+    raw_bytes = manifest_path.read_bytes()
+    manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return default_member, manifest_sha256
+    if not isinstance(payload, dict) or not isinstance(
+        payload.get("member"), dict
+    ):
+        return default_member, manifest_sha256
+    try:
+        member = MemberSpec.from_dict(payload["member"])
+    except ValueError:
+        return default_member, manifest_sha256
+    return member, manifest_sha256
+
+
+def _write_artifact_descriptor(output_zip: Path, app_dir: Path) -> Path:
+    zip_sha256 = hashlib.sha256(output_zip.read_bytes()).hexdigest()
+    member, build_manifest_sha256 = _extract_build_manifest_metadata(app_dir)
+    descriptor = ArtifactDescriptor(
+        member=member,
+        zip_sha256=zip_sha256,
+        build_manifest_sha256=build_manifest_sha256,
+    )
+    desc_path = descriptor_path_for_archive(output_zip)
+    desc_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{desc_path.name}.",
+        suffix=".tmp",
+        dir=desc_path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(descriptor.to_json())
+        os.replace(tmp_path, desc_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+    return desc_path
+
+
+def _stage_and_resolve(
+    resolved_app_dir: Path,
+    output_zip: Path,
+    temp_dir: Path,
+    resolved_env_file: Path | None,
+    *,
+    resolve_env: bool,
+    yaml12: bool,
+    resolved_env_vars: list[str] | None,
+    resolved_tool_env_vars: list[str] | None,
+) -> _StagedInputs:
+    staged = _stage_archive_dir(resolved_app_dir, temp_dir, resolved_env_file)
+    _stage_manifest_references(
+        resolved_app_dir, temp_dir, staged, yaml12=yaml12
+    )
+    _validate_output_zip_target(output_zip, resolved_app_dir, staged)
+    _validate_staged_env_file(temp_dir)
+    if resolve_env:
+        _resolve_staged_env(
+            temp_dir,
+            resolved_env_vars,
+            resolved_tool_env_vars,
+            yaml12=yaml12,
+        )
+        if _stage_manifest_references(
+            resolved_app_dir, temp_dir, staged, yaml12=yaml12
+        ):
+            _validate_output_zip_target(output_zip, resolved_app_dir, staged)
+            extra = resolve_tool_and_toolset_env_vars_in_dir(
+                temp_dir, yaml12=yaml12
+            )
+            if resolved_tool_env_vars is not None:
+                seen = set(resolved_tool_env_vars)
+                resolved_tool_env_vars.extend(
+                    label for label in extra if label not in seen
+                )
+    return staged
+
+
 def package_app_archive(
     app_dir: Path,
     output_zip: Path,
@@ -458,11 +577,14 @@ def package_app_archive(
     resolved_env_vars: list[str] | None = None,
     resolved_tool_env_vars: list[str] | None = None,
 ) -> Path:
-    """Create a deterministic ZIP archive from ``app_dir``."""
+    """Create a deterministic ZIP archive and sibling ``.artifact.json``."""
     _reject_symlink(Path(app_dir), "app_dir")
     _reject_symlink(Path(output_zip), "output_zip")
     resolved_app_dir = Path(app_dir).resolve()
     output_zip = Path(output_zip).resolve()
+    _reject_symlink(
+        descriptor_path_for_archive(output_zip), "artifact descriptor"
+    )
     if not resolved_app_dir.is_dir():
         raise FileNotFoundError(f"App directory not found: {resolved_app_dir}")
     for name in APP_CONFIG_FILENAMES:
@@ -490,17 +612,16 @@ def package_app_archive(
 
     with tempfile.TemporaryDirectory() as tmp:
         temp_dir = Path(tmp)
-        staged = _stage_archive_dir(
-            resolved_app_dir, temp_dir, resolved_env_file, yaml12=yaml12
+        _stage_and_resolve(
+            resolved_app_dir,
+            output_zip,
+            temp_dir,
+            resolved_env_file,
+            resolve_env=resolve_env,
+            yaml12=yaml12,
+            resolved_env_vars=resolved_env_vars,
+            resolved_tool_env_vars=resolved_tool_env_vars,
         )
-        _validate_output_zip_target(output_zip, resolved_app_dir, staged)
-        _validate_staged_env_file(temp_dir)
-        if resolve_env:
-            _resolve_staged_env(
-                temp_dir,
-                resolved_env_vars,
-                resolved_tool_env_vars,
-                yaml12=yaml12,
-            )
         _write_deterministic_zip(output_zip, temp_dir, prefix)
+    _write_artifact_descriptor(output_zip, resolved_app_dir)
     return output_zip

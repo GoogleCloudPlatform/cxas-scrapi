@@ -26,11 +26,11 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from cxas_scrapi.build.template_engine import (
-    _DYNAMIC_COND_KINDS,
-    _TAG_RE,
+    DYNAMIC_COND_KINDS,
+    TAG_RE,
     BuildError,
-    _BuildRenderer,
-    _matches_resource_ref,
+    BuildRenderer,
+    matches_resource_ref,
 )
 from cxas_scrapi.utils.env_vars import is_openapi_schema_file
 from cxas_scrapi.utils.yaml_utils import (
@@ -89,7 +89,7 @@ _TRANSFER_RULE_KEYS = (
     ("transferRules", "childAgent"),
     ("transfer_rules", "child_agent"),
 )
-_AGENT_PRUNE_MARKERS = (
+AGENT_PRUNE_MARKERS = (
     "tools",
     *_CHILD_AGENT_LIST_KEYS,
     *(k for k, _ in _TRANSFER_RULE_KEYS),
@@ -97,7 +97,7 @@ _AGENT_PRUNE_MARKERS = (
 
 
 @dataclass(frozen=True)
-class _ResourceIdentity:
+class ResourceIdentity:
     """Extracted identity fields for dynamic-conditional and pruning checks."""
 
     has_name: bool = False
@@ -114,10 +114,10 @@ class _InspectedResource:
     matched: bool
     all_ids: set[str]
     surviving_ids: set[str]
-    expected_identity: _ResourceIdentity | None
+    expected_identity: ResourceIdentity | None
 
 
-def _read_json_strict(path: Path) -> Any:
+def read_json_strict(path: Path) -> Any:
     try:
         return json.loads(path.read_text("utf-8"))
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
@@ -125,7 +125,7 @@ def _read_json_strict(path: Path) -> Any:
 
 
 def _parse_yaml_with_conditionals(
-    path: Path, text: str, renderer: _BuildRenderer, *, has_tokens: bool
+    path: Path, text: str, renderer: BuildRenderer, *, has_tokens: bool
 ) -> Any:
     try:
         if has_tokens and ("{@start" in text or "{@end" in text):
@@ -135,12 +135,10 @@ def _parse_yaml_with_conditionals(
         raise BuildError(f"{path}: {exc}") from exc
 
 
-def _read_config_data(
-    path: Path, renderer: _BuildRenderer | None = None
-) -> Any:
+def read_config_data(path: Path, renderer: BuildRenderer | None = None) -> Any:
     """Read a JSON or YAML config file, optionally evaluating conditionals."""
     if path.suffix == ".json":
-        return _read_json_strict(path)
+        return read_json_strict(path)
     try:
         text = path.read_text("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -168,7 +166,7 @@ def _read_config_data(
 
 
 def _try_resolve_key_tokens(
-    raw_key: Any, renderer: _BuildRenderer | None
+    raw_key: Any, renderer: BuildRenderer | None
 ) -> Any:
     if renderer is None or not isinstance(raw_key, str) or "@@" not in raw_key:
         return raw_key
@@ -190,18 +188,18 @@ def _tool_container_names(
 
 def _extract_resource_identity(
     data: Any,
-    renderer: _BuildRenderer | None = None,
+    renderer: BuildRenderer | None = None,
     render_val: Callable[[Any], Any] | None = None,
-) -> _ResourceIdentity:
+) -> ResourceIdentity:
     if not isinstance(data, Mapping):
-        return _ResourceIdentity()
+        return ResourceIdentity()
     fields: dict[str, Any] = {}
     for raw_k, val in data.items():
         rk = _try_resolve_key_tokens(raw_k, renderer)
         key = "displayName" if rk == "display_name" else rk
         if isinstance(key, str) and key in ("name", "displayName"):
             fields[key] = render_val(val) if render_val else val
-    return _ResourceIdentity(
+    return ResourceIdentity(
         has_name="name" in fields,
         name=fields.get("name"),
         has_display_name="displayName" in fields,
@@ -211,7 +209,7 @@ def _extract_resource_identity(
 
 
 def _has_duplicate_root_identity(
-    branch_text: str, renderer: _BuildRenderer | None
+    branch_text: str, renderer: BuildRenderer | None
 ) -> bool:
     with contextlib.suppress(yaml.YAMLError):
         root = yaml.compose(branch_text, Loader=Yaml12SafeLoader)
@@ -229,10 +227,10 @@ def _has_duplicate_root_identity(
 
 
 def _verify_branch_identity(
-    base_ids: _ResourceIdentity,
+    base_ids: ResourceIdentity,
     dyn_kind: str,
     branch_text: str,
-    renderer: _BuildRenderer | None,
+    renderer: BuildRenderer | None,
     *,
     ignore_yaml_error: bool = False,
 ) -> None:
@@ -250,13 +248,13 @@ def _verify_branch_identity(
 
 
 def _verify_yaml_dynamic_blocks(
-    text: str, base_data: Any, stripped: str, renderer: _BuildRenderer
+    text: str, base_data: Any, stripped: str, renderer: BuildRenderer
 ) -> None:
     dyn_tags = sorted(
         {
             (m.group(2), m.group(3))
-            for m in _TAG_RE.finditer(text)
-            if m.group(2) in _DYNAMIC_COND_KINDS
+            for m in TAG_RE.finditer(text)
+            if m.group(2) in DYNAMIC_COND_KINDS
         }
     )
     if not dyn_tags:
@@ -280,12 +278,12 @@ def _verify_yaml_dynamic_blocks(
 
 
 def _check_inline_dynamic_key(
-    raw_key: str, cfg_path: Path, r: _BuildRenderer
+    raw_key: str, cfg_path: Path, r: BuildRenderer
 ) -> None:
     dyn = next(
         m.group(2)
-        for m in _TAG_RE.finditer(raw_key)
-        if m.group(2) in _DYNAMIC_COND_KINDS
+        for m in TAG_RE.finditer(raw_key)
+        if m.group(2) in DYNAMIC_COND_KINDS
     )
     try:
         vals = [
@@ -301,7 +299,7 @@ def _check_inline_dynamic_key(
 
 
 def _resolve_identity_key(
-    raw_key: Any, cfg_path: Path, renderer: _BuildRenderer
+    raw_key: Any, cfg_path: Path, renderer: BuildRenderer
 ) -> str | None:
     if raw_key in _IDENTITY_KEYS:
         return str(raw_key)
@@ -310,7 +308,7 @@ def _resolve_identity_key(
     ):
         return None
     if not renderer.allow_resource_conditionals and any(
-        m.group(2) in _DYNAMIC_COND_KINDS for m in _TAG_RE.finditer(raw_key)
+        m.group(2) in DYNAMIC_COND_KINDS for m in TAG_RE.finditer(raw_key)
     ):
         _check_inline_dynamic_key(raw_key, cfg_path, renderer)
         return None
@@ -369,9 +367,9 @@ def _collect_raw_identity_ids(
 def _extract_rendered_config_identities(
     data: Mapping[str, Any],
     cfg_path: Path,
-    renderer: _BuildRenderer,
+    renderer: BuildRenderer,
     collection: str,
-) -> tuple[set[str], _ResourceIdentity]:
+) -> tuple[set[str], ResourceIdentity]:
     """Render identity fields, recording an id for every occurrence of an
     identity key in file order; the last occurrence wins for the collapsed
     ``name``/``displayName`` identity (and thus the systemTool decision).
@@ -399,7 +397,7 @@ def _extract_rendered_config_identities(
     if collection == "tools":
         has_display = isinstance(display, str) and bool(display)
         ids.update(_container_identity_ids(containers, has_display=has_display))
-    ident = _ResourceIdentity(
+    ident = ResourceIdentity(
         has_name="name" in fields,
         name=fields.get("name"),
         has_display_name="displayName" in fields,
@@ -409,7 +407,7 @@ def _extract_rendered_config_identities(
     return ids, ident
 
 
-def _is_resource_config_file(rel_path: Path, collection: str) -> bool:
+def is_resource_config_file(rel_path: Path, collection: str) -> bool:
     if (
         rel_path.suffix not in CONFIG_EXTENSIONS
         or not rel_path.parts
@@ -421,18 +419,18 @@ def _is_resource_config_file(rel_path: Path, collection: str) -> bool:
     return len(rel_path.parts) == 3 and rel_path.stem == rel_path.parts[1]
 
 
-def _assert_rendered_resource_not_disabled(
+def assert_rendered_resource_not_disabled(
     data: Any,
     rel_path: Path,
-    renderer: _BuildRenderer,
-    expected_resource_ids: dict[Path, _ResourceIdentity],
+    renderer: BuildRenderer,
+    expected_resource_ids: dict[Path, ResourceIdentity],
     channel: str,
 ) -> None:
     if not isinstance(data, Mapping):
         return
-    if _is_resource_config_file(rel_path, "agents"):
+    if is_resource_config_file(rel_path, "agents"):
         col, disabled = "agents", renderer.disabled_agents
-    elif _is_resource_config_file(rel_path, "tools"):
+    elif is_resource_config_file(rel_path, "tools"):
         col, disabled = "tools", renderer.disabled_tools
     else:
         return
@@ -448,7 +446,7 @@ def _assert_rendered_resource_not_disabled(
         return
     raw_ids = _collect_raw_identity_ids(data, col)
     bad = next(
-        (i for i in sorted(raw_ids) if _matches_resource_ref(i, disabled, col)),
+        (i for i in sorted(raw_ids) if matches_resource_ref(i, disabled, col)),
         None,
     )
     if bad is not None:
@@ -460,15 +458,15 @@ def _assert_rendered_resource_not_disabled(
 
 def _read_entry_identities(
     cfg_path: Path,
-    renderer: _BuildRenderer,
+    renderer: BuildRenderer,
     collection: str,
     *,
     allow_token_error: bool,
-) -> tuple[set[str], _ResourceIdentity | None]:
+) -> tuple[set[str], ResourceIdentity | None]:
     try:
-        data = _read_config_data(cfg_path, renderer)
+        data = read_config_data(cfg_path, renderer)
         if not isinstance(data, Mapping):
-            return set(), _ResourceIdentity()
+            return set(), ResourceIdentity()
         return _extract_rendered_config_identities(
             data, cfg_path, renderer, collection
         )
@@ -484,15 +482,15 @@ def _any_disabled_match(
     entry_ids: frozenset[str], disabled_set: frozenset[str], col: str
 ) -> bool:
     return any(
-        _matches_resource_ref(i, disabled_set, col) for i in entry_ids
-    ) or any(_matches_resource_ref(r, entry_ids, col) for r in disabled_set)
+        matches_resource_ref(i, disabled_set, col) for i in entry_ids
+    ) or any(matches_resource_ref(r, entry_ids, col) for r in disabled_set)
 
 
 def _inspect_resource_entry(
     entry: Path,
     disabled_set: frozenset[str],
     col: str,
-    renderer: _BuildRenderer,
+    renderer: BuildRenderer,
 ) -> _InspectedResource:
     if entry.is_file():
         entry_id, cfg = entry.stem, entry
@@ -511,7 +509,7 @@ def _inspect_resource_entry(
         m = _any_disabled_match(frozenset(raw_ids), disabled_set, col)
         return _InspectedResource(entry, None, m, raw_ids, set(), None)
     with contextlib.suppress(BuildError, yaml.YAMLError):
-        raw_data = _read_config_data(cfg)
+        raw_data = read_config_data(cfg)
         if isinstance(raw_data, dict):
             raw_ids.update(_collect_raw_identity_ids(raw_data, col))
     m_raw = _any_disabled_match(frozenset(raw_ids), disabled_set, col)
@@ -528,7 +526,7 @@ def _apply_resource_outcome(
     staging_dir: Path,
     pruned: set[str],
     surviving: set[str],
-    expected_ids: dict[Path, _ResourceIdentity],
+    expected_ids: dict[Path, ResourceIdentity],
 ) -> None:
     if info.matched:
         pruned.update(info.all_ids)
@@ -543,12 +541,12 @@ def _apply_resource_outcome(
             expected_ids[rel] = info.expected_identity
 
 
-def _prune_resource_dir(
+def prune_resource_dir(
     staging_dir: Path,
     disabled: set[str],
     col: str,
-    renderer: _BuildRenderer,
-    expected_ids: dict[Path, _ResourceIdentity],
+    renderer: BuildRenderer,
+    expected_ids: dict[Path, ResourceIdentity],
 ) -> tuple[frozenset[str], frozenset[str]]:
     res_dir = staging_dir / col
     pruned, surviving = set(disabled), set()
@@ -590,14 +588,14 @@ def _prune_resource_dir(
     return frozenset(pruned), frozenset(surviving)
 
 
-def _validate_entry_agent(
+def validate_entry_agent(
     entry: str | None, ch: str, dis: frozenset[str], surv: frozenset[str]
 ) -> None:
     if not entry:
         return
-    if _matches_resource_ref(entry, dis, "agents"):
+    if matches_resource_ref(entry, dis, "agents"):
         reason = "cannot also be in disabled_agents."
-    elif not _matches_resource_ref(entry, surv, "agents"):
+    elif not matches_resource_ref(entry, surv, "agents"):
         reason = "does not match any surviving agent under 'agents/'."
     else:
         return
@@ -619,18 +617,18 @@ def _prune_mapping_key(
             for i in value
             if not (
                 any(
-                    _matches_resource_ref(i.get(k), disabled, collection)
+                    matches_resource_ref(i.get(k), disabled, collection)
                     for k in (*_DISPLAY_NAME_KEYS, "name")
                 )
                 if isinstance(i, dict)
-                else _matches_resource_ref(i, disabled, collection)
+                else matches_resource_ref(i, disabled, collection)
             )
         ]
     elif allow_dict and isinstance(value, dict):
         filtered = {
             k: v
             for k, v in value.items()
-            if not _matches_resource_ref(k, disabled, collection)
+            if not matches_resource_ref(k, disabled, collection)
         }
     else:
         return False
@@ -651,7 +649,7 @@ def _prune_transfer_rules(
         for r in rules
         if not (
             isinstance(r, dict)
-            and _matches_resource_ref(r.get(child_key), disabled, "agents")
+            and matches_resource_ref(r.get(child_key), disabled, "agents")
         )
     ]
     if len(kept) == len(rules):
@@ -660,7 +658,7 @@ def _prune_transfer_rules(
     return True
 
 
-def _prune_agent_config_refs(data: Any, renderer: _BuildRenderer) -> bool:
+def prune_agent_config_refs(data: Any, renderer: BuildRenderer) -> bool:
     if not isinstance(data, dict):
         return False
     dis_a = renderer.disabled_agents
@@ -681,12 +679,12 @@ def _prune_agent_config_refs(data: Any, renderer: _BuildRenderer) -> bool:
 
 
 def _env_key_disabled(
-    key: Any, col: str, path: Path, renderer: _BuildRenderer
+    key: Any, col: str, path: Path, renderer: BuildRenderer
 ) -> bool:
     disabled = (
         renderer.disabled_agents if col == "agents" else renderer.disabled_tools
     )
-    if _matches_resource_ref(key, disabled, col):
+    if matches_resource_ref(key, disabled, col):
         return True
     if not isinstance(key, str):
         return False
@@ -694,11 +692,11 @@ def _env_key_disabled(
         rendered = renderer.render_string(key)
     except BuildError as exc:
         raise BuildError(f"{path}: {exc}") from exc
-    return _matches_resource_ref(rendered, disabled, col)
+    return matches_resource_ref(rendered, disabled, col)
 
 
 def _env_item_disabled(
-    item: Any, col: str, path: Path, renderer: _BuildRenderer
+    item: Any, col: str, path: Path, renderer: BuildRenderer
 ) -> bool:
     if not isinstance(item, dict):
         return _env_key_disabled(item, col, path, renderer)
@@ -710,7 +708,7 @@ def _env_item_disabled(
         for k, val in item.items()
         if _resolve_identity_key(k, path, renderer) is not None
     ]
-    if any(_matches_resource_ref(v, disabled, col) for v in id_vals):
+    if any(matches_resource_ref(v, disabled, col) for v in id_vals):
         return True
     first_err: BuildError | None = None
     for val in id_vals:
@@ -724,8 +722,8 @@ def _env_item_disabled(
     return False
 
 
-def _prune_env_section(
-    raw_v: Any, col: str, path: Path, renderer: _BuildRenderer
+def prune_env_section(
+    raw_v: Any, col: str, path: Path, renderer: BuildRenderer
 ) -> Any:
     if isinstance(raw_v, dict):
         return {

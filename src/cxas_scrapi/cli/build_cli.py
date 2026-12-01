@@ -29,6 +29,7 @@ from cxas_scrapi.build.builder import (
     build_app,
 )
 from cxas_scrapi.build.manifests import ManifestError
+from cxas_scrapi.core.contracts import descriptor_path_for_archive
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.feature_flags import (
     ENV_EXPERIMENTAL_PROFILES,
@@ -126,7 +127,8 @@ def app_package(args: argparse.Namespace) -> None:
         out = package_app_archive(
             raw_app_dir, zip_path, raw_env_file, wrapper_dir="agent"
         )
-        print(f"Packaged app to {out}")
+        desc_path = descriptor_path_for_archive(out)
+        print(f"Packaged app to {out} (descriptor: {desc_path})")
     except (OSError, ValueError) as exc:
         print(f"Package Error: {exc}", file=sys.stderr)
         sys.exit(1)
