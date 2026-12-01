@@ -127,6 +127,7 @@ def _validate_existing_root_agent(
             f"{owner_label}: rootAgent cannot be empty or null for channel "
             f"'{ctx.channel}' when no replacement entry_agent is configured."
         )
+    ctx.hooks.validate_root_agent(current_root, owner_label, ctx)
 
 
 def _collect_staged_agent_names(staging_dir: Path) -> set[str]:
