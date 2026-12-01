@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import json
@@ -40,10 +41,6 @@ from cxas_scrapi.build.manifests import (
     ProfileIdentity,
     load_manifests,
     validate_app_overlay_mapping,
-)
-from cxas_scrapi.build.python_renderer import (
-    _render_python_source,
-    _render_string_token,
 )
 from cxas_scrapi.build.resource_pruning import (
     _AGENT_PRUNE_MARKERS,
@@ -82,11 +79,10 @@ __all__ = [
     "_build_identity_block",
     "_reject_symlinks",
     "_render_env_template",
-    "_render_python_source",
-    "_render_string_token",
     "_swap_staging_dir",
     "build_all",
     "build_app",
+    "compute_brand_variables",
     "is_build_output",
     "merge_app_config",
 ]
@@ -95,6 +91,10 @@ _KEY_ROOT_AGENT = "rootAgent"
 _KEY_AUDIO_PROCESSING_CONFIG = "audioProcessingConfig"
 _KEY_SYNTHESIZE_SPEECH_CONFIGS = "synthesizeSpeechConfigs"
 _KEY_LANGUAGE_SETTINGS = "languageSettings"
+_KEY_VAR_DECLS_CAMEL = "variableDeclarations"
+_KEY_VAR_DECLS_SNAKE = "variable_declarations"
+_BRAND_VAR_PREFIX = "brand."
+_MIN_LEAK_TOKEN_LEN = 4
 
 _STAGE_IGNORE_PATTERNS = ("__pycache__", "*.pyc", ".DS_Store")
 _CORE_MANIFESTS_DIRNAME = "manifests"
@@ -122,6 +122,7 @@ class BuildReport(BaseModel):
     out_dir: Path
     zip_path: Path | None = None
     warnings: list[str] = Field(default_factory=list)
+    brand_variables: dict[str, Any] = Field(default_factory=dict)
 
 
 @dataclass
@@ -142,6 +143,7 @@ class _StagingContext:
     app_layers: tuple[AppLayer, ...]
     expected_resource_ids: dict[Path, _ResourceIdentity]
     surviving_agents: frozenset[str]
+    brand_variables: dict[str, Any] = field(default_factory=dict)
     core_app_snapshots: dict[str, ConfigMap] = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(
         default_factory=dict
@@ -383,6 +385,80 @@ def _apply_app_layers(
     return merged, root_agent_source
 
 
+def compute_brand_variables(
+    profile: ProfileIdentity, channel: str, environment: str
+) -> dict[str, Any]:
+    """Return deterministic ``brand.*`` app variable defaults for a member."""
+    raw: dict[str, Any] = {
+        "brand.profile_id": profile.profile_id,
+        "brand.display_name": profile.display_name,
+        "brand.channel": channel,
+        "brand.environment": environment,
+    }
+    for attr in ("assistant_title", "legal_entity", "tone_guidelines"):
+        val = getattr(profile, attr, None)
+        if val:
+            raw[f"brand.{attr}"] = val
+    for k, v in sorted(profile.lexicon.items()):
+        raw[f"brand.lexicon.{k}"] = v
+    for k, v in sorted(profile.urls.items()):
+        raw[f"brand.urls.{k}"] = v
+    return dict(sorted(raw.items()))
+
+
+def _infer_ces_schema_type(value: Any) -> str:
+    if isinstance(value, bool):
+        return "BOOLEAN"
+    if isinstance(value, int):
+        return "INTEGER"
+    if isinstance(value, float):
+        return "NUMBER"
+    if isinstance(value, list):
+        return "ARRAY"
+    if isinstance(value, dict):
+        return "OBJECT"
+    return "STRING"
+
+
+def _merge_brand_variable_declarations(
+    data: ConfigMap, brand_vars: Mapping[str, Any]
+) -> bool:
+    if not brand_vars:
+        return False
+    decl_key = (
+        _KEY_VAR_DECLS_SNAKE
+        if _KEY_VAR_DECLS_SNAKE in data and _KEY_VAR_DECLS_CAMEL not in data
+        else _KEY_VAR_DECLS_CAMEL
+    )
+    raw_decls = data.get(decl_key)
+    if raw_decls is None:
+        existing: list[Any] = []
+    elif isinstance(raw_decls, list):
+        existing = [
+            d
+            for d in raw_decls
+            if not (isinstance(d, Mapping) and d.get("name") in brand_vars)
+        ]
+    else:
+        raise BuildError(
+            f"Expected '{decl_key}' to be a list, got "
+            f"{type(raw_decls).__name__}."
+        )
+    injected = [
+        {
+            "name": key,
+            "description": f"Build-injected profile variable '{key}'.",
+            "schema": {
+                "type": _infer_ces_schema_type(val),
+                "default": val,
+            },
+        }
+        for key, val in sorted(brand_vars.items())
+    ]
+    data[decl_key] = existing + injected
+    return True
+
+
 def _finalize_app_config(
     data: ConfigMap, rel_name: str, ctx: _StagingContext
 ) -> tuple[ConfigMap, bool]:
@@ -398,7 +474,10 @@ def _finalize_app_config(
     if entry:
         data[_KEY_ROOT_AGENT] = entry
     prof_changed = _apply_profile_sections(data, ctx.profile)
-    return data, layered or prof_changed or root_changed
+    brand_changed = _merge_brand_variable_declarations(
+        data, ctx.brand_variables
+    )
+    return data, layered or prof_changed or root_changed or brand_changed
 
 
 def _prepare_env_json(data: Any, path: Path, ctx: _StagingContext) -> Any:
@@ -543,14 +622,6 @@ def _render_single_file(path: Path, ctx: _StagingContext) -> list[str]:
         return _render_text_file(path, ctx)
     elif suffix in YAML_EXTENSIONS:
         _render_yaml_file(path, ctx)
-    elif suffix == ".py":
-        text = _read_utf8_text(path)
-        if "@@" in text or "{@start" in text or "{@end" in text:
-            try:
-                rendered = _render_python_source(text, path, ctx.renderer)
-            except BuildError as exc:
-                raise BuildError(f"{path}: {exc}") from exc
-            path.write_text(rendered, "utf-8")
     return []
 
 
@@ -603,6 +674,114 @@ def _validate_single_app_config(
         )
 
 
+def _collect_declared_variable_names(app_paths: list[Path]) -> set[str]:
+    declared: set[str] = set()
+    for p in app_paths:
+        data = _read_config_data(p)
+        if not isinstance(data, Mapping):
+            continue
+        for key in (_KEY_VAR_DECLS_CAMEL, _KEY_VAR_DECLS_SNAKE):
+            raw = data.get(key)
+            if not isinstance(raw, list):
+                continue
+            for decl in raw:
+                if isinstance(decl, Mapping) and isinstance(
+                    decl.get("name"), str
+                ):
+                    declared.add(decl["name"])
+    return declared
+
+
+def _is_variables_target(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id == "variables") or (
+        isinstance(node, ast.Attribute) and node.attr == "variables"
+    )
+
+
+def _extract_brand_ref_from_node(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        attr = node.func.attr
+        if attr == "get_variable" or (
+            attr == "get" and _is_variables_target(node.func.value)
+        ):
+            arg: ast.AST | None = node.args[0] if node.args else None
+            if arg is None and attr == "get_variable":
+                arg = next(
+                    (kw.value for kw in node.keywords if kw.arg == "name"),
+                    None,
+                )
+            if (
+                isinstance(arg, ast.Constant)
+                and isinstance(arg.value, str)
+                and arg.value.startswith(_BRAND_VAR_PREFIX)
+            ):
+                return arg.value
+    if (
+        isinstance(node, ast.Subscript)
+        and _is_variables_target(node.value)
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, str)
+        and node.slice.value.startswith(_BRAND_VAR_PREFIX)
+    ):
+        return node.slice.value
+    return None
+
+
+def _check_python_brand_var_refs(
+    staging_dir: Path, declared_vars: set[str]
+) -> None:
+    for py_path in sorted(staging_dir.rglob("*.py")):
+        if not py_path.is_file():
+            continue
+        try:
+            source = py_path.read_text("utf-8")
+            tree = ast.parse(source, filename=str(py_path))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            continue
+        rel = py_path.relative_to(staging_dir)
+        for node in ast.walk(tree):
+            ref = _extract_brand_ref_from_node(node)
+            if ref is not None and ref not in declared_vars:
+                raise BuildError(
+                    f"{rel}: references undeclared brand variable '{ref}'."
+                )
+
+
+def _profile_identity_values(profile: ProfileIdentity) -> set[str]:
+    vals: set[str] = {profile.display_name}
+    for attr in ("legal_entity", "assistant_title"):
+        val = getattr(profile, attr, None)
+        if isinstance(val, str) and val:
+            vals.add(val)
+    for url in profile.urls.values():
+        if url:
+            vals.add(url)
+    return vals
+
+
+def _check_cross_profile_identity_leaks(
+    app_paths: list[Path], ctx: _StagingContext
+) -> None:
+    own_values = _profile_identity_values(ctx.profile)
+    foreign_tokens: list[tuple[str, str]] = []
+    for other_id, other in sorted(ctx.manifests.profiles.items()):
+        if other_id == ctx.profile.profile_id:
+            continue
+        for val in sorted(_profile_identity_values(other)):
+            if len(val) >= _MIN_LEAK_TOKEN_LEN and val not in own_values:
+                foreign_tokens.append((other_id, val))
+    if not foreign_tokens:
+        return
+    for app_path in app_paths:
+        text = app_path.read_text("utf-8")
+        for other_id, val in foreign_tokens:
+            if val in text:
+                raise BuildError(
+                    f"{app_path.name}: leaked identity value '{val}' "
+                    f"from profile '{other_id}'."
+                )
+
+
 def _validate_final_app_configs(ctx: _StagingContext) -> None:
     paths = [
         c for f in APP_CONFIG_FILENAMES if (c := ctx.staging_dir / f).is_file()
@@ -621,6 +800,9 @@ def _validate_final_app_configs(ctx: _StagingContext) -> None:
         )
     for p in paths:
         _validate_single_app_config(p, ctx)
+    declared_vars = _collect_declared_variable_names(paths)
+    _check_python_brand_var_refs(ctx.staging_dir, declared_vars)
+    _check_cross_profile_identity_leaks(paths, ctx)
 
 
 def _write_deployment_manifest(ctx: _StagingContext) -> str:
@@ -727,6 +909,7 @@ def _prepare_staging_context(
         layers,
         exp,
         surv,
+        brand_variables=compute_brand_variables(p, ch, env),
     )
 
 
@@ -793,6 +976,7 @@ def _stage_target(
         out_dir=out_dir,
         zip_path=out_dir / f"{pid}_{slug}.zip" if package_zip else None,
         warnings=warnings,
+        brand_variables=dict(ctx.brand_variables),
     )
     return staging, report
 

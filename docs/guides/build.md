@@ -202,10 +202,31 @@ dotfiles drops the marker, so `cxas push` falls back to YAML 1.1.
 
 ## Placeholders and Conditional Blocks
 
-`cxas build` resolves tokens across `.json`, `.yaml`/`.yml`, `.txt`, and `.py`
-files and fails fast if any unresolved `@@...@@` token remains. In YAML files,
-quote `@@...@@` scalars (for example, `url: "@@routing.api_base@@"`) because
-`@` is a reserved YAML indicator.
+`cxas build` resolves tokens across `.json`, `.yaml`/`.yml`, and `.txt` files
+and fails fast if any unresolved `@@...@@` token remains. In YAML files, quote
+`@@...@@` scalars (for example, `url: "@@routing.api_base@@"`) because `@` is a
+reserved YAML indicator.
+
+Python (`.py`) files are **copied verbatim** without token substitution or
+conditional block stripping. To read profile or channel values inside Python
+tools and callbacks, read the build-injected `brand.*` app variables at runtime
+instead of embedding `@@...@@` tokens:
+
+```python
+# Before (not rendered in .py files):
+greeting = "Welcome to @@profile.display_name@@"
+
+# After (read build-injected app variables at runtime):
+brand_name = context.get_variable("brand.display_name")
+greeting = f"Welcome to {brand_name}"
+```
+
+`cxas build` automatically merges typed `brand.*` entries into each built app's
+`variableDeclarations` (`brand.profile_id`, `brand.display_name`,
+`brand.channel`, `brand.environment`, plus any configured
+`brand.assistant_title`, `brand.legal_entity`, `brand.tone_guidelines`,
+`brand.lexicon.<key>`, and `brand.urls.<key>`) and verifies that every
+`brand.*` variable referenced in `.py` files is declared in the built app.
 
 - **Profile**: `@@profile.profile_id@@`, `@@profile.display_name@@`,
   `@@profile.assistant_title@@`, `@@profile.legal_entity@@`,
@@ -217,7 +238,7 @@ quote `@@...@@` scalars (for example, `url: "@@routing.api_base@@"`) because
   `@@build.environment@@`
 - **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@`
 
-Conditional blocks let shared prompts and Python files branch cleanly by
+Conditional blocks let shared prompts and config files branch cleanly by
 channel, profile, or active resource without runtime branching:
 
 - `{@startChannel_<CHANNEL>} ... {@endChannel_<CHANNEL>}`

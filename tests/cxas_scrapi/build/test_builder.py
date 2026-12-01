@@ -16,12 +16,10 @@
 
 from __future__ import annotations
 
-import ast
 import filecmp
 import json
 import os
 import shutil
-import tokenize
 import zipfile
 from typing import TYPE_CHECKING, Any
 
@@ -29,11 +27,8 @@ import pytest
 import yaml
 
 from cxas_scrapi.build import builder as builder_mod
-from cxas_scrapi.build import python_renderer as python_renderer_mod
 from cxas_scrapi.build.builder import (
     BuildError,
-    _render_python_source,
-    _render_string_token,
     build_all,
     is_build_output,
     merge_app_config,
@@ -73,7 +68,6 @@ from tests.cxas_scrapi.build_fixtures import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -155,7 +149,7 @@ def test_build_all_pruning_tokens_deployments_and_determinism(
         assert r1.zip_path.read_bytes() == r2.zip_path.read_bytes()
 
 
-def test_conditional_blocks_and_py_token_substitution(tmp_path: Path) -> None:
+def test_conditional_blocks_and_py_copied_verbatim(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ws.w(
         "agents/default_agent/instruction.txt",
@@ -187,9 +181,10 @@ def test_conditional_blocks_and_py_token_substitution(tmp_path: Path) -> None:
     py_src = (
         tmp_path / "out_v/tools/active_tool/python_function/python_code.py"
     ).read_text("utf-8")
-    ns: dict[str, Any] = {}
-    exec(compile(py_src, "python_code.py", "exec"), ns)
-    assert ns["active_tool"]() == "Welcome to Profile One"
+    core_py = (
+        ws.core / "tools/active_tool/python_function/python_code.py"
+    ).read_text("utf-8")
+    assert py_src == core_py
 
     rep_d = ws.build("out_d", profile="profile_2")
     assert not rep_d.warnings
@@ -762,77 +757,8 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     assert (tmp_path / "out_bin/logo.png").read_bytes() == png
 
 
-def test_python_token_escaping_fstrings_triple_quotes_and_unicode_sep(
-    tmp_path: Path,
-) -> None:
+def test_deterministic_zip_ignores_source_mtime(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
-    py_rel = "tools/active_tool/python_function/python_code.py"
-    id_rel = "profiles/profile_1/identity.yaml"
-
-    ws.edit_m(
-        id_rel,
-        lambda d: d.__setitem__("display_name", 'Acme "Prime" \\ Bank\nLine2'),
-    )
-    ws.w(
-        "tools/active_tool/active_tool.py",
-        'SEP = "a\u2028b"\nTITLE = "@@profile.display_name@@"\n',
-    )
-    ws.build("out1")
-    ast.parse((tmp_path / "out1" / py_rel).read_text("utf-8"))
-    ns_u: dict[str, Any] = {}
-    exec(
-        compile(
-            (tmp_path / "out1/tools/active_tool/active_tool.py").read_text(
-                "utf-8"
-            ),
-            "u.py",
-            "exec",
-        ),
-        ns_u,
-    )
-    assert ns_u["SEP"] == "a\u2028b"
-    assert ns_u["TITLE"] == 'Acme "Prime" \\ Bank\nLine2'
-    (ws.core / "tools/active_tool/active_tool.py").unlink()
-
-    ws.edit_m(
-        id_rel, lambda d: d.__setitem__("display_name", "Acme {1 + 1} Bank")
-    )
-    ws.w(
-        py_rel,
-        "def active_tool(user: str) -> tuple[str, str]:\n"
-        '    msg = f"Line1\\nWelcome to @@profile.display_name@@, {user}"\n'
-        '    raw_path = rf"C:\\dir\\@@profile.profile_id@@\\{user}"\n'
-        "    return msg, raw_path\n",
-    )
-    ws.build("out2")
-    ns2: dict[str, Any] = {}
-    exec(
-        compile(
-            (tmp_path / "out2" / py_rel).read_text("utf-8"), "f.py", "exec"
-        ),
-        ns2,
-    )
-    assert ns2["active_tool"]("Alice") == (
-        "Line1\nWelcome to Acme {1 + 1} Bank, Alice",
-        r"C:\dir\profile_1\Alice",
-    )
-
-    val3 = 'Acme """'
-    ws.edit_m(id_rel, lambda d: d.__setitem__("display_name", val3))
-    ws.w(
-        py_rel,
-        'def active_tool() -> str:\n    return """@@profile.display_name@@"""\n',
-    )
-    ws.build("out3")
-    ns3: dict[str, Any] = {}
-    exec(
-        compile(
-            (tmp_path / "out3" / py_rel).read_text("utf-8"), "t.py", "exec"
-        ),
-        ns3,
-    )
-    assert ns3["active_tool"]() == val3
-
     os.utime(ws.core / "app.json", (1_700_000_000, 1_700_000_000))
     ra = ws.build("det_a", zip_=True)
     os.utime(ws.core / "app.json", (1_750_000_000, 1_750_000_000))
@@ -1559,7 +1485,12 @@ def test_env_app_block_merge_order_tokens_profile_precedence_and_errors(
     }
     ws.env_prod(app=exp_cmt)
     ws.build("out_cmt", profile="profile_2")
-    assert _ry(tmp_path / "out_cmt/app.yaml") == exp_cmt
+    cmt_app = _ry(tmp_path / "out_cmt/app.yaml")
+    for k, v in exp_cmt.items():
+        assert cmt_app[k] == v
+    assert any(
+        d["name"] == "brand.profile_id" for d in cmt_app["variableDeclarations"]
+    )
 
 
 @pytest.mark.parametrize("filename", ["app.json", "app.yaml", "app.yml"])
@@ -1589,7 +1520,12 @@ def test_env_app_block_parity_across_json_yaml_yml_and_anchors(
     assert merged["displayName"] == "Core App"
     assert merged["timeZoneSettings"] == {"timeZone": "Europe/Oslo"}
     assert merged["audioProcessingConfig"] == {"inactivityTimeout": "300s"}
-    assert merged["variableDeclarations"] == [
+    non_brand_decls = [
+        d
+        for d in merged["variableDeclarations"]
+        if not d["name"].startswith("brand.")
+    ]
+    assert non_brand_decls == [
         {"name": "country", "schema": {"type": "STRING", "default": "NO"}}
     ]
 
@@ -1962,62 +1898,11 @@ def test_build_zip_preserves_yaml12_strings_when_resolving_env_vars(
     )
 
 
-def test_python_non_utf8_bytes_literal_preserves_raw_bytes_and_checks_dangling(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    ws.w(
-        "tools/active_tool/raw_bytes.py",
-        'DATA = b"\\xff@@profile.profile_id@@"\n',
-    )
-    ws.build("out_bytes")
-    rendered = (
-        tmp_path / "out_bytes/tools/active_tool/raw_bytes.py"
-    ).read_text("utf-8")
-    ns: dict[str, Any] = {}
-    exec(compile(rendered, "raw_bytes.py", "exec"), ns)
-    assert ns["DATA"] == b"\xffprofile_1"
-
-    ws.w("tools/active_tool/raw_bytes.py", 'DATA = b"\\xff@@profile.missing"\n')
-    with pytest.raises(BuildError, match="Unresolved or unclosed placeholders"):
-        ws.build("out_bytes_bad")
-
-
-@pytest.mark.parametrize(
-    ("py_source", "injected_value"),
-    [
-        (
-            'MSG = rf"""say ""@@profile.display_name@@"""\n',
-            '" + str(1337) # ',
-        ),
-        (
-            'MSG = rf"""prefix @@profile.display_name@@"""\n',
-            "trailing_slash\\",
-        ),
-    ],
-)
-def test_raw_triple_quoted_fstring_quote_breakout_rejected(
-    tmp_path: Path, py_source: str, injected_value: str
-) -> None:
-    ws = _ws(tmp_path)
-    ws.edit_m(
-        "profiles/profile_1/identity.yaml",
-        lambda d: d.__setitem__("display_name", injected_value),
-    )
-    ws.w("tools/active_tool/python_function/python_code.py", py_source)
-    with pytest.raises(
-        BuildError,
-        match="Cannot safely substitute value into a raw Python f-string",
-    ):
-        ws.build("out_raw_fstring_breakout")
-
-
 @pytest.mark.parametrize(
     ("rel_path", "expected_match"),
     [
         ("agents/default_agent/bad.json", "invalid JSON"),
         ("agents/default_agent/instruction.txt", "cannot read UTF-8 text"),
-        ("tools/active_tool/bad.py", "cannot read UTF-8 text"),
     ],
 )
 def test_non_utf8_core_files_raise_build_error_with_source_path(
@@ -2093,14 +1978,14 @@ def test_global_instruction_identity_block_and_verbatim_template_syntax(
     inst = (out / "agents/default_agent/instruction.txt").read_text("utf-8")
     assert inst == f"Tone: {verbatim_tone}\n"
 
-    ns: dict[str, Any] = {}
     rendered_py = (
         out / "tools/active_tool/python_function/python_code.py"
     ).read_text("utf-8")
-    exec(compile(rendered_py, "python_code.py", "exec"), ns)
-    assert ns["F_STR"] == f"v={verbatim_tone}"
-    assert ns["RF_STR"] == f"v={verbatim_tone}"
-    assert ns["B_LIT"] == f"v={verbatim_tone}".encode()
+    assert rendered_py == (
+        'F_STR = f"v=@@profile.tone_guidelines@@"\n'
+        'RF_STR = rf"v=@@profile.tone_guidelines@@"\n'
+        'B_LIT = b"v=@@profile.tone_guidelines@@"\n'
+    )
 
 
 def test_tool_subcontainer_identities_and_system_tool_non_collision(
@@ -2468,156 +2353,6 @@ def test_build_all_rolls_back_first_target_when_second_swap_fails(
     assert leftover == []
 
 
-def test_legacy_fstring_expression_literal_substitution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dummy_path = tmp_path / "tool.py"
-
-    def _sub(value: str) -> Callable[[str], str]:
-        return lambda s: s.replace("@@profile.name@@", value)
-
-    # 1. Expression literal with {1 + 1} is NOT brace-doubled; literal text IS
-    tok_braces = tokenize.TokenInfo(
-        tokenize.STRING,
-        """f"{str('@@profile.name@@')} and @@profile.name@@" """,
-        (1, 0),
-        (1, 51),
-        "",
-    )
-    # Strip trailing space from token string for clean TokenInfo
-    tok_braces = tok_braces._replace(string=tok_braces.string.strip())
-    rendered_braces = _render_string_token(
-        tok_braces, dummy_path, _sub("{1 + 1}")
-    )
-    ns: dict[str, Any] = {}
-    exec(f"out = {rendered_braces}", ns)
-    assert ns["out"] == "{1 + 1} and {1 + 1}"
-
-    # 2. Inner quote value uses valid pre-PEP 701 quoting without backslash
-    tok_quote = tokenize.TokenInfo(
-        tokenize.STRING,
-        """f"{str('@@profile.name@@')}" """,
-        (1, 0),
-        (1, 29),
-        "",
-    )
-    tok_quote = tok_quote._replace(string=tok_quote.string.strip())
-    rendered_quote = _render_string_token(
-        tok_quote, dummy_path, _sub("O'Brien")
-    )
-    assert "\\" not in rendered_quote
-    ns_q: dict[str, Any] = {}
-    exec(f"out = {rendered_quote}", ns_q)
-    assert ns_q["out"] == "O'Brien"
-
-    # 3. Backslash inside substituted expression raises BuildError on Py < 3.12
-    with pytest.raises(BuildError, match=r"Backslash.*Python < 3\.12"):
-        _render_string_token(tok_quote, dummy_path, _sub(r"a\b"))
-
-    # 4. End-to-end _render_python_source with _FSTRING_START = None monkeypatched
-    monkeypatch.setattr(python_renderer_mod, "_FSTRING_START", None)
-    monkeypatch.setattr(python_renderer_mod, "_FSTRING_MIDDLE", None)
-    monkeypatch.setattr(python_renderer_mod, "_FSTRING_END", None)
-    src = """MSG = f"{str('@@profile.name@@')} {{lit}} @@profile.name@@"\n"""
-    fake_tokens = [
-        tokenize.TokenInfo(tokenize.NAME, "MSG", (1, 0), (1, 3), src),
-        tokenize.TokenInfo(tokenize.OP, "=", (1, 4), (1, 5), src),
-        tokenize.TokenInfo(
-            tokenize.STRING,
-            """f"{str('@@profile.name@@')} {{lit}} @@profile.name@@" """,
-            (1, 6),
-            (1, len(src) - 1),
-            src,
-        )._replace(
-            string="""f"{str('@@profile.name@@')} {{lit}} @@profile.name@@" """.strip()
-        ),
-        tokenize.TokenInfo(
-            tokenize.NEWLINE, "\n", (1, len(src) - 1), (1, len(src)), src
-        ),
-        tokenize.TokenInfo(tokenize.ENDMARKER, "", (2, 0), (2, 0), ""),
-    ]
-    real_gen = tokenize.generate_tokens
-
-    def _legacy_gen(readline: Any) -> Any:
-        first_line = readline()
-        if first_line == src:
-            return iter(fake_tokens)
-        return real_gen(iter([first_line, *iter(readline, "")]).__next__)
-
-    monkeypatch.setattr(tokenize, "generate_tokens", _legacy_gen)
-
-    class _StubRenderer:
-        def process_conditional_blocks(self, text: str) -> str:
-            return text
-
-        def substitute_tokens(self, text: str) -> str:
-            return text.replace("@@profile.name@@", "{1 + 1}")
-
-    out_src = _render_python_source(src, dummy_path, _StubRenderer())
-    ns_e2e: dict[str, Any] = {}
-    exec(out_src, ns_e2e)
-    assert ns_e2e["MSG"] == "{1 + 1} {lit} {1 + 1}"
-
-
-def test_legacy_fstring_expr_rejects_outer_quote_and_single_line_newline(
-    tmp_path: Path,
-) -> None:
-    """Python < 3.12 f-string expressions cannot embed outer quote or newline."""
-    dummy_path = tmp_path / "cb.py"
-    tok_double = tokenize.TokenInfo(
-        tokenize.STRING,
-        """f"{'@@profile.name@@'}" """,
-        (1, 0),
-        (1, 24),
-        "",
-    )._replace(string="""f"{'@@profile.name@@'}" """.strip())
-
-    def _sub(val: str) -> Callable[[str], str]:
-        return lambda s: s.replace("@@profile.name@@", val)
-
-    # Outer quote delimiter `"` inside a double-quoted f-string breaks Py < 3.12
-    with pytest.raises(BuildError, match=r"Python < 3\.12"):
-        _render_string_token(tok_double, dummy_path, _sub('Say "Hi"'))
-
-    # Raw newline inside a single-quoted f-string breaks Py < 3.12
-    with pytest.raises(BuildError, match=r"Python < 3\.12"):
-        _render_string_token(tok_double, dummy_path, _sub("line1\nline2"))
-
-
-def test_legacy_fstring_equals_aligned_format_spec_and_walrus(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Python < 3.12 f-strings handle ``:=`` alignment specs and ``(x := ...)``."""
-    dummy_path = tmp_path / "fmt.py"
-    monkeypatch.setattr(python_renderer_mod, "_FSTRING_START", None)
-    monkeypatch.setattr(python_renderer_mod, "_FSTRING_MIDDLE", None)
-    monkeypatch.setattr(python_renderer_mod, "_FSTRING_END", None)
-
-    def _sub(text: str) -> str:
-        return text.replace("@@profile.lexicon.width@@", "06").replace(
-            "@@profile.num@@", "-42"
-        )
-
-    raw_align = 'f"{value:=@@profile.lexicon.width@@}"'
-    tok_align = tokenize.TokenInfo(
-        tokenize.STRING, raw_align, (1, 0), (1, len(raw_align)), raw_align
-    )
-    rendered_align = _render_string_token(tok_align, dummy_path, _sub)
-    ns_align: dict[str, Any] = {"value": -42}
-    exec(f"out = {rendered_align}", ns_align)
-    assert ns_align["out"] == "-00042"
-
-    raw_walrus = """f"{(x := int('@@profile.num@@')):=@@profile.lexicon.width@@}" """.strip()
-    tok_walrus = tokenize.TokenInfo(
-        tokenize.STRING, raw_walrus, (1, 0), (1, len(raw_walrus)), raw_walrus
-    )
-    rendered_walrus = _render_string_token(tok_walrus, dummy_path, _sub)
-    ns_walrus: dict[str, Any] = {}
-    exec(f"out = {rendered_walrus}", ns_walrus)
-    assert ns_walrus["x"] == -42
-    assert ns_walrus["out"] == "-00042"
-
-
 def _fail_swap_on_call(monkeypatch: pytest.MonkeyPatch, fail_call: int) -> None:
     """Make the ``fail_call``-th ``_swap_staging_dir`` call raise ``OSError``."""
     real_swap = builder_mod._swap_staging_dir
@@ -2911,3 +2646,187 @@ def test_build_does_not_prune_flat_openapi_schema_as_a_tool(
 
     assert (rep.out_dir / "tools/api.yaml").is_file()
     assert (rep.out_dir / "tools/api_tool/api_tool.json").is_file()
+
+
+def test_python_files_copied_verbatim_with_tokens_and_conditionals(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    raw_py = (
+        "def helper(context) -> str:\n"
+        "    # @@profile.display_name@@ and {@startChannel_VOICE_TELEPHONY}\n"
+        '    literal = "@@profile.display_name@@"\n'
+        "    return f\"{literal}:{context.get_variable('brand.display_name')}\"\n"
+    )
+    ws.w("tools/active_tool/python_function/python_code.py", raw_py)
+
+    rep = ws.build("out_verbatim_py", ch="VOICE_TELEPHONY")
+
+    out_py = (
+        rep.out_dir / "tools/active_tool/python_function/python_code.py"
+    ).read_text("utf-8")
+    assert out_py == raw_py
+
+
+def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d.update(
+            {
+                "assistant_title": "Alpha Assistant",
+                "legal_entity": "Alpha Corp Ltd",
+                "tone_guidelines": "Concise and helpful",
+                "lexicon": {"account": "Vault"},
+                "urls": {"support": "https://support.alpha.example.com"},
+            }
+        ),
+    )
+    ws.w(
+        "app.json",
+        {
+            "displayName": "@@profile.display_name@@",
+            "rootAgent": "default_agent",
+            "variableDeclarations": [
+                {
+                    "name": "API_KEY",
+                    "description": "User secret",
+                    "schema": {"type": "STRING", "default": "$env_var"},
+                },
+                {
+                    "name": "brand.display_name",
+                    "description": "stale",
+                    "schema": {"type": "STRING", "default": "stale"},
+                },
+            ],
+        },
+    )
+
+    rep = ws.build("out_brand_json", ch="VOICE_TELEPHONY")
+    app_data = _rj(rep.out_dir / "app.json")
+    assert validate_app_config_data(app_data, rep.out_dir) == []
+
+    by_name = {d["name"]: d for d in app_data["variableDeclarations"]}
+    assert by_name["API_KEY"]["schema"]["default"] == "$env_var"
+    assert by_name["brand.profile_id"]["schema"] == {
+        "type": "STRING",
+        "default": "profile_1",
+    }
+    assert by_name["brand.display_name"]["schema"] == {
+        "type": "STRING",
+        "default": "Profile One",
+    }
+    assert by_name["brand.assistant_title"]["schema"]["default"] == (
+        "Alpha Assistant"
+    )
+    assert by_name["brand.legal_entity"]["schema"]["default"] == (
+        "Alpha Corp Ltd"
+    )
+    assert by_name["brand.tone_guidelines"]["schema"]["default"] == (
+        "Concise and helpful"
+    )
+    assert by_name["brand.channel"]["schema"]["default"] == "VOICE_TELEPHONY"
+    assert by_name["brand.environment"]["schema"]["default"] == "prod"
+    assert by_name["brand.lexicon.account"]["schema"]["default"] == "Vault"
+    assert by_name["brand.urls.support"]["schema"]["default"] == (
+        "https://support.alpha.example.com"
+    )
+    assert rep.brand_variables["brand.display_name"] == "Profile One"
+    assert rep.brand_variables["brand.lexicon.account"] == "Vault"
+
+    # Also verify app.yaml receives identical brand.* declarations.
+    (ws.core / "app.json").unlink()
+    ws.w(
+        "app.yaml",
+        "displayName: '@@profile.display_name@@'\nrootAgent: default_agent\n",
+    )
+    rep_yaml = ws.build("out_brand_yaml", ch="DIGITAL_APP")
+    yaml_app = yaml.safe_load(
+        (rep_yaml.out_dir / "app.yaml").read_text("utf-8")
+    )
+    assert validate_app_config_data(yaml_app, rep_yaml.out_dir) == []
+    yaml_by_name = {d["name"]: d for d in yaml_app["variableDeclarations"]}
+    assert yaml_by_name["brand.channel"]["schema"]["default"] == "DIGITAL_APP"
+    assert yaml_by_name["brand.urls.support"]["schema"]["default"] == (
+        "https://support.alpha.example.com"
+    )
+
+
+@pytest.mark.parametrize(
+    ("py_snippet", "expected_var"),
+    [
+        (
+            'def fn(context):\n    return context.get_variable("brand.nonexistent")\n',
+            "brand.nonexistent",
+        ),
+        (
+            'def fn(context):\n    return context.variables["brand.missing"]\n',
+            "brand.missing",
+        ),
+        (
+            'def fn(context):\n    return context.variables.get("brand.unknown")\n',
+            "brand.unknown",
+        ),
+    ],
+)
+def test_undeclared_brand_variable_in_python_raises_build_error(
+    tmp_path: Path, py_snippet: str, expected_var: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("tools/active_tool/python_function/python_code.py", py_snippet)
+
+    with pytest.raises(BuildError, match=expected_var):
+        ws.build("out_undeclared_brand")
+
+
+def test_declared_brand_variables_in_python_pass_validation(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d.setdefault("lexicon", {}).__setitem__("card", "Pass"),
+    )
+    ws.w(
+        "tools/active_tool/python_function/python_code.py",
+        "def fn(context):\n"
+        '    a = context.get_variable("brand.display_name")\n'
+        '    b = context.variables["brand.lexicon.card"]\n'
+        '    c = context.variables.get("brand.channel")\n'
+        "    return a, b, c\n",
+    )
+
+    rep = ws.build("out_declared_brand", ch="VOICE_TELEPHONY")
+    assert rep.out_dir.is_dir()
+
+
+def test_cross_profile_identity_leak_in_app_config_raises_build_error(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_2/identity.yaml",
+        lambda d: d.update(
+            {
+                "display_name": "Rival Brand Unique",
+                "legal_entity": "Rival Holdings LLC",
+                "urls": {"home": "https://rival.example.com"},
+            }
+        ),
+    )
+    ws.w(
+        "app.json",
+        {
+            "displayName": "@@profile.display_name@@",
+            "description": "Powered by Rival Holdings LLC",
+            "rootAgent": "default_agent",
+        },
+    )
+
+    with pytest.raises(
+        BuildError,
+        match=r"leaked identity value 'Rival Holdings LLC' from profile 'profile_2'",
+    ):
+        ws.build("out_leaked_brand", profile="profile_1")
