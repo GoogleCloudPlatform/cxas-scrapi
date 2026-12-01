@@ -316,3 +316,23 @@ def test_contracts_module_imports_nothing_from_cxas_scrapi() -> None:
         name for node in ast.walk(tree) for name in _internal_import_names(node)
     ]
     assert internal_imports == []
+
+
+def test_artifact_descriptor_app_version_and_deployment_round_trip() -> None:
+    desc = ArtifactDescriptor(
+        zip_sha256="b" * 64,
+        app_version="projects/p/locations/us/apps/a/versions/v1",
+        deployment="projects/p/locations/us/apps/a/deployments/prod",
+    )
+    payload = desc.to_dict()
+    assert payload["app_version"] == desc.app_version
+    assert payload["deployment"] == desc.deployment
+    assert ArtifactDescriptor.from_dict(payload) == desc
+
+    bare = ArtifactDescriptor(zip_sha256="b" * 64)
+    assert "app_version" not in bare.to_dict()
+    assert "deployment" not in bare.to_dict()
+    with pytest.raises(ValueError, match="app_version"):
+        ArtifactDescriptor.from_dict({**bare.to_dict(), "app_version": 123})
+    with pytest.raises(ValueError, match="deployment"):
+        ArtifactDescriptor.from_dict({**bare.to_dict(), "deployment": []})
