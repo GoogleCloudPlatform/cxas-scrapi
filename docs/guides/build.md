@@ -263,3 +263,8 @@ Each built app directory includes:
   `entryAgent` (this is local build metadata—excluded from packaged ZIPs—and
   **not** a live CES Deployment resource)
 - Optional `<profile_id>_<channel-slug>.zip` when `--zip` is passed
+
+## Follow-ups
+
+- `$env_var` resolution inside `cxas package` currently uses the same YAML 1.1
+  parser as `cxas push`; YAML 1.2 for env resolution is tracked as a follow-up.

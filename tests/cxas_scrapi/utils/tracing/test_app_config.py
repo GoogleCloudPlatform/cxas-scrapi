@@ -18,11 +18,11 @@ import typing
 
 import pytest
 
-from cxas_scrapi.utils.env_vars import (
+from cxas_scrapi.utils.tracing.app_config import (
     ENV_VAR_PLACEHOLDER,
+    AppConfig,
     resolve_env_booleans_in_dir,
 )
-from cxas_scrapi.utils.tracing.app_config import AppConfig
 
 
 def _write(path: typing.Any, payload: typing.Any) -> None:

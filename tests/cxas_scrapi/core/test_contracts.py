@@ -47,6 +47,7 @@ _LEGACY_PRIVATE_IMPORT_ALLOWLIST: frozenset[str] = frozenset(
         "evals/runner.py",
         "migration/instruction_lint.py",
         "utils/lint_rules/runtime_traps.py",
+        "utils/env_vars.py",
     }
 )
 

@@ -32,7 +32,7 @@ from cxas_scrapi.build.template_engine import (
     BuildRenderer,
     matches_resource_ref,
 )
-from cxas_scrapi.utils.env_vars import (
+from cxas_scrapi.core.app_tree import (
     TOOL_NAME_CONTAINERS,
     is_openapi_schema_file,
 )

@@ -41,11 +41,9 @@ from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
     collect_tool_and_toolset_env_var_placeholders,
     extract_env_variable_defaults,
-    has_bool_env_var_placeholders,
     preserve_env_var_placeholders_on_pull,
     preserve_tool_and_toolset_env_vars_on_pull,
     resolve_app_env_variables_in_dir,
-    resolve_env_booleans_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
 )
 
@@ -701,6 +699,11 @@ def _app_push(
                     f"'{env_file}' not found. Skipping."
                 )
 
+        from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
+            has_bool_env_var_placeholders,
+            resolve_env_booleans_in_dir,
+        )
+
         if env_file_missing and (
             collect_env_var_declaration_names(inner_dir)
             or collect_tool_and_toolset_env_var_placeholders(inner_dir)
@@ -722,9 +725,7 @@ def _app_push(
         # overrides in the staged inner_dir before creating the zip archive.
         resolve_env_booleans_in_dir(inner_dir)
 
-        resolved_resources = resolve_tool_and_toolset_env_vars_in_dir(
-            inner_dir, skip_schema_documents=False
-        )
+        resolved_resources = resolve_tool_and_toolset_env_vars_in_dir(inner_dir)
         if resolved_resources:
             print(
                 f"Resolved {len(resolved_resources)} '$env_var' "

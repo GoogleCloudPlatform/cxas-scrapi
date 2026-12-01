@@ -14,88 +14,15 @@
 
 """Environment variable resolution for app variables, tools, and toolsets."""
 
-import contextlib
-import copy
 import json
-import logging
-import posixpath
 import re
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 import yaml
-from google.cloud.ces_v1beta import types as ces_types
-from google.protobuf.descriptor import Descriptor, FieldDescriptor
-
-from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
-    CONFIG_EXTENSIONS,
-    YAML_EXTENSIONS,
-    load_config_text,
-    resolve_confined_path,
-)
-
-logger = logging.getLogger(__name__)
-
-_CONFIG_IO_ERRORS = (
-    OSError,
-    UnicodeDecodeError,
-    json.JSONDecodeError,
-    yaml.YAMLError,
-)
 
 ENV_VAR_PLACEHOLDER = "$env_var"
-
-RESOURCE_DESCRIPTORS: dict[str, Descriptor] = {
-    "app": ces_types.App.pb().DESCRIPTOR,
-    "agents": ces_types.Agent.pb().DESCRIPTOR,
-    "tools": ces_types.Tool.pb().DESCRIPTOR,
-    "toolsets": ces_types.Toolset.pb().DESCRIPTOR,
-    "guardrails": ces_types.Guardrail.pb().DESCRIPTOR,
-    "evaluations": ces_types.Evaluation.pb().DESCRIPTOR,
-    "evaluationExpectations": ces_types.EvaluationExpectation.pb().DESCRIPTOR,
-}
-
-# Top-level keys of an OpenAPI/Swagger document.
-_OPENAPI_DOCUMENT_KEYS: tuple[str, ...] = ("openapi", "swagger")
-# Top-level keys that mark a mapping as a tool/toolset manifest: display names
-# plus every ``Tool.tool_type`` / ``Toolset.toolset_type`` oneof body
-# (snake_case and camelCase).
-_RESOURCE_MANIFEST_KEYS: frozenset[str] = frozenset(
-    {"displayName", "display_name"}
-    | {
-        name
-        for category in ("tools", "toolsets")
-        for oneof in RESOURCE_DESCRIPTORS[category].oneofs
-        for proto_field in oneof.fields
-        for name in (proto_field.name, proto_field.camelcase_name)
-    }
-)
-
-_ENV_CATEGORY_KEYS: frozenset[str] = frozenset(
-    {
-        "app",
-        "agents",
-        "tools",
-        "toolsets",
-        "guardrails",
-        "examples",
-        "evaluations",
-        "evaluationExpectations",
-    }
-)
-_APP_VAR_DECL_KEYS: frozenset[str] = frozenset(
-    {"variableDeclarations", "variable_declarations"}
-)
-_COMPONENT_CATEGORIES: tuple[str, ...] = (
-    "tools",
-    "toolsets",
-    "agents",
-    "guardrails",
-    "evaluations",
-    "evaluationExpectations",
-)
 CONNECTION_NAME_RE = re.compile(
     r"^projects/[^/\s]+/locations/[^/\s]+/connections/[^/\s]+$"
 )
@@ -306,25 +233,23 @@ def extract_env_variable_defaults(
 
 
 def _find_app_config_file(app_dir: Path) -> Path | None:
-    for name in APP_CONFIG_FILENAMES:
+    for name in ("app.json", "app.yaml"):
         candidate = app_dir / name
         if candidate.is_file():
             return candidate
     return None
 
 
-def _load_config_file(path: Path, *, yaml12: bool = False) -> Any:
-    return load_config_text(
-        path, path.read_text(encoding="utf-8"), yaml12=yaml12
-    )
+def _load_config_file(path: Path) -> Any:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix in (".yaml", ".yml"):
+        return yaml.safe_load(text)
+    return json.loads(text)
 
 
 def _write_config_file(path: Path, data: dict[str, Any]) -> None:
-    if path.suffix in YAML_EXTENSIONS:
-        path.write_text(
-            yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
+    if path.suffix in (".yaml", ".yml"):
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     else:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -341,16 +266,14 @@ def _get_variable_declarations_list(
     return decls if isinstance(decls, list) else None
 
 
-def collect_env_var_declaration_names(
-    app_dir: str | Path, *, yaml12: bool = False
-) -> set[str]:
+def collect_env_var_declaration_names(app_dir: str | Path) -> set[str]:
     """Return variable names whose ``schema.default`` is ``"$env_var"``."""
     app_cfg = _find_app_config_file(Path(app_dir))
     if app_cfg is None:
         return set()
     try:
-        app_data = _load_config_file(app_cfg, yaml12=yaml12)
-    except _CONFIG_IO_ERRORS:
+        app_data = _load_config_file(app_cfg)
+    except (json.JSONDecodeError, yaml.YAMLError, OSError):
         return set()
     if not isinstance(app_data, dict):
         return set()
@@ -374,9 +297,7 @@ def collect_env_var_declaration_names(
     return names
 
 
-def resolve_app_env_variables_in_dir(
-    app_dir: str | Path, *, yaml12: bool = False
-) -> list[str]:
+def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
     """Resolve ``"$env_var"`` defaults in staged ``app.json`` / ``app.yaml``.
 
     Reads ``environment.json`` in ``app_dir``, validates structure and schema
@@ -392,7 +313,7 @@ def resolve_app_env_variables_in_dir(
     app_data: Any = None
     if app_cfg is not None:
         try:
-            app_data = _load_config_file(app_cfg, yaml12=yaml12)
+            app_data = _load_config_file(app_cfg)
         except (json.JSONDecodeError, yaml.YAMLError) as e:
             raise ValueError(f"Invalid {app_cfg.name}: {e}") from e
         if isinstance(app_data, dict):
@@ -601,7 +522,7 @@ def preserve_env_var_placeholders_on_pull(
 
 _TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
 
-TOOL_NAME_CONTAINERS: tuple[str, ...] = (
+_TOOL_NAME_CONTAINERS: tuple[str, ...] = (
     "openApiTool",
     "open_api_tool",
     "connectorTool",
@@ -737,6 +658,11 @@ class ResourceEnvPlaceholder:
     openapi_schema_inline: bool = False
 
 
+def is_valid_connection_resource_name(value: Any) -> bool:
+    """Return True if ``value`` matches Integration Connectors Connection."""
+    return isinstance(value, str) and bool(CONNECTION_NAME_RE.match(value))
+
+
 def _sanitize_resource_key(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9-_]", "_", name)
 
@@ -789,8 +715,8 @@ def _get_field_validator(
     return None
 
 
-def iter_category_manifests(
-    app_dir: Path, category: str, *, all_extensions: bool = False
+def _iter_category_manifests(
+    app_dir: Path, category: str
 ) -> list[tuple[str, Path]]:
     """Yield ``(entry_stem, manifest_path)`` under ``<app_dir>/<category>``."""
     cat_dir = app_dir / category
@@ -799,14 +725,15 @@ def iter_category_manifests(
     manifests: list[tuple[str, Path]] = []
     for child in sorted(cat_dir.iterdir()):
         if child.is_dir():
-            for ext in CONFIG_EXTENSIONS:
+            for ext in (".json", ".yaml", ".yml"):
                 candidate = child / f"{child.name}{ext}"
                 if candidate.is_file():
                     manifests.append((child.name, candidate))
-                    if not all_extensions:
-                        break
+                    break
         elif (
-            child.is_file() and child.suffix in CONFIG_EXTENSIONS and child.stem
+            child.is_file()
+            and child.suffix in (".json", ".yaml", ".yml")
+            and child.stem
         ):
             manifests.append((child.stem, child))
     return manifests
@@ -823,7 +750,7 @@ def _get_resource_candidate_keys(
             keys.append(val.strip())
 
     if category == "tools":
-        for container_key in TOOL_NAME_CONTAINERS:
+        for container_key in _TOOL_NAME_CONTAINERS:
             sub = data.get(container_key)
             if isinstance(sub, dict):
                 sub_name = sub.get("name")
@@ -840,10 +767,15 @@ def _get_resource_candidate_keys(
     return keys[0], tuple(keys)
 
 
-def resolve_proto_field(
-    desc: Descriptor | None, key: str
-) -> FieldDescriptor | None:
-    """Find a field on ``desc`` matching ``key`` (snake_case or camelCase)."""
+def _get_proto_descriptors() -> dict[str, Any]:
+    from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
+        _RESOURCE_DESCRIPTORS,
+    )
+
+    return _RESOURCE_DESCRIPTORS
+
+
+def _resolve_proto_field(desc: Any, key: str) -> Any:
     if desc is None or desc.full_name.startswith("google.protobuf."):
         return None
     for proto_field in desc.fields:
@@ -852,29 +784,16 @@ def resolve_proto_field(
     return None
 
 
-def coerce_bool(value: Any) -> bool | None:
-    """Coerce a boolean, 0/1 integer, or stringified boolean to ``bool``."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in (0, 1):
-        return bool(value)
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in ("true", "1", "yes"):
-            return True
-        if norm in ("false", "0", "no"):
-            return False
-    return None
-
-
 def _collect_placeholders_from_dict(
     node: dict[str, Any],
-    desc: Descriptor | None,
+    desc: Any,
     prefix: tuple[str | int, ...],
     out: list[tuple[tuple[str | int, ...], bool]],
 ) -> None:
+    from google.protobuf.descriptor import FieldDescriptor  # noqa: PLC0415
+
     for key, val in node.items():
-        proto_field = resolve_proto_field(desc, key)
+        proto_field = _resolve_proto_field(desc, key)
         if (
             proto_field is not None
             and proto_field.type == FieldDescriptor.TYPE_BOOL
@@ -940,147 +859,10 @@ def _collect_placeholders_from_dict(
                         )
 
 
-def _is_direct_confined_rel(ref: str) -> bool:
-    norm = ref.replace("\\", "/")
-    return bool(norm) and not (
-        Path(ref).is_absolute()
-        or norm.startswith("/")
-        or ".." in PurePosixPath(norm).parts
-    )
-
-
-def _normalize_manifest_rel(manifest_rel_dir: Path, ref: str) -> str | None:
-    """Resolve relative ``ref`` against ``manifest_rel_dir`` if confined."""
-    norm = ref.replace("\\", "/")
-    if not norm or Path(ref).is_absolute() or norm.startswith("/"):
-        return None
-    base = manifest_rel_dir.as_posix()
-    joined = posixpath.normpath(f"{base}/{norm}" if base != "." else norm)
-    if joined in ("", ".", "..") or joined.startswith("../"):
-        return None
-    return joined
-
-
-def resolve_confined_manifest_ref(
-    root: Path,
-    ref: str,
-    manifest_dir: Path | None = None,
-    *,
-    label: str = "",
-    kind: str = "file",
-    required: bool = False,
-    reject_escape: bool = False,
-) -> Path | None:
-    """Resolve a manifest file ref app-root-first, then manifest-relative.
-
-    Normalizes ``..`` segments relative to ``manifest_dir`` while enforcing
-    strict confinement inside ``root`` and rejecting symlinks along the path.
-    """
-    is_direct = _is_direct_confined_rel(ref)
-    if is_direct:
-        direct = resolve_confined_path(root, ref, label=label)
-        if direct.is_file():
-            return direct
-    manifest_norm: str | None = None
-    if manifest_dir is not None:
-        with contextlib.suppress(ValueError):
-            manifest_norm = _normalize_manifest_rel(
-                manifest_dir.relative_to(root), ref
-            )
-    if manifest_norm is not None:
-        nested = resolve_confined_path(root, manifest_norm, label=label)
-        if nested.is_file():
-            return nested
-    elif reject_escape and not is_direct:
-        ctx = f" in '{label}'" if label else ""
-        raise ValueError(
-            f"Referenced {kind} '{ref}'{ctx} escapes app directory."
-        )
-    if required:
-        ctx = f" in '{label}'" if label else ""
-        raise ValueError(f"Referenced {kind} '{ref}'{ctx} was not found.")
-    return None
-
-
-def _find_confined_schema_file(
-    root: Path, ref: str, manifest_dir: Path | None
-) -> Path | None:
-    """Resolve an OpenAPI schema file ref app-root-first, then
-    manifest-relative; both lookups reject traversal and symlinks."""
-    try:
-        return resolve_confined_manifest_ref(root, ref, manifest_dir)
-    except ValueError:
-        return None
-
-
-_OPENAPI_SECTIONS: tuple[str, ...] = (
-    "openApiTool",
-    "open_api_tool",
-    "openApiToolset",
-    "open_api_toolset",
-)
-
-
-def parse_openapi_schema_file_ref(val: object) -> str | None:
-    """Return a cleaned OpenAPI schema file path ref, or ``None`` for
-    non-strings, inline specs, URLs, or ``$env_var`` placeholders."""
-    if not isinstance(val, str) or any(c in val for c in "\n\r\t"):
-        return None
-    stripped = val.strip()
-    # Spaces are legal in file names ("schemas/Order API.yaml"); inline
-    # specs are still rejected via newlines, ':' and leading '{' / '['.
-    if not stripped or ENV_VAR_PLACEHOLDER in stripped:
-        return None
-    if ":" in stripped or stripped.startswith(("{", "[")):
-        return None
-    return stripped
-
-
-def extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
-    """Extract a file-path OpenAPI schema ref from a tool/toolset mapping."""
-    for oa_key in _OPENAPI_SECTIONS:
-        oa = data.get(oa_key)
-        if not isinstance(oa, dict):
-            continue
-        schema_key = _find_dict_key(oa, "openApiSchema")
-        if schema_key is None:
-            continue
-        ref = parse_openapi_schema_file_ref(oa.get(schema_key))
-        if ref is not None:
-            return ref
-    return None
-
-
-def _inspect_openapi_schema_value(
-    root: Path,
-    oa_key: str,
-    schema_val: str,
-    manifest_dir: Path | None = None,
-) -> tuple[tuple[str, str], Path | None, bool] | None:
-    if schema_val == ENV_VAR_PLACEHOLDER:
-        return None
-    if ENV_VAR_PLACEHOLDER in schema_val:
-        return (oa_key, "url"), None, True
-    ref = parse_openapi_schema_file_ref(schema_val)
-    if ref is None:
-        return None
-    candidate_path = _find_confined_schema_file(root, ref, manifest_dir)
-    if candidate_path is None:
-        return None
-    try:
-        raw = candidate_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    if ENV_VAR_PLACEHOLDER in raw:
-        return (oa_key, "url"), candidate_path, False
-    return None
-
-
 def _detect_openapi_schema_placeholder(
     root: Path,
     category: str,
     data: dict[str, Any],
-    manifest_dir: Path | None = None,
 ) -> tuple[tuple[str, str], Path | None, bool] | None:
     """Return ``((oa_key, 'url'), schema_path, is_inline)`` if OpenAPI schema
     contains ``$env_var``.
@@ -1095,79 +877,45 @@ def _detect_openapi_schema_placeholder(
         if not isinstance(oa, dict):
             continue
         schema_key = _find_dict_key(oa, "openApiSchema")
-        schema_val = oa.get(schema_key) if schema_key is not None else None
+        if schema_key is None:
+            continue
+        schema_val = oa.get(schema_key)
         if not isinstance(schema_val, str) or not schema_val.strip():
             continue
-        return _inspect_openapi_schema_value(
-            root, oa_key, schema_val, manifest_dir
-        )
+        if schema_val == ENV_VAR_PLACEHOLDER:
+            return None
+        if ENV_VAR_PLACEHOLDER in schema_val:
+            return (oa_key, "url"), None, True
+        if "\n" not in schema_val:
+            candidate_path = root / schema_val
+            if candidate_path.is_file():
+                try:
+                    raw = candidate_path.read_text(encoding="utf-8")
+                except OSError:
+                    return None
+                if ENV_VAR_PLACEHOLDER in raw:
+                    return (oa_key, "url"), candidate_path, False
     return None
-
-
-def is_openapi_schema_document(data: object) -> bool:
-    """Return True if ``data`` is an OpenAPI/Swagger document, not a resource.
-
-    The top level must have ``openapi`` or ``swagger`` and none of the
-    tool/toolset manifest keys (display names or tool/toolset bodies).
-    """
-    if not isinstance(data, dict):
-        return False
-    if any(
-        k in data for k in (*_RESOURCE_MANIFEST_KEYS, *TOOL_NAME_CONTAINERS)
-    ):
-        return False
-    return any(k in data for k in _OPENAPI_DOCUMENT_KEYS)
-
-
-def is_openapi_schema_file(path: Path, *, yaml12: bool = False) -> bool:
-    """``is_openapi_schema_document`` for a file; unreadable or unparsable
-    files are not treated as schema documents.
-    """
-    try:
-        data = _load_config_file(path, yaml12=yaml12)
-    except _CONFIG_IO_ERRORS:
-        return False
-    return is_openapi_schema_document(data)
-
-
-def _is_flat_schema_manifest(
-    root: Path, category: str, mpath: Path, data: object
-) -> bool:
-    """True for an OpenAPI document placed directly in ``<root>/<category>``.
-
-    Directory-form entries (``tools/api/api.yaml``) are never skipped.
-    """
-    return mpath.parent == root / category and is_openapi_schema_document(data)
 
 
 def collect_tool_and_toolset_env_var_placeholders(
     app_dir: str | Path,
-    *,
-    yaml12: bool = False,
-    skip_schema_documents: bool = False,
 ) -> list[ResourceEnvPlaceholder]:
     """Return all non-boolean ``"$env_var"`` placeholders across ``tools/``
     and ``toolsets/`` manifests (including OpenAPI schemas with ``$env_var``).
-
-    With ``skip_schema_documents``, OpenAPI documents placed directly in
-    ``tools/`` / ``toolsets/`` are not treated as resources; their
-    placeholders resolve through the tool or toolset that references them.
-    The default keeps them (``cxas pull`` relies on that).
     """
     root = Path(app_dir)
+    descriptors = _get_proto_descriptors()
     found: list[ResourceEnvPlaceholder] = []
 
     for category in _TOOL_AND_TOOLSET_CATEGORIES:
-        cat_desc = RESOURCE_DESCRIPTORS.get(category)
-        for entry, mpath in iter_category_manifests(root, category):
+        cat_desc = descriptors.get(category)
+        for entry, mpath in _iter_category_manifests(root, category):
             try:
-                data = _load_config_file(mpath, yaml12=yaml12)
-            except _CONFIG_IO_ERRORS:
+                data = _load_config_file(mpath)
+            except (json.JSONDecodeError, yaml.YAMLError, OSError):
                 continue
-            if not isinstance(data, dict) or (
-                skip_schema_documents
-                and _is_flat_schema_manifest(root, category, mpath, data)
-            ):
+            if not isinstance(data, dict):
                 continue
 
             label, cand_keys = _get_resource_candidate_keys(
@@ -1175,7 +923,9 @@ def collect_tool_and_toolset_env_var_placeholders(
             )
             raw_paths: list[tuple[tuple[str | int, ...], bool]] = []
             _collect_placeholders_from_dict(data, cat_desc, (), raw_paths)
+            seen_paths: set[tuple[str | int, ...]] = set()
             for field_path, is_list in raw_paths:
+                seen_paths.add(field_path)
                 found.append(
                     ResourceEnvPlaceholder(
                         category=category,
@@ -1188,24 +938,23 @@ def collect_tool_and_toolset_env_var_placeholders(
                     )
                 )
 
-            oa_hit = _detect_openapi_schema_placeholder(
-                root, category, data, mpath.parent
-            )
+            oa_hit = _detect_openapi_schema_placeholder(root, category, data)
             if oa_hit is not None:
                 oa_url_path, schema_path, is_inline = oa_hit
-                found.append(
-                    ResourceEnvPlaceholder(
-                        category=category,
-                        entry=entry,
-                        label=label,
-                        candidate_keys=cand_keys,
-                        manifest_path=mpath,
-                        field_path=oa_url_path,
-                        is_list_placeholder=False,
-                        openapi_schema_path=schema_path,
-                        openapi_schema_inline=is_inline,
+                if oa_url_path not in seen_paths:
+                    found.append(
+                        ResourceEnvPlaceholder(
+                            category=category,
+                            entry=entry,
+                            label=label,
+                            candidate_keys=cand_keys,
+                            manifest_path=mpath,
+                            field_path=oa_url_path,
+                            is_list_placeholder=False,
+                            openapi_schema_path=schema_path,
+                            openapi_schema_inline=is_inline,
+                        )
                     )
-                )
 
     return found
 
@@ -1326,26 +1075,10 @@ def _validate_resolved_string(
     return None
 
 
-def _dedupe_resource_issues(
-    issues: list[ResourceEnvIssue],
-) -> list[ResourceEnvIssue]:
-    seen: set[tuple[bool, Path | None, str]] = set()
-    unique: list[ResourceEnvIssue] = []
-    for issue in issues:
-        key = (issue.is_env_file_issue, issue.manifest_path, issue.message)
-        if key not in seen:
-            seen.add(key)
-            unique.append(issue)
-    return unique
-
-
 def validate_tool_and_toolset_env_vars(
     app_dir: str | Path,
     env_data: Any,
     env_label: str = "environment.json",
-    *,
-    yaml12: bool = False,
-    skip_schema_documents: bool = True,
 ) -> tuple[
     list[tuple[ResourceEnvPlaceholder, Any]],
     list[str],
@@ -1356,9 +1089,7 @@ def validate_tool_and_toolset_env_vars(
 
     Returns ``(resolutions, resolved_labels, issues)``.
     """
-    placeholders = collect_tool_and_toolset_env_var_placeholders(
-        app_dir, yaml12=yaml12, skip_schema_documents=skip_schema_documents
-    )
+    placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
     if not placeholders:
         return [], [], []
 
@@ -1480,80 +1211,17 @@ def validate_tool_and_toolset_env_vars(
         resolutions.append((ph, raw_val))
         resolved_labels.append(f"{ph.label}.{field_dotted}")
 
-    issues.extend(
-        _shared_schema_conflict_issues(Path(app_dir), resolutions, env_label)
-    )
-    return (
-        resolutions,
-        list(dict.fromkeys(resolved_labels)),
-        _dedupe_resource_issues(issues),
-    )
-
-
-def _group_schema_resolutions(
-    resolutions: list[tuple[ResourceEnvPlaceholder, Any]],
-) -> dict[Path, list[tuple[ResourceEnvPlaceholder, str]]]:
-    by_schema: dict[Path, list[tuple[ResourceEnvPlaceholder, str]]] = {}
-    for ph, val in resolutions:
-        if ph.openapi_schema_path is not None:
-            by_schema.setdefault(ph.openapi_schema_path.resolve(), []).append(
-                (ph, str(val))
-            )
-    return by_schema
-
-
-def _shared_schema_conflict_issues(
-    root: Path,
-    resolutions: list[tuple[ResourceEnvPlaceholder, Any]],
-    env_label: str,
-) -> list[ResourceEnvIssue]:
-    """Report shared OpenAPI schema files resolved to conflicting values."""
-    resolved_root = root.resolve()
-    issues: list[ResourceEnvIssue] = []
-    for schema_path, items in sorted(
-        _group_schema_resolutions(resolutions).items()
-    ):
-        unique_vals = sorted({val for _, val in items})
-        if len(unique_vals) <= 1:
-            continue
-        labels = ", ".join(sorted({ph.label for ph, _ in items}))
-        schema_label = (
-            schema_path.relative_to(resolved_root).as_posix()
-            if schema_path.is_relative_to(resolved_root)
-            else schema_path.name
-        )
-        issues.append(
-            ResourceEnvIssue(
-                is_env_file_issue=True,
-                manifest_path=None,
-                message=(
-                    f"Conflicting '{ENV_VAR_PLACEHOLDER}' values for shared "
-                    f"OpenAPI schema '{schema_label}' ({labels}): "
-                    f"{unique_vals}"
-                ),
-                fix=(
-                    f"Use the same value for every tool sharing "
-                    f"'{schema_label}' in {env_label}, or give each tool its "
-                    "own schema file"
-                ),
-            )
-        )
-    return issues
+    return resolutions, resolved_labels, issues
 
 
 def resolve_tool_and_toolset_env_vars_in_dir(
     app_dir: str | Path,
-    *,
-    yaml12: bool = False,
-    skip_schema_documents: bool = True,
 ) -> list[str]:
     """Resolve ``"$env_var"`` placeholders across staged ``tools/`` and
     ``toolsets/`` manifests (and OpenAPI schemas) from ``environment.json``.
     """
     root = Path(app_dir)
-    placeholders = collect_tool_and_toolset_env_var_placeholders(
-        root, yaml12=yaml12, skip_schema_documents=skip_schema_documents
-    )
+    placeholders = collect_tool_and_toolset_env_var_placeholders(root)
     if not placeholders:
         return []
 
@@ -1579,30 +1247,23 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         raise ValueError(f"Invalid JSON in environment.json: {e}") from e
 
     resolutions, resolved_labels, issues = validate_tool_and_toolset_env_vars(
-        root,
-        env_data,
-        yaml12=yaml12,
-        skip_schema_documents=skip_schema_documents,
+        root, env_data
     )
     if issues:
         raise ValueError("; ".join(i.message for i in issues))
 
-    # Shared-schema conflicts are reported as issues by
-    # ``validate_tool_and_toolset_env_vars`` above.
-    by_schema = _group_schema_resolutions(resolutions)
     by_manifest: dict[Path, list[tuple[ResourceEnvPlaceholder, Any]]] = {}
     for ph, val in resolutions:
-        if ph.openapi_schema_path is None:
+        if ph.openapi_schema_path is not None:
+            raw = ph.openapi_schema_path.read_text(encoding="utf-8")
+            ph.openapi_schema_path.write_text(
+                raw.replace(ENV_VAR_PLACEHOLDER, str(val)), encoding="utf-8"
+            )
+        else:
             by_manifest.setdefault(ph.manifest_path, []).append((ph, val))
 
-    for schema_path, items in by_schema.items():
-        raw = schema_path.read_text(encoding="utf-8")
-        schema_path.write_text(
-            raw.replace(ENV_VAR_PLACEHOLDER, items[0][1]), encoding="utf-8"
-        )
-
     for mpath, items in by_manifest.items():
-        data = _load_config_file(mpath, yaml12=yaml12)
+        data = _load_config_file(mpath)
         for ph, val in items:
             if ph.openapi_schema_inline:
                 oa_dict = data.get(ph.field_path[0])
@@ -1665,7 +1326,7 @@ def preserve_tool_and_toolset_env_vars_on_pull(
             else {}
         )
 
-        for entry, mpath in iter_category_manifests(root, category):
+        for entry, mpath in _iter_category_manifests(root, category):
             try:
                 data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):
@@ -1784,513 +1445,3 @@ def preserve_tool_and_toolset_env_vars_on_pull(
         )
 
     return preserved
-
-
-def _is_user_message_field(field: FieldDescriptor) -> bool:
-    return (
-        field.type == FieldDescriptor.TYPE_MESSAGE
-        and field.message_type is not None
-        and not field.message_type.full_name.startswith("google.protobuf.")
-    )
-
-
-def _merge_bool_map_entry(
-    target_map: Any, env_val: dict[str, Any], map_desc: Descriptor
-) -> tuple[bool, bool]:
-    if not isinstance(target_map, dict):
-        return False, False
-    val_field = map_desc.fields_by_name["value"]
-    target_modified = False
-    env_modified = False
-    if val_field.type == FieldDescriptor.TYPE_BOOL:
-        for map_key, map_env_val in list(env_val.items()):
-            coerced = coerce_bool(map_env_val)
-            if coerced is None:
-                continue
-            if env_val[map_key] is not coerced:
-                env_val[map_key] = coerced
-                env_modified = True
-            if target_map.get(map_key) is not coerced:
-                target_map[map_key] = coerced
-                target_modified = True
-    elif _is_user_message_field(val_field):
-        for map_key, map_env_val in env_val.items():
-            if isinstance(map_env_val, dict) and isinstance(
-                target_map.get(map_key), dict
-            ):
-                t_mod, e_mod = _merge_env_booleans_into_dict(
-                    target_map[map_key], map_env_val, val_field.message_type
-                )
-                target_modified |= t_mod
-                env_modified |= e_mod
-    return target_modified, env_modified
-
-
-def _merge_repeated_booleans(
-    target_list: Any, env_val: Any, msg_desc: Descriptor
-) -> tuple[bool, bool]:
-    if not (isinstance(env_val, list) and isinstance(target_list, list)):
-        return False, False
-    named_targets = {
-        t["name"]: t
-        for t in target_list
-        if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
-    }
-    use_names = bool(named_targets) and any(
-        isinstance(e, dict) and isinstance(e.get("name"), str) for e in env_val
-    )
-    if use_names:
-        pairs = [
-            (named_targets[e["name"]], e)
-            for e in env_val
-            if isinstance(e, dict)
-            and isinstance(e.get("name"), str)
-            and e["name"] in named_targets
-        ]
-    else:
-        pairs = [
-            (t, e)
-            for t, e in zip(target_list, env_val, strict=False)
-            if isinstance(t, dict) and isinstance(e, dict)
-        ]
-    target_modified = False
-    env_modified = False
-    for t_item, e_item in pairs:
-        t_mod, e_mod = _merge_env_booleans_into_dict(t_item, e_item, msg_desc)
-        target_modified |= t_mod
-        env_modified |= e_mod
-    return target_modified, env_modified
-
-
-def _merge_single_message_booleans(
-    target: dict[str, Any],
-    target_key: str,
-    env_val: dict[str, Any],
-    msg_desc: Descriptor,
-) -> tuple[bool, bool]:
-    existing_child = target.get(target_key)
-    if isinstance(existing_child, dict):
-        return _merge_env_booleans_into_dict(existing_child, env_val, msg_desc)
-    if target_key not in target or existing_child is None:
-        sub_target: dict[str, Any] = {}
-        t_mod, e_mod = _merge_env_booleans_into_dict(
-            sub_target, env_val, msg_desc
-        )
-        if t_mod and sub_target:
-            target[target_key] = sub_target
-            return True, e_mod
-        return False, e_mod
-    return False, False
-
-
-def _apply_scalar_bool_override(
-    target: dict[str, Any],
-    target_key: str,
-    env_node: dict[str, Any],
-    key: str,
-    env_val: Any,
-) -> tuple[bool, bool]:
-    coerced = coerce_bool(env_val)
-    if coerced is None:
-        return False, False
-    env_mod = env_node[key] is not coerced
-    if env_mod:
-        env_node[key] = coerced
-    target_mod = target.get(target_key) is not coerced
-    if target_mod:
-        target[target_key] = coerced
-    return target_mod, env_mod
-
-
-def _merge_env_booleans_into_dict(
-    target: dict[str, Any],
-    env_node: dict[str, Any],
-    desc: Descriptor,
-    skip_keys: frozenset[str] = frozenset(),
-) -> tuple[bool, bool]:
-    """Recursively resolve boolean ``$env_var`` placeholders and boolean
-    overrides from ``env_node`` into ``target`` guided by protobuf ``desc``.
-
-    Returns ``(target_modified, env_modified)``.
-    """
-    target_modified = False
-    env_modified = False
-    for key, env_val in list(env_node.items()):
-        if key in skip_keys:
-            continue
-        proto_field = resolve_proto_field(desc, key)
-        if proto_field is None:
-            continue
-        target_key = next(
-            (
-                k
-                for k in (key, proto_field.camelcase_name, proto_field.name)
-                if k in target
-            ),
-            key,
-        )
-        if (
-            proto_field.type == FieldDescriptor.TYPE_BOOL
-            and not proto_field.is_repeated
-        ):
-            t_mod, e_mod = _apply_scalar_bool_override(
-                target, target_key, env_node, key, env_val
-            )
-        elif not _is_user_message_field(proto_field):
-            continue
-        elif proto_field.message_type.GetOptions().map_entry and isinstance(
-            env_val, dict
-        ):
-            t_mod, e_mod = _merge_bool_map_entry(
-                target.get(target_key), env_val, proto_field.message_type
-            )
-        elif proto_field.is_repeated:
-            t_mod, e_mod = _merge_repeated_booleans(
-                target.get(target_key), env_val, proto_field.message_type
-            )
-        elif isinstance(env_val, dict):
-            t_mod, e_mod = _merge_single_message_booleans(
-                target, target_key, env_val, proto_field.message_type
-            )
-        else:
-            continue
-        target_modified |= t_mod
-        env_modified |= e_mod
-    return target_modified, env_modified
-
-
-def _field_has_bool_placeholder(proto_field: FieldDescriptor, val: Any) -> bool:
-    msg_desc = proto_field.message_type
-    if msg_desc.GetOptions().map_entry and isinstance(val, dict):
-        val_field = msg_desc.fields_by_name["value"]
-        if val_field.type == FieldDescriptor.TYPE_BOOL:
-            return any(v == ENV_VAR_PLACEHOLDER for v in val.values())
-        if _is_user_message_field(val_field):
-            return any(
-                isinstance(mv, dict)
-                and _dict_has_bool_placeholders(mv, val_field.message_type)
-                for mv in val.values()
-            )
-        return False
-    if proto_field.is_repeated and isinstance(val, list):
-        return any(
-            isinstance(item, dict)
-            and _dict_has_bool_placeholders(item, msg_desc)
-            for item in val
-        )
-    if not proto_field.is_repeated and isinstance(val, dict):
-        return _dict_has_bool_placeholders(val, msg_desc)
-    return False
-
-
-def _dict_has_bool_placeholders(
-    target: dict[str, Any],
-    desc: Descriptor,
-    skip_keys: frozenset[str] = frozenset(),
-) -> bool:
-    """Return True if ``target`` has ``"$env_var"`` on any proto bool field."""
-    for key, val in target.items():
-        if key in skip_keys:
-            continue
-        proto_field = resolve_proto_field(desc, key)
-        if proto_field is None:
-            continue
-        if (
-            proto_field.type == FieldDescriptor.TYPE_BOOL
-            and not proto_field.is_repeated
-            and val == ENV_VAR_PLACEHOLDER
-        ):
-            return True
-        if _is_user_message_field(proto_field) and _field_has_bool_placeholder(
-            proto_field, val
-        ):
-            return True
-    return False
-
-
-def has_bool_env_var_placeholders(
-    agent_dir: str | Path, *, yaml12: bool = False
-) -> bool:
-    """Return True if any staged manifest in ``agent_dir`` has a boolean
-    ``"$env_var"`` placeholder.
-    """
-    root = Path(agent_dir)
-    app_desc = RESOURCE_DESCRIPTORS["app"]
-    for fname in APP_CONFIG_FILENAMES:
-        fpath = root / fname
-        if not fpath.is_file():
-            continue
-        try:
-            data = _load_config_file(fpath, yaml12=yaml12)
-        except _CONFIG_IO_ERRORS:
-            continue
-        if isinstance(data, dict):
-            target = data["app"] if isinstance(data.get("app"), dict) else data
-            if _dict_has_bool_placeholders(
-                target, app_desc, skip_keys=_APP_VAR_DECL_KEYS
-            ):
-                return True
-
-    for category in _COMPONENT_CATEGORIES:
-        cat_desc = RESOURCE_DESCRIPTORS[category]
-        for _, mpath in iter_category_manifests(
-            root, category, all_extensions=True
-        ):
-            try:
-                comp_data = _load_config_file(mpath, yaml12=yaml12)
-            except _CONFIG_IO_ERRORS:
-                continue
-            if (
-                isinstance(comp_data, dict)
-                and not _is_flat_schema_manifest(
-                    root, category, mpath, comp_data
-                )
-                and _dict_has_bool_placeholders(comp_data, cat_desc)
-            ):
-                return True
-    return False
-
-
-def _replace_map_bool_placeholders(
-    val: dict[str, Any], map_desc: Descriptor
-) -> None:
-    val_field = map_desc.fields_by_name["value"]
-    if val_field.type == FieldDescriptor.TYPE_BOOL:
-        for map_key, map_val in list(val.items()):
-            if map_val == ENV_VAR_PLACEHOLDER:
-                val[map_key] = False
-    elif _is_user_message_field(val_field):
-        for map_val in val.values():
-            if isinstance(map_val, dict):
-                _replace_bool_placeholders_with_default(
-                    map_val, val_field.message_type
-                )
-
-
-def _replace_field_bool_placeholders(
-    proto_field: FieldDescriptor, val: Any
-) -> None:
-    msg_desc = proto_field.message_type
-    if msg_desc.GetOptions().map_entry and isinstance(val, dict):
-        _replace_map_bool_placeholders(val, msg_desc)
-    elif proto_field.is_repeated and isinstance(val, list):
-        for item in val:
-            if isinstance(item, dict):
-                _replace_bool_placeholders_with_default(item, msg_desc)
-    elif not proto_field.is_repeated and isinstance(val, dict):
-        _replace_bool_placeholders_with_default(val, msg_desc)
-
-
-def _replace_bool_placeholders_with_default(
-    target: dict[str, Any], desc: Descriptor
-) -> None:
-    """Replace literal ``"$env_var"`` on proto bool fields with ``False``."""
-    for key, val in list(target.items()):
-        proto_field = resolve_proto_field(desc, key)
-        if proto_field is None:
-            continue
-        if (
-            proto_field.type == FieldDescriptor.TYPE_BOOL
-            and not proto_field.is_repeated
-            and val == ENV_VAR_PLACEHOLDER
-        ):
-            target[key] = False
-        elif _is_user_message_field(proto_field):
-            _replace_field_bool_placeholders(proto_field, val)
-
-
-def resolve_env_booleans_for_lint(
-    data: dict[str, Any],
-    category: str,
-    resource_name: str,
-    app_root: Path,
-    env_file: Path | None = None,
-) -> None:
-    """Resolve boolean ``$env_var`` placeholders in-memory for ``cxas lint``."""
-    desc = RESOURCE_DESCRIPTORS.get(category)
-    if desc is None or not isinstance(data, dict):
-        return
-
-    env_path = (
-        env_file
-        if env_file is not None and env_file.is_file()
-        else app_root / "environment.json"
-    )
-    if not env_path.is_file():
-        _replace_bool_placeholders_with_default(data, desc)
-        return
-
-    try:
-        env_data = json.loads(env_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return
-    if not isinstance(env_data, dict):
-        return
-
-    env_copy = copy.deepcopy(env_data)
-    if category == "app":
-        target_app = data["app"] if isinstance(data.get("app"), dict) else data
-        if isinstance(env_copy.get("app"), dict):
-            _merge_env_booleans_into_dict(
-                target_app,
-                env_copy["app"],
-                desc,
-                skip_keys=_APP_VAR_DECL_KEYS,
-            )
-        _merge_env_booleans_into_dict(
-            target_app,
-            env_copy,
-            desc,
-            skip_keys=_ENV_CATEGORY_KEYS | _APP_VAR_DECL_KEYS,
-        )
-        return
-
-    cat_env = env_copy.get(category)
-    if not isinstance(cat_env, dict):
-        return
-    disp = data.get("displayName") or data.get("display_name")
-    spec = (
-        cat_env.get(disp) if isinstance(disp, str) and disp else None
-    ) or cat_env.get(resource_name)
-    if isinstance(spec, dict):
-        _merge_env_booleans_into_dict(data, spec, desc)
-
-
-def _write_bool_config_file(path: Path, data: dict[str, Any]) -> None:
-    if path.suffix in YAML_EXTENSIONS:
-        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-    else:
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-
-
-def _resolve_app_file_booleans(
-    fpath: Path,
-    env_data: dict[str, Any],
-    app_desc: Descriptor,
-    *,
-    yaml12: bool,
-) -> tuple[bool, bool]:
-    try:
-        app_data = _load_config_file(fpath, yaml12=yaml12)
-        if not isinstance(app_data, dict):
-            return False, False
-        target_app = (
-            app_data["app"]
-            if isinstance(app_data.get("app"), dict)
-            else app_data
-        )
-        app_mod = False
-        env_mod = False
-        if isinstance(env_data.get("app"), dict):
-            t_mod, e_mod = _merge_env_booleans_into_dict(
-                target_app,
-                env_data["app"],
-                app_desc,
-                skip_keys=_APP_VAR_DECL_KEYS,
-            )
-            app_mod |= t_mod
-            env_mod |= e_mod
-        t_mod, e_mod = _merge_env_booleans_into_dict(
-            target_app,
-            env_data,
-            app_desc,
-            skip_keys=_ENV_CATEGORY_KEYS | _APP_VAR_DECL_KEYS,
-        )
-        app_mod |= t_mod
-        env_mod |= e_mod
-        if app_mod:
-            _write_bool_config_file(fpath, app_data)
-        return app_mod, env_mod
-    except _CONFIG_IO_ERRORS as e:
-        logger.warning(f"Failed to resolve booleans in {fpath}: {e}")
-        return False, False
-
-
-def _resolve_component_booleans(
-    root: Path,
-    category: str,
-    cat_env: dict[str, Any],
-    *,
-    yaml12: bool,
-) -> tuple[bool, bool]:
-    cat_desc = RESOURCE_DESCRIPTORS[category]
-    any_mod = False
-    env_mod = False
-    for entry, mpath in iter_category_manifests(
-        root, category, all_extensions=True
-    ):
-        try:
-            comp_data = _load_config_file(mpath, yaml12=yaml12)
-            if not isinstance(comp_data, dict) or _is_flat_schema_manifest(
-                root, category, mpath, comp_data
-            ):
-                continue
-            disp = comp_data.get("displayName") or comp_data.get("display_name")
-            spec = (
-                cat_env.get(disp) if isinstance(disp, str) and disp else None
-            ) or cat_env.get(entry)
-            if not isinstance(spec, dict):
-                continue
-            t_mod, e_mod = _merge_env_booleans_into_dict(
-                comp_data, spec, cat_desc
-            )
-            env_mod |= e_mod
-            if t_mod:
-                _write_bool_config_file(mpath, comp_data)
-                any_mod = True
-        except _CONFIG_IO_ERRORS as e:
-            logger.warning(f"Failed to resolve booleans in {mpath}: {e}")
-    return any_mod, env_mod
-
-
-def resolve_env_booleans_in_dir(
-    agent_dir: str | Path, *, yaml12: bool = False
-) -> bool:
-    """Resolve boolean ``$env_var`` placeholders and boolean overrides from
-    ``environment.json`` into staged resource manifests inside ``agent_dir``.
-    """
-    root = Path(agent_dir)
-    env_path = root / "environment.json"
-    if not env_path.is_file():
-        return False
-
-    try:
-        env_data = json.loads(env_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
-        logger.warning(f"Failed to parse {env_path}: {e}")
-        return False
-    if not isinstance(env_data, dict):
-        return False
-
-    any_modified = False
-    env_modified = False
-    app_desc = RESOURCE_DESCRIPTORS["app"]
-
-    for fname in APP_CONFIG_FILENAMES:
-        fpath = root / fname
-        if fpath.is_file():
-            f_mod, e_mod = _resolve_app_file_booleans(
-                fpath, env_data, app_desc, yaml12=yaml12
-            )
-            any_modified |= f_mod
-            env_modified |= e_mod
-
-    for category in _COMPONENT_CATEGORIES:
-        cat_env = env_data.get(category)
-        if isinstance(cat_env, dict):
-            c_mod, e_mod = _resolve_component_booleans(
-                root, category, cat_env, yaml12=yaml12
-            )
-            any_modified |= c_mod
-            env_modified |= e_mod
-
-    if env_modified:
-        try:
-            env_path.write_text(
-                json.dumps(env_data, indent=2), encoding="utf-8"
-            )
-            any_modified = True
-        except OSError as e:
-            logger.debug(f"Could not update staged {env_path}: {e}")
-
-    return any_modified

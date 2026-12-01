@@ -29,6 +29,11 @@ from typing import Any
 
 import yaml
 
+from cxas_scrapi.core.app_tree import (
+    extract_openapi_schema_file_ref,
+    iter_category_manifests,
+    resolve_confined_manifest_ref,
+)
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
@@ -36,13 +41,12 @@ from cxas_scrapi.core.contracts import (
     descriptor_path_for_archive,
 )
 from cxas_scrapi.utils.env_vars import (
-    extract_openapi_schema_file_ref,
-    has_bool_env_var_placeholders,
-    iter_category_manifests,
     resolve_app_env_variables_in_dir,
-    resolve_confined_manifest_ref,
-    resolve_env_booleans_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
+)
+from cxas_scrapi.utils.tracing.app_config import (
+    has_bool_env_var_placeholders,
+    resolve_env_booleans_in_dir,
 )
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
@@ -435,18 +439,16 @@ def _resolve_staged_env(
     *,
     yaml12: bool = True,
 ) -> None:
-    resolved = resolve_app_env_variables_in_dir(temp_dir, yaml12=yaml12)
+    resolved = resolve_app_env_variables_in_dir(temp_dir)
     if resolved_env_vars is not None:
         resolved_env_vars.extend(resolved)
-    resolve_env_booleans_in_dir(temp_dir, yaml12=yaml12)
-    if has_bool_env_var_placeholders(temp_dir, yaml12=yaml12):
+    resolve_env_booleans_in_dir(str(temp_dir))
+    if has_bool_env_var_placeholders(str(temp_dir)):
         raise ValueError(
             "Unresolved boolean '$env_var' placeholder(s) remain in app "
             "config after applying environment.json."
         )
-    resolved_tools = resolve_tool_and_toolset_env_vars_in_dir(
-        temp_dir, yaml12=yaml12
-    )
+    resolved_tools = resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
     if resolved_tool_env_vars is not None:
         resolved_tool_env_vars.extend(resolved_tools)
 
@@ -555,9 +557,7 @@ def _stage_and_resolve(
             resolved_app_dir, temp_dir, staged, yaml12=yaml12
         ):
             _validate_output_zip_target(output_zip, resolved_app_dir, staged)
-            extra = resolve_tool_and_toolset_env_vars_in_dir(
-                temp_dir, yaml12=yaml12
-            )
+            extra = resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
             if resolved_tool_env_vars is not None:
                 seen = set(resolved_tool_env_vars)
                 resolved_tool_env_vars.extend(

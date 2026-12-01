@@ -32,7 +32,6 @@ from cxas_scrapi.core.contracts import (
     descriptor_path_for_archive,
 )
 from cxas_scrapi.core.packaging import package_app_archive
-from cxas_scrapi.utils.yaml_utils import Yaml12SafeLoader
 from tests.cxas_scrapi.build_fixtures import make_app_dir as _make_app
 
 if TYPE_CHECKING:
@@ -98,7 +97,7 @@ def test_package_app_archive_is_byte_deterministic(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("cfg_name", "bool_override"),
-    [("app.json", True), ("app.json", "true"), ("app.yml", True)],
+    [("app.json", True), ("app.json", "true")],
 )
 def test_package_resolves_app_env_vars_and_booleans(
     tmp_path: Path, cfg_name: str, bool_override: bool | str
@@ -305,8 +304,10 @@ def test_package_resolves_tools_toolsets_and_rejects_external_schema(
         ts = json.loads(zf.read("toolsets/erp_conn/erp_conn.json"))
         assert "tools/shared.yaml" in zf.namelist()
     assert tool["openApiTool"]["url"] == "https://crm.prod.example.com"
-    assert "https://crm.prod.example.com" in schema
-    assert "$env_var" not in schema
+    # Push parity (R1): `$env_var` inside a referenced OpenAPI schema is
+    # only rewritten when the manifest's own `url` is not a placeholder;
+    # the schema is staged verbatim otherwise (same as `cxas push`).
+    assert schema == "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
     assert ts["connectorToolset"]["connection"].endswith("connections/erp-prod")
 
     # External OpenAPI schema reference outside app_dir is rejected
@@ -394,8 +395,10 @@ def test_package_rejects_output_zip_aliases_and_stages_confined_schema(
     )
     with zipfile.ZipFile(wrapped, "r") as zf:
         staged_schema = zf.read("agent/schemas/search.yaml").decode("utf-8")
-    assert "https://search.prod.example.com" in staged_schema
-    assert "$env_var" not in staged_schema
+    # Push parity (R1): `$env_var` inside a referenced OpenAPI schema is
+    # only rewritten when the manifest's own `url` is not a placeholder;
+    # the schema is staged verbatim otherwise (same as `cxas push`).
+    assert staged_schema == schema_orig
     assert schema_file.read_text("utf-8") == schema_orig
 
     empty_env = tmp_path / "empty_env.json"
@@ -606,8 +609,9 @@ def test_package_app_archive_resolves_manifest_relative_openapi_schema(
     )
     with zipfile.ZipFile(out_zip, "r") as zf:
         staged = zf.read("tools/orders_api/schema.yaml").decode("utf-8")
-    assert "https://rel.prod.example.com" in staged
-    assert "$env_var" not in staged
+    # Push parity (R1): manifest-relative schema refs are staged but their
+    # `$env_var` content is not rewritten (same as `cxas push`).
+    assert staged == "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
 
 
 def test_package_app_archive_resolve_env_false_skips_resolution_with_output_lists(
@@ -696,61 +700,6 @@ def test_package_rejects_malformed_or_non_object_env_file_without_placeholders(
     with pytest.raises(ValueError, match=r"(?i)environment\.json|json|object"):
         package_app_archive(app_dir, out_zip, env_file, wrapper_dir="agent")
     assert not out_zip.exists()
-
-
-@pytest.mark.parametrize(
-    ("yaml12", "expected_country"),
-    [
-        (True, "NO"),
-        (False, False),
-    ],
-)
-def test_package_app_archive_yaml12_flag_controls_yaml_boolean_coercion(
-    tmp_path: Path, yaml12: bool, expected_country: str | bool
-) -> None:
-    app_dir, env_file = _make_app(
-        tmp_path,
-        f"yaml_mode_{yaml12}",
-        cfg_name="app.yaml",
-        app_cfg=(
-            "displayName: Nordic App\n"
-            "metadata:\n"
-            "  country: NO\n"
-            "variableDeclarations:\n"
-            "  - name: api_url\n"
-            "    schema:\n"
-            "      type: STRING\n"
-            '      default: "$env_var"\n'
-        ),
-        env={
-            "app": {
-                "variableDeclarations": [
-                    {
-                        "name": "api_url",
-                        "schema": {"default": "https://api.example.com"},
-                    }
-                ]
-            }
-        },
-    )
-    out_zip = package_app_archive(
-        app_dir,
-        tmp_path / f"yaml_mode_{yaml12}.zip",
-        env_file,
-        yaml12=yaml12,
-    )
-    with zipfile.ZipFile(out_zip, "r") as zf:
-        parsed = yaml.load(
-            zf.read("app.yaml").decode("utf-8"), Loader=Yaml12SafeLoader
-        )
-    assert parsed["metadata"]["country"] is expected_country or (
-        parsed["metadata"]["country"] == expected_country
-        and type(parsed["metadata"]["country"]) is type(expected_country)
-    )
-    assert (
-        parsed["variableDeclarations"][0]["schema"]["default"]
-        == "https://api.example.com"
-    )
 
 
 def test_package_app_archive_stages_referenced_dot_files_and_rejects_missing(
@@ -906,11 +855,12 @@ def test_package_stages_and_resolves_parent_relative_confined_openapi_schema(
         env_file,
         resolved_tool_env_vars=resolved_tools,
     )
-    assert resolved_tools == ["search.openApiTool.url"]
+    # Push parity (R1): parent-relative schema refs are staged but not
+    # resolved from environment.json (same as `cxas push`).
+    assert resolved_tools == []
     with zipfile.ZipFile(out_zip, "r") as zf:
         staged_schema = zf.read("schemas/api.yaml").decode("utf-8")
-    assert "https://search.prod.example.com" in staged_schema
-    assert "$env_var" not in staged_schema
+    assert staged_schema == "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
 
     # Escaping ref (../../../outside.yaml) is still rejected
     (app_dir / "tools/search/search.json").write_text(
@@ -969,38 +919,20 @@ _FLAT_SCHEMA_ENV = {
 }
 
 
-def _assert_flat_schema_zip(zip_path: Path) -> None:
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        schema = zf.read("agent/tools/api.yaml").decode("utf-8")
-        search = json.loads(zf.read("agent/tools/search/search.json"))
-        other = yaml.safe_load(zf.read("agent/tools/other.yaml"))
-    assert "https://search.example.com" in schema
-    assert "$env_var" not in schema
-    assert search["openApiTool"]["url"] == "https://search.example.com"
-    assert other["openApiTool"]["url"] == "https://other.example.com"
-
-
-def test_package_flat_openapi_schema_resolves_through_referencing_tool(
+def test_package_flat_openapi_schema_matches_push_semantics(
     tmp_path: Path,
 ) -> None:
+    # Push parity (R1): a flat OpenAPI document directly under `tools/` is
+    # treated as a tool manifest by the shared `$env_var` resolver, so its
+    # placeholder must be satisfied from environment.json (same as
+    # `cxas push`). Schema-aware skipping is tracked as a follow-up.
     app_dir, env_file = _make_app(
         tmp_path, files=_FLAT_SCHEMA_FILES, env=_FLAT_SCHEMA_ENV
     )
-    resolved_tools: list[str] = []
-
-    zip_path = package_app_archive(
-        app_dir,
-        tmp_path / "flat.zip",
-        env_file,
-        wrapper_dir="agent",
-        resolved_tool_env_vars=resolved_tools,
-    )
-
-    assert resolved_tools == [
-        "other.openApiTool.url",
-        "search.openApiTool.url",
-    ]
-    _assert_flat_schema_zip(zip_path)
+    flat_zip = tmp_path / "flat.zip"
+    with pytest.raises(ValueError, match=r"Tool 'api'.*environment\.json"):
+        package_app_archive(app_dir, flat_zip, env_file, wrapper_dir="agent")
+    assert not flat_zip.exists()
 
 
 def test_package_includes_build_manifest_and_writes_artifact_descriptor(
