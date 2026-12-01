@@ -5,7 +5,7 @@
 ## Usage
 
 ```bash
-cxas rollback --version VERSION [--deployment ID] [--profile PROFILE] [--app-name APP] [--allow-protected]
+cxas rollback --version VERSION [--deployment ID] [--target PROFILE] [--app-name APP] [--allow-protected]
 ```
 
 ## Options
@@ -14,17 +14,17 @@ cxas rollback --version VERSION [--deployment ID] [--profile PROFILE] [--app-nam
 |--------|----------|---------|-------------|
 | `--version VERSION` | Yes | — | Target version display name (e.g. `v1.1.0`), bare version ID, or full version resource name. |
 | `--deployment ID` | No* | Profile `target.deployment_id` | Deployment ID (alias `--deployment-id`) to roll back. |
-| `--profile PROFILE` | No | `$CXAS_PROFILE` | Target environment profile. |
+| `--target PROFILE` | No | `$CXAS_TARGET` | Target environment profile. |
 | `--app-name APP` | No* | Profile `target` | Full CXAS app resource name (`projects/.../locations/.../apps/...`). |
 | `--allow-protected` | No | `false` | Allow rolling back a `protected: true` profile from a local workstation (not needed when `CI=true`). |
 
-*Required unless supplied by `--profile` / `CXAS_PROFILE`.
+*Required unless supplied by `--target` / `CXAS_TARGET`.
 
 ## Example
 
 ```bash
 cxas rollback \
-  --profile prod \
+  --target prod \
   --deployment voice-prod \
   --version v1.1.0 \
   --allow-protected
@@ -32,5 +32,5 @@ cxas rollback \
 
 ## Related Commands
 
-- [`cxas lock`](lock.md) — Lock/unlock protected environments.
+- [`cxas app-lock`](app-lock.md) — Lock/unlock protected environments.
 - [`cxas push`](push.md) — Push versioned releases with `--create-version` and `--fail-if-version-exists`.

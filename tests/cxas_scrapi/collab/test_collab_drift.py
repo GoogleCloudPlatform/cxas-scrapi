@@ -134,7 +134,7 @@ def test_check_drift_detects_out_of_band_edits_and_ignores_locks() -> None:
     summary = report.format_summary()
     assert "billing_agent" in summary
     assert "seq 12" in summary
-    assert "--on-drift=overwrite" in summary
+    assert "--on-console-diff=overwrite" in summary
 
 
 def test_record_last_push_writes_max_seq() -> None:

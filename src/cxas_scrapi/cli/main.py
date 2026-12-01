@@ -3151,7 +3151,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     parser_push.add_argument(
-        "--on-drift",
+        "--on-console-diff",
         choices=["fail", "warn", "overwrite"],
         default="warn",
         help=(

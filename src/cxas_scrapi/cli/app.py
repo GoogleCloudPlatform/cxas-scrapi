@@ -865,7 +865,9 @@ def _app_push(
 ) -> str | None:
     """Helper to push an app to CXAS."""
     with_lock = bool(args and getattr(args, "with_lock", False))
-    on_drift = (getattr(args, "on_drift", None) if args else None) or "warn"
+    on_console_diff = (
+        getattr(args, "on_console_diff", None) if args else None
+    ) or "warn"
     fail_if_version_exists = bool(
         args and getattr(args, "fail_if_version_exists", False)
     )
@@ -899,7 +901,7 @@ def _app_push(
         print(
             f"Error: App '{target_app_name}' is natively locked. "
             "Pass --with-lock to atomically unlock/push/re-lock, or run "
-            "`cxas unlock` first.",
+            "`cxas app-unlock` first.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -908,7 +910,7 @@ def _app_push(
     if (
         target_app_name
         and meta_store is not None
-        and on_drift != "overwrite"
+        and on_console_diff != "overwrite"
         and f"{METADATA_PREFIX}last_push" in existing_meta
     ):
         try:
@@ -917,7 +919,7 @@ def _app_push(
             logger.debug("Drift check skipped: %s", drift_err)
             drift_report = None
         if drift_report is not None and drift_report.has_drift:
-            if on_drift == "fail":
+            if on_console_diff == "fail":
                 print(
                     f"Error: {DriftDetectedError(drift_report)}",
                     file=sys.stderr,
@@ -1036,7 +1038,6 @@ def _app_push(
         # overrides in the staged inner_dir before creating the zip archive.
         resolve_env_booleans_in_dir(inner_dir)
 
-<<<<<<< HEAD
         resolved_resources = resolve_tool_and_toolset_env_vars_in_dir(inner_dir)
         if resolved_resources:
             print(
@@ -1044,36 +1045,7 @@ def _app_push(
                 "tool/toolset field(s) from environment.json: "
                 f"{', '.join(resolved_resources)}"
             )
-        # Preserve server-side cxas.* metadata keys so import_app never wipes
-        # lock, last_push, workspace, or expiry state.
-        if existing_meta:
-            _inject_preserved_cxas_metadata(inner_dir, existing_meta)
 
-        # ZIP does not support timestamps before 1980.
-        # Touch files and directories in temp_dir with timestamps before 1980.
-        limit_time = time.mktime((1980, 1, 1, 0, 0, 0, 0, 0, 0))
-        for root, dirs, files in os.walk(temp_dir):
-            for name in files:
-                path = os.path.join(root, name)
-                if os.path.getmtime(path) < limit_time:
-                    os.utime(path, None)
-            for name in dirs:
-                path = os.path.join(root, name)
-                if os.path.getmtime(path) < limit_time:
-                    os.utime(path, None)
-
-        # Zip the filtered agent directory
-        shutil.make_archive(temp_zip.replace(".zip", ""), "zip", temp_dir)
-
-        with open(temp_zip, "rb") as f:
-            app_content = f.read()
-
-        # If no target is specified, the SDK creates a new app with the
-        # provided display_name.
-        print("Uploading to CES...")
-
-=======
->>>>>>> a37bd2e (fix(release-guardrails): strip cxas.* on pull, fix --with-lock lease & pre-prune snapshots)
         with _atomic_push_lock(
             meta_store=meta_store,
             with_lock=with_lock,

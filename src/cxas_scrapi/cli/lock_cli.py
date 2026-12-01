@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CLI subcommands for `cxas lock`, `unlock`, `lock-status`, and `rollback`."""
+"""CLI subcommands for `cxas app-lock`, `unlock`, `lock-status`, and `rollback`."""
 
 from __future__ import annotations
 
@@ -41,12 +41,12 @@ if TYPE_CHECKING:
 def _resolve_lock_target(
     args: argparse.Namespace,
 ) -> tuple[Apps, str]:
-    """Resolve ``(apps_client, app_name)`` from CLI args and/or --profile."""
+    """Resolve ``(apps_client, app_name)`` from CLI args and/or --target."""
     from cxas_scrapi.cli.app import _resolve_app_args
 
     profile = None
     try:
-        profile = load_profile(getattr(args, "profile", None))
+        profile = load_profile(getattr(args, "target", None))
     except ProfileError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -67,7 +67,7 @@ def _resolve_lock_target(
     if not identifier:
         print(
             "Error: No app specified. Pass an app identifier, --app-name, "
-            "or configure 'target' in --profile / CXAS_PROFILE.",
+            "or configure 'target' in --target / CXAS_TARGET.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -77,7 +77,7 @@ def _resolve_lock_target(
 
 
 def cmd_lock(args: argparse.Namespace) -> None:
-    """Handle `cxas lock`."""
+    """Handle `cxas app-lock`."""
     apps_client, app_name = _resolve_lock_target(args)
     user = getattr(args, "user", None) or current_user()
     store = AppMetadataStore(app_name, apps=apps_client, user=user)
@@ -106,7 +106,7 @@ def cmd_lock(args: argparse.Namespace) -> None:
 
 
 def cmd_unlock(args: argparse.Namespace) -> None:
-    """Handle `cxas unlock`."""
+    """Handle `cxas app-unlock`."""
     apps_client, app_name = _resolve_lock_target(args)
     user = getattr(args, "user", None) or current_user()
     store = AppMetadataStore(app_name, apps=apps_client, user=user)
@@ -125,7 +125,7 @@ def cmd_unlock(args: argparse.Namespace) -> None:
 
 
 def cmd_lock_status(args: argparse.Namespace) -> None:
-    """Handle `cxas lock-status`."""
+    """Handle `cxas app-lock-status`."""
     apps_client, app_name = _resolve_lock_target(args)
     store = AppMetadataStore(app_name, apps=apps_client)
     state = store.lock_state()
@@ -162,7 +162,7 @@ def cmd_rollback(args: argparse.Namespace) -> None:
 
     profile = None
     try:
-        profile = load_profile(getattr(args, "profile", None))
+        profile = load_profile(getattr(args, "target", None))
         guard_protected_mutation(
             profile,
             command="rollback",
@@ -181,7 +181,7 @@ def cmd_rollback(args: argparse.Namespace) -> None:
     if not app_name:
         print(
             "Error: --app-name is required (or configure 'target' in a "
-            "--profile / CXAS_PROFILE).",
+            "--target / CXAS_TARGET).",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -267,7 +267,7 @@ def _add_common_target_args(parser: argparse.ArgumentParser) -> None:
         "app",
         nargs="?",
         default=None,
-        help="App Resource Name or Display Name (optional when using --profile).",
+        help="App Resource Name or Display Name (optional when using --target).",
     )
     parser.add_argument(
         "--app-name",
@@ -285,11 +285,11 @@ def _add_common_target_args(parser: argparse.ArgumentParser) -> None:
         help="The GCP Location (optional if inferred from resource name or profile).",
     )
     parser.add_argument(
-        "--profile",
+        "--target",
         default=None,
         help=(
-            "Runtime profile name (.cxas/profiles/<name>.yml) or file path. "
-            "Falls back to CXAS_PROFILE env var."
+            "Runtime profile name (.cxas/targets/<name>.yml) or file path. "
+            "Falls back to CXAS_TARGET env var."
         ),
     )
 
@@ -297,7 +297,7 @@ def _add_common_target_args(parser: argparse.ArgumentParser) -> None:
 def register(subparsers: argparse._SubParsersAction) -> None:
     """Register `lock`, `unlock`, `lock-status`, and `rollback` subcommands."""
     p_lock = subparsers.add_parser(
-        "lock",
+        "app-lock",
         help="Acquire a native CES edit lock (App.locked + cxas.lock TTL).",
     )
     _add_common_target_args(p_lock)
@@ -327,7 +327,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p_lock.set_defaults(func=cmd_lock)
 
     p_unlock = subparsers.add_parser(
-        "unlock",
+        "app-unlock",
         help="Release the native CES edit lock (App.locked + cxas.lock).",
     )
     _add_common_target_args(p_unlock)
@@ -340,7 +340,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p_unlock.set_defaults(func=cmd_unlock)
 
     p_status = subparsers.add_parser(
-        "lock-status",
+        "app-lock-status",
         help="Inspect the current native and cxas.lock status of an app.",
     )
     _add_common_target_args(p_status)
@@ -377,11 +377,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         ),
     )
     p_rollback.add_argument(
-        "--profile",
+        "--target",
         default=None,
         help=(
-            "Runtime profile name (.cxas/profiles/<name>.yml) or file path. "
-            "Falls back to CXAS_PROFILE env var."
+            "Runtime profile name (.cxas/targets/<name>.yml) or file path. "
+            "Falls back to CXAS_TARGET env var."
         ),
     )
     p_rollback.add_argument(

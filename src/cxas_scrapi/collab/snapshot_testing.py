@@ -283,7 +283,7 @@ def freeze_snapshot_info(
             raise RuntimeError(
                 f"Cannot create snapshot version on locked app '{app_name}': "
                 "CES CreateAppVersion cannot run on a natively locked app. "
-                "Unlock the app first (`cxas unlock`) or run `--snapshot` "
+                "Unlock the app first (`cxas app-unlock`) or run `--snapshot` "
                 "against an unlocked dev/workspace app."
             ) from exc
         raise

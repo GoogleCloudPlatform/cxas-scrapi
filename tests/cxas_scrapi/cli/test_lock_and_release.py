@@ -44,7 +44,7 @@ APP_NAME = "projects/test-proj/locations/us/apps/test-app"
 
 def _write_profile(tmp_path: Path, name: str, data: dict) -> Path:
     (tmp_path / ".git").mkdir(exist_ok=True)
-    pdir = tmp_path / ".cxas" / "profiles"
+    pdir = tmp_path / ".cxas" / "targets"
     pdir.mkdir(parents=True, exist_ok=True)
     p = pdir / f"{name}.yml"
     p.write_text(yaml.safe_dump(data), encoding="utf-8")
@@ -113,7 +113,7 @@ def test_lock_unlock_and_lock_status_cli(
                 app_name=None,
                 project_id=None,
                 location=None,
-                profile="qa",
+                target="qa",
                 ttl=30,
                 reason="deploy",
                 force=False,
@@ -129,7 +129,7 @@ def test_lock_unlock_and_lock_status_cli(
                 app_name=None,
                 project_id=None,
                 location=None,
-                profile="qa",
+                target="qa",
                 json=True,
             )
         )
@@ -146,7 +146,7 @@ def test_lock_unlock_and_lock_status_cli(
                 app_name=None,
                 project_id=None,
                 location=None,
-                profile="qa",
+                target="qa",
                 force=False,
             )
         )
@@ -198,10 +198,10 @@ def test_push_refuses_foreign_lock_even_with_overwrite(
                 location=None,
                 overwrite=True,
                 with_lock=True,
-                on_drift="overwrite",
+                on_console_diff="overwrite",
                 fail_if_version_exists=False,
                 create_version=False,
-                profile=None,
+                target=None,
                 allow_protected=False,
                 dry_run=False,
             )
@@ -273,10 +273,10 @@ def test_push_with_lock_relocks_even_on_import_crash(
                 location=None,
                 overwrite=False,
                 with_lock=True,
-                on_drift="overwrite",
+                on_console_diff="overwrite",
                 fail_if_version_exists=False,
                 create_version=False,
-                profile=None,
+                target=None,
                 allow_protected=False,
                 dry_run=False,
             )
@@ -327,7 +327,7 @@ def test_push_preserves_cxas_keys_and_enforces_drift_fail(
         ],
     )
 
-    # --on-drift=fail blocks push
+    # --on-console-diff=fail blocks push
     with (
         mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
         mock.patch("cxas_scrapi.cli.app.check_drift", return_value=drift),
@@ -344,10 +344,10 @@ def test_push_preserves_cxas_keys_and_enforces_drift_fail(
                 location=None,
                 overwrite=False,
                 with_lock=False,
-                on_drift="fail",
+                on_console_diff="fail",
                 fail_if_version_exists=False,
                 create_version=False,
-                profile=None,
+                target=None,
                 allow_protected=False,
                 dry_run=False,
             )
@@ -356,7 +356,7 @@ def test_push_preserves_cxas_keys_and_enforces_drift_fail(
     assert "Drift detected" in capsys.readouterr().err
     fake_apps.import_app.assert_not_called()
 
-    # --on-drift=overwrite succeeds and preserves cxas.* metadata in zip
+    # --on-console-diff=overwrite succeeds and preserves cxas.* metadata in zip
     lro = mock.MagicMock()
     lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
     fake_apps.import_app.return_value = lro
@@ -376,10 +376,10 @@ def test_push_preserves_cxas_keys_and_enforces_drift_fail(
                 location=None,
                 overwrite=False,
                 with_lock=False,
-                on_drift="overwrite",
+                on_console_diff="overwrite",
                 fail_if_version_exists=False,
                 create_version=False,
-                profile=None,
+                target=None,
                 allow_protected=False,
                 dry_run=False,
             )
@@ -431,12 +431,12 @@ def test_push_fail_if_version_exists_and_dedup_detection(
                 location=None,
                 overwrite=False,
                 with_lock=False,
-                on_drift="overwrite",
+                on_console_diff="overwrite",
                 fail_if_version_exists=True,
                 create_version=True,
                 version_name="v1.0.0",
                 version_description=None,
-                profile=None,
+                target=None,
                 allow_protected=False,
                 dry_run=False,
             )
@@ -467,12 +467,12 @@ def test_push_fail_if_version_exists_and_dedup_detection(
                 location=None,
                 overwrite=False,
                 with_lock=False,
-                on_drift="overwrite",
+                on_console_diff="overwrite",
                 fail_if_version_exists=True,
                 create_version=True,
                 version_name="v1.0.1",
                 version_description=None,
-                profile=None,
+                target=None,
                 allow_protected=False,
                 dry_run=False,
             )
@@ -509,7 +509,7 @@ def test_rollback_resolves_version_and_warns_other_deployments(
                 app_name=None,
                 deployment=None,
                 version="v1.0.0",
-                profile="prod",
+                target="prod",
                 allow_protected=False,
                 project_id=None,
                 location=None,
@@ -551,7 +551,7 @@ def test_rollback_resolves_version_and_warns_other_deployments(
                 app_name=None,
                 deployment=None,
                 version="v1.0.0",
-                profile="prod",
+                target="prod",
                 allow_protected=True,
                 project_id=None,
                 location=None,
@@ -587,7 +587,7 @@ def test_deployments_promote_resolves_version_display_name() -> None:
                 deployment_id="live",
                 version="v1.2.0",
                 traffic_split=None,
-                profile=None,
+                target=None,
                 allow_protected=False,
             )
         )
@@ -725,10 +725,10 @@ def test_push_with_lock_on_initially_unlocked_app_injects_and_clears_lease(
                 location=None,
                 overwrite=False,
                 with_lock=True,
-                on_drift="overwrite",
+                on_console_diff="overwrite",
                 fail_if_version_exists=False,
                 create_version=False,
-                profile=None,
+                target=None,
                 allow_protected=False,
                 dry_run=False,
             )
@@ -811,10 +811,10 @@ def test_push_with_lock_preserves_preowned_lock(
                 location=None,
                 overwrite=False,
                 with_lock=True,
-                on_drift="overwrite",
+                on_console_diff="overwrite",
                 fail_if_version_exists=False,
                 create_version=False,
-                profile=None,
+                target=None,
                 allow_protected=False,
                 dry_run=False,
             )

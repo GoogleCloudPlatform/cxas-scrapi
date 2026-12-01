@@ -45,7 +45,7 @@ _BOOKKEEPING_FIELDS = frozenset({"metadata", "locked"})
 
 
 class DriftDetectedError(RuntimeError):
-    """Raised when ``--on-drift=fail`` detects out-of-band CES edits."""
+    """Raised when ``--on-console-diff=fail`` detects out-of-band CES edits."""
 
     def __init__(self, report: DriftReport, message: str | None = None):
         self.report = report
@@ -110,7 +110,7 @@ class DriftReport:
             lines.append(f"  ... and {len(self.entries) - 10} more change(s).")
         lines.append(
             "Run `cxas pull --branch <name>` to capture remote tweaks or "
-            "re-run with `--on-drift=overwrite` to overwrite them."
+            "re-run with `--on-console-diff=overwrite` to overwrite them."
         )
         return "\n".join(lines)
 

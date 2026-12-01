@@ -448,7 +448,7 @@ class AppMetadataStore:
 
     @classmethod
     def _is_stale_lock(cls, lock: Any) -> bool:
-        """True if a cxas lock entry exists but has expired."""
+        """True if a cxas app-lock entry exists but has expired."""
         return bool(lock) and cls._active_lock(lock) is None
 
     def lock_state(self) -> dict[str, Any]:
@@ -463,7 +463,7 @@ class AppMetadataStore:
         }
 
     def clear_stale_lock(self) -> bool:
-        """Removes an expired cxas lock and its leftover ``App.locked``."""
+        """Removes an expired cxas app-lock and its leftover ``App.locked``."""
         state = self.lock_state()
         if state["lock"] is not None:
             return False

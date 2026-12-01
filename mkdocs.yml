@@ -217,7 +217,7 @@ nav:
     - cxas pull: cli/pull.md
     - cxas push: cli/push.md
     - cxas target: cli/target.md
-    - cxas lock: cli/lock.md
+    - cxas app-lock: cli/app-lock.md
     - cxas rollback: cli/rollback.md
     - cxas create: cli/create.md
     - cxas migrate: cli/migrate.md
