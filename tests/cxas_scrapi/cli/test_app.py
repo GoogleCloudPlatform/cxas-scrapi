@@ -2071,7 +2071,7 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
         ),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "profiles"
+    profiles_dir = tmp_path / ".cxas" / "targets"
     profiles_dir.mkdir(parents=True)
     (profiles_dir / "dev.yml").write_text(
         yaml.safe_dump(
@@ -2094,7 +2094,7 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_PROFILE", raising=False)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
 
     mock_apps_client.import_app.return_value = _mock_import_lro(
         "projects/dev-proj/locations/europe-west2/apps/dev-app-1", []
@@ -2108,7 +2108,7 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
         env_file=None,
         project_id=None,
         location=None,
-        profile="dev",
+        target="dev",
         allow_protected=False,
         dry_run=False,
     )
@@ -2146,7 +2146,7 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
         json.dumps({"displayName": "Base", "rootAgent": "root"}),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "profiles"
+    profiles_dir = tmp_path / ".cxas" / "targets"
     profiles_dir.mkdir(parents=True)
     (profiles_dir / "prod.yml").write_text(
         yaml.safe_dump(
@@ -2164,7 +2164,7 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("CI", raising=False)
-    monkeypatch.delenv("CXAS_PROFILE", raising=False)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
 
     # Dry-run succeeds even on protected profile without calling CES
     dry_args = argparse.Namespace(
@@ -2175,7 +2175,7 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
         env_file=None,
         project_id=None,
         location=None,
-        profile="prod",
+        target="prod",
         allow_protected=False,
         dry_run=True,
     )
@@ -2194,7 +2194,7 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
         env_file=None,
         project_id=None,
         location=None,
-        profile="prod",
+        target="prod",
         allow_protected=False,
         dry_run=False,
     )
@@ -2214,7 +2214,7 @@ def test_app_push_fails_on_explicit_to_with_cxas_profile_env(
     import yaml  # noqa: PLC0415
 
     (tmp_path / ".git").mkdir()
-    profiles_dir = tmp_path / ".cxas" / "profiles"
+    profiles_dir = tmp_path / ".cxas" / "targets"
     profiles_dir.mkdir(parents=True)
     (profiles_dir / "dev.yml").write_text(
         yaml.safe_dump(
@@ -2223,7 +2223,7 @@ def test_app_push_fails_on_explicit_to_with_cxas_profile_env(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CXAS_PROFILE", "dev")
+    monkeypatch.setenv("CXAS_TARGET", "dev")
 
     args = argparse.Namespace(
         app_dir=None,
@@ -2233,14 +2233,14 @@ def test_app_push_fails_on_explicit_to_with_cxas_profile_env(
         env_file=None,
         project_id=None,
         location=None,
-        profile=None,
+        target=None,
         allow_protected=False,
         dry_run=False,
     )
     with pytest.raises(SystemExit) as excinfo:
         cli_app.app_push(args)
     assert excinfo.value.code == 1
-    assert "CXAS_PROFILE" in capsys.readouterr().err
+    assert "CXAS_TARGET" in capsys.readouterr().err
     mock_apps_client.import_app.assert_not_called()
 
 
@@ -2269,7 +2269,7 @@ def test_app_pull_with_profile_preserves_overridden_keys(
         ),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "profiles"
+    profiles_dir = tmp_path / ".cxas" / "targets"
     profiles_dir.mkdir(parents=True)
     (profiles_dir / "dev.yml").write_text(
         yaml.safe_dump(
@@ -2290,7 +2290,7 @@ def test_app_pull_with_profile_preserves_overridden_keys(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_PROFILE", raising=False)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
 
     # Create zip archive mimicking CES export with sandbox values + temperature edit
     buf = io.BytesIO()
@@ -2319,8 +2319,8 @@ def test_app_pull_with_profile_preserves_overridden_keys(
         app_dir_name=None,
         project_id=None,
         location=None,
-        profile="dev",
-        accept_profile_overrides=False,
+        target="dev",
+        accept_target_overrides=False,
     )
     cli_app.app_pull(args)
 
@@ -2330,8 +2330,8 @@ def test_app_pull_with_profile_preserves_overridden_keys(
     assert pulled["modelSettings"]["temperature"] == 0.7
     assert "Preserved tracked base value(s)" in capsys.readouterr().err
 
-    # With --accept-profile-overrides, remote values overwrite local base
-    args.accept_profile_overrides = True
+    # With --accept-target-overrides, remote values overwrite local base
+    args.accept_target_overrides = True
     cli_app.app_pull(args)
     pulled_accepted = json.loads(
         (app_dir / "app.json").read_text(encoding="utf-8")

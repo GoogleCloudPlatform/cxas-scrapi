@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CLI subcommands for `cxas profile` (list, show, validate)."""
+"""CLI subcommands for `cxas target` (list, show, validate)."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from cxas_scrapi.utils.profiles import (
 
 
 def profile_list(args: argparse.Namespace) -> None:
-    """Handle `cxas profile list`."""
+    """Handle `cxas target list`."""
     summaries = list_profiles()
     active_env = os.environ.get(ENV_PROFILE_VAR, "").strip()
 
@@ -57,7 +57,7 @@ def profile_list(args: argparse.Namespace) -> None:
         return
 
     if not summaries:
-        print("No profiles found in .cxas/profiles/.")
+        print("No profiles found in .cxas/targets/.")
         return
 
     for s in summaries:
@@ -71,7 +71,7 @@ def profile_list(args: argparse.Namespace) -> None:
 
 
 def profile_show(args: argparse.Namespace) -> None:
-    """Handle `cxas profile show [name]`."""
+    """Handle `cxas target show [name]`."""
     name = getattr(args, "name", None)
     try:
         profile = load_profile(name)
@@ -130,7 +130,7 @@ def profile_show(args: argparse.Namespace) -> None:
 
 
 def profile_validate(args: argparse.Namespace) -> None:
-    """Handle `cxas profile validate [name] [--all]`."""
+    """Handle `cxas target validate [name] [--all]`."""
     validate_all = getattr(args, "all", False)
     name = getattr(args, "name", None)
     as_json = getattr(args, "json", False)
@@ -155,7 +155,7 @@ def profile_validate(args: argparse.Namespace) -> None:
             if not targets:
                 print(
                     "Error: No profile specified and no profiles found in "
-                    ".cxas/profiles/.",
+                    ".cxas/targets/.",
                     file=sys.stderr,
                 )
                 sys.exit(1)
@@ -195,14 +195,14 @@ def profile_validate(args: argparse.Namespace) -> None:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    """Register `cxas profile` subcommands on the root CLI parser."""
+    """Register `cxas target` subcommands on the root CLI parser."""
     parser_profile = subparsers.add_parser(
-        "profile",
-        help="Manage runtime environment profiles (.cxas/profiles/).",
+        "target",
+        help="Manage runtime environment profiles (.cxas/targets/).",
     )
     profile_subparsers = parser_profile.add_subparsers(
-        title="Profile Commands",
-        dest="profile_command",
+        title="Target Commands",
+        dest="target_command",
         required=True,
     )
 
@@ -242,12 +242,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "name",
         nargs="?",
         default=None,
-        help="Profile name or file path (defaults to $CXAS_PROFILE or all).",
+        help="Profile name or file path (defaults to $CXAS_TARGET or all).",
     )
     p_val.add_argument(
         "--all",
         action="store_true",
-        help="Validate all discovered profiles in .cxas/profiles/.",
+        help="Validate all discovered profiles in .cxas/targets/.",
     )
     p_val.add_argument(
         "--json", action="store_true", help="Output validation result as JSON."

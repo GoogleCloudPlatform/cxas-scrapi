@@ -774,45 +774,45 @@ def test_parser_profile_defaults_do_not_clobber_profile_values() -> None:
     """Verify argparse defaults stay None so profile values are not clobbered."""
     parser = get_parser()
 
-    pull_args = parser.parse_args(["pull", "--profile", "dev"])
+    pull_args = parser.parse_args(["pull", "--target", "dev"])
     assert pull_args.app is None
-    assert pull_args.profile == "dev"
-    assert pull_args.accept_profile_overrides is False
+    assert pull_args.target == "dev"
+    assert pull_args.accept_target_overrides is False
 
     push_args = parser.parse_args(
-        ["push", "--profile", "prod", "--allow-protected", "--dry-run"]
+        ["push", "--target", "prod", "--allow-protected", "--dry-run"]
     )
     assert push_args.app_dir is None
-    assert push_args.profile == "prod"
+    assert push_args.target == "prod"
     assert push_args.allow_protected is True
     assert push_args.dry_run is True
 
-    ci_args = parser.parse_args(["ci-test", "--profile", "dev"])
+    ci_args = parser.parse_args(["ci-test", "--target", "dev"])
     assert ci_args.app_dir is None
     assert ci_args.project_id is None
     assert ci_args.location is None
-    assert ci_args.profile == "dev"
+    assert ci_args.target == "dev"
 
-    run_args = parser.parse_args(["run", "--profile", "dev", "--tags", "smoke"])
+    run_args = parser.parse_args(["run", "--target", "dev", "--tags", "smoke"])
     assert run_args.app_name is None
     assert run_args.modality is None
-    assert run_args.profile == "dev"
+    assert run_args.target == "dev"
 
-    llm_args = parser.parse_args(["llm-lint", "--profile", "dev"])
+    llm_args = parser.parse_args(["llm-lint", "--target", "dev"])
     assert llm_args.agent_dir is None
     assert llm_args.location is None
-    assert llm_args.profile == "dev"
+    assert llm_args.target == "dev"
 
     report_args = parser.parse_args(
-        ["evals", "report", "--output-dir", "out", "--profile", "dev"]
+        ["evals", "report", "--output-dir", "out", "--target", "dev"]
     )
     assert report_args.modality is None
-    assert report_args.profile == "dev"
+    assert report_args.target == "dev"
 
     promote_args = parser.parse_args(
-        ["deployments", "promote", "--profile", "prod", "--allow-protected"]
+        ["deployments", "promote", "--target", "prod", "--allow-protected"]
     )
-    assert promote_args.profile == "prod"
+    assert promote_args.target == "prod"
     assert promote_args.allow_protected is True
 
 
@@ -821,13 +821,13 @@ def test_profile_cli_list_show_validate(
     monkeypatch: pytest.MonkeyPatch,
     capsys: typing.Any,
 ) -> None:
-    """Test `cxas profile list | show | validate` subcommands."""
+    """Test `cxas target list | show | validate` subcommands."""
     import json as json_mod  # noqa: PLC0415
 
     import yaml  # noqa: PLC0415
 
     (tmp_path / ".git").mkdir()
-    profiles_dir = tmp_path / ".cxas" / "profiles"
+    profiles_dir = tmp_path / ".cxas" / "targets"
     profiles_dir.mkdir(parents=True)
     (profiles_dir / "dev.yml").write_text(
         yaml.safe_dump(
@@ -842,23 +842,23 @@ def test_profile_cli_list_show_validate(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_PROFILE", raising=False)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
 
-    with mock.patch.object(sys, "argv", ["cxas", "profile", "list", "--json"]):
+    with mock.patch.object(sys, "argv", ["cxas", "target", "list", "--json"]):
         main_cli.main()
     listed = json_mod.loads(capsys.readouterr().out)
     assert len(listed) == 1
     assert listed[0]["name"] == "dev"
 
     with mock.patch.object(
-        sys, "argv", ["cxas", "profile", "show", "dev", "--json"]
+        sys, "argv", ["cxas", "target", "show", "dev", "--json"]
     ):
         main_cli.main()
     shown = json_mod.loads(capsys.readouterr().out)
     assert shown["target"]["project_id"] == "dev-proj"
 
     with mock.patch.object(
-        sys, "argv", ["cxas", "profile", "validate", "--all", "--json"]
+        sys, "argv", ["cxas", "target", "validate", "--all", "--json"]
     ):
         main_cli.main()
     validated = json_mod.loads(capsys.readouterr().out)
@@ -880,7 +880,7 @@ def test_llm_lint_does_not_map_ces_us_eu_into_vertex_location(
     (agent_dir / "instruction.txt").write_text(
         "Be helpful and concise.", encoding="utf-8"
     )
-    profiles_dir = tmp_path / ".cxas" / "profiles"
+    profiles_dir = tmp_path / ".cxas" / "targets"
     profiles_dir.mkdir(parents=True)
     (profiles_dir / "eu-dev.yml").write_text(
         yaml.safe_dump(
@@ -909,7 +909,7 @@ def test_llm_lint_does_not_map_ces_us_eu_into_vertex_location(
             location=None,
             model="gemini-2.5-flash",
             output=None,
-            profile="eu-dev",
+            target="eu-dev",
         )
         llm_lint(args)
 
@@ -924,7 +924,7 @@ def test_deployments_promote_legacy_works_with_cxas_profile_env(
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Legacy deployments promote under CXAS_PROFILE must not hit --to conflict."""
+    """Legacy deployments promote under CXAS_TARGET must not hit --to conflict."""
     import json as json_mod  # noqa: PLC0415
 
     import yaml  # noqa: PLC0415
@@ -936,7 +936,7 @@ def test_deployments_promote_legacy_works_with_cxas_profile_env(
         json_mod.dumps({"displayName": "Base", "rootAgent": "root"}),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "profiles"
+    profiles_dir = tmp_path / ".cxas" / "targets"
     profiles_dir.mkdir(parents=True)
     (profiles_dir / "qa.yml").write_text(
         yaml.safe_dump(
@@ -953,7 +953,7 @@ def test_deployments_promote_legacy_works_with_cxas_profile_env(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CXAS_PROFILE", "qa")
+    monkeypatch.setenv("CXAS_TARGET", "qa")
     monkeypatch.setenv("CI", "true")
 
     mock_lro = mock.MagicMock()
@@ -988,7 +988,7 @@ def test_deployments_promote_legacy_works_with_cxas_profile_env(
             traffic_split=None,
             project_id=None,
             location=None,
-            profile=None,
+            target=None,
             allow_protected=False,
         )
         main_cli.deployments_promote(args)

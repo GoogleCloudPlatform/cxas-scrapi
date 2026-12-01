@@ -165,7 +165,7 @@ def app_pull(args: argparse.Namespace) -> None:
     """Handles the 'pull' command."""
     profile: ResolvedProfile | None = None
     try:
-        profile = load_profile(getattr(args, "profile", None))
+        profile = load_profile(getattr(args, "target", None))
     except ProfileError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -187,7 +187,7 @@ def app_pull(args: argparse.Namespace) -> None:
     if not app_identifier:
         print(
             "Error: No app specified. Provide an app argument or configure "
-            "'target' in a --profile / CXAS_PROFILE.",
+            "'target' in a --target / CXAS_TARGET.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -214,9 +214,7 @@ def app_pull(args: argparse.Namespace) -> None:
         app_version=app_version,
         app_dir_name=getattr(args, "app_dir_name", None),
         profile=profile,
-        accept_profile_overrides=getattr(
-            args, "accept_profile_overrides", False
-        ),
+        accept_target_overrides=getattr(args, "accept_target_overrides", False),
     )
 
 
@@ -228,7 +226,7 @@ def _app_pull(
     app_version: str | None = None,
     app_dir_name: str | None = None,
     profile: ResolvedProfile | None = None,
-    accept_profile_overrides: bool = False,
+    accept_target_overrides: bool = False,
 ) -> None:
     """Helper to pull an app from CXAS."""
     try:
@@ -293,7 +291,7 @@ def _app_pull(
             if (
                 profile is not None
                 and profile.app_overrides
-                and not accept_profile_overrides
+                and not accept_target_overrides
             ):
                 prev_overridden_snapshot = snapshot_overridden_app_values(
                     pulled_app_root, profile
@@ -456,7 +454,7 @@ def _app_pull(
                 print(
                     "Warning: Preserved tracked base value(s) for "
                     f"profile-overridden key(s): {', '.join(restored_keys)}. "
-                    "Pass --accept-profile-overrides to overwrite them with "
+                    "Pass --accept-target-overrides to overwrite them with "
                     "remote values.",
                     file=sys.stderr,
                 )
@@ -470,10 +468,10 @@ def _app_pull(
 
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
-    # Resolve --profile / CXAS_PROFILE at the top (ahead of staging/lint/patch).
+    # Resolve --target / CXAS_TARGET at the top (ahead of staging/lint/patch).
     profile: ResolvedProfile | None = None
     try:
-        profile = load_profile(getattr(args, "profile", None))
+        profile = load_profile(getattr(args, "target", None))
         guard_env_profile_target_conflict(
             profile, explicit_to=getattr(args, "to", None)
         )
@@ -499,7 +497,9 @@ def app_push(args: argparse.Namespace) -> str | None:
             args.location = profile.target.location
 
     if getattr(args, "patch", False):
-        from cxas_scrapi.cli.hot_patch_cli import run_hot_patch_cli  # noqa: PLC0415
+        from cxas_scrapi.cli.hot_patch_cli import (
+            run_hot_patch_cli,  # noqa: PLC0415
+        )
 
         return run_hot_patch_cli(args)
 
@@ -787,7 +787,7 @@ def app_delete(args: argparse.Namespace) -> None:
     """Handles the 'delete' command."""
     profile: ResolvedProfile | None = None
     try:
-        profile = load_profile(getattr(args, "profile", None))
+        profile = load_profile(getattr(args, "target", None))
         guard_protected_mutation(
             profile,
             command="delete",
