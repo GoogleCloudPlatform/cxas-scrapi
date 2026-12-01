@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import argparse
+import hashlib
 import io
 import json
 import logging
@@ -24,11 +25,17 @@ import sys
 import tempfile
 import time
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
+from cxas_scrapi.core.contracts import (
+    ArtifactDescriptor,
+    descriptor_path_for_archive,
+)
+from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.core.versions import Versions
 from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
@@ -400,6 +407,180 @@ def _app_pull(
         sys.exit(1)
 
 
+_BUILD_OUTPUT_MARKER = ".cxas-build-output"
+_ARCHIVE_PUSH_ERRORS = (
+    OSError,
+    ValueError,
+    RuntimeError,
+    TypeError,
+    KeyError,
+)
+
+
+def _validate_pinnable_app_version(app_version: str | None) -> str:
+    """Return ``app_version`` when it names a concrete immutable version."""
+    if not app_version or not app_version.strip():
+        raise ValueError(
+            "Cannot pin --deployment without a concrete app_version "
+            "(pass --create-version or provide an artifact descriptor "
+            "with a concrete app_version)."
+        )
+    normalized = app_version.strip()
+    if normalized == "-" or normalized.endswith("/versions/-"):
+        raise ValueError(
+            f"Refusing to pin --deployment to draft version '{normalized}'; "
+            "CES serves the mutable draft at 'versions/-'. Pass "
+            "--create-version to create a concrete immutable version first."
+        )
+    return normalized
+
+
+def _load_verified_archive(
+    archive: str,
+) -> tuple[bytes, Path, ArtifactDescriptor]:
+    """Load an archive ZIP and verify its SHA-256 against ``.artifact.json``."""
+    zip_path = Path(archive)
+    if not zip_path.is_file():
+        raise FileNotFoundError(f"Archive file not found: {zip_path}")
+    desc_path = descriptor_path_for_archive(zip_path)
+    if not desc_path.is_file():
+        raise FileNotFoundError(
+            f"Artifact descriptor not found: {desc_path} "
+            f"(expected sibling descriptor for '{zip_path.name}')"
+        )
+    descriptor = ArtifactDescriptor.load_json(desc_path)
+    app_content = zip_path.read_bytes()
+    actual_sha = hashlib.sha256(app_content).hexdigest()
+    if actual_sha != descriptor.zip_sha256:
+        raise ValueError(
+            f"Archive SHA-256 mismatch for '{zip_path}': "
+            f"expected {descriptor.zip_sha256}, got {actual_sha}"
+        )
+    return app_content, desc_path, descriptor
+
+
+def _create_pushed_version(
+    apps_client: Apps, app_name: str, args: argparse.Namespace
+) -> str:
+    """Create an AppVersion for ``app_name`` and record it on ``args``."""
+    print(f"Creating version for {app_name}...")
+    versions_client = Versions(
+        app_name=app_name,
+        creds=apps_client.creds,
+    )
+    version_display_name = (
+        getattr(args, "version_name", None)
+        or f"import-{time.strftime('%Y%m%d%H%M%S')}"
+    )
+    description = getattr(args, "version_description", None)
+    version = versions_client.create_version(
+        display_name=version_display_name,
+        description=description,
+    )
+    version_name = version.name
+    print(
+        f"Created app version: {version_name} "
+        f"with display name {version_display_name}"
+    )
+    args.created_version_name = version_name
+    return version_name
+
+
+def _pin_deployment_version(
+    apps_client: Apps,
+    app_name: str,
+    deployment: str,
+    app_version: str | None,
+) -> tuple[str, str]:
+    """Pin ``deployment`` to a concrete ``app_version`` via ``Deployments``."""
+    concrete_version = _validate_pinnable_app_version(app_version)
+    deployment_id = (
+        deployment.rsplit("/deployments/", 1)[-1]
+        if "/deployments/" in deployment
+        else deployment
+    )
+    deployments_client = Deployments(
+        app_name=app_name,
+        creds=apps_client.creds,
+    )
+    updated = deployments_client.update_deployment(
+        deployment_id=deployment_id,
+        app_version=concrete_version,
+    )
+    pinned_name = (
+        getattr(updated, "name", None)
+        or f"{app_name}/deployments/{deployment_id}"
+    )
+    print(f"Pinned deployment {pinned_name} to {concrete_version}")
+    return concrete_version, pinned_name
+
+
+def _app_push_archive(
+    archive: str,
+    apps_client: Apps,
+    target_app_name: str | None = None,
+    identifier: str | None = None,
+    display_name: str | None = None,
+    args: argparse.Namespace | None = None,
+) -> str | None:
+    """Upload a pre-packaged ``.zip`` archive verbatim and update its descriptor."""
+    try:
+        app_content, desc_path, descriptor = _load_verified_archive(archive)
+        deployment = getattr(args, "deployment", None) if args else None
+        create_version = (
+            bool(getattr(args, "create_version", False)) if args else False
+        )
+        if deployment and not create_version:
+            _validate_pinnable_app_version(descriptor.app_version)
+
+        print("Uploading to CES...")
+        if target_app_name:
+            conflict_strategy = (
+                "OVERWRITE"
+                if args and getattr(args, "overwrite", False)
+                else None
+            )
+            result = apps_client.import_app(
+                app_name=target_app_name,
+                app_content=app_content,
+                conflict_strategy=conflict_strategy,
+            )
+        else:
+            result = apps_client.import_as_new_app(
+                display_name=display_name, app_content=app_content
+            )
+        app_name = _handle_import_result(
+            result, "pushed to" if identifier else "pushed"
+        )
+
+        created_version: str | None = None
+        if create_version and app_name and args is not None:
+            created_version = _create_pushed_version(
+                apps_client, app_name, args
+            )
+            descriptor = replace(descriptor, app_version=created_version)
+            descriptor.save_json(desc_path)
+
+        if deployment and app_name:
+            concrete_version, pinned_name = _pin_deployment_version(
+                apps_client,
+                app_name,
+                deployment,
+                created_version or descriptor.app_version,
+            )
+            descriptor = replace(
+                descriptor,
+                app_version=concrete_version,
+                deployment=pinned_name,
+            )
+            descriptor.save_json(desc_path)
+
+        return app_name
+    except _ARCHIVE_PUSH_ERRORS as e:
+        print(f"Failed to push app: {e}")
+        sys.exit(1)
+
+
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
     if getattr(args, "patch", False):
@@ -407,9 +588,12 @@ def app_push(args: argparse.Namespace) -> str | None:
 
         return run_hot_patch_cli(args)
 
-    # We will reuse the deploy_agent logic from main.py, slightly adjusted.
+    archive = getattr(args, "archive", None)
     app_dir = args.app_dir if args.app_dir else "."
-    print(f"Pushing app from {app_dir}...")
+    if archive:
+        print(f"Pushing archive {archive}...")
+    else:
+        print(f"Pushing app from {app_dir}...")
 
     target_app = getattr(args, "to", None)
     app_name_arg = getattr(args, "app_name", None)
@@ -425,6 +609,17 @@ def app_push(args: argparse.Namespace) -> str | None:
         app_name = None
         print("No target specified, using existing name if needed.")
         display_name = getattr(args, "display_name", None) or "Pushed Agent"
+
+    if archive:
+        return _app_push_archive(
+            archive=archive,
+            apps_client=apps_client,
+            target_app_name=getattr(args, "app_name", None) or app_name,
+            identifier=getattr(args, "to", None)
+            or getattr(args, "app_name", None),
+            display_name=getattr(args, "display_name", None) or display_name,
+            args=args,
+        )
 
     return _app_push(
         app_dir=app_dir,
@@ -447,6 +642,13 @@ def _app_push(
     args: argparse.Namespace | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
+    marker_path = Path(app_dir) / _BUILD_OUTPUT_MARKER
+    if not marker_path.is_symlink() and marker_path.is_file():
+        print(
+            "Note: detected 'cxas build' output (.cxas-build-output); for "
+            "YAML 1.2 and deterministic uploads, use 'cxas package' + "
+            "'cxas push --archive <zip>'."
+        )
     temp_dir = tempfile.mkdtemp()
     temp_zip = tempfile.mktemp(suffix=".zip")
     inner_dir = os.path.join(temp_dir, "agent")

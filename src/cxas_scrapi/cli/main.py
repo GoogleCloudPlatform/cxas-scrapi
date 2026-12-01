@@ -2872,6 +2872,21 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     attach_hot_patch_args(parser_push)
+    if is_profiles_enabled():
+        parser_push.add_argument(
+            "--archive",
+            help=(
+                "Path to a pre-packaged .zip archive (with sibling "
+                ".artifact.json descriptor) to upload verbatim."
+            ),
+        )
+        parser_push.add_argument(
+            "--deployment",
+            help=(
+                "Deployment resource name or ID to pin to the concrete "
+                "app_version after uploading --archive."
+            ),
+        )
     parser_push.set_defaults(func=app_push)
 
     # Parser for 'lint'
