@@ -16,10 +16,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from cxas_scrapi.build.config_io import read_yaml_text
 from cxas_scrapi.core.contracts import (
     ProvenanceEntry,
     ProvenanceKind,
@@ -44,9 +45,62 @@ AppLayer: TypeAlias = tuple[str, Mapping[str, Any]]
 __all__ = [
     "AppLayer",
     "ConfigMap",
+    "RenderHooks",
     "StagingContext",
     "record_provenance",
 ]
+
+
+def _keep_context(ctx: StagingContext) -> StagingContext:
+    return ctx
+
+
+def _keep_env_json(data: ConfigMap, _path: Path, _ctx: StagingContext) -> Any:
+    return data
+
+
+def _load_yaml(path: Path, text: str, _ctx: StagingContext) -> Any:
+    return read_yaml_text(path, text)
+
+
+def _never(_text: Any, _path: Path, _ctx: StagingContext) -> bool:
+    return False
+
+
+def _no_warnings(_text: str, _path: Path, _ctx: StagingContext) -> list[str]:
+    return []
+
+
+def _no_kinds(_text: str) -> tuple[ProvenanceKind, ...]:
+    return ()
+
+
+def _accept_root_agent(_root: str, _owner: str, _ctx: StagingContext) -> None:
+    return None
+
+
+@dataclass(frozen=True)
+class RenderHooks:
+    """Extension points of the render pipeline."""
+
+    allow_pruning: bool = False
+    prepare_staging: Callable[[StagingContext], StagingContext] = _keep_context
+    prepare_env_json: Callable[[ConfigMap, Path, StagingContext], ConfigMap] = (
+        _keep_env_json
+    )
+    load_yaml: Callable[[Path, str, StagingContext], Any] = _load_yaml
+    yaml_needs_render: Callable[[str, Path, StagingContext], bool] = _never
+    yaml_needs_inspection: Callable[[str, Path, StagingContext], bool] = _never
+    finish_resource_config: Callable[[Any, Path, StagingContext], bool] = _never
+    text_warnings: Callable[[str, Path, StagingContext], list[str]] = (
+        _no_warnings
+    )
+    text_provenance_kinds: Callable[[str], tuple[ProvenanceKind, ...]] = (
+        _no_kinds
+    )
+    validate_root_agent: Callable[[str, str, StagingContext], None] = (
+        _accept_root_agent
+    )
 
 
 @dataclass(kw_only=True)
@@ -65,6 +119,7 @@ class StagingContext:
     channel_caps: ChannelCapabilities
     env_source_label: str
     app_layers: tuple[AppLayer, ...] = ()
+    hooks: RenderHooks = field(default_factory=RenderHooks)
     has_agents: bool = False
     pruned: PrunedResources = field(default_factory=PrunedResources)
     brand_variables: dict[str, Any] = field(default_factory=dict)
