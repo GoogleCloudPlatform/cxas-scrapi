@@ -17,9 +17,11 @@
 
 import json
 import typing
+from pathlib import Path
 
 import pytest
 
+from cxas_scrapi.core.app_tree import is_openapi_schema_file
 from cxas_scrapi.utils.linter import (
     Discovery,
     LintConfig,
@@ -29,8 +31,11 @@ from cxas_scrapi.utils.linter import (
     Rule,
     RuleRegistry,
     Severity,
+    _extract_variable_schema,
+    _scan_category_manifests,
     build_context,
     build_registry,
+    get_toolset_tools,
     reset_registry,
     rule,
     run_rules,
@@ -241,7 +246,7 @@ def test_reset_registry() -> None:
 
     registry_restored = build_registry()
     assert len(registry_restored.all_rules()) == initial_count
-    assert len(registry_restored.all_rules()) == 107  # noqa: PLR2004
+    assert len(registry_restored.all_rules()) == 108  # noqa: PLR2004
 
 
 # ── LintConfig ───────────────────────────────────────────────────────────
@@ -543,7 +548,7 @@ def test_discovery_filtering(tmp_path: typing.Any) -> None:
 def test_build_registry_all_rules() -> None:
     registry = build_registry()
     all_rules = registry.all_rules()
-    assert len(all_rules) == 107  # noqa: PLR2004
+    assert len(all_rules) == 108  # noqa: PLR2004
 
 
 def test_build_context(tmp_path: typing.Any) -> None:
@@ -1157,3 +1162,431 @@ def test_lint_context_model_resolution(tmp_path: typing.Any) -> None:
     assert ctx.get_model_for_agent("agent_b") == "gemini-composite-v1"
     assert ctx.get_model_for_file(agent_a_file) == "gemini-2.5-flash"
     assert ctx.get_model_for_file(agent_b_file) == "gemini-composite-v1"
+
+
+def test_app_yml_lint_a014_parity(tmp_path: typing.Any) -> None:
+    registry = build_registry()
+    cfg = LintConfig(app_dir=".")
+    app_text = "displayName: Async Tool App\n"
+    tool_text = json.dumps(
+        {"displayName": "slow_tool", "executionType": "ASYNCHRONOUS"}
+    )
+
+    reports = {}
+    for ext in ("yaml", "yml"):
+        app_dir = tmp_path / f"async_{ext}"
+        tool_dir = app_dir / "tools" / "slow_tool"
+        tool_dir.mkdir(parents=True)
+        (app_dir / f"app.{ext}").write_text(app_text, encoding="utf-8")
+        (tool_dir / "slow_tool.json").write_text(tool_text, encoding="utf-8")
+
+        disc = Discovery(app_dir, app_dir / "evals")
+        rep = LintReport()
+        run_rules(
+            registry,
+            cfg,
+            build_context(app_dir, cfg, disc),
+            disc,
+            rep,
+            specific_rules={"A014"},
+        )
+        reports[ext] = rep
+
+    assert len(reports["yml"].results) == len(reports["yaml"].results) == 1
+    assert reports["yml"].results[0].rule_id == "A014"
+    assert "inactivityTimeout" in reports["yml"].results[0].message
+
+
+def test_extract_variable_schema_and_build_context_handle_malformed_decls(
+    tmp_path: Path,
+) -> None:
+    assert _extract_variable_schema({"variableDeclarations": {"a": 1}}) == {}
+    assert _extract_variable_schema({"variableDeclarations": "not-list"}) == {}
+    assert _extract_variable_schema(
+        {
+            "variableDeclarations": [
+                {"name": ["unhashable"], "schema": {"type": "STRING"}},
+                {"name": {"k": "v"}, "schema": {"type": "STRING"}},
+                {"name": "scalar_schema", "schema": "STRING"},
+                {"name": "valid_var", "schema": {"type": "STRING"}},
+                "not-a-dict",
+            ]
+        }
+    ) == {
+        "scalar_schema": {},
+        "valid_var": {"type": "STRING"},
+    }
+
+    yaml_app = tmp_path / "malformed_yaml_app"
+    yaml_app.mkdir()
+    (yaml_app / "app.yaml").write_text(
+        "displayName: Demo\nvariableDeclarations:\n  bad_key: 1\n",
+        encoding="utf-8",
+    )
+    disc_yaml = Discovery(yaml_app, yaml_app / "evals")
+    ctx_yaml = build_context(yaml_app, LintConfig(app_dir="."), disc_yaml)
+    assert ctx_yaml.get_variable_schema() == {}
+
+    json_app = tmp_path / "malformed_json_app"
+    json_app.mkdir()
+    (json_app / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Demo",
+                "variableDeclarations": [
+                    {"name": ["bad"], "schema": {"type": "STRING"}},
+                    {"name": "ok_var", "schema": "not-a-dict"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    disc_json = Discovery(json_app, json_app / "evals")
+    ctx_json = build_context(json_app, LintConfig(app_dir="."), disc_json)
+    assert ctx_json.get_variable_schema() == {"ok_var": {}}
+
+
+def test_build_context_ignores_non_list_child_agents(tmp_path: Path) -> None:
+    (tmp_path / "app.yaml").write_text("displayName: Demo\n", encoding="utf-8")
+    root_dir = tmp_path / "agents" / "root_agent"
+    root_dir.mkdir(parents=True)
+    (root_dir / "root_agent.yaml").write_text(
+        "displayName: Root\nchildAgents: not-a-list\n",
+        encoding="utf-8",
+    )
+    other_dir = tmp_path / "agents" / "other_agent"
+    other_dir.mkdir(parents=True)
+    (other_dir / "other_agent.yaml").write_text(
+        "displayName: Other\nchildAgents:\n",
+        encoding="utf-8",
+    )
+
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, LintConfig(app_dir="."), disc)
+    assert dict(ctx.agent_to_parents) == {}
+
+
+@pytest.mark.parametrize(
+    "paths_yaml",
+    [
+        "openapi: 3.0.0\npaths: null\n",
+        "openapi: 3.0.0\npaths:\n  - /orders\n",
+    ],
+)
+def test_get_toolset_tools_handles_non_dict_openapi_paths(
+    tmp_path: Path, paths_yaml: str
+) -> None:
+    ts_dir = tmp_path / "toolsets" / "orders_api"
+    (ts_dir / "open_api_toolset").mkdir(parents=True)
+    (ts_dir / "orders_api.yaml").write_text(
+        "displayName: orders_api\n"
+        "openApiToolset:\n"
+        "  openApiSchema: toolsets/orders_api/open_api_toolset/"
+        "open_api_schema.yaml\n",
+        encoding="utf-8",
+    )
+    (ts_dir / "open_api_toolset" / "open_api_schema.yaml").write_text(
+        paths_yaml, encoding="utf-8"
+    )
+
+    res = get_toolset_tools(tmp_path, "orders_api")
+    assert res.tools == []
+
+
+def test_resolve_app_root_prefers_file_path_over_sibling_app_in_multi_app_dir(
+    tmp_path: Path,
+) -> None:
+    app_a = tmp_path / "app_a"
+    app_b = tmp_path / "app_b"
+    app_a.mkdir()
+    (app_b / "agents" / "root_agent").mkdir(parents=True)
+    (app_b / "guardrails" / "safety").mkdir(parents=True)
+    (app_a / "app.json").write_text('{"displayName": "A"}', encoding="utf-8")
+    (app_b / "app.json").write_text('{"displayName": "B"}', encoding="utf-8")
+    agent_file = app_b / "agents" / "root_agent" / "root_agent.json"
+    agent_file.write_text('{"displayName": "root_agent"}', encoding="utf-8")
+
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+    )
+    assert ctx.resolve_app_root(agent_file) == app_b
+    assert ctx.resolve_app_root(app_b / "app.json") == app_b
+    assert ctx.resolve_app_root(app_b / "guardrails" / "safety") == app_b
+
+
+def test_discover_tools_a003_and_t013_support_yaml_and_flat_tools(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.yaml").write_text(
+        "name: demo\ndisplayName: Demo\nrootAgent: root_agent\n",
+        encoding="utf-8",
+    )
+    yaml_tool_dir = tmp_path / "tools" / "yaml_tool"
+    yaml_tool_dir.mkdir(parents=True)
+    (yaml_tool_dir / "yaml_tool.yaml").write_text(
+        "displayName: YAML Tool\n"
+        "description: Search via YAML tool\n"
+        "openApiTool:\n"
+        "  url: https://api.example.com\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tools" / "flat_tool.yml").write_text(
+        "displayName: Flat Tool\n"
+        "description: Flat YML tool\n"
+        "openApiTool:\n"
+        "  url: https://flat.example.com\n",
+        encoding="utf-8",
+    )
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "root_agent.yaml").write_text(
+        "displayName: root_agent\n"
+        "tools:\n"
+        "  - yaml_tool\n"
+        "  - YAML Tool\n"
+        "  - flat_tool\n"
+        "  - Flat Tool\n"
+        "  - end_session\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "instruction.txt").write_text("Help user.\n", encoding="utf-8")
+
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    discovered = disc.discover_tools()
+    assert set(discovered.keys()) == {"yaml_tool", "flat_tool"}
+    assert discovered["yaml_tool"] == yaml_tool_dir / "yaml_tool.yaml"
+    assert discovered["flat_tool"] == tmp_path / "tools" / "flat_tool.yml"
+
+    cfg = LintConfig(app_dir=".")
+    ctx = build_context(tmp_path, cfg, disc)
+    assert {"yaml_tool", "YAML Tool", "flat_tool", "Flat Tool"}.issubset(
+        ctx.all_known_tools
+    )
+
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        cfg,
+        ctx,
+        disc,
+        report,
+        specific_rules={"A003", "T008", "T012", "T013"},
+    )
+    assert report.results == []
+
+    # Invalid YAML tool reports T013 without falsely assuming .json
+    (tmp_path / "tools" / "flat_tool.yml").write_text(
+        "displayName: [unclosed\n", encoding="utf-8"
+    )
+    bad_report = LintReport()
+    run_rules(
+        build_registry(),
+        cfg,
+        ctx,
+        disc,
+        bad_report,
+        specific_rules={"T013"},
+    )
+    assert len(bad_report.results) == 1
+    assert bad_report.results[0].rule_id == "T013"
+    assert "YAML" in bad_report.results[0].message
+
+
+def test_resolve_app_root_infers_root_for_nested_tool_and_callback_files(
+    tmp_path: Path,
+) -> None:
+    app_a = tmp_path / "app_a"
+    app_b = tmp_path / "app_b"
+    app_a.mkdir()
+    app_b.mkdir()
+    (app_a / "app.json").write_text('{"displayName": "A"}', encoding="utf-8")
+    (app_b / "app.json").write_text('{"displayName": "B"}', encoding="utf-8")
+    tool_py = app_b / "tools" / "lookup" / "python_function" / "python_code.py"
+    tool_py.parent.mkdir(parents=True)
+    tool_py.write_text("def lookup(): pass\n", encoding="utf-8")
+    cb_py = (
+        app_b
+        / "agents"
+        / "root_agent"
+        / "before_model_callbacks"
+        / "cb_1"
+        / "python_code.py"
+    )
+    cb_py.parent.mkdir(parents=True)
+    cb_py.write_text("def cb(ctx): pass\n", encoding="utf-8")
+
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+    )
+    assert ctx.resolve_app_root(tool_py) == app_b
+    assert ctx.resolve_app_root(cb_py) == app_b
+
+
+def test_discover_tools_skips_flat_openapi_schema_document(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.yaml").write_text(
+        "displayName: Demo\nrootAgent: root_agent\n", encoding="utf-8"
+    )
+    tools_dir = tmp_path / "tools"
+    (tools_dir / "search").mkdir(parents=True)
+    (tools_dir / "api.yaml").write_text(
+        "openapi: 3.0.0\ninfo:\n  title: Shared\npaths: {}\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "search" / "search.yaml").write_text(
+        "displayName: search\n"
+        "openApiTool:\n"
+        "  url: https://search.example.com\n"
+        "  openApiSchema: tools/api.yaml\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "other.yaml").write_text(
+        "displayName: other\nopenApiTool:\n  url: https://o.example.com\n",
+        encoding="utf-8",
+    )
+
+    discovered = Discovery(tmp_path, tmp_path / "evals").discover_tools()
+
+    assert discovered == {
+        "other": tools_dir / "other.yaml",
+        "search": tools_dir / "search" / "search.yaml",
+    }
+
+
+def test_toolset_custom_openapi_schema_path_passes_s002(tmp_path: Path) -> None:
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "Demo", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "instruction": "agents/root_agent/instruction.txt",
+                "toolsets": [{"toolset": "catalog"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (agent_dir / "instruction.txt").write_text(
+        "Use {@TOOL: catalog_lookup} to query items.\n", encoding="utf-8"
+    )
+    ts_dir = tmp_path / "toolsets" / "catalog"
+    ts_dir.mkdir(parents=True)
+    (ts_dir / "catalog.json").write_text(
+        json.dumps(
+            {
+                "displayName": "catalog",
+                "openApiToolset": {
+                    "openApiSchema": "toolsets/catalog/api.yaml"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ts_dir / "api.yaml").write_text(
+        "openapi: '3.0.0'\n"
+        "info:\n  title: Catalog\n  version: '1.0.0'\n"
+        "paths:\n"
+        "  /items:\n"
+        "    get:\n"
+        "      operationId: lookup\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          description: ok\n",
+        encoding="utf-8",
+    )
+
+    config = LintConfig()
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S002"},
+    )
+    assert [r for r in report.results if r.rule_id == "S002"] == []
+
+
+def test_flat_tool_missing_openapi_schema_fails_s012(tmp_path: Path) -> None:
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "Demo", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "lookup.json").write_text(
+        json.dumps(
+            {
+                "displayName": "lookup",
+                "openApiTool": {
+                    "url": "https://lookup.example.com",
+                    "openApiSchema": "schemas/missing.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = LintConfig()
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S012"},
+    )
+    s012 = [r for r in report.results if r.rule_id == "S012"]
+    assert len(s012) == 1
+    assert "schemas/missing.yaml" in s012[0].message
+
+
+def test_flat_openapi_schema_classified_consistently_across_linter_and_env_vars(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "Demo", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir(parents=True)
+    schema_path = tools_dir / "api.yaml"
+    schema_path.write_text(
+        "openapi: '3.0.0'\ninfo:\n  title: Shared\npaths: {}\n",
+        encoding="utf-8",
+    )
+    tool_path = tools_dir / "lookup.json"
+    tool_path.write_text(
+        json.dumps(
+            {
+                "displayName": "lookup",
+                "openApiTool": {
+                    "url": "https://lookup.example.com",
+                    "openApiSchema": "tools/api.yaml",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert is_openapi_schema_file(schema_path) is True
+    assert is_openapi_schema_file(tool_path) is False
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    assert set(discovery.discover_tools()) == {"lookup"}
+    assert set(discovery.discover_tool_configs()) == {"lookup"}
+    assert set(_scan_category_manifests(tmp_path, "tools")) == {"lookup"}

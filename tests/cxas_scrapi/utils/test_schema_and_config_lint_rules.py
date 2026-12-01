@@ -22,11 +22,14 @@ import pytest
 
 from cxas_scrapi.utils.lint_rules.config import (
     AgentMissingInstruction,
+    AgentToolNotExists,
     AppRootAgentValidation,
     AppVariableDefaultsAndEnvVars,
+    InvalidJson,
     RootAgentMissingEndSession,
     ToolAndToolsetEnvVars,
 )
+from cxas_scrapi.utils.lint_rules.structure import AgentResourceReferences
 from cxas_scrapi.utils.linter import LintContext, build_registry
 
 
@@ -566,3 +569,178 @@ def test_a018_validates_tool_and_toolset_env_vars(tmp_path: Path) -> None:
         env_file=valid_env,
     )
     assert a018.check(app_json, app_json.read_text(), ctx_ext) == []
+
+
+def test_yaml_agent_config_passes_a001_a004_a005_a006_and_s011(
+    tmp_path: Path,
+) -> None:
+    app_json = tmp_path / "app.json"
+    app_json.write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "displayName": "Demo",
+                "rootAgent": "root_agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    agent_yaml = agent_dir / "root_agent.yaml"
+    agent_yaml.write_text(
+        "displayName: Root Agent\n"
+        "instruction: agents/root_agent/instruction.txt\n"
+        "tools:\n"
+        "  - end_session\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "instruction.txt").write_text("Greet user.", encoding="utf-8")
+
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evaluations",
+        app_root=tmp_path,
+    )
+    yaml_content = agent_yaml.read_text(encoding="utf-8")
+    app_content = app_json.read_text(encoding="utf-8")
+
+    assert InvalidJson().check(agent_yaml, yaml_content, ctx) == []
+    assert AgentMissingInstruction().check(agent_yaml, yaml_content, ctx) == []
+    assert RootAgentMissingEndSession().check(app_json, app_content, ctx) == []
+    assert AppRootAgentValidation().check(app_json, app_content, ctx) == []
+    assert AgentResourceReferences().check(agent_yaml, yaml_content, ctx) == []
+
+
+def test_yaml_agent_null_list_keys_handled_by_a003_and_a005(
+    tmp_path: Path,
+) -> None:
+    app_json = tmp_path / "app.json"
+    app_json.write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "displayName": "Demo",
+                "rootAgent": "root_agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    agent_yaml = agent_dir / "root_agent.yaml"
+    agent_yaml.write_text(
+        "displayName: Root Agent\n"
+        "tools:\n"
+        "toolsets:\n"
+        "childAgents:\n"
+        "beforeAgentCallbacks:\n",
+        encoding="utf-8",
+    )
+
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evaluations",
+        app_root=tmp_path,
+    )
+    assert (
+        AgentToolNotExists().check(
+            agent_yaml, agent_yaml.read_text(encoding="utf-8"), ctx
+        )
+        == []
+    )
+    a005_results = RootAgentMissingEndSession().check(
+        app_json, app_json.read_text(encoding="utf-8"), ctx
+    )
+    assert len(a005_results) == 1
+    assert a005_results[0].rule_id == "A005"
+
+
+def test_non_utf8_agent_manifest_bytes_do_not_crash_config_rules(
+    tmp_path: Path,
+) -> None:
+    # Exercises _agent_dir_display_name when resolving rootAgent by displayName
+    app_one = tmp_path / "display_name_lookup"
+    other_dir = app_one / "agents" / "other_agent"
+    other_dir.mkdir(parents=True)
+    (other_dir / "other_agent.json").write_bytes(b"\xff\xfe\x80\x81")
+    app_json_one = app_one / "app.json"
+    app_json_one.write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "displayName": "Demo",
+                "rootAgent": "Target Display Name",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_one = LintContext(
+        project_root=app_one,
+        app_dir=app_one,
+        evals_dir=app_one / "evaluations",
+        app_root=app_one,
+    )
+    assert (
+        RootAgentMissingEndSession().check(
+            app_json_one, app_json_one.read_text(encoding="utf-8"), ctx_one
+        )
+        == []
+    )
+    a006_res = AppRootAgentValidation().check(
+        app_json_one, app_json_one.read_text(encoding="utf-8"), ctx_one
+    )
+    assert len(a006_res) == 1
+    assert a006_res[0].rule_id == "A006"
+
+    # Exercises _load_agent_manifest fallback when rootAgent manifest is binary
+    app_two = tmp_path / "manifest_fallback"
+    root_dir = app_two / "agents" / "Root_Agent"
+    root_dir.mkdir(parents=True)
+    (root_dir / "Root Agent.json").write_bytes(b"\xff\xfe\x80\x81")
+    app_json_two = app_two / "app.json"
+    app_json_two.write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "displayName": "Demo",
+                "rootAgent": "Root Agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_two = LintContext(
+        project_root=app_two,
+        app_dir=app_two,
+        evals_dir=app_two / "evaluations",
+        app_root=app_two,
+    )
+    assert (
+        RootAgentMissingEndSession().check(
+            app_json_two, app_json_two.read_text(encoding="utf-8"), ctx_two
+        )
+        == []
+    )
+
+
+def test_a003_ignores_non_string_tool_entries(tmp_path: Path) -> None:
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    agent_yaml = agent_dir / "root_agent.yaml"
+    agent_yaml.write_text(
+        "displayName: Root Agent\ntools:\n  - {bad: entry}\n",
+        encoding="utf-8",
+    )
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+    )
+    assert (
+        AgentToolNotExists().check(
+            agent_yaml, agent_yaml.read_text(encoding="utf-8"), ctx
+        )
+        == []
+    )

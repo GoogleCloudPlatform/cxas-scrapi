@@ -455,6 +455,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | S011 | `agent-resource-references` | Error | Agent JSON references guardrails, toolsets, or `instruction` files that don't exist |
     | S012 | `tool-file-references` | Error | Tool JSON references `pythonCode` or `openApiSchema` files that don't exist |
     | S013 | `toolset-file-references` | Error | Toolset JSON references `openApiSchema` files that don't exist |
+    | S014 | `openapi-schema-in-resource-dir` | Error | OpenAPI schema file placed directly under `tools/` or `toolsets/` instead of a schema directory |
 
     These rules are similar to I009 and I013 but operate at a higher level, cross-referencing the agent JSON config against the local file system.
 
@@ -491,6 +492,16 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     **S013 — toolset-file-references**
 
     Validates that `openApiToolset.openApiSchema` file paths in `<toolset>.json` exist on disk when non-inline paths are specified.
+
+    ---
+
+    **S014 — openapi-schema-in-resource-dir**
+
+    A file directly under `tools/` or `toolsets/` is an OpenAPI/Swagger schema (its top level has `openapi` or `swagger` and no tool/toolset keys such as `displayName` or `openApiTool`). A schema in a resource directory is not a resource: `cxas push`, `cxas package`, `cxas lint`, and `cxas build` treat it only as a schema referenced by a tool or toolset.
+
+    *Triggers:* A flat `.json`/`.yaml`/`.yml` file in `tools/` or `toolsets/` (not in a resource subdirectory) that parses as an OpenAPI/Swagger document.
+
+    *Fix:* For `tools/`, move the file to a schema directory such as `schemas/`; for `toolsets/`, move it into the referencing toolset's directory (`toolsets/<toolset_name>/`, as S013 requires). Then update the referencing `openApiSchema` path.
 
 === "V — Schema"
 
