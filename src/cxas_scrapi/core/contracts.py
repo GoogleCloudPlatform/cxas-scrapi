@@ -22,13 +22,42 @@ from __future__ import annotations
 
 import enum
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+_ContractT = TypeVar("_ContractT", bound="_JsonContract")
+
+
+class _JsonContract:
+    """Shared JSON file persistence for top-level contract records."""
+
+    def to_dict(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @classmethod
+    def from_dict(cls: type[_ContractT], data: Any) -> _ContractT:
+        raise NotImplementedError
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2) + "\n"
+
+    @classmethod
+    def load_json(cls: type[_ContractT], path: Path) -> _ContractT:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_dict(raw)
+
+    def save_json(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.to_json(), encoding="utf-8")
+
+
 CONTRACT_SCHEMA_VERSION = "1.0"
+_CONTRACT_MAJOR_VERSION = CONTRACT_SCHEMA_VERSION.split(".", 1)[0]
 ARTIFACT_DESCRIPTOR_SUFFIX = ".artifact.json"
 BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
 
@@ -50,6 +79,20 @@ def _require_str(mapping: dict[str, Any], key: str, *, context: str) -> str:
     if not isinstance(val, str) or not val:
         raise ValueError(f"{context} requires a non-empty string '{key}'.")
     return val
+
+
+def _validate_schema_version(value: Any, *, context: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(
+            f"{context} requires a non-empty string 'schema_version'."
+        )
+    major = value.split(".", 1)[0]
+    if major != _CONTRACT_MAJOR_VERSION:
+        raise ValueError(
+            f"Unsupported {context} schema_version '{value}' "
+            f"(expected major version '{_CONTRACT_MAJOR_VERSION}')."
+        )
+    return value
 
 
 def _optional_str(
@@ -81,15 +124,6 @@ def _nullable_bool(mapping: dict[str, Any], key: str) -> bool | None:
     return val
 
 
-def _optional_dict(mapping: dict[str, Any], key: str) -> dict[str, Any] | None:
-    val = mapping.get(key)
-    if val is None:
-        return None
-    if not isinstance(val, dict):
-        raise ValueError(f"Field '{key}' must be an object or null.")
-    return dict(val)
-
-
 def _optional_str_tuple(
     mapping: dict[str, Any], key: str
 ) -> tuple[str, ...] | None:
@@ -118,9 +152,27 @@ def _any_dict(mapping: dict[str, Any], key: str) -> dict[str, Any]:
     val = mapping.get(key)
     if val is None:
         return {}
-    if not isinstance(val, dict):
-        raise ValueError(f"Field '{key}' must be an object.")
+    if not isinstance(val, dict) or any(not isinstance(k, str) for k in val):
+        raise ValueError(f"Field '{key}' must be a JSON object.")
     return dict(sorted(val.items()))
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {k: _freeze_value(v) for k, v in sorted(value.items())}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return value
+
+
+def _unfreeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _unfreeze_value(v) for k, v in sorted(value.items())}
+    if isinstance(value, (list, tuple)):
+        return [_unfreeze_value(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -146,34 +198,6 @@ class MemberSpec:
             profile_id=_require_str(data, "profile_id", context="member"),
             channel=_require_str(data, "channel", context="member"),
             environment=_require_str(data, "environment", context="member"),
-        )
-
-
-@dataclass(frozen=True)
-class ArtifactTarget:
-    """Optional target CES app coordinates for an artifact."""
-
-    project: str = ""
-    location: str = ""
-    app: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "project": self.project,
-            "location": self.location,
-            "app": self.app,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Any) -> ArtifactTarget:
-        if data is None:
-            return cls()
-        if not isinstance(data, dict):
-            raise ValueError("Artifact descriptor 'target' must be an object.")
-        return cls(
-            project=_optional_str(data, "project"),
-            location=_optional_str(data, "location"),
-            app=_optional_str(data, "app"),
         )
 
 
@@ -205,6 +229,10 @@ class PrunedResources:
 
     agents: tuple[str, ...] = ()
     tools: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "agents", tuple(self.agents))
+        object.__setattr__(self, "tools", tuple(self.tools))
 
     def to_dict(self) -> dict[str, list[str]]:
         return {
@@ -279,60 +307,69 @@ def _parse_provenance_map(
 
 
 @dataclass(frozen=True)
-class BuildManifest:
+class BuildManifest(_JsonContract):
     """Deterministic manifest emitted by ``cxas build`` into each member dir."""
 
     member: MemberSpec
     source: SourceInfo = field(default_factory=SourceInfo)
-    inputs: dict[str, str] = field(default_factory=dict)
-    outputs: dict[str, str] = field(default_factory=dict)
+    inputs: Mapping[str, str] = field(default_factory=dict)
+    outputs: Mapping[str, str] = field(default_factory=dict)
     pruned: PrunedResources = field(default_factory=PrunedResources)
-    tokens: dict[str, Any] = field(default_factory=dict)
-    brand_variables: dict[str, Any] = field(default_factory=dict)
-    provenance: dict[str, tuple[ProvenanceEntry, ...]] = field(
+    tokens: Mapping[str, Any] = field(default_factory=dict)
+    brand_variables: Mapping[str, Any] = field(default_factory=dict)
+    provenance: Mapping[str, tuple[ProvenanceEntry, ...]] = field(
         default_factory=dict
     )
     schema_version: str = CONTRACT_SCHEMA_VERSION
-    model_pins: dict[str, Any] | None = None
-    lock_policy: dict[str, Any] | None = None
-    overrides_applied: tuple[str, ...] | None = None
-    python_lib: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version, context="Build manifest")
+        object.__setattr__(
+            self, "inputs", MappingProxyType(dict(sorted(self.inputs.items())))
+        )
+        object.__setattr__(
+            self,
+            "outputs",
+            MappingProxyType(dict(sorted(self.outputs.items()))),
+        )
+        object.__setattr__(self, "tokens", _freeze_value(self.tokens))
+        object.__setattr__(
+            self, "brand_variables", _freeze_value(self.brand_variables)
+        )
+        object.__setattr__(
+            self,
+            "provenance",
+            MappingProxyType(
+                {
+                    k: tuple(entries)
+                    for k, entries in sorted(self.provenance.items())
+                }
+            ),
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        return {
             "schema_version": self.schema_version,
             "member": self.member.to_dict(),
             "source": self.source.to_dict(),
-            "inputs": dict(sorted(self.inputs.items())),
-            "outputs": dict(sorted(self.outputs.items())),
+            "inputs": dict(self.inputs),
+            "outputs": dict(self.outputs),
             "pruned": self.pruned.to_dict(),
-            "tokens": dict(sorted(self.tokens.items())),
-            "brand_variables": dict(sorted(self.brand_variables.items())),
+            "tokens": _unfreeze_value(self.tokens),
+            "brand_variables": _unfreeze_value(self.brand_variables),
             "provenance": {
                 k: [entry.to_dict() for entry in entries]
-                for k, entries in sorted(self.provenance.items())
+                for k, entries in self.provenance.items()
             },
         }
-        if self.model_pins is not None:
-            payload["model_pins"] = dict(self.model_pins)
-        if self.lock_policy is not None:
-            payload["lock_policy"] = dict(self.lock_policy)
-        if self.overrides_applied is not None:
-            payload["overrides_applied"] = list(self.overrides_applied)
-        if self.python_lib is not None:
-            payload["python_lib"] = dict(self.python_lib)
-        return payload
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2) + "\n"
 
     @classmethod
     def from_dict(cls, data: Any) -> BuildManifest:
         if not isinstance(data, dict):
             raise ValueError("Build manifest root must be a JSON object.")
         return cls(
-            schema_version=_optional_str(
-                data, "schema_version", default=CONTRACT_SCHEMA_VERSION
+            schema_version=_validate_schema_version(
+                data.get("schema_version"), context="Build manifest"
             ),
             member=MemberSpec.from_dict(data.get("member")),
             source=SourceInfo.from_dict(data.get("source")),
@@ -342,101 +379,52 @@ class BuildManifest:
             tokens=_any_dict(data, "tokens"),
             brand_variables=_any_dict(data, "brand_variables"),
             provenance=_parse_provenance_map(data.get("provenance")),
-            model_pins=_optional_dict(data, "model_pins"),
-            lock_policy=_optional_dict(data, "lock_policy"),
-            overrides_applied=_optional_str_tuple(data, "overrides_applied"),
-            python_lib=_optional_dict(data, "python_lib"),
         )
-
-    @classmethod
-    def load_json(cls, path: Path) -> BuildManifest:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return cls.from_dict(raw)
-
-    def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
 
 
 @dataclass(frozen=True)
-class ArtifactDescriptor:
+class ArtifactDescriptor(_JsonContract):
     """Metadata descriptor stored alongside a packaged ``.zip`` archive."""
 
-    member: MemberSpec
     zip_sha256: str
+    member: MemberSpec | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
     build_manifest_sha256: str = ""
-    target: ArtifactTarget = field(default_factory=ArtifactTarget)
-    version_label: str = ""
-    app_version: str | None = None
-    deployment: str | None = None
-    lock: dict[str, Any] = field(default_factory=dict)
-    model_pins: dict[str, Any] | None = None
-    lock_policy: dict[str, Any] | None = None
-    overrides_applied: tuple[str, ...] | None = None
-    python_lib: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(
+            self.schema_version, context="Artifact descriptor"
+        )
+        if not isinstance(self.zip_sha256, str) or not self.zip_sha256:
+            raise ValueError(
+                "Artifact descriptor requires a non-empty string 'zip_sha256'."
+            )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema_version": self.schema_version,
-            "member": self.member.to_dict(),
             "zip_sha256": self.zip_sha256,
             "build_manifest_sha256": self.build_manifest_sha256,
-            "target": self.target.to_dict(),
-            "version_label": self.version_label,
-            "app_version": self.app_version,
-            "deployment": self.deployment,
-            "lock": dict(self.lock),
         }
-        if self.model_pins is not None:
-            payload["model_pins"] = dict(self.model_pins)
-        if self.lock_policy is not None:
-            payload["lock_policy"] = dict(self.lock_policy)
-        if self.overrides_applied is not None:
-            payload["overrides_applied"] = list(self.overrides_applied)
-        if self.python_lib is not None:
-            payload["python_lib"] = dict(self.python_lib)
+        if self.member is not None:
+            payload["member"] = self.member.to_dict()
         return payload
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2) + "\n"
 
     @classmethod
     def from_dict(cls, data: Any) -> ArtifactDescriptor:
         if not isinstance(data, dict):
             raise ValueError("Artifact descriptor root must be a JSON object.")
-        raw_lock = data.get("lock")
-        if raw_lock is None:
-            lock_data: dict[str, Any] = {}
-        elif isinstance(raw_lock, dict):
-            lock_data = dict(raw_lock)
-        else:
-            raise ValueError("Artifact descriptor 'lock' must be an object.")
+        raw_member = data.get("member")
+        member = (
+            MemberSpec.from_dict(raw_member) if raw_member is not None else None
+        )
         return cls(
-            schema_version=_optional_str(
-                data, "schema_version", default=CONTRACT_SCHEMA_VERSION
+            schema_version=_validate_schema_version(
+                data.get("schema_version"), context="Artifact descriptor"
             ),
-            member=MemberSpec.from_dict(data.get("member")),
+            member=member,
             zip_sha256=_require_str(
                 data, "zip_sha256", context="Artifact descriptor"
             ),
             build_manifest_sha256=_optional_str(data, "build_manifest_sha256"),
-            target=ArtifactTarget.from_dict(data.get("target")),
-            version_label=_optional_str(data, "version_label"),
-            app_version=_nullable_str(data, "app_version"),
-            deployment=_nullable_str(data, "deployment"),
-            lock=lock_data,
-            model_pins=_optional_dict(data, "model_pins"),
-            lock_policy=_optional_dict(data, "lock_policy"),
-            overrides_applied=_optional_str_tuple(data, "overrides_applied"),
-            python_lib=_optional_dict(data, "python_lib"),
         )
-
-    @classmethod
-    def load_json(cls, path: Path) -> ArtifactDescriptor:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return cls.from_dict(raw)
-
-    def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")

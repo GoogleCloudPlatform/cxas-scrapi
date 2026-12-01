@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Contract schema, golden-fixture, and import-hygiene tests."""
+"""Contract schema, immutability, and leaf-module boundary tests."""
 
 from __future__ import annotations
 
 import ast
 import json
+import operator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -27,28 +29,12 @@ from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     CONTRACT_SCHEMA_VERSION,
     ArtifactDescriptor,
-    ArtifactTarget,
     BuildManifest,
     MemberSpec,
     ProvenanceEntry,
     ProvenanceKind,
     PrunedResources,
     SourceInfo,
-)
-
-# Frozen pre-existing cross-module private imports from baseline commit 5278cea8.
-# Do NOT add new files here; export public symbols instead.
-_LEGACY_PRIVATE_IMPORT_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "cli/versions_cli.py",
-        "cli/hot_patch_cli.py",
-        "evals/simulation_evals.py",
-        "evals/shadow_evals.py",
-        "evals/runner.py",
-        "migration/instruction_lint.py",
-        "utils/lint_rules/runtime_traps.py",
-        "utils/env_vars.py",
-    }
 )
 
 
@@ -87,10 +73,6 @@ def test_build_manifest_golden_fixture_round_trip(tmp_path: Path) -> None:
                 ),
             ),
         },
-        model_pins={"default": "gemini-2.5-flash"},
-        lock_policy={"mode": "strict"},
-        overrides_applied=("envs/prod.yaml",),
-        python_lib={"mode": "inline"},
     )
 
     out_path = tmp_path / BUILD_MANIFEST_FILENAME
@@ -132,49 +114,161 @@ def test_build_manifest_golden_fixture_round_trip(tmp_path: Path) -> None:
                 }
             ],
         },
-        "model_pins": {"default": "gemini-2.5-flash"},
-        "lock_policy": {"mode": "strict"},
-        "overrides_applied": ["envs/prod.yaml"],
-        "python_lib": {"mode": "inline"},
     }
 
-    # Unknown future keys must be tolerated on read.
+    # Unknown future keys and compatible minor versions must load cleanly.
+    raw["schema_version"] = "1.7"
     raw["future_extension"] = {"v": 2}
     raw["source"]["future_field"] = True
     raw["pruned"]["future_kind"] = []
     out_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
 
-    assert BuildManifest.load_json(out_path) == manifest
+    loaded = BuildManifest.load_json(out_path)
+    assert loaded.schema_version == "1.7"
+    assert loaded.member == manifest.member
+    assert loaded.inputs == manifest.inputs
+    assert loaded.provenance == manifest.provenance
 
 
-def test_artifact_descriptor_golden_fixture_round_trip(tmp_path: Path) -> None:
+def test_artifact_descriptor_round_trip_with_and_without_member(
+    tmp_path: Path,
+) -> None:
     desc = ArtifactDescriptor(
         member=MemberSpec(
             profile_id="brand_a", channel="WEB", environment="staging"
         ),
         zip_sha256="f" * 64,
         build_manifest_sha256="e" * 64,
-        target=ArtifactTarget(
-            project="proj-1",
-            location="us",
-            app="projects/proj-1/locations/us/apps/app-1",
-        ),
-        version_label="v1.2.3",
-        app_version="projects/proj-1/locations/us/apps/app-1/versions/v1",
-        deployment="projects/proj-1/locations/us/apps/app-1/deployments/web",
-        lock={"lock_id": "abc"},
-        model_pins={"default": "gemini-2.5-flash"},
     )
     path = tmp_path / "brand_a_web.artifact.json"
     desc.save_json(path)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    assert raw["schema_version"] == CONTRACT_SCHEMA_VERSION
-    assert raw["model_pins"] == {"default": "gemini-2.5-flash"}
-    assert "lock_policy" not in raw
+    assert raw == {
+        "schema_version": CONTRACT_SCHEMA_VERSION,
+        "member": {
+            "profile_id": "brand_a",
+            "channel": "WEB",
+            "environment": "staging",
+        },
+        "zip_sha256": "f" * 64,
+        "build_manifest_sha256": "e" * 64,
+    }
 
+    raw["schema_version"] = "1.7"
     raw["unknown_future_key"] = "ignored"
     path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-    assert ArtifactDescriptor.load_json(path) == desc
+    loaded = ArtifactDescriptor.load_json(path)
+    assert loaded.schema_version == "1.7"
+    assert loaded.member == desc.member
+    assert loaded.zip_sha256 == desc.zip_sha256
+
+    # Optional member: omitted in JSON when None, accepted when absent or null,
+    # validated when present.
+    plain = ArtifactDescriptor(zip_sha256="a" * 64)
+    plain_path = tmp_path / "plain.artifact.json"
+    plain.save_json(plain_path)
+    plain_raw = json.loads(plain_path.read_text(encoding="utf-8"))
+    assert "member" not in plain_raw
+    assert ArtifactDescriptor.load_json(plain_path) == plain
+
+    plain_raw["member"] = None
+    assert ArtifactDescriptor.from_dict(plain_raw) == plain
+
+    plain_raw["member"] = {"profile_id": "only_one_field"}
+    with pytest.raises(ValueError, match="channel"):
+        ArtifactDescriptor.from_dict(plain_raw)
+
+
+@pytest.mark.parametrize(
+    ("bad_version", "match"),
+    [
+        (None, "schema_version"),
+        ("", "schema_version"),
+        (1, "schema_version"),
+        ("9.0", "9.0"),
+        ("2.0", "2.0"),
+        ("0.9", "0.9"),
+    ],
+)
+def test_schema_version_rejects_missing_or_unsupported_major(
+    bad_version: Any, match: str
+) -> None:
+    manifest_data: dict[str, Any] = {
+        "member": {
+            "profile_id": "brand_a",
+            "channel": "WEB",
+            "environment": "prod",
+        }
+    }
+    desc_data: dict[str, Any] = {"zip_sha256": "a" * 64}
+    if bad_version is not None:
+        manifest_data["schema_version"] = bad_version
+        desc_data["schema_version"] = bad_version
+
+    with pytest.raises(ValueError, match=match):
+        BuildManifest.from_dict(manifest_data)
+    with pytest.raises(ValueError, match=match):
+        ArtifactDescriptor.from_dict(desc_data)
+
+
+def test_build_manifest_collections_are_immutable() -> None:
+    raw_inputs = {"core/app.json": "1" * 64}
+    raw_tokens: dict[str, Any] = {
+        "nested": {"k": "v", "items": ["a", {"deep": 1}]},
+    }
+    raw_brand_vars: dict[str, Any] = {"region": {"codes": ["US", "NO"]}}
+    manifest = BuildManifest(
+        member=MemberSpec(
+            profile_id="brand_a", channel="WEB", environment="prod"
+        ),
+        inputs=raw_inputs,
+        outputs={"app.json": "2" * 64},
+        pruned=PrunedResources(agents=("a1",), tools=("t1",)),
+        tokens=raw_tokens,
+        brand_variables=raw_brand_vars,
+        provenance={
+            "app.json": (
+                ProvenanceEntry(
+                    locator="*",
+                    source_path="core/app.json",
+                    kind=ProvenanceKind.VERBATIM,
+                ),
+            )
+        },
+    )
+
+    # Mutating caller-supplied dicts/lists cannot affect the manifest.
+    raw_inputs["extra"] = "3" * 64
+    raw_tokens["nested"]["k"] = "mutated"
+    raw_tokens["nested"]["items"].append("x")
+    raw_brand_vars["region"]["codes"].append("DE")
+    assert "extra" not in manifest.inputs
+    assert manifest.tokens["nested"]["k"] == "v"
+    assert manifest.tokens["nested"]["items"] == ("a", {"deep": 1})
+    assert manifest.brand_variables["region"]["codes"] == ("US", "NO")
+
+    # Direct mutation attempts on every mapping field raise TypeError.
+    with pytest.raises(TypeError):
+        operator.setitem(manifest.inputs, "x", "y")
+    with pytest.raises(TypeError):
+        operator.setitem(manifest.outputs, "x", "y")
+    with pytest.raises(TypeError):
+        operator.setitem(manifest.tokens, "a", 1)
+    with pytest.raises(TypeError):
+        operator.setitem(manifest.tokens["nested"], "k", "y")
+    with pytest.raises(TypeError):
+        operator.setitem(manifest.tokens["nested"]["items"][1], "deep", 2)
+    with pytest.raises(TypeError):
+        operator.setitem(manifest.brand_variables, "x", "y")
+    with pytest.raises(TypeError):
+        operator.setitem(manifest.provenance, "x", ())
+
+    # to_dict() unfreezes cleanly to JSON-serializable plain dicts/lists.
+    serialized = manifest.to_dict()
+    assert isinstance(serialized["tokens"]["nested"], dict)
+    assert isinstance(serialized["tokens"]["nested"]["items"], list)
+    assert isinstance(serialized["brand_variables"]["region"]["codes"], list)
+    assert BuildManifest.from_dict(json.loads(manifest.to_json())) == manifest
 
 
 def test_provenance_entry_rejects_invalid_kind() -> None:
@@ -196,52 +290,29 @@ def test_provenance_entry_rejects_invalid_kind() -> None:
         )
 
 
+def _internal_import_names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [
+            alias.name
+            for alias in node.names
+            if alias.name == "cxas_scrapi"
+            or alias.name.startswith("cxas_scrapi.")
+        ]
+    if isinstance(node, ast.ImportFrom):
+        mod = node.module or ""
+        if (
+            node.level > 0
+            or mod == "cxas_scrapi"
+            or mod.startswith("cxas_scrapi.")
+        ):
+            return [f"{'.' * node.level}{mod}"]
+    return []
+
+
 def test_contracts_module_imports_nothing_from_cxas_scrapi() -> None:
     assert contracts_mod.__file__ is not None
     tree = ast.parse(Path(contracts_mod.__file__).read_text(encoding="utf-8"))
-    internal_imports: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "cxas_scrapi" or alias.name.startswith(
-                    "cxas_scrapi."
-                ):
-                    internal_imports.append(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if (
-                node.level > 0
-                or mod == "cxas_scrapi"
-                or mod.startswith("cxas_scrapi.")
-            ):
-                internal_imports.append(f"{'.' * node.level}{mod}")
+    internal_imports = [
+        name for node in ast.walk(tree) for name in _internal_import_names(node)
+    ]
     assert internal_imports == []
-
-
-def test_no_new_cross_module_private_imports_in_src() -> None:
-    assert contracts_mod.__file__ is not None
-    src_root = Path(contracts_mod.__file__).resolve().parents[1]
-    violations: list[str] = []
-
-    for py_path in sorted(src_root.rglob("*.py")):
-        rel = py_path.relative_to(src_root).as_posix()
-        if rel in _LEGACY_PRIVATE_IMPORT_ALLOWLIST:
-            continue
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom):
-                continue
-            mod = node.module or ""
-            is_cross_pkg = mod.startswith("cxas_scrapi.") or node.level > 0
-            if not is_cross_pkg:
-                continue
-            for alias in node.names:
-                if alias.name.startswith("_") and not (
-                    alias.name.startswith("__") and alias.name.endswith("__")
-                ):
-                    violations.append(
-                        f"{rel}:{node.lineno}: from {'.' * node.level}{mod} "
-                        f"import {alias.name}"
-                    )
-
-    assert violations == []

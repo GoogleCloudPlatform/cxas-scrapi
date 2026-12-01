@@ -22,22 +22,26 @@ from cxas_scrapi.utils.feature_flags import (
 )
 
 
-@pytest.mark.parametrize("value", ["1", "true", "YES", " true "])
-def test_is_profiles_enabled_truthy(
-    monkeypatch: pytest.MonkeyPatch, value: str
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1", True),
+        ("true", True),
+        ("YES", True),
+        (" true ", True),
+        ("", False),
+        ("0", False),
+        ("no", False),
+        ("false", False),
+    ],
+)
+def test_is_profiles_enabled(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
 ) -> None:
     monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, value)
-    assert is_profiles_enabled() is True
-
-
-@pytest.mark.parametrize("value", ["", "0", "no", "false"])
-def test_is_profiles_enabled_falsy(
-    monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
-    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, value)
-    assert is_profiles_enabled() is False
+    assert is_profiles_enabled() == expected
 
 
 def test_is_profiles_enabled_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
-    assert is_profiles_enabled() is False
+    assert not is_profiles_enabled()
