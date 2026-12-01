@@ -21,9 +21,13 @@ from pathlib import Path
 from cxas_scrapi.utils.lint_rules import schema as schema_mod
 from cxas_scrapi.utils.linter import (
     Discovery,
+    LintConfig,
     LintContext,
+    LintReport,
+    build_context,
     build_registry,
     get_toolset_tools,
+    run_rules,
 )
 
 
@@ -440,3 +444,112 @@ def test_qa_003_v003_rejects_malformed_or_conflicting_remote_agent_tool(
         encoding="utf-8",
     )
     assert len(rule.check(collision_dir, "", ctx)) >= 1
+
+
+def test_discover_evaluation_expectations_scans_camel_case_dir(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.json").write_text(
+        json.dumps({"name": "demo", "displayName": "Demo"}), encoding="utf-8"
+    )
+    exp_dir = tmp_path / "evaluationExpectations" / "my_expectation"
+    exp_dir.mkdir(parents=True)
+    (exp_dir / "my_expectation.json").write_text(
+        json.dumps({"displayName": "my_expectation", "unknownField": 1}),
+        encoding="utf-8",
+    )
+
+    disc = Discovery(tmp_path, tmp_path / "evaluations")
+    assert disc.discover_evaluation_expectations() == {
+        "my_expectation": exp_dir
+    }
+
+    cfg = LintConfig(app_dir=".")
+    ctx = build_context(tmp_path, cfg, disc)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        cfg,
+        ctx,
+        disc,
+        report,
+        specific_rules={"V007"},
+    )
+    assert any(r.rule_id == "V007" for r in report.results)
+
+
+def test_yaml_agent_toolset_discovery_and_catalog_build_context(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.yaml").write_text(
+        "name: demo\n"
+        "displayName: Demo\n"
+        "modelSettings:\n"
+        "  model: gemini-2.5-flash\n"
+        "variableDeclarations:\n"
+        "  - name: customer_id\n"
+        "    schema:\n"
+        "      type: STRING\n",
+        encoding="utf-8",
+    )
+
+    root_dir = tmp_path / "agents" / "root_agent"
+    root_dir.mkdir(parents=True)
+    (root_dir / "root_agent.yaml").write_text(
+        "displayName: Root Agent\n"
+        "modelSettings:\n"
+        "  model: gemini-2.5-pro\n"
+        "childAgents:\n"
+        "  - Child Agent\n"
+        "tools:\n"
+        "  - end_session\n",
+        encoding="utf-8",
+    )
+    (root_dir / "instruction.txt").write_text("Route user.", encoding="utf-8")
+
+    child_dir = tmp_path / "agents" / "child_agent"
+    child_dir.mkdir(parents=True)
+    (child_dir / "child_agent.yml").write_text(
+        "displayName: Child Agent\n",
+        encoding="utf-8",
+    )
+    (child_dir / "instruction.txt").write_text("Help user.", encoding="utf-8")
+
+    ts_dir = tmp_path / "toolsets" / "orders_api"
+    (ts_dir / "open_api_toolset").mkdir(parents=True)
+    (ts_dir / "orders_api.yml").write_text(
+        "displayName: orders_api\n"
+        "openApiToolset:\n"
+        "  openApiSchema: toolsets/orders_api/open_api_toolset/"
+        "open_api_schema.yml\n",
+        encoding="utf-8",
+    )
+    (ts_dir / "open_api_toolset" / "open_api_schema.yml").write_text(
+        "openapi: 3.0.0\n"
+        "paths:\n"
+        "  /orders:\n"
+        "    get:\n"
+        "      operationId: listOrders\n",
+        encoding="utf-8",
+    )
+
+    disc = Discovery(tmp_path, tmp_path / "evaluations")
+    assert set(disc.discover_agent_configs().keys()) == {
+        "root_agent",
+        "child_agent",
+    }
+    assert disc.discover_agent_models() == {"root_agent": "gemini-2.5-pro"}
+    ts_res = get_toolset_tools(tmp_path, "orders_api")
+    assert ts_res.tools == ["orders_api_listOrders"]
+
+    ctx = build_context(tmp_path, LintConfig(app_dir="."), disc)
+    assert ctx.app_config is not None
+    assert ctx.app_config["displayName"] == "Demo"
+    assert ctx.get_variable_schema() == {"customer_id": {"type": "STRING"}}
+    assert ctx.agent_models == {"root_agent": "gemini-2.5-pro"}
+    assert ctx.agent_to_parents["child_agent"] == {"root_agent"}
+    assert "orders_api" in ctx.known_resource_names("toolsets")
+    cfg_data, cfg_path = ctx.get_resource_config("agents", root_dir)
+    assert cfg_path == root_dir / "root_agent.yaml"
+    assert cfg_data is not None
+    assert cfg_data["displayName"] == "Root Agent"
