@@ -35,7 +35,7 @@ from cxas_scrapi.core.contracts import (
     MemberSpec,
     descriptor_path_for_archive,
 )
-from tests.oracle.push_5278cea8 import RecordingAppsClient
+from tests.cxas_scrapi.cli.conftest import RecordingAppsClient
 
 if TYPE_CHECKING:
     from pathlib import Path

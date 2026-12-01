@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Parity tests asserting ``_app_push`` matches the ``5278cea8`` oracle.
+"""Parity tests asserting ``_app_push`` matches the ``5278cea8`` baseline.
 
-Every fixture runs against both the vendored ``5278cea8`` oracle and the live
+Every fixture runs against both the ``5278cea8`` baseline (exported with
+``git archive`` and executed in an isolated subprocess) and the live
 ``cxas_scrapi.cli.app._app_push`` on identical fresh directory copies, with
 ``CXAS_EXPERIMENTAL_PROFILES`` both unset and set to ``"1"``.
 """
@@ -23,20 +24,21 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import json
 import os
+import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from cxas_scrapi.cli import app as app_mod
-from tests.oracle import push_5278cea8 as oracle_mod
-from tests.oracle.push_5278cea8 import (
+from tests.cxas_scrapi.cli.conftest import (
+    REPO_ROOT,
     RecordingAppsClient,
-    app_push_5278cea8,
     extract_zip_entries,
 )
 
@@ -50,7 +52,7 @@ _RUNTIME_ERRORS = (OSError, ValueError, RuntimeError, TypeError, KeyError)
 
 @dataclass(frozen=True)
 class _PushInvocation:
-    """Parameters passed to both oracle and live ``_app_push``."""
+    """Parameters passed to both baseline and live ``_app_push``."""
 
     target_app_name: str | None = None
     identifier: str | None = None
@@ -69,6 +71,39 @@ class _PushOutcome:
     returned: str | None
     exc_type: str | None
     exit_code: int | str | None
+
+
+@dataclass(frozen=True)
+class _PushRun:
+    """JSON-portable record of one ``_app_push`` run (baseline or live)."""
+
+    outcome: _PushOutcome
+    calls: list[Any]
+    uploaded_zips: list[bytes]
+    created_version_name: str | None
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "outcome": asdict(self.outcome),
+                "calls": self.calls,
+                "uploaded_zips": [
+                    base64.b64encode(z).decode("ascii")
+                    for z in self.uploaded_zips
+                ],
+                "created_version_name": self.created_version_name,
+            }
+        )
+
+    @classmethod
+    def from_json(cls, text: str) -> _PushRun:
+        data = json.loads(text)
+        return cls(
+            outcome=_PushOutcome(**data["outcome"]),
+            calls=data["calls"],
+            uploaded_zips=[base64.b64decode(z) for z in data["uploaded_zips"]],
+            created_version_name=data["created_version_name"],
+        )
 
 
 def _write_file(path: Path, content: str | bytes, mode: int = 0o644) -> Path:
@@ -122,9 +157,84 @@ def _invoke_push(
         )
 
 
+def _run_push_in_process(app_dir: Path, spec: _PushInvocation) -> _PushRun:
+    """Run ``app_mod._app_push`` (whatever ``cxas_scrapi`` resolves to)."""
+    client = RecordingAppsClient()
+    ns = _make_namespace(spec)
+    original_versions = app_mod.Versions
+    app_mod.Versions = client.make_versions_cls()
+    try:
+        outcome = _invoke_push(app_mod._app_push, app_dir, client, spec, ns)
+    finally:
+        app_mod.Versions = original_versions
+    # JSON round-trip so tuples match the baseline's deserialized lists.
+    return _PushRun(
+        outcome=outcome,
+        calls=json.loads(json.dumps(client.calls)),
+        uploaded_zips=list(client.uploaded_zips),
+        created_version_name=getattr(ns, "created_version_name", None),
+    )
+
+
+def _run_push_baseline(
+    baseline_src: Path, app_dir: Path, spec: _PushInvocation
+) -> _PushRun:
+    """Run the ``5278cea8`` ``_app_push`` in a subprocess on ``baseline_src``."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(baseline_src), str(REPO_ROOT)])
+    env["PYTHONWARNINGS"] = "ignore::FutureWarning"
+    result_path = app_dir.parent / "baseline_result.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--expect-src",
+            str(baseline_src),
+            "--app-dir",
+            str(app_dir),
+            "--spec-json",
+            json.dumps(asdict(spec)),
+            "--out",
+            str(result_path),
+        ],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    return _PushRun.from_json(result_path.read_text(encoding="utf-8"))
+
+
+def _baseline_main(argv: list[str]) -> int:
+    """Subprocess entry point: run the baseline push and dump a ``_PushRun``."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--expect-src", required=True)
+    parser.add_argument("--app-dir", required=True)
+    parser.add_argument("--spec-json", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args(argv)
+    assert app_mod.__file__ is not None
+    loaded_from = Path(app_mod.__file__).resolve()
+    expected = Path(args.expect_src).resolve()
+    if expected not in loaded_from.parents:
+        print(
+            f"baseline resolved cxas_scrapi from {loaded_from}, "
+            f"expected a path under {expected}",
+            file=sys.stderr,
+        )
+        return 2
+    spec = _PushInvocation(**json.loads(args.spec_json))
+    run = _run_push_in_process(Path(args.app_dir), spec)
+    Path(args.out).write_text(run.to_json(), encoding="utf-8")
+    return 0
+
+
 def _assert_push_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    baseline_src: Path,
     profiles_env: str,
     build_fixture: Callable[[Path], _PushInvocation],
 ) -> None:
@@ -133,43 +243,25 @@ def _assert_push_parity(
     else:
         monkeypatch.delenv(_PROFILES_FLAG, raising=False)
 
-    oracle_root = tmp_path / "oracle_case"
-    current_root = tmp_path / "current_case"
-    oracle_app = oracle_root / "app"
-    current_app = current_root / "app"
-    oracle_app.mkdir(parents=True)
+    baseline_app = tmp_path / "baseline_case" / "app"
+    current_app = tmp_path / "current_case" / "app"
+    baseline_app.mkdir(parents=True)
     current_app.mkdir(parents=True)
 
-    oracle_spec = build_fixture(oracle_app)
+    baseline_spec = build_fixture(baseline_app)
     current_spec = build_fixture(current_app)
 
-    oracle_client = RecordingAppsClient()
-    current_client = RecordingAppsClient()
-    oracle_ns = _make_namespace(oracle_spec)
-    current_ns = _make_namespace(current_spec)
+    baseline = _run_push_baseline(baseline_src, baseline_app, baseline_spec)
+    current = _run_push_in_process(current_app, current_spec)
 
-    monkeypatch.setattr(
-        oracle_mod, "Versions", oracle_client.make_versions_cls()
-    )
-    monkeypatch.setattr(app_mod, "Versions", current_client.make_versions_cls())
-
-    oracle_outcome = _invoke_push(
-        app_push_5278cea8, oracle_app, oracle_client, oracle_spec, oracle_ns
-    )
-    current_outcome = _invoke_push(
-        app_mod._app_push, current_app, current_client, current_spec, current_ns
-    )
-
-    assert current_outcome == oracle_outcome
-    assert current_client.calls == oracle_client.calls
-    assert len(current_client.uploaded_zips) == len(oracle_client.uploaded_zips)
-    for cur_zip, ora_zip in zip(
-        current_client.uploaded_zips, oracle_client.uploaded_zips, strict=True
+    assert current.outcome == baseline.outcome
+    assert current.calls == baseline.calls
+    assert len(current.uploaded_zips) == len(baseline.uploaded_zips)
+    for cur_zip, base_zip in zip(
+        current.uploaded_zips, baseline.uploaded_zips, strict=True
     ):
-        assert extract_zip_entries(cur_zip) == extract_zip_entries(ora_zip)
-    assert getattr(current_ns, "created_version_name", None) == getattr(
-        oracle_ns, "created_version_name", None
-    )
+        assert extract_zip_entries(cur_zip) == extract_zip_entries(base_zip)
+    assert current.created_version_name == baseline.created_version_name
 
 
 def _fixture_symlink_file_and_dir(app_dir: Path) -> _PushInvocation:
@@ -407,20 +499,31 @@ def _build_version_mode_fixture(
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
 def test_parity_symlink_file_and_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_env: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
+    profiles_env: str,
 ) -> None:
     _assert_push_parity(
-        tmp_path, monkeypatch, profiles_env, _fixture_symlink_file_and_dir
+        tmp_path,
+        monkeypatch,
+        oracle_src_dir,
+        profiles_env,
+        _fixture_symlink_file_and_dir,
     )
 
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
 def test_parity_parent_relative_openapi_schema(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_env: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
+    profiles_env: str,
 ) -> None:
     _assert_push_parity(
         tmp_path,
         monkeypatch,
+        oracle_src_dir,
         profiles_env,
         _fixture_parent_relative_openapi_schema,
     )
@@ -428,11 +531,15 @@ def test_parity_parent_relative_openapi_schema(
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
 def test_parity_env_var_openapi_schema_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_env: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
+    profiles_env: str,
 ) -> None:
     _assert_push_parity(
         tmp_path,
         monkeypatch,
+        oracle_src_dir,
         profiles_env,
         _fixture_env_var_openapi_schema_path,
     )
@@ -440,11 +547,15 @@ def test_parity_env_var_openapi_schema_path(
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
 def test_parity_dual_manifests_bool_env_var(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_env: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
+    profiles_env: str,
 ) -> None:
     _assert_push_parity(
         tmp_path,
         monkeypatch,
+        oracle_src_dir,
         profiles_env,
         _fixture_dual_manifests_bool_env_var,
     )
@@ -452,10 +563,17 @@ def test_parity_dual_manifests_bool_env_var(
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
 def test_parity_dotfiles_and_pycache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_env: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
+    profiles_env: str,
 ) -> None:
     _assert_push_parity(
-        tmp_path, monkeypatch, profiles_env, _fixture_dotfiles_and_pycache
+        tmp_path,
+        monkeypatch,
+        oracle_src_dir,
+        profiles_env,
+        _fixture_dotfiles_and_pycache,
     )
 
 
@@ -464,12 +582,14 @@ def test_parity_dotfiles_and_pycache(
 def test_parity_bool_env_var(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
     profiles_env: str,
     with_env_json: bool,
 ) -> None:
     _assert_push_parity(
         tmp_path,
         monkeypatch,
+        oracle_src_dir,
         profiles_env,
         lambda d: _build_bool_env_var_fixture(d, with_env_json=with_env_json),
     )
@@ -482,12 +602,14 @@ def test_parity_bool_env_var(
 def test_parity_missing_app_env_var(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
     profiles_env: str,
     env_file_mode: str,
 ) -> None:
     _assert_push_parity(
         tmp_path,
         monkeypatch,
+        oracle_src_dir,
         profiles_env,
         lambda d: _build_missing_app_var_fixture(
             d, env_file_mode=env_file_mode
@@ -497,28 +619,49 @@ def test_parity_missing_app_env_var(
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
 def test_parity_country_no_yaml11_coercion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_env: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
+    profiles_env: str,
 ) -> None:
     _assert_push_parity(
-        tmp_path, monkeypatch, profiles_env, _fixture_country_no_yaml11
+        tmp_path,
+        monkeypatch,
+        oracle_src_dir,
+        profiles_env,
+        _fixture_country_no_yaml11,
     )
 
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
 def test_parity_flat_tools_openapi_schema(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_env: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
+    profiles_env: str,
 ) -> None:
     _assert_push_parity(
-        tmp_path, monkeypatch, profiles_env, _fixture_flat_tools_openapi_schema
+        tmp_path,
+        monkeypatch,
+        oracle_src_dir,
+        profiles_env,
+        _fixture_flat_tools_openapi_schema,
     )
 
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
 def test_parity_python_env_files_omitted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_env: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
+    profiles_env: str,
 ) -> None:
     _assert_push_parity(
-        tmp_path, monkeypatch, profiles_env, _fixture_python_env_files
+        tmp_path,
+        monkeypatch,
+        oracle_src_dir,
+        profiles_env,
+        _fixture_python_env_files,
     )
 
 
@@ -552,6 +695,7 @@ def test_parity_python_env_files_omitted(
 def test_parity_version_creation_and_target_modes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    oracle_src_dir: Path,
     profiles_env: str,
     case_id: str,
     spec: _PushInvocation,
@@ -560,6 +704,7 @@ def test_parity_version_creation_and_target_modes(
     _assert_push_parity(
         tmp_path,
         monkeypatch,
+        oracle_src_dir,
         profiles_env,
         lambda d: _build_version_mode_fixture(d, spec),
     )
@@ -628,3 +773,7 @@ def test_ordinary_push_does_not_import_build_package(
         if name == "cxas_scrapi.build" or name.startswith("cxas_scrapi.build.")
     ]
     assert loaded_build_mods == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(_baseline_main(sys.argv[1:]))

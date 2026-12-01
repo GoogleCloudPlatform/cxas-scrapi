@@ -33,14 +33,12 @@ import json
 import os
 import subprocess
 import sys
-import tarfile
 import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-_BASE_COMMIT = "5278cea8"
 _PROFILES_FLAG = "CXAS_EXPERIMENTAL_PROFILES"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _HEAD_SRC = _REPO_ROOT / "src"
@@ -54,24 +52,6 @@ _SCENARIO_APP_DIRS: tuple[Path, ...] = tuple(
         if p.name in ("app.json", "app.yaml", "app.yml")
     )
 )
-
-
-def _has_base_commit() -> bool:
-    proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(_REPO_ROOT),
-            "cat-file",
-            "-e",
-            f"{_BASE_COMMIT}^{{commit}}",
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
-    return proc.returncode == 0
 
 
 def _collect_tree_bytes(root: Path) -> dict[str, bytes]:
@@ -136,29 +116,6 @@ def _run_cli_isolated(
         timeout=30,
         check=False,
     )
-
-
-@pytest.fixture(scope="module")
-def oracle_src_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Export ``5278cea8``'s ``src/`` tree once per test module."""
-    if not _has_base_commit():
-        pytest.skip(f"Base commit {_BASE_COMMIT} is not available in git.")
-    proc = subprocess.run(
-        ["git", "-C", str(_REPO_ROOT), "archive", _BASE_COMMIT, "src"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=30,
-        check=True,
-    )
-    dest = tmp_path_factory.mktemp("oracle_5278cea8")
-    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
-        if hasattr(tarfile, "data_filter"):
-            tf.extractall(dest, filter="data")
-        else:
-            tf.extractall(dest)
-    src_dir = dest / "src"
-    assert (src_dir / "cxas_scrapi" / "cli" / "main.py").is_file()
-    return src_dir
 
 
 @pytest.fixture(scope="module")
