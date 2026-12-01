@@ -25,10 +25,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from cxas_scrapi.core.contracts import (
+    ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
     MemberSpec,
-    descriptor_path_for_archive,
 )
 from cxas_scrapi.core.packaging import package_app_archive
 from tests.cxas_scrapi.app_fixtures import make_app_dir as _make_app
@@ -232,7 +232,7 @@ def test_package_rejects_symlinks_everywhere(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match=_SYMLINK_ERR):
             package_app_archive(app_dir, out_zip, env_file)
         assert out_zip.is_symlink() or not out_zip.exists()
-        assert not descriptor_path_for_archive(out_zip).exists()
+        assert not out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).exists()
     assert outside.read_text("utf-8") == "do not overwrite"
 
 
@@ -656,7 +656,9 @@ def test_package_includes_build_manifest_and_writes_artifact_descriptor(
         manifest_text
     )
 
-    loaded = ArtifactDescriptor.load_json(descriptor_path_for_archive(out_zip))
+    loaded = ArtifactDescriptor.load_json(
+        out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    )
     assert loaded.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
     assert (
         loaded.build_manifest_sha256
@@ -670,7 +672,7 @@ def test_package_includes_build_manifest_and_writes_artifact_descriptor(
     plain_app, _ = _make_app(tmp_path, "plain_app")
     plain_zip = package_app_archive(plain_app, tmp_path / "dist/plain.zip")
     plain_desc = ArtifactDescriptor.load_json(
-        descriptor_path_for_archive(plain_zip)
+        plain_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
     )
     assert (
         plain_desc.zip_sha256
@@ -709,7 +711,7 @@ def test_package_env_var_openapi_schema_staged_resolved_and_protected(
     with pytest.raises(ValueError, match="output_zip"):
         package_app_archive(app_dir, schema_file, env_file)
     assert schema_file.read_text("utf-8") == _SCHEMA_WITH_ENV_URL
-    assert not descriptor_path_for_archive(schema_file).exists()
+    assert not schema_file.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).exists()
 
     resolved_tools: list[str] = []
     out_zip = package_app_archive(

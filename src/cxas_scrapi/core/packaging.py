@@ -35,10 +35,10 @@ from cxas_scrapi.core.app_tree import (
     resolve_confined_manifest_ref,
 )
 from cxas_scrapi.core.contracts import (
+    ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
     MemberSpec,
-    descriptor_path_for_archive,
 )
 from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
@@ -510,7 +510,7 @@ def _write_artifact_descriptor(output_zip: Path, app_dir: Path) -> Path:
         zip_sha256=zip_sha256,
         build_manifest_sha256=build_manifest_sha256,
     )
-    desc_path = descriptor_path_for_archive(output_zip)
+    desc_path = output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
     desc_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{desc_path.name}.",
@@ -583,7 +583,8 @@ def package_app_archive(
     resolved_app_dir = Path(app_dir).resolve()
     output_zip = Path(output_zip).resolve()
     _reject_symlink(
-        descriptor_path_for_archive(output_zip), "artifact descriptor"
+        output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX),
+        "artifact descriptor",
     )
     if not resolved_app_dir.is_dir():
         raise FileNotFoundError(f"App directory not found: {resolved_app_dir}")

@@ -20,6 +20,7 @@ push paths stay decoupled from the build package.
 
 from __future__ import annotations
 
+import enum
 import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -31,22 +32,17 @@ CONTRACT_SCHEMA_VERSION = "1.0"
 ARTIFACT_DESCRIPTOR_SUFFIX = ".artifact.json"
 BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
 
-PROVENANCE_KINDS: frozenset[str] = frozenset(
-    {
-        "verbatim",
-        "token",
-        "conditional_kept",
-        "overlay",
-        "merged",
-        "generated",
-        "env",
-    }
-)
 
+class ProvenanceKind(str, enum.Enum):
+    """How an output file was derived from its source."""
 
-def descriptor_path_for_archive(archive_path: Path) -> Path:
-    """Return the sibling ``.artifact.json`` path for ``archive_path``."""
-    return archive_path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    VERBATIM = "verbatim"
+    TOKEN = "token"
+    CONDITIONAL_KEPT = "conditional_kept"
+    OVERLAY = "overlay"
+    MERGED = "merged"
+    GENERATED = "generated"
+    ENV = "env"
 
 
 def _require_str(mapping: dict[str, Any], key: str, *, context: str) -> str:
@@ -233,15 +229,9 @@ class ProvenanceEntry:
 
     locator: str
     source_path: str
-    kind: str
+    kind: ProvenanceKind
 
     def __post_init__(self) -> None:
-        if self.kind not in PROVENANCE_KINDS:
-            valid = ", ".join(sorted(PROVENANCE_KINDS))
-            raise ValueError(
-                f"Invalid provenance kind {self.kind!r}; expected one of: "
-                f"{valid}."
-            )
         if not self.locator:
             raise ValueError("ProvenanceEntry 'locator' must be non-empty.")
         if not self.source_path:
@@ -251,7 +241,7 @@ class ProvenanceEntry:
         return {
             "locator": self.locator,
             "source_path": self.source_path,
-            "kind": self.kind,
+            "kind": self.kind.value,
         }
 
     @classmethod
@@ -263,7 +253,9 @@ class ProvenanceEntry:
             source_path=_require_str(
                 data, "source_path", context="provenance entry"
             ),
-            kind=_require_str(data, "kind", context="provenance entry"),
+            kind=ProvenanceKind(
+                _require_str(data, "kind", context="provenance entry")
+            ),
         )
 
 

@@ -26,12 +26,12 @@ from cxas_scrapi.core import contracts as contracts_mod
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     CONTRACT_SCHEMA_VERSION,
-    PROVENANCE_KINDS,
     ArtifactDescriptor,
     ArtifactTarget,
     BuildManifest,
     MemberSpec,
     ProvenanceEntry,
+    ProvenanceKind,
     PrunedResources,
     SourceInfo,
 )
@@ -76,14 +76,14 @@ def test_build_manifest_golden_fixture_round_trip(tmp_path: Path) -> None:
                 ProvenanceEntry(
                     locator="variableDeclarations",
                     source_path="manifests/profiles/brand_a/identity.yaml",
-                    kind="generated",
+                    kind=ProvenanceKind.GENERATED,
                 ),
             ),
             "tools/t1/code.py": (
                 ProvenanceEntry(
                     locator="*",
                     source_path="core/tools/t1/code.py",
-                    kind="verbatim",
+                    kind=ProvenanceKind.VERBATIM,
                 ),
             ),
         },
@@ -178,15 +178,21 @@ def test_artifact_descriptor_golden_fixture_round_trip(tmp_path: Path) -> None:
 
 
 def test_provenance_entry_rejects_invalid_kind() -> None:
-    for kind in PROVENANCE_KINDS:
+    for kind in ProvenanceKind:
         entry = ProvenanceEntry(
             locator="*", source_path="core/a.txt", kind=kind
         )
-        assert entry.kind == kind
+        assert entry.kind is kind
+        assert entry.to_dict()["kind"] == kind.value
+        assert ProvenanceEntry.from_dict(entry.to_dict()) == entry
 
-    with pytest.raises(ValueError, match="Invalid provenance kind"):
-        ProvenanceEntry(
-            locator="*", source_path="core/a.txt", kind="not_a_real_kind"
+    with pytest.raises(ValueError, match="not_a_real_kind"):
+        ProvenanceEntry.from_dict(
+            {
+                "locator": "*",
+                "source_path": "core/a.txt",
+                "kind": "not_a_real_kind",
+            }
         )
 
 
