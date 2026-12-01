@@ -3142,6 +3142,26 @@ def get_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite existing files without prompting.",
     )
+    if is_profiles_enabled():
+        parser_init.add_argument(
+            "--template",
+            choices=["default", "multibrand"],
+            default="default",
+            help=(
+                "Starter template to scaffold ('default' installs skills; "
+                "'multibrand' scaffolds a multi-brand core/ + manifests/ "
+                "starter)."
+            ),
+        )
+        parser_init.add_argument(
+            "--no-input",
+            action="store_true",
+            default=False,
+            help=(
+                "Fail instead of prompting when destination files already "
+                "exist."
+            ),
+        )
     parser_init.set_defaults(func=app_init)
 
     # Parser for 'create'
