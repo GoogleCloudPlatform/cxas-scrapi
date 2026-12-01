@@ -472,3 +472,28 @@ def test_cli_package_relative_parent_app_dir_uses_directory_name(
     assert not (tmp_path / "...zip").exists()
     with zipfile.ZipFile(expected_zip, "r") as zf:
         assert "agent/app.json" in zf.namelist()
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_fragment"),
+    [
+        (["export", "--format", "build"], "--format"),
+        (["apps", "package"], "invalid choice: 'package'"),
+    ],
+)
+def test_subcommand_invalid_choice_not_hijacked_by_experimental_hint(
+    argv: list[str],
+    expected_fragment: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    monkeypatch.setattr(sys, "argv", ["cxas", *argv])
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert ENV_EXPERIMENTAL_PROFILES not in err
+    assert expected_fragment in err

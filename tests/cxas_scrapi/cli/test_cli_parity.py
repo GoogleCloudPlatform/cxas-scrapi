@@ -152,7 +152,10 @@ def oracle_src_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
     dest = tmp_path_factory.mktemp("oracle_5278cea8")
     with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
-        tf.extractall(dest)
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(dest, filter="data")
+        else:
+            tf.extractall(dest)
     src_dir = dest / "src"
     assert (src_dir / "cxas_scrapi" / "cli" / "main.py").is_file()
     return src_dir

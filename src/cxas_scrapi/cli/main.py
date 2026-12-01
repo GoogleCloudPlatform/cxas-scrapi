@@ -59,7 +59,7 @@ class _CxasArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         if not is_profiles_enabled():
             for cmd in _EXPERIMENTAL_PROFILE_COMMANDS:
-                if f"invalid choice: '{cmd}'" in message:
+                if f"argument command: invalid choice: '{cmd}'" in message:
                     sys.stderr.write(
                         f"cxas: '{cmd}' is an experimental command. "
                         f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it.\n"
@@ -1697,7 +1697,10 @@ def get_parser() -> argparse.ArgumentParser:
         )
 
     subparsers = parser.add_subparsers(
-        title="Commands", dest="command", required=True
+        title="Commands",
+        dest="command",
+        required=True,
+        parser_class=argparse.ArgumentParser,
     )
 
     # Parser for 'migrate'

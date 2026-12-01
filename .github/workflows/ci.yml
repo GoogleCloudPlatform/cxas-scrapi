@@ -60,29 +60,6 @@ jobs:
         run: |
           uv run pytest tests/ -n auto
 
-  legacy-parity:
-    name: Legacy Push Parity (Python ${{ matrix.python-version }}, profiles=${{ matrix.experimental-profiles || 'off' }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.13"]
-        experimental-profiles: ["", "1"]
-    steps:
-      - uses: actions/checkout@v7
-      - name: Set up uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
-        with:
-          python-version: ${{ matrix.python-version }}
-          enable-cache: true
-      - name: Install dependencies
-        run: uv sync --extra dev
-      - name: Run legacy push parity tests
-        env:
-          CXAS_EXPERIMENTAL_PROFILES: ${{ matrix.experimental-profiles }}
-        run: |
-          uv run pytest tests/cxas_scrapi/cli/test_push_parity.py -v
-
   root-check:
     name: Repo Root Hygiene
     runs-on: ubuntu-latest
