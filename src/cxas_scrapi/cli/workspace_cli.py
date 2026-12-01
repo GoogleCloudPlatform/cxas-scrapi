@@ -36,19 +36,19 @@ def _add_project_location_profile_args(
     parser.add_argument(
         "--project-id",
         default=None,
-        help="GCP Project ID (optional if supplied by --profile or resource name).",
+        help="GCP Project ID (optional if supplied by --target or resource name).",
     )
     parser.add_argument(
         "--location",
         default=None,
-        help="GCP Location (optional if supplied by --profile or resource name).",
+        help="GCP Location (optional if supplied by --target or resource name).",
     )
     parser.add_argument(
-        "--profile",
+        "--target",
         default=None,
         help=(
-            "Runtime profile name (.cxas/profiles/<name>.yml) or file path. "
-            "Falls back to CXAS_PROFILE env var."
+            "Runtime profile name (.cxas/targets/<name>.yml) or file path. "
+            "Falls back to CXAS_TARGET env var."
         ),
     )
 
@@ -58,7 +58,7 @@ def _resolve_apps_client(
 ) -> tuple[Apps, Any]:
     profile = None
     try:
-        profile = load_profile(getattr(args, "profile", None))
+        profile = load_profile(getattr(args, "target", None))
     except ProfileError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -76,7 +76,7 @@ def _resolve_apps_client(
     if not project_id or not location:
         print(
             "Error: Could not determine project_id or location. Provide "
-            "--project-id and --location, or --profile.",
+            "--project-id and --location, or --target.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -120,7 +120,7 @@ def workspace_up_cmd(args: argparse.Namespace) -> None:
             location=getattr(args, "location", None),
             branch=getattr(args, "branch", None),
             name=getattr(args, "name", None),
-            profile=getattr(args, "profile", None),
+            profile=getattr(args, "target", None),
             team=getattr(args, "team", None),
             ttl_days=getattr(args, "ttl_days", ws.DEFAULT_TTL_DAYS),
             env_file=getattr(args, "env_file", None),
@@ -143,7 +143,7 @@ def workspace_up_cmd(args: argparse.Namespace) -> None:
     print(f"  expires: {result.expiry}")
     if result.profile_path:
         print(f"  profile: {result.profile_path}")
-        print(f"  export:  export CXAS_PROFILE={result.profile_path.stem}")
+        print(f"  export:  export CXAS_TARGET={result.profile_path.stem}")
 
 
 def workspace_list_cmd(args: argparse.Namespace) -> None:
@@ -217,7 +217,7 @@ def workspace_down_cmd(args: argparse.Namespace) -> None:
     if not identifier:
         print(
             "Error: Could not determine workspace to delete. Pass a workspace "
-            "name, --pr <num>, --branch <name>, or --profile.",
+            "name, --pr <num>, --branch <name>, or --target.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -385,13 +385,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--no-env-file",
         action="store_true",
         default=False,
-        help="Do not inherit env_file from --profile (avoids shared dev backends).",
+        help="Do not inherit env_file from --target (avoids shared dev backends).",
     )
     p_up.add_argument(
         "--no-write-profile",
         action="store_true",
         default=False,
-        help="Do not write .cxas/profiles/ws-<branch>.local.yml.",
+        help="Do not write .cxas/targets/ws-<branch>.local.yml.",
     )
     _add_project_location_profile_args(p_up)
     p_up.set_defaults(func=workspace_up_cmd)

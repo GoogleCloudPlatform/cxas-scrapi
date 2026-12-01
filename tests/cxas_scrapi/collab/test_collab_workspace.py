@@ -185,7 +185,7 @@ def test_workspace_up_idempotent_creates_updates_and_writes_ws_local_yml(
         json.dumps({"displayName": "Base App", "rootAgent": "root"}),
         encoding="utf-8",
     )
-    pdir = tmp_path / ".cxas" / "profiles"
+    pdir = tmp_path / ".cxas" / "targets"
     pdir.mkdir(parents=True)
     (pdir / "dev.yml").write_text(
         yaml.safe_dump(
@@ -288,7 +288,7 @@ def test_workspace_up_without_profile_pins_display_name_and_respects_cxas_profil
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With profile=None, staging & ws.local.yml must still pin displayName;
-    with CXAS_PROFILE set, workspace_up must inherit it."""
+    with CXAS_TARGET set, workspace_up must inherit it."""
     (tmp_path / ".git").mkdir()
     app_dir = tmp_path / "agent"
     app_dir.mkdir()
@@ -297,7 +297,7 @@ def test_workspace_up_without_profile_pins_display_name_and_respects_cxas_profil
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_PROFILE", raising=False)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
 
     ws_app_name = "projects/p1/locations/us/apps/ws-999"
     state: dict[str, Any] = {"metadata": {}, "etag": "e1"}
@@ -340,8 +340,8 @@ def test_workspace_up_without_profile_pins_display_name_and_respects_cxas_profil
     written = yaml.safe_load(res.profile_path.read_text(encoding="utf-8"))
     assert written["overrides"]["app.json"]["displayName"] == "ws-custom"
 
-    # Now set CXAS_PROFILE=envdev and omit profile= arg; project/location come from it
-    pdir = tmp_path / ".cxas" / "profiles"
+    # Now set CXAS_TARGET=envdev and omit profile= arg; project/location come from it
+    pdir = tmp_path / ".cxas" / "targets"
     (pdir / "envdev.yml").write_text(
         yaml.safe_dump(
             {
@@ -354,7 +354,7 @@ def test_workspace_up_without_profile_pins_display_name_and_respects_cxas_profil
         ),
         encoding="utf-8",
     )
-    monkeypatch.setenv("CXAS_PROFILE", "envdev")
+    monkeypatch.setenv("CXAS_TARGET", "envdev")
     with mock.patch("cxas_scrapi.cli.app._app_push", side_effect=_fake_push):
         res_env = ws.workspace_up(
             name="ws-from-env",
@@ -471,7 +471,7 @@ def test_workspace_up_env_file_isolation_and_parallel_branches(
     dev_env = envs_dir / "env-dev.json"
     dev_env.write_text("{}", encoding="utf-8")
 
-    pdir = tmp_path / ".cxas" / "profiles"
+    pdir = tmp_path / ".cxas" / "targets"
     pdir.mkdir(parents=True)
     (pdir / "dev.yml").write_text(
         yaml.safe_dump(

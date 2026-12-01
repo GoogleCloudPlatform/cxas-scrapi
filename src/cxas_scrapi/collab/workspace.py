@@ -482,7 +482,7 @@ def _write_ws_local_profile(
     env_file: str | None,
     base_profile: ResolvedProfile | None,
 ) -> Path:
-    """Emit gitignored ``.cxas/profiles/ws.local.yml`` for the workspace."""
+    """Emit gitignored ``.cxas/targets/ws.local.yml`` for the workspace."""
     payload: dict[str, Any] = {
         "protected": False,
         "description": f"Ephemeral workspace '{display_name}' (auto-generated)",
@@ -503,7 +503,7 @@ def _write_ws_local_profile(
         else {}
     )
     # Always keep the workspace displayName so subsequent
-    # `cxas push --profile ws.local` never renames the workspace back to
+    # `cxas push --target ws.local` never renames the workspace back to
     # tracked app.json's displayName.
     updated_cfg = False
     for cfg_name in ("app.json", "app.yaml"):
@@ -560,7 +560,7 @@ def workspace_up(
     if not eff_project_id or not eff_location:
         raise ValueError(
             "project_id and location are required (pass --project-id / "
-            "--location or --profile)."
+            "--location or --target)."
         )
 
     eff_app_dir = (

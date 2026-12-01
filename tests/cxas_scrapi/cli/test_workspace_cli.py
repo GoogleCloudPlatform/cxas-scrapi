@@ -42,7 +42,7 @@ def test_workspace_parser_subcommands() -> None:
         [
             "workspace",
             "up",
-            "--profile",
+            "--target",
             "dev",
             "--ttl-days",
             "7",
@@ -51,7 +51,7 @@ def test_workspace_parser_subcommands() -> None:
     )
     assert up_args.command == "workspace"
     assert up_args.workspace_command == "up"
-    assert up_args.profile == "dev"
+    assert up_args.target == "dev"
     assert up_args.ttl_days == 7.0
     assert up_args.no_env_file is True
 
@@ -140,7 +140,7 @@ def test_workspace_list_down_and_cleanup_cli(
                 json=True,
                 project_id="test-proj",
                 location="us",
-                profile=None,
+                target=None,
             )
         )
         listed = json.loads(capsys.readouterr().out)
@@ -157,7 +157,7 @@ def test_workspace_list_down_and_cleanup_cli(
                     yes=True,
                     project_id="test-proj",
                     location="us",
-                    profile=None,
+                    target=None,
                 )
             )
         assert excinfo.value.code == 1
@@ -175,7 +175,7 @@ def test_workspace_list_down_and_cleanup_cli(
                 yes=True,
                 project_id="test-proj",
                 location="us",
-                profile=None,
+                target=None,
             )
         )
         out = capsys.readouterr().out
@@ -195,7 +195,7 @@ def test_workspace_list_down_and_cleanup_cli(
                 yes=True,
                 project_id="test-proj",
                 location="us",
-                profile=None,
+                target=None,
             )
         )
         assert fake_apps.delete_app.call_count == 2
@@ -213,7 +213,7 @@ def test_workspace_up_cmd_prints_summary(
         branch="feat/1",
         team="core",
         expiry="2026-12-08T00:00:00Z",
-        profile_path=tmp_path / ".cxas" / "profiles" / "ws-feat-1.local.yml",
+        profile_path=tmp_path / ".cxas" / "targets" / "ws-feat-1.local.yml",
     )
     with mock.patch(
         "cxas_scrapi.collab.workspace.workspace_up", return_value=fake_res
@@ -225,16 +225,16 @@ def test_workspace_up_cmd_prints_summary(
                 location="us",
                 branch=None,
                 name=None,
-                profile=None,
+                target=None,
                 team="core",
                 ttl_days=14.0,
                 env_file=None,
                 no_env_file=False,
-                no_write_profile=False,
+                no_write_target=False,
             )
         )
     out = capsys.readouterr().out
     assert "Workspace created:" in out
     assert "ws/alice/feat-1" in out
     assert "ws-feat-1.local.yml" in out
-    assert "export CXAS_PROFILE=ws-feat-1.local" in out
+    assert "export CXAS_TARGET=ws-feat-1.local" in out
