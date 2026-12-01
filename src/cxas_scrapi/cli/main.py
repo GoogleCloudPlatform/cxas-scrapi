@@ -50,7 +50,7 @@ from cxas_scrapi.utils.feature_flags import (
 )
 
 DEFAULT_MODEL = "gemini-3.1-flash-live"
-_EXPERIMENTAL_PROFILE_COMMANDS: tuple[str, ...] = ("build", "package")
+_EXPERIMENTAL_PROFILE_COMMANDS: tuple[str, ...] = ("build", "package", "lock")
 
 
 class _CxasArgumentParser(argparse.ArgumentParser):

@@ -164,6 +164,38 @@ deployment to the created version:
 cxas push --archive dist/profile_1_web.zip --to my-ces-app [--deployment <id>]
 ```
 
+### Lockfiles (`cxas lock`, `cxas build --write-locks`)
+
+A lockfile (`<app>.lock.json`) records, for every logical CES resource in an
+app directory (`app`, `agents/<name>`, `tools/<name>`, `guardrails/<name>`,
+`toolsets/<name>`), its canonical volatile-stripped JSON and SHA-256, plus a
+`bundle_sha256` over all resource hashes. Two app directories lock identically
+when CES would treat them as the same content, so lockfiles are a stable,
+reviewable fingerprint of what was built or pushed:
+
+```bash
+# Lock any built or exported app directory (writes dist/profile_1/web.lock.json)
+cxas lock --app-dir dist/profile_1/web
+
+# Or emit one sibling lockfile per member while building
+cxas build --core-dir core/ --manifests-dir manifests/ --env prod --out dist/ \
+  --all --write-locks
+```
+
+Normalization mirrors what CES does on export: server envelope fields
+(`name`, `etag`, `createTime`, `updateTime`, `uuid`) are stripped, protobuf
+`snake_case` keys are canonicalized to `lowerCamelCase`, proto3 defaults
+(`false`, `null`, `[]`, `{}`) are dropped, reference lists CES sorts (`tools`,
+`childAgents`, `guardrails`, `toolsets`) and `variableDeclarations` are
+ordered, `displayName` / `locked` and the server-default `loggingSettings`
+are ignored on `app.json`, OpenAPI `servers[].url` values are replaced by
+the CES `$env_var` placeholder (with the concrete URL taken from
+`environment.json`), Python tool descriptions expanded from docstrings are
+folded back to their summary line, and shared `python_lib` bundles in
+callback/tool entrypoints are stripped and recorded by digest so bundled
+and `--native-python-env` builds lock identically. Lockfile readers reject
+symlinks, path traversal in resource IDs, and `bundle_sha256` mismatches.
+
 **YAML parsing and serialization**: `cxas build` parses manifests and rendered
 YAML files with `Yaml12SafeLoader`, which changes PyYAML 1.1 boolean rules only
 (only `true`/`false` are booleans; unquoted `NO`, `no`, `yes`, `on`, and `off`

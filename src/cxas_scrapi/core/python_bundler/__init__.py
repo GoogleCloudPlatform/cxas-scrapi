@@ -25,8 +25,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.core.python_bundler._codec import (
+    EntrypointBundleInspection,
     SharedBundleInspection,
     bundle_shared_python,
+    inspect_entrypoint_bundle,
     inspect_shared_bundle,
     prepare_shared_python,
 )
@@ -118,12 +120,14 @@ __all__ = [
     "MAX_BUNDLE_BYTES_PER_FILE",
     "BundleDigestMismatchError",
     "BundleSizeError",
+    "EntrypointBundleInspection",
     "PythonBundleReport",
     "PythonBundlerError",
     "SharedBundleInspection",
     "SharedPythonIssue",
     "bundle_python_lib",
     "bundle_shared_python",
+    "inspect_entrypoint_bundle",
     "inspect_shared_bundle",
     "prepare_shared_python",
     "python_lib_hook",

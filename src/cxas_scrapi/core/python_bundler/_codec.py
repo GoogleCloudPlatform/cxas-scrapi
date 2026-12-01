@@ -21,7 +21,7 @@ import functools
 import hashlib
 import importlib.resources
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -80,6 +80,22 @@ class SharedBundleInspection:
     ancestor_packages: frozenset[str] = frozenset()
     unresolved_transitive: tuple[tuple[str, str, int], ...] = ()
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class EntrypointBundleInspection:
+    """Shared-bundle facts for one callback/tool entrypoint.
+
+    ``clean_source`` is the entrypoint with any ``_CXAS_SHARED_BUNDLE`` block
+    removed; ``digest`` is the canonical bundle digest (``None`` when the
+    entrypoint uses no shared modules); ``modules`` / ``packages`` describe
+    the bundled (or, for unbundled entrypoints, the resolvable) closure.
+    """
+
+    clean_source: str
+    digest: str | None = None
+    modules: dict[str, str] = field(default_factory=dict)
+    packages: frozenset[str] = frozenset()
 
 
 class _BundleScan(NamedTuple):
@@ -481,6 +497,63 @@ def inspect_shared_bundle(content: str, ep: Path) -> SharedBundleInspection:
         bundled_modules=frozenset(parsed_modules),
         ancestor_packages=frozenset(ancestors),
         unresolved_transitive=unresolved,
+    )
+
+
+def _inspect_unbundled_entrypoint(
+    raw_py: str, ep: Path, app_dir: Path
+) -> EntrypointBundleInspection:
+    available, _, packages, ns_packages = _load_available_modules(app_dir)
+    if not available:
+        return EntrypointBundleInspection(clean_source=raw_py)
+    try:
+        compile_python_source(raw_py.removeprefix("\ufeff"), str(ep))
+    except (SyntaxError, ValueError) as exc:
+        raise PythonBundlerError(
+            f"Entrypoint {ep} is not valid Python: {exc}"
+        ) from exc
+    module_closure, ns_closure = compute_dependency_closure(
+        raw_py, available, packages, ns_packages
+    )
+    if not module_closure and not ns_closure:
+        return EntrypointBundleInspection(clean_source=raw_py)
+    subset = {m: available[m] for m in module_closure}
+    digest = bundle_digest(
+        topo_sort_modules(subset, packages), packages, tuple(sorted(ns_closure))
+    )
+    return EntrypointBundleInspection(
+        clean_source=raw_py,
+        digest=digest,
+        modules=subset,
+        packages=frozenset(packages & module_closure),
+    )
+
+
+def inspect_entrypoint_bundle(
+    raw_py: str, ep: Path, *, app_dir: Path | None = None
+) -> EntrypointBundleInspection:
+    """Inspect an entrypoint for shared ``python_lib`` modules.
+
+    Bundled entrypoints have their ``_CXAS_SHARED_BUNDLE`` block verified
+    (raising :class:`BundleDigestMismatchError` on tampering) and stripped.
+    Unbundled entrypoints (``--native-python-env``) hash the matching
+    ``python_lib`` closure under ``app_dir`` so both modes yield the same
+    digest; without ``app_dir`` they report no bundle.
+    """
+    scan = _scan_bundle_ast(raw_py, ep)
+    if scan.error is not None:
+        raise BundleDigestMismatchError(scan.error)
+    if scan.node is None:
+        if app_dir is None:
+            return EntrypointBundleInspection(clean_source=raw_py)
+        return _inspect_unbundled_entrypoint(raw_py, ep, app_dir)
+    modules, packages, _ = _verify_bundle_node(raw_py, scan.node, ep)
+    digest, _, _, _ = _eval_header_assigns(scan.node, ep)
+    return EntrypointBundleInspection(
+        clean_source=_remove_existing_bundle(raw_py, ep),
+        digest=digest,
+        modules=modules,
+        packages=frozenset(packages),
     )
 
 

@@ -39,6 +39,7 @@ from cxas_scrapi.build.context import (
     StagingContext,
     record_provenance,
 )
+from cxas_scrapi.build.lockfile import write_lockfile
 from cxas_scrapi.build.manifest_writer import (
     write_build_manifest,
     write_deployment_manifest,
@@ -110,6 +111,7 @@ class BuildReport(BaseModel):
     out_dir: Path
     zip_path: Path | None = None
     manifest_path: Path | None = None
+    lockfile_path: Path | None = None
     warnings: list[str] = Field(default_factory=list)
     brand_variables: dict[str, Any] = Field(default_factory=dict)
 
@@ -476,6 +478,16 @@ def _create_staging_dir(out_dir: Path, created: list[Path]) -> Path:
         ) from exc
 
 
+def _attach_lockfiles(
+    reports: list[BuildReport], *, write_locks: bool
+) -> list[BuildReport]:
+    """Write one sibling ``<out>.lock.json`` per swapped-in build output."""
+    if write_locks:
+        for report in reports:
+            report.lockfile_path = write_lockfile(report.out_dir)
+    return reports
+
+
 def _build_targets(
     core_dir: Path,
     manifests: Manifests,
@@ -484,6 +496,7 @@ def _build_targets(
     package_zip: bool = False,
     hooks: RenderHooks,
     native_python_env: bool = False,
+    write_locks: bool = False,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -534,7 +547,9 @@ def _build_targets(
     for _out_dir, backup in swapped:
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
-    return [report for _, report in staged]
+    return _attach_lockfiles(
+        [report for _, report in staged], write_locks=write_locks
+    )
 
 
 def build_app(
@@ -548,6 +563,7 @@ def build_app(
     package_zip: bool = False,
     hooks: RenderHooks | None = None,
     native_python_env: bool = False,
+    write_locks: bool = False,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -561,6 +577,7 @@ def build_app(
         package_zip=package_zip,
         hooks=hooks or default_hooks(),
         native_python_env=native_python_env,
+        write_locks=write_locks,
     )[0]
 
 
@@ -573,6 +590,7 @@ def build_all(
     package_zip: bool = False,
     hooks: RenderHooks | None = None,
     native_python_env: bool = False,
+    write_locks: bool = False,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -597,6 +615,7 @@ def build_all(
         package_zip=package_zip,
         hooks=hooks or default_hooks(),
         native_python_env=native_python_env,
+        write_locks=write_locks,
     )
     prune_stale_build_outputs(
         out_root_path, {out_dir.resolve() for _, out_dir in targets}

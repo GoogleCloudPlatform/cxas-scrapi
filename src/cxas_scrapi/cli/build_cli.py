@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CLI subcommands for Profile-Based Build (`cxas build`) and `cxas package`."""
+"""CLI subcommands for Profile-Based Build (`build`, `package`, `lock`)."""
 
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ from cxas_scrapi.build.builder import (
     build_all,
     build_app,
 )
+from cxas_scrapi.build.bundle_io import BuildGateError
+from cxas_scrapi.build.lockfile import write_lockfile
 from cxas_scrapi.build.manifests import ManifestError, load_manifests
 from cxas_scrapi.core.contracts import ARTIFACT_DESCRIPTOR_SUFFIX
 from cxas_scrapi.core.hooks import PackageHookError
@@ -40,6 +42,8 @@ if TYPE_CHECKING:
 
 def _print_build_report(report: BuildReport) -> None:
     print(f"Built {report.profile_id} {report.channel} to {report.out_dir}")
+    if report.lockfile_path is not None:
+        print(f"  Lockfile: {report.lockfile_path}")
     for warning in report.warnings:
         print(f"  Warning: {warning}")
 
@@ -52,6 +56,7 @@ def _run_all_builds(args: argparse.Namespace) -> None:
         environment=args.env,
         package_zip=args.zip,
         native_python_env=getattr(args, "native_python_env", False),
+        write_locks=getattr(args, "write_locks", False),
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports]))
@@ -78,6 +83,7 @@ def _run_single_build(args: argparse.Namespace) -> None:
         out_dir=args.out,
         package_zip=args.zip,
         native_python_env=getattr(args, "native_python_env", False),
+        write_locks=getattr(args, "write_locks", False),
     )
     if args.json:
         print(report.model_dump_json())
@@ -92,9 +98,24 @@ def app_build(args: argparse.Namespace) -> None:
             _run_all_builds(args)
         else:
             _run_single_build(args)
-    except (BuildError, ManifestError, PackageHookError) as exc:
+    except (
+        BuildError,
+        BuildGateError,
+        ManifestError,
+        PackageHookError,
+    ) as exc:
         print(f"Build Error: {exc}", file=sys.stderr)
         sys.exit(1)
+
+
+def app_lock(args: argparse.Namespace) -> None:
+    """Write a normalized SHA-256 ``<app>.lock.json`` for an app directory."""
+    try:
+        out_lock = write_lockfile(args.app_dir, lockfile_path=args.lockfile)
+    except (BuildGateError, PackageHookError) as exc:
+        print(f"Lock Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"LOCKED {Path(args.app_dir).resolve().name} -> {out_lock}")
 
 
 def app_package(args: argparse.Namespace) -> None:
@@ -121,7 +142,7 @@ def app_package(args: argparse.Namespace) -> None:
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    """Register `build` and `package` subcommands on the root CLI parser."""
+    """Register `build`, `package` and `lock` subcommands on the root parser."""
     parser_build = subparsers.add_parser(
         "build",
         help="Build profile/channel CES apps from a core app and manifests.",
@@ -152,7 +173,28 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Synthesize pythonEnvFiles.yaml without mutating python_code.py.",
     )
+    parser_build.add_argument(
+        "--write-locks",
+        action="store_true",
+        help="Write a sibling <out>.lock.json lockfile for each built app.",
+    )
     parser_build.set_defaults(func=app_build)
+
+    parser_lock = subparsers.add_parser(
+        "lock",
+        help=(
+            "Write a canonical per-resource SHA-256 lockfile "
+            "(<app>.lock.json) for a CES app directory."
+        ),
+    )
+    parser_lock.add_argument(
+        "--app-dir", required=True, help="Built or exported CES app directory."
+    )
+    parser_lock.add_argument(
+        "--lockfile",
+        help="Lockfile path (default: sibling <app-dir>.lock.json).",
+    )
+    parser_lock.set_defaults(func=app_lock)
 
     parser_package = subparsers.add_parser(
         "package", help="Package an app directory into a deterministic ZIP."
