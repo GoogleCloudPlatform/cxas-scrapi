@@ -19,11 +19,11 @@ def graceful_end_session(
       conversation ends.
 
   Returns:
-    dict[str, Any]: Status of the goodbye.
+    dict[str, Any]: Session termination status.
   """
   message = (goodbye_message or "").strip() or DEFAULT_GOODBYE
-  tools.set_next_agent_actions({
+  context.state["next_agent_actions"] = {
       "customized_response": {"content": message, "disable_barge_in": True},
       "end_session": {"reason": "completed", "escalated": False},
-  })
+  }
   return {"status": "ending"}

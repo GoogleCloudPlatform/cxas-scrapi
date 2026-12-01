@@ -207,15 +207,16 @@ which makes the app hard to read, review and migrate.
 
 Group state by the tool that writes it:
 
-| Variable                                           | Written by                     | Sample                                                                                                                                           |
+| Variable                                           | Written by                     | Example / Starter                                                                                                                                |
 | -------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | one OBJECT per tool that writes several values     | only that tool                 | `order` (`lookup_order`), `zip_check` (`verify_order_zip`), `return_details` (`update_return_details`), `return_pickup` (`submit_return_pickup`) |
 | a flat variable for a tool that writes one value   | only that tool                 | `sms_disclosure_played`, `sms_summary_sent`, `canceled_order_id`, `mail_return_order_id`, `availability_order_id`                                |
-| flat routing, plumbing and keys other systems read | the skill's tools and callback | `current_playbook`, `current_task`, `next_agent_actions`, `played_greeting`, `pending_handoff_reason`, `handoff_summary`                         |
+| flat routing, plumbing and keys other systems read | the skill's tools and callback | `current_playbook`, `current_task`, `next_agent_actions`, `played_greeting`, `pending_handoff_reason` (plus optional keys like `handoff_summary`) |
 
-The number of objects is capped by the number of tools that write state, and
-the sample needs 15 variables instead of 21. Keys that another system reads
-as session parameters (reporting, telephony, the handoff summary) stay flat
+The number of objects is capped by the number of tools that write state (in the
+order-support example above, 15 variables instead of 21; the bundled generic
+starter ships just the 5 core variables). Keys that another system reads
+as session parameters (reporting, telephony, a handoff summary) stay flat
 and STRING, because `get_session_params` ignores objects and non-strings.
 
 Be deliberate about what goes in state at all. Store a value only when a
@@ -777,12 +778,13 @@ return a prose prompt. Instead:
    `pending_handoff_reason` from state and queues the transfer message and
    `end_session`.
 
-`execute_live_agent_handover` also takes a required `conversation_summary` (what
-the customer wanted, what was done, what's still open). The model already knows
-the conversation, so writing it costs a few dozen tokens on the transfer turn,
-and the representative doesn't have to ask the customer to start over. The
-sample stores it in the `handoff_summary` session variable; pass it on in
-whatever your contact center integration hands to the representative.
+`execute_live_agent_handover` can also take a `conversation_summary` when
+needed (what the customer wanted, what was done, what's still open). The model
+already knows the conversation, so writing it costs a few dozen tokens on the
+transfer turn, and the representative doesn't have to ask the customer to start
+over. Store it in a `handoff_summary` session variable if your contact center
+integration reads one; the generic starter keeps the 5 core variables and
+returns the summary/reason directly in the tool output.
 
 Not every limit has to end in a transfer. When the agent can carry on without
 the fact (a guest flow, a self-service link), have the tool count the attempts
@@ -791,21 +793,31 @@ and branch the step on the count instead of setting `pending_handoff_reason`.
 ## Dynamic tool hiding
 
 ```python
+TRANSFER_TOOLS = ("transfer_to_agent", "transferToAgent")
+
+
 def _handle_dynamic_tool_hiding(
     callback_context: CallbackContext, llm_request: LlmRequest
 ) -> Optional[LlmResponse]:
-  """Hides every tool that the rendered instruction doesn't mention."""
+  """Hides transfer tools and any tool not mentioned in the instruction."""
   config = llm_request.config
   if not (config and config.tools and config.system_instruction and config.system_instruction.parts):
     return None
-  instruction = config.system_instruction.parts[0].text
-  for func_decl in config.tools[0].function_declarations:
-    if re.search(rf"\b{re.escape(func_decl.name)}\b", instruction):
-      continue
-    if config.excluded_tools is None or func_decl.name not in config.excluded_tools:
-      config.hide_tool(func_decl.name)
+  instruction = config.system_instruction.parts[0].text or ""
+  for tool_decl in config.tools:
+    for func_decl in tool_decl.function_declarations or []:
+      if not func_decl.name:
+        continue
+      if func_decl.name not in TRANSFER_TOOLS and re.search(rf"\b{re.escape(func_decl.name)}\b", instruction):
+        continue
+      if config.excluded_tools is None or func_decl.name not in config.excluded_tools:
+        config.hide_tool(func_decl.name)
   return None
 ```
+
+- Always scan every `ToolDeclaration` in `config.tools` and hide
+  `TRANSFER_TOOLS` (`transfer_to_agent`, `transferToAgent`) even if guardrails
+  attached a `childAgents` transfer target.
 
 - Match on word boundaries. The built-in `end_session` is a substring of
   `graceful_end_session`; a substring check would expose it whenever the
@@ -906,7 +918,7 @@ handler, which plays the queued actions without calling the model:
 
 ```python
 def _handle_next_agent_actions(callback_context, llm_request):
-  """Plays what a tool queued with set_next_agent_actions, without calling the model."""
+  """Plays queued next_agent_actions without calling the model."""
   actions = callback_context.state.pop("next_agent_actions", None)
   if not actions:
     return None
@@ -916,6 +928,8 @@ def _handle_next_agent_actions(callback_context, llm_request):
   if end_session := actions.get("end_session"):
     # Part.from_end_session takes reason and escalated (not session_escalated).
     parts.append(Part.from_end_session(**end_session))
+    # Latch end_session so follow-up streaming calls cannot hit the model.
+    callback_context.state["next_agent_actions"] = {"end_session": end_session}
   return LlmResponse.from_parts(parts=parts)
 ```
 
@@ -1037,10 +1051,12 @@ can render and verify it.
   like the tool, first in `python_code.py` and helpers after it, or
   `cxas lint` warns (T004).
 
-- **Linter configuration:** The sample's `cxaslint.yaml` turns off four lint
-  rules that don't fit this design (I001, T001, T011, I012), with the reason
-  next to each. Keep it in the app directory; every other rule stays on, apart
-  from per-file entries like the `current_date` one above.
+- **Linter configuration:** The starter's `cxaslint.yaml` turns off rules that
+  don't fit this design (`I001`, `T001`, `T011`, `I012`, `A007`, `A009`,
+  `T014`, with the reason next to each) and configures `options.V105.ignore` for
+  framework keys (`current_task`, `pending_handoff_reason`, `next_agent_actions`).
+  Keep it in the app directory; every other rule stays on, apart from per-file
+  entries like the `current_date` one above.
 
 - **Deployment propagation:** After `cxas push`, wait about a minute before
   testing. `cxas push` doesn't change an existing app's display name; rename
@@ -1048,25 +1064,23 @@ can render and verify it.
 
 ## Sample agent
 
-`resources/sample-agent` is an online store support agent with one root agent,
-`Support_Agent`, on `gemini-composite-v2`.
+`resources/sample-agent` is a generic, domain-agnostic starter with one root
+agent, `Support_Agent`, on `gemini-composite-v2`:
 
-| Playbook        | Task                     | Tools the task uses                                                                 |
-| --------------- | ------------------------ | ----------------------------------------------------------------------------------- |
-| `order_support` | `check_order_status`     | none (details come from `verify_order_zip`)                                         |
-| `order_support` | `cancel_order`           | `submit_cancellation`                                                               |
-| `order_support` | `text_order_summary`     | `play_sms_legal_disclosure`, `send_sms_summary`                                     |
-| `returns`       | `start_mail_return`      | `create_mail_return`                                                                |
-| `returns`       | `schedule_return_pickup` | `update_return_details`, `check_return_pickup_availability`, `submit_return_pickup` |
+| Playbook     | Task                    | Tools the task uses           |
+| ------------ | ----------------------- | ----------------------------- |
+| `live_agent` | `live_agent_escalation` | `execute_live_agent_handover` |
 
-Every task starts in `<identify_order>` with `lookup_order` and
-`verify_order_zip`, and `lookup_order` stays visible in `<playbook_rules>`
-afterwards. `open_playbook`, `graceful_end_session`, and
-`execute_live_agent_handover` are always visible, and `load_task` appears once a
-playbook is open. Two non-matching ZIP codes in one conversation hand the
-customer to a representative. `lookup_order` uses sample data:
+Registered tools (6): `open_playbook`, `graceful_end_session`, and
+`execute_live_agent_handover` are always visible (from `<playbook_list>` and
+`<anytime_actions>`); `load_task` appears once a playbook is open;
+`set_next_agent_actions` (compatibility helper) and `end_session` stay hidden
+from the model (along with `TRANSFER_TOOLS`). `_handle_next_agent_actions` also
+latches `end_session` in `next_agent_actions` so follow-up streaming calls
+cannot hit the model.
 
-- Order `1001`: `Processing` (wireless headphones, ZIP `94043`)
-- Order `1002`: `Shipped` (coffee grinder, ZIP `98101`)
-- Order `1003`: `Delivered` (desk lamp, ZIP `10001`)
-- Order `1004`: `Delivered` (running shoes, ZIP `60601`)
+Declared variables (5): `current_playbook` (`STRING`), `current_task`
+(`STRING`), `next_agent_actions` (`OBJECT`), `played_greeting` (`BOOLEAN`), and
+`pending_handoff_reason` (`STRING`). Add your domain playbooks, tasks, tools,
+and grouped `OBJECT` variables directly on top of this starter without deleting
+any retail code.

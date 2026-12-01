@@ -6,11 +6,11 @@ description: >-
   center agent: one root agent, Jinja progressive disclosure (playbooks and
   tasks loaded through open_playbook and load_task, dynamic tool hiding) and
   deterministic actions (greeting, verbatim text, goodbye and live agent
-  handoff through set_next_agent_actions). Ships a working sample agent to
-  start from. Use when creating a new CXAS agent, adding playbooks, tasks or
-  tools to an agent built this way, replacing a steering agent with
-  sub-agents or a single big prompt, or finding out why such an agent sees or
-  calls the wrong tool.
+  handoff through `next_agent_actions`). Ships a generic 6-tool / 5-variable
+  starter agent to build from. Use when creating a new CXAS agent, adding
+  playbooks, tasks or tools to an agent built this way, replacing a steering
+  agent with sub-agents or a single big prompt, or finding out why such an
+  agent sees or calls the wrong tool.
 ---
 
 # CXAS self-steering agent
@@ -23,10 +23,11 @@ the agent steers itself. Progressive disclosure and deterministic actions are
 the two main techniques, built from a Jinja instruction template, Python tools,
 session state and one small callback on top of the loop CXAS runs.
 
-The skill bundles a working sample agent
-([resources/sample-agent](resources/sample-agent)) and these scripts:
+The skill bundles a generic starter agent
+([resources/sample-agent](resources/sample-agent)) with 6 registered tools and
+5 declared variables (no domain-specific tools to delete) and these scripts:
 
-- `scripts/scaffold_from_sample.py` copies the sample into a new app
+- `scripts/scaffold_from_sample.py` copies the starter into a new app
   directory.
 - `scripts/check_tool_visibility.py` renders the instruction for every
   playbook and task, lists the tools the model can see, and catches template
@@ -66,7 +67,10 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
    validate argument formats (digit count, date format) in tool code.
 1. **One root agent, no sub-agents.** A sub-agent handoff reaches the model as
    `transfer_to_agent(agent_name: "...")` plus history lines like `[Other Agent] said: ...`, so the model announces "transfers" the customer never
-   asked about. Keep one agent and swap task instructions inside it.
+   asked about. Keep one agent and swap task instructions inside it. If the
+   app attaches platform guardrails with a `transferAgent` in `childAgents`,
+   keep `transfer_to_agent` and `transferToAgent` hidden in the callback so
+   the root model cannot call them directly.
 1. **Progressive disclosure.** `instruction.txt` is a series of flat top-level
    blocks, static ones first: `<role>`, `<constraints>`,
    `<anytime_actions>` and `<playbook_list>`. Then come the blocks that depend
@@ -281,18 +285,21 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
    tools for the loaded task..." rule at the end of `<task_list>`.
 1. **Deterministic actions only where they matter.** Use code for the greeting,
    for text that must be word for word (a tool that sets a state flag and
-   queues a `customized_response` through `set_next_agent_actions`), and for
-   the goodbye and live agent handoff (a tool that queues the message together
-   with `end_session`). The model still decides when to call the tool, the
-   result says what happened, and the text lands in the history as the agent's
-   own reply. A tool never returns text for the model to repeat (`phrase`,
-   `script`, "say it exactly as returned"), and only the goodbye and handoff
-   tools queue `end_session`. Don't chain workflow steps inside tools or switch
-   `current_task` from code; later turns can't explain actions their
+   writes `context.state["next_agent_actions"]` directly, or calls
+   `tools.set_next_agent_actions` as a compatibility helper), and for the
+   goodbye and live agent handoff (a tool that queues the message together
+   with `end_session`, which `_handle_next_agent_actions` latches across
+   follow-up streaming calls). The model still decides when to call the tool,
+   the result says what happened, and the text lands in the history as the
+   agent's own reply. A tool never returns text for the model to repeat
+   (`phrase`, `script`, "say it exactly as returned"), and only the goodbye and
+   handoff tools queue `end_session`. Don't chain workflow steps inside tools
+   or switch `current_task` from code; later turns can't explain actions their
    instructions don't mention.
 1. **One small callback.** A single `before_model_callback` runs
    `_handle_next_agent_actions`, `_handle_initial_greeting`, and
-   `_handle_dynamic_tool_hiding`, in that order. Never add
+   `_handle_dynamic_tool_hiding`, in that order (scanning all `config.tools`
+   declarations and hiding `TRANSFER_TOOLS` too). Never add
    `after_model_callbacks` to inspect or rewrite model replies, and never
    append dynamic rule blocks to `system_instruction` in
    `before_model_callback` (gate rules with `{{% if ... %}}` in
@@ -324,14 +331,13 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
 1. Edit `agents/<Root_Agent_Name>/instruction.txt`. Keep the blocks, their
    order and their tag names (`<role>`, `<constraints>`,
    `<anytime_actions>`, `<playbook_list>`, `<task_list>`, `<status>`,
-   `<pending_handoff>`, the shared prerequisite block (`<identify_order>` in
-   the sample; rename it for your record, or drop it if tasks share no steps),
+   `<pending_handoff>`, any shared prerequisite block when tasks share steps,
    `<playbook_rules>`, and one `<task name="...">` block per task with
    `<task_rules>`, `<collected>` and `<current_step>` inside) but rewrite their
    content for the new agent: the business and use cases in `<role>`,
    `Today's date is {{current_date}}.` in `<status>` if anything depends on
    dates, its rules in `<constraints>`, and your playbooks, tasks and step
-   chains in place of the sample's. Also change `GREETING` in
+   chains. Also change `GREETING` in
    `agents/<Root_Agent_Name>/before_model_callbacks/before_model_callbacks_01/python_code.py`
    and the `description` in `agents/<Root_Agent_Name>/<Root_Agent_Name>.json`.
 
@@ -340,25 +346,17 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
    in `tools/load_task/python_function/python_code.py`. Replace the sample's
    `rationale` examples in both docstrings with ones from your domain.
 
-1. Replace the sample's domain tools. Delete `lookup_order`,
-   `verify_order_zip`, `submit_cancellation`, `play_sms_legal_disclosure`,
-   `send_sms_summary`, `create_mail_return`,
-   `check_return_pickup_availability`, `update_return_details`, and
-   `submit_return_pickup` from `tools/` and from the root agent JSON's `tools`
-   list. In `app.json`, delete the sample's domain variables (`order`,
-   `zip_check`, `sms_disclosure_played`, `sms_summary_sent`,
-   `canceled_order_id`, `mail_return_order_id`, `availability_order_id`,
-   `return_details` and `return_pickup`) and declare your tools' state the
-   same way: one OBJECT per tool that writes several values, a flat variable
-   for a tool that writes one. Keep `open_playbook`, `load_task`,
-   `graceful_end_session`,
-   `execute_live_agent_handover`, `set_next_agent_actions`, and `end_session`,
-   and the `current_playbook`, `current_task`, `next_agent_actions`,
-   `played_greeting`, `pending_handoff_reason`, and `handoff_summary`
-   variables. Reword the docstring and default message of
-   `execute_live_agent_handover` if the handoff goes to someone other than a
-   representative. Write each new tool in the same shape as a sample tool
-   (`tools/<name>/python_function/python_code.py` plus
+1. Add your domain tools and variables on top of the generic starter (there are
+   no retail tools or variables to delete). Keep `open_playbook`, `load_task`,
+   `graceful_end_session`, `execute_live_agent_handover`,
+   `set_next_agent_actions`, and `end_session`, along with the 5 starter
+   variables (`current_playbook`, `current_task`, `next_agent_actions`,
+   `played_greeting`, and `pending_handoff_reason`). Declare your tools' state
+   the same way: one OBJECT per tool that writes several values, a flat
+   variable for a tool that writes one. Reword the docstring and default
+   message of `execute_live_agent_handover` if the handoff goes to someone
+   other than a representative. Write each new tool in the same shape as a
+   sample tool (`tools/<name>/python_function/python_code.py` plus
    `tools/<name>/<name>.json`, entry function first), add it to the `tools`
    list, and declare every state variable and object property it reads or
    writes in `app.json` `variableDeclarations`. Then sync the descriptions:
@@ -475,9 +473,9 @@ instruction, the visible tool declarations, and `llm_request.contents`.
 
 ## Checklist
 
-- [ ] The root agent has no child agents and no `afterModelCallbacks`.
-- [ ] For a new agent, none of the sample's order or return tools or variables
-  are left, and `GREETING`, the agent `description` and `<role>` describe it.
+- [ ] The root agent has no `afterModelCallbacks`, and `GREETING`, the agent
+  `description`, `<role>`, `<playbook_list>`, `<task_list>`, and domain
+  `<task>` blocks are customized for the agent.
 - [ ] `VALID_PLAYBOOKS` and `PLAYBOOK_TASKS` match the instruction exactly,
   and `<playbook_list>` and `<task_list>` stay visible while a task is loaded.
 - [ ] Only `open_playbook` and the tools named in `<anytime_actions>` are

@@ -1,10 +1,7 @@
 # pylint: disable=missing-module-docstring,undefined-variable,unused-argument
 from typing import Any
 
-VALID_PLAYBOOKS = (
-    "order_support",
-    "returns",
-)
+VALID_PLAYBOOKS = ("live_agent",)
 
 
 def open_playbook(playbook_name: str, rationale: str) -> dict[str, Any]:
@@ -16,12 +13,11 @@ def open_playbook(playbook_name: str, rationale: str) -> dict[str, Any]:
     rationale (str): Why this playbook is being opened. Kept in the conversation
       history so later turns know what prompted it. One short sentence (max 15
       words) stating the customer's need or the tool result that led here, e.g.
-      "Customer wants to know when their order will arrive." Do not restate the
+      "Customer wants to speak with a representative." Do not restate the
       playbook name or include personal data.
 
   Returns:
-    dict[str, Any]: Status and the opened playbook, or valid_playbooks on an
-      unknown playbook name.
+    dict[str, Any]: Status and opened playbook, or valid playbooks on error.
   """
   name = playbook_name.strip()
   if name not in VALID_PLAYBOOKS:
@@ -33,7 +29,4 @@ def open_playbook(playbook_name: str, rationale: str) -> dict[str, Any]:
 
   context.state["current_playbook"] = name
   context.state["current_task"] = ""
-  return {
-      "status": "ok",
-      "current_playbook": name,
-  }
+  return {"status": "ok", "current_playbook": name}
