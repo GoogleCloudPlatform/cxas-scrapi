@@ -540,7 +540,7 @@ def run_eval(args: argparse.Namespace) -> None:
 
     try:
         runtime = resolve_runtime_config(
-            getattr(args, "profile", None),
+            getattr(args, "target", None),
             cli_overrides={
                 "app_name": getattr(args, "app_name", None),
                 "modality": getattr(args, "modality", None),
@@ -564,7 +564,7 @@ def run_eval(args: argparse.Namespace) -> None:
     if not getattr(args, "app_name", None):
         print(
             "Error: --app-name is required (or configure 'target' in a "
-            "--profile / CXAS_PROFILE).",
+            "--target / CXAS_TARGET).",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -852,7 +852,7 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
 
     try:
         runtime = resolve_runtime_config(
-            getattr(args, "profile", None),
+            getattr(args, "target", None),
             cli_overrides={
                 "app_name": getattr(args, "app_name", None),
                 "app_dir": getattr(args, "app_dir", None),
@@ -1233,7 +1233,7 @@ def ci_test(args: argparse.Namespace) -> None:
 
     try:
         runtime = resolve_runtime_config(
-            getattr(args, "profile", None),
+            getattr(args, "target", None),
             cli_overrides={
                 "project_id": getattr(args, "project_id", None),
                 "location": getattr(args, "location", None),
@@ -1263,7 +1263,7 @@ def ci_test(args: argparse.Namespace) -> None:
     ):
         print(
             "Error: --project-id and --location are required (or configure "
-            "'target' in a --profile / CXAS_PROFILE).",
+            "'target' in a --target / CXAS_TARGET).",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1685,7 +1685,7 @@ def deployments_promote(args: argparse.Namespace) -> None:
 
     profile = None
     try:
-        profile = load_profile(getattr(args, "profile", None))
+        profile = load_profile(getattr(args, "target", None))
         guard_protected_mutation(
             profile,
             command="deployments promote",
@@ -1782,7 +1782,7 @@ def deployments_promote(args: argparse.Namespace) -> None:
         location=None,
         create_version=True,
         version_description=f"Promote {time.strftime('%Y%m%d%H%M%S')}",
-        profile=str(profile.source_path) if profile is not None else None,
+        target=str(profile.source_path) if profile is not None else None,
         allow_protected=True,
     )
 
@@ -1907,13 +1907,13 @@ def get_parser() -> argparse.ArgumentParser:
         *,
         include_allow_protected: bool = False,
     ) -> None:
-        """Helper to add --profile (and optionally --allow-protected)."""
+        """Helper to add --target (and optionally --allow-protected)."""
         subparser.add_argument(
-            "--profile",
+            "--target",
             default=None,
             help=(
-                "Runtime profile name (.cxas/profiles/<name>.yml) or file path. "
-                "Falls back to CXAS_PROFILE env var."
+                "Runtime profile name (.cxas/targets/<name>.yml) or file path. "
+                "Falls back to CXAS_TARGET env var."
             ),
         )
         if include_allow_protected:
@@ -2021,7 +2021,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     e2e_group.add_argument(
-        "--profile",
+        "--target",
         choices=["standard", "direct", "custom"],
         default="standard",
         help=(
@@ -3134,7 +3134,7 @@ def get_parser() -> argparse.ArgumentParser:
         "app",
         nargs="?",
         default=None,
-        help="App Resource Name or Display Name (optional when using --profile).",
+        help="App Resource Name or Display Name (optional when using --target).",
     )
     parser_pull.add_argument(
         "--target-dir", default=".", help="Directory to extract to."
@@ -3167,11 +3167,11 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     parser_pull.add_argument(
-        "--accept-profile-overrides",
+        "--accept-target-overrides",
         action="store_true",
         default=False,
         help=(
-            "When pulling with --profile, allow remote values to overwrite "
+            "When pulling with --target, allow remote values to overwrite "
             "keys managed by overrides.app.json / app.yaml instead of "
             "preserving local tracked values."
         ),
@@ -3233,15 +3233,6 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     attach_hot_patch_args(parser_push)
-    parser_push.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=False,
-        help=(
-            "Print resolved target, env file, and unified config diffs "
-            "without calling CES."
-        ),
-    )
     _add_profile_args(parser_push, include_allow_protected=True)
     parser_push.set_defaults(func=app_push)
 
