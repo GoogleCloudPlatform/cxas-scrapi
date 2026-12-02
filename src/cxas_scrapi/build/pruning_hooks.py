@@ -20,16 +20,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any
 
-from cxas_scrapi.build.context import RenderHooks, StagingContext
-from cxas_scrapi.build.resource_pruning import (
-    AGENT_PRUNE_MARKERS,
+from cxas_scrapi.build.context import ConfigMap, RenderHooks, StagingContext
+from cxas_scrapi.build.resource_identity import (
     ResourceIdentity,
     assert_rendered_resource_not_disabled,
     is_resource_config_file,
+    read_config_data,
+    render_string_for_path,
+)
+from cxas_scrapi.build.resource_pruning import (
+    AGENT_PRUNE_MARKERS,
     prune_agent_config_refs,
     prune_env_section,
     prune_resource_dir,
-    read_config_data,
     validate_entry_agent,
 )
 from cxas_scrapi.build.template_engine import (
@@ -47,6 +50,8 @@ __all__ = ["PruningContext", "pruning_hooks"]
 
 _COND_START = "{@start"
 _COND_END = "{@end"
+_COLLECTION_AGENTS = "agents"
+_COLLECTION_TOOLS = "tools"
 
 
 @dataclass(kw_only=True)
@@ -58,10 +63,6 @@ class PruningContext(StagingContext):
         default_factory=dict
     )
     surviving_agents: frozenset[str] = frozenset()
-
-
-def _has_conditionals(text: str) -> bool:
-    return _COND_START in text or _COND_END in text
 
 
 def _pctx(ctx: StagingContext) -> PruningContext:
@@ -84,14 +85,22 @@ def _prepare_staging(ctx: StagingContext) -> StagingContext:
     )
     exp: dict[Path, ResourceIdentity] = {}
     dis_t, _ = prune_resource_dir(
-        ctx.staging_dir, set(caps.disabled_tools), "tools", prelim, exp
+        ctx.staging_dir,
+        set(caps.disabled_tools),
+        _COLLECTION_TOOLS,
+        prelim,
+        exp,
     )
     dis_a, surv = prune_resource_dir(
-        ctx.staging_dir, set(caps.disabled_agents), "agents", prelim, exp
+        ctx.staging_dir,
+        set(caps.disabled_agents),
+        _COLLECTION_AGENTS,
+        prelim,
+        exp,
     )
     renderer = prelim.with_predicates(
-        lambda a: not matches_resource_ref(a, dis_a, "agents"),
-        lambda a: not matches_resource_ref(a, dis_t, "tools"),
+        lambda a: not matches_resource_ref(a, dis_a, _COLLECTION_AGENTS),
+        lambda a: not matches_resource_ref(a, dis_t, _COLLECTION_TOOLS),
         disabled_agents=dis_a,
         disabled_tools=dis_t,
     )
@@ -110,28 +119,26 @@ def _prepare_staging(ctx: StagingContext) -> StagingContext:
 
 
 def _prepare_env_json(
-    prepared: dict[str, Any], path: Path, ctx: StagingContext
-) -> dict[str, Any]:
+    prepared: ConfigMap, path: Path, ctx: StagingContext
+) -> ConfigMap:
     renderer = _pctx(ctx).renderer
-    active = {
-        c
-        for c, d in (
-            ("agents", renderer.disabled_agents),
-            ("tools", renderer.disabled_tools),
+    disabled_sections: set[str] = set()
+    if renderer.disabled_agents:
+        disabled_sections.add(_COLLECTION_AGENTS)
+    if renderer.disabled_tools:
+        disabled_sections.add(_COLLECTION_TOOLS)
+    if not disabled_sections:
+        return prepared
+    for raw_k, raw_v in prepared.items():
+        rendered_k = (
+            render_string_for_path(renderer, raw_k, path)
+            if isinstance(raw_k, str)
+            else raw_k
         )
-        if d
-    }
-    for raw_k, raw_v in list(prepared.items()):
-        try:
-            rk = (
-                renderer.render_string(raw_k)
-                if isinstance(raw_k, str)
-                else raw_k
+        if isinstance(rendered_k, str) and rendered_k in disabled_sections:
+            prepared[raw_k] = prune_env_section(
+                raw_v, rendered_k, path, renderer
             )
-        except BuildError as exc:
-            raise BuildError(f"{path}: {exc}") from exc
-        if isinstance(rk, str) and rk in active:
-            prepared[raw_k] = prune_env_section(raw_v, rk, path, renderer)
     return prepared
 
 
@@ -140,13 +147,13 @@ def _load_yaml(path: Path, _text: str, ctx: StagingContext) -> Any:
 
 
 def _yaml_needs_render(text: str, _rel: Path, _ctx: StagingContext) -> bool:
-    return _has_conditionals(text)
+    return _COND_START in text or _COND_END in text
 
 
 def _yaml_needs_inspection(text: str, rel: Path, ctx: StagingContext) -> bool:
     renderer = _pctx(ctx).renderer
     return (
-        is_resource_config_file(rel, "agents")
+        is_resource_config_file(rel, _COLLECTION_AGENTS)
         and bool(renderer.disabled_agents or renderer.disabled_tools)
         and any(k in text for k in AGENT_PRUNE_MARKERS)
     )
@@ -158,9 +165,9 @@ def _finish_resource_config(data: Any, rel: Path, ctx: StagingContext) -> bool:
     assert_rendered_resource_not_disabled(
         data, rel, renderer, pctx.expected_resource_ids, ctx.channel
     )
-    return is_resource_config_file(rel, "agents") and prune_agent_config_refs(
-        data, renderer
-    )
+    return is_resource_config_file(
+        rel, _COLLECTION_AGENTS
+    ) and prune_agent_config_refs(data, renderer)
 
 
 def _text_warnings(text: str, rel: Path, ctx: StagingContext) -> list[str]:
@@ -176,14 +183,16 @@ def _validate_root_agent(
 ) -> None:
     pctx = _pctx(ctx)
     if matches_resource_ref(
-        current_root, pctx.renderer.disabled_agents, "agents"
+        current_root, pctx.renderer.disabled_agents, _COLLECTION_AGENTS
     ):
         raise BuildError(
             f"{owner_label}: rootAgent '{current_root}' is disabled for "
             f"channel '{ctx.channel}' and no replacement entry_agent is "
             "configured."
         )
-    if not matches_resource_ref(current_root, pctx.surviving_agents, "agents"):
+    if not matches_resource_ref(
+        current_root, pctx.surviving_agents, _COLLECTION_AGENTS
+    ):
         raise BuildError(
             f"{owner_label}: rootAgent '{current_root}' does not match any "
             f"surviving agent for channel '{ctx.channel}'."

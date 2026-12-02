@@ -49,14 +49,15 @@ _MODALITY_KIND = "Modality"
 def matches_resource_ref(
     ref: Any, names: frozenset[str], collection: str
 ) -> bool:
-    if not isinstance(ref, str):
-        return False
-    if ref in names:
-        return True
-    prefix = f"{collection}/"
-    if ref.startswith(prefix) and ref[len(prefix) :] in names:
-        return True
-    return f"/{collection}/" in ref and ref.rsplit("/", 1)[-1] in names
+    """Return True if ``ref`` identifies any entry in ``names``."""
+    if isinstance(ref, str):
+        prefix = f"{collection}/"
+        return (
+            ref in names
+            or (ref.startswith(prefix) and ref.removeprefix(prefix) in names)
+            or (f"/{collection}/" in ref and ref.rsplit("/", 1)[-1] in names)
+        )
+    return False
 
 
 @dataclass(frozen=True)
@@ -106,9 +107,15 @@ class BuildRenderer(TokenRenderer):
         disabled_tools: frozenset[str] | None = None,
     ) -> BuildRenderer:
         da = (
-            self.disabled_agents if disabled_agents is None else disabled_agents
+            disabled_agents
+            if disabled_agents is not None
+            else self.disabled_agents
         )
-        dt = self.disabled_tools if disabled_tools is None else disabled_tools
+        dt = (
+            disabled_tools
+            if disabled_tools is not None
+            else self.disabled_tools
+        )
         preds = {
             **self.cond_predicates,
             "AgentEnabled": agent_pred,
@@ -200,59 +207,14 @@ class BuildRenderer(TokenRenderer):
             raise BuildError(f"Unbalanced conditional tags remain: {unclosed}")
         return "\n".join(out_lines)
 
-    def render_string(
-        self, text: str, *, evaluate_conditionals: bool = True
-    ) -> str:
-        if evaluate_conditionals:
-            text = self.process_conditional_blocks(text)
-        return self.substitute_tokens(text)
-
     def prepare_text(self, text: str) -> str:
         return self.process_conditional_blocks(text)
-
-    def _render_mapping(
-        self, mapping: dict[Any, Any], *, evaluate_conditionals: bool = True
-    ) -> dict[Any, Any]:
-        rendered: dict[Any, Any] = {}
-        for k, v in mapping.items():
-            rk = (
-                self.render_string(
-                    k, evaluate_conditionals=evaluate_conditionals
-                )
-                if isinstance(k, str)
-                else k
-            )
-            if rk in rendered:
-                raise BuildError(
-                    f"Duplicate key '{rk}' after placeholder substitution."
-                )
-            rendered[rk] = self.render_data(
-                v, evaluate_conditionals=evaluate_conditionals
-            )
-        return rendered
-
-    def render_data(
-        self, val: Any, *, evaluate_conditionals: bool = True
-    ) -> Any:
-        if isinstance(val, dict):
-            return self._render_mapping(
-                val, evaluate_conditionals=evaluate_conditionals
-            )
-        if isinstance(val, list):
-            return [
-                self.render_data(i, evaluate_conditionals=evaluate_conditionals)
-                for i in val
-            ]
-        return (
-            self.render_string(val, evaluate_conditionals=evaluate_conditionals)
-            if isinstance(val, str)
-            else val
-        )
 
 
 def collect_pruned_mentions(
     text: str, rel_path: Path, renderer: BuildRenderer
 ) -> list[str]:
+    """Warn about ``{@AGENT: ...}`` / ``{@TOOL: ...}`` refs to pruned items."""
     disabled_by_tag = {
         "AGENT": ("agent", renderer.disabled_agents),
         "TOOL": ("tool", renderer.disabled_tools),

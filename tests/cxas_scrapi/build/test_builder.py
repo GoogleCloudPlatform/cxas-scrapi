@@ -105,29 +105,27 @@ def _snap_tree(root: Path) -> dict[str, bytes]:
     }
 
 
-def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
+def test_build_all_renders_configs_instructions_and_deployments(
+    tmp_path: Path,
+) -> None:
     ws, out1 = _ws(tmp_path), tmp_path / "out1"
     r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     assert len(r1) == 3
     p1v = out1 / "profile_1/voice_telephony"
     assert (p1v / "tools/active_tool").exists()
     aj = _rj(p1v / "app.json")
-    assert aj["rootAgent"] == "custom_entry"
+    speech = aj["audioProcessingConfig"]["synthesizeSpeechConfigs"]
     assert (
-        _rj(out1 / "profile_1/digital_app/app.json")["rootAgent"]
-        == "default_agent"
-    )
-    assert (
-        aj["audioProcessingConfig"]["synthesizeSpeechConfigs"]["en"]["voice"]
-        == "en-US-Standard-A"
-    )
-    assert aj["languageSettings"] == _LANG_EN_ES
-    env_e = {
+        aj["rootAgent"],
+        _rj(out1 / "profile_1/digital_app/app.json")["rootAgent"],
+        speech["en"]["voice"],
+        aj["languageSettings"],
+    ) == ("custom_entry", "default_agent", "en-US-Standard-A", _LANG_EN_ES)
+    assert _rj(p1v / "environment.json") == {
         "some_key": "val1",
         "overridden_key": "prod_val",
         "nested": {"keep": 1, "replace": 2},
     }
-    assert _rj(p1v / "environment.json") == env_e
     gr = _rj(p1v / "guardrails/profile_guardrail/profile_guardrail.json")
     assert (
         gr["llmPolicy"]["prompt"]
@@ -143,41 +141,76 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     )
     assert all(s in gi for s in gi_exp)
     dep = _ry(p1v / "deployments/voice-telephony.yaml")
-    assert dep["profileId"] == "profile_1"
-    assert dep["channelProfile"]["channelType"] == "GOOGLE_TELEPHONY_PLATFORM"
-    assert dep["entryAgent"] == "custom_entry"
+    assert (
+        dep["profileId"],
+        dep["channelProfile"]["channelType"],
+        dep["entryAgent"],
+    ) == ("profile_1", "GOOGLE_TELEPHONY_PLATFORM", "custom_entry")
+
+
+def test_build_all_packages_zip_and_manifest_identity(tmp_path: Path) -> None:
+    ws, out1 = _ws(tmp_path), tmp_path / "out1"
+    r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
+    p1v = out1 / "profile_1/voice_telephony"
     rv = next(r for r in r1 if r.channel == "VOICE_TELEPHONY")
     assert rv.zip_path is not None
     assert rv.zip_path.is_file()
     names = _zip_names(rv.zip_path)
-    assert "agent/app.json" in names
-    assert "agent/deployments/voice-telephony.yaml" not in names
+    assert (
+        "agent/app.json" in names,
+        "agent/deployments/voice-telephony.yaml" in names,
+    ) == (True, False)
     assert rv.manifest_path == p1v / BUILD_MANIFEST_FILENAME
     assert rv.manifest_path.is_file()
     bm = BuildManifest.load_json(rv.manifest_path)
-    assert bm.schema_version == CONTRACT_SCHEMA_VERSION
-    assert (bm.member.profile_id, bm.member.channel, bm.member.environment) == (
+    bv = bm.brand_variables
+    assert (
+        bm.schema_version,
+        bm.member.profile_id,
+        bm.member.channel,
+        bm.member.environment,
+        bv["brand.display_name"],
+        bv["brand.channel"],
+        bm.pruned.tools,
+        bm.pruned.agents,
+    ) == (
+        CONTRACT_SCHEMA_VERSION,
         "profile_1",
         "VOICE_TELEPHONY",
         "prod",
+        "Profile One",
+        "VOICE_TELEPHONY",
+        (),
+        (),
     )
-    bv = bm.brand_variables
-    assert bv["brand.display_name"] == "Profile One"
-    assert bv["brand.channel"] == "VOICE_TELEPHONY"
-    assert (bm.pruned.tools, bm.pruned.agents) == ((), ())
     assert {"core/app.json", f"manifests/{_ID1}"} <= set(bm.inputs)
     assert {"app.json", _PY} <= set(bm.outputs)
-    assert not (
-        {BUILD_MANIFEST_FILENAME, ".cxas-build-output"} & set(bm.outputs)
+    assert {BUILD_MANIFEST_FILENAME, ".cxas-build-output"}.isdisjoint(
+        bm.outputs
     )
+
+
+def test_build_all_records_manifest_provenance(tmp_path: Path) -> None:
+    ws, out1 = _ws(tmp_path), tmp_path / "out1"
+    r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
+    rv = next(r for r in r1 if r.channel == "VOICE_TELEPHONY")
+    assert rv.manifest_path is not None
+    bm = BuildManifest.load_json(rv.manifest_path)
     assert {e.kind for e in bm.provenance[_PY]} == {ProvenanceKind.VERBATIM}
     app_p = bm.provenance["app.json"]
     assert ProvenanceKind.GENERATED in {e.kind for e in app_p}
     assert f"manifests/{_POL1}" in {e.source_path for e in app_p}
-    env_p = bm.provenance["environment.json"]
-    assert {e.kind for e in env_p} == {ProvenanceKind.ENV}
+    assert {e.kind for e in bm.provenance["environment.json"]} == {
+        ProvenanceKind.ENV
+    }
+
+
+def test_build_all_is_deterministic_across_mtime_changes(
+    tmp_path: Path,
+) -> None:
+    ws, out1, out2 = _ws(tmp_path), tmp_path / "out1", tmp_path / "out2"
+    r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     os.utime(ws.core / "app.json", (1_750_000_000, 1_750_000_000))
-    out2 = tmp_path / "out2"
     r2 = build_all(ws.core, ws.manifests, out2, "prod", package_zip=True)
     assert _snap_tree(out1) == _snap_tree(out2)
     z1 = [r.zip_path.read_bytes() for r in r1 if r.zip_path]
@@ -355,15 +388,14 @@ def test_atomic_build_failure_marker_and_rebuild_preserve_out_dir_and_zip(
     assert (out / ".cxas-build-output").is_file()
     names = _zip_names(r1.zip_path)
     assert "agent/app.json" in names
-    assert not ({".cxas-build-output", "agent/.cxas-build-output"} & names)
+    assert {".cxas-build-output", "agent/.cxas-build-output"}.isdisjoint(names)
     assert r1.zip_path is not None
     good_zip, good_gi = r1.zip_path.read_bytes(), _rt(out / _GI)
     orig_gi = _rt(ws.core / _GI)
     ws.w(_GI, "Broken @@profile.missing@@\n")
     _fail(ws, "Unresolved placeholders", out, zip_=True)
-    assert _rt(out / _GI) == good_gi
-    assert r1.zip_path.read_bytes() == good_zip
-    assert [p.name for p in out.parent.iterdir() if ".tmp-" in p.name] == []
+    assert (_rt(out / _GI), r1.zip_path.read_bytes()) == (good_gi, good_zip)
+    assert not any(".tmp-" in p.name for p in out.parent.iterdir())
     ws.w(_GI, orig_gi)
     ws.build(out)
     assert (out / ".cxas-build-output").is_file()
@@ -371,6 +403,44 @@ def test_atomic_build_failure_marker_and_rebuild_preserve_out_dir_and_zip(
 
 # Cluster 4: Symlinks & output-directory safety guards
 _SYM = "Symlinks are not permitted"
+
+
+def _setup_out_safety_guard(tmp_path: Path, out: Path, mode: str) -> Path:
+    if mode == "out_sym":
+        guard = _write(tmp_path / "victim/precious.txt", "keep")
+        out.symlink_to(guard.parent)
+        return guard
+    if mode == "out_file":
+        return _write(out, "keep")
+    guard = _write(out / "thesis.docx", "keep")
+    if mode == "out_sym_m":
+        (out / ".cxas-build-output").symlink_to(guard)
+    return guard
+
+
+def _setup_symlink_guard_case(
+    tmp_path: Path, ws: _WS, out: Path, mode: str
+) -> tuple[Path, Path, Path | None]:
+    outside = _write(tmp_path / "secret.txt", "keep")
+    match mode:
+        case "core_file":
+            (ws.core / "leak.txt").symlink_to(outside)
+            return ws.core, ws.manifests, None
+        case "core_root":
+            (core := tmp_path / "core_link").symlink_to(ws.core)
+            return core, ws.manifests, None
+        case "man_file":
+            (ws.manifests / "profiles/profile_1/extra.yaml").symlink_to(outside)
+            return ws.core, ws.manifests, None
+        case "man_root":
+            (manifests := tmp_path / "man_link").symlink_to(ws.manifests)
+            return ws.core, manifests, None
+        case _:
+            return (
+                ws.core,
+                ws.manifests,
+                _setup_out_safety_guard(tmp_path, out, mode),
+            )
 
 
 @pytest.mark.parametrize(
@@ -390,39 +460,15 @@ def test_symlinks_and_output_dir_safety_guards(
     tmp_path: Path, mode: str, match: str
 ) -> None:
     ws, out = _ws(tmp_path), tmp_path / "out"
-    outside, core, manifests = (
-        _write(tmp_path / "secret.txt", "keep"),
-        ws.core,
-        ws.manifests,
-    )
-    guard: Path | None = None
-    if mode == "core_file":
-        (ws.core / "leak.txt").symlink_to(outside)
-    elif mode == "core_root":
-        (core := tmp_path / "core_link").symlink_to(ws.core)
-    elif mode == "man_file":
-        (ws.manifests / "profiles/profile_1/extra.yaml").symlink_to(outside)
-    elif mode == "man_root":
-        (manifests := tmp_path / "man_link").symlink_to(ws.manifests)
-    elif mode == "out_sym":
-        guard = _write(tmp_path / "victim/precious.txt", "keep")
-        out.symlink_to(guard.parent)
-    elif mode == "out_file":
-        guard = _write(out, "keep")
-    elif mode in ("out_unrel", "out_sym_m"):
-        guard = _write(out / "thesis.docx", "keep")
-        if mode == "out_sym_m":
-            (out / ".cxas-build-output").symlink_to(guard)
+    core, manifests, guard = _setup_symlink_guard_case(tmp_path, ws, out, mode)
     _fail(ws, match, out, core=core, manifests=manifests)
     assert guard is None or _rt(guard) == "keep"
-    assert not [
-        p for p in tmp_path.iterdir() if ".tmp-" in p.name or ".bak-" in p.name
-    ]
+    assert not any(
+        ".tmp-" in p.name or ".bak-" in p.name for p in tmp_path.iterdir()
+    )
 
 
-def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
-    tmp_path: Path,
-) -> None:
+def test_app_yml_renders_and_packages_into_zip(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     (ws.core / "app.json").unlink()
     yml = 'displayName: "@@profile.display_name@@"\nrootAgent: default_agent\n'
@@ -430,12 +476,15 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     rep = ws.build("out_yml", ch="VOICE_TELEPHONY", zip_=True)
     assert "agent/app.yml" in _zip_names(rep.zip_path)
     staged = yaml.safe_load(_zip_read(rep.zip_path, "agent/app.yml"))
-    assert staged["displayName"] == "Profile One"
-    assert staged["rootAgent"] == "custom_entry"
-    assert staged["languageSettings"]["supportedLanguageCodes"] == ["en", "es"]
+    assert (
+        staged["displayName"],
+        staged["rootAgent"],
+        staged["languageSettings"]["supportedLanguageCodes"],
+    ) == ("Profile One", "custom_entry", ["en", "es"])
 
-    (ws.core / "app.yml").unlink()
-    ws.w("app.json", '{"displayName":"Sample App","rootAgent":"default_agent"}')
+
+def test_yaml12_preserves_country_no_and_language_no(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     no_files = {
         "profiles/profile_no/identity.yaml": "profile_id: profile_no\ndisplay_name: Nordic\nlanguages: [en, no]\nlexicon:\n  account: Konto\nurls:\n  support: https://support.nordic.example.com\n",
         "profiles/profile_no/channel_policy.yaml": "profile_id: profile_no\nsupported_countries: [NO]\napi_routing:\n  core_api: https://core.nordic.example.com\nchannels:\n  DIGITAL_APP:\n    supported_modalities: [TEXT]\n",
@@ -448,10 +497,15 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     exp_ls = {**_LANG_EN_ES, "supportedLanguageCodes": ["en", "no"]}
     assert app_no["languageSettings"] == exp_ls
     dep_no = _ry(out_no / "deployments/digital-app.yaml")
-    assert dep_no["supportedCountries"] == ["NO"]
-    assert dep_no["supportedLanguages"] == ["en", "no"]
+    assert (dep_no["supportedCountries"], dep_no["supportedLanguages"]) == (
+        ["NO"],
+        ["en", "no"],
+    )
     assert "[NO-no] disclosure: Norsk informasjon." in _rt(out_no / _GI)
 
+
+def test_unicode_app_json_and_binary_files_preserved(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     ws.w(_PY, "def active_tool() -> str:\n    return 'ok'\n")
     tricky = 'Acme "Prime" \\ Bank äöüß€\nLine 2'
     id_uni = {
@@ -570,7 +624,7 @@ def test_yaml_duplicate_and_unhashable_keys_fail_fast(
     _fail(ws, match)
 
 
-def test_env_app_block_merge_order_tokens_profile_precedence_and_errors(
+def test_env_app_block_merge_order_and_profile_precedence(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -583,13 +637,29 @@ def test_env_app_block_merge_order_tokens_profile_precedence_and_errors(
     app = _rj(ws.build("out_order", ch="VOICE_TELEPHONY").out_dir / "app.json")
     audio = app["audioProcessingConfig"]
     assert "description" not in app
-    assert app["displayName"] == "Profile One prod"
-    assert app["guardrails"] == ["voice_guardrail"]
-    assert app["timeZoneSettings"] == {"timeZone": "America/New_York"}
-    assert audio["inactivityTimeout"] == "300s"
-    assert audio["synthesizeSpeechConfigs"]["en"]["voice"] == "en-US-Standard-A"
-    assert app["rootAgent"] == "custom_entry"
-    assert app["languageSettings"] == _LANG_EN_ES
+    assert (
+        app["displayName"],
+        app["guardrails"],
+        app["timeZoneSettings"],
+        audio["inactivityTimeout"],
+        audio["synthesizeSpeechConfigs"]["en"]["voice"],
+        app["rootAgent"],
+        app["languageSettings"],
+    ) == (
+        "Profile One prod",
+        ["voice_guardrail"],
+        {"timeZone": "America/New_York"},
+        "300s",
+        "en-US-Standard-A",
+        "custom_entry",
+        _LANG_EN_ES,
+    )
+
+
+def test_env_app_block_nested_maps_and_error_cases(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    app_base = '{"displayName":"Base App","rootAgent":"default_agent","metadata":{"filename":"report.json"}}'
+    ws.w("app.json", app_base)
     sch = {
         "type": "OBJECT",
         "properties": {"first_name": {"type": "STRING"}},
@@ -605,8 +675,8 @@ def test_env_app_block_merge_order_tokens_profile_precedence_and_errors(
         "filename": "report.json",
         "my_snake_key": "ok",
     }
-    d0 = m_app["variableDeclarations"][0]["schema"]["default"]
-    assert d0 == {"my_snake_key": 1}
+    var0 = m_app["variableDeclarations"][0]
+    assert var0["schema"]["default"] == {"my_snake_key": 1}
 
     ws.env_prod(app='  displayName: "@@profile.does_not_exist@@"\n')
     _fail(ws, r"prod\.yaml:.*Unresolved", "out_bad_tok")
@@ -923,7 +993,7 @@ def test_is_build_output_requires_regular_non_symlink_marker_file(
     assert not any(is_build_output(p) for p in (missing, directory, symlinked))
 
 
-def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
+def test_brand_variables_injected_into_app_json_preserving_user_vars(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -954,8 +1024,14 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
     assert {k: by_name[k] for k in exp} == {
         k: {"type": "STRING", "default": v} for k, v in exp.items()
     }
-    assert rep.brand_variables["brand.display_name"] == "Profile One"
-    assert rep.brand_variables["brand.lexicon.account"] == "Checking Account"
+    assert (
+        rep.brand_variables["brand.display_name"],
+        rep.brand_variables["brand.lexicon.account"],
+    ) == ("Profile One", "Checking Account")
+
+
+def test_brand_variables_injected_into_app_yaml(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     (ws.core / "app.json").unlink()
     ws.w(
         "app.yaml",
@@ -966,8 +1042,10 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
         d["name"]: d["schema"]["default"]
         for d in _ry(out_y / "app.yaml")["variableDeclarations"]
     }
-    assert yv["brand.channel"] == "DIGITAL_APP"
-    assert yv["brand.urls.support"] == "https://support.profile1.example.com"
+    assert (yv["brand.channel"], yv["brand.urls.support"]) == (
+        "DIGITAL_APP",
+        "https://support.profile1.example.com",
+    )
 
 
 _UNDECLARED_CASES = [
@@ -1131,8 +1209,6 @@ def test_invalid_json_duplicate_keys_and_non_object_env_fail_fast(
 
 def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     ws, out_root, m = (
         _ws(tmp_path),
@@ -1154,21 +1230,40 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     ws.w(_GI, "@@profile.missing@@\n")
     with pytest.raises(BuildError, match="Unresolved"):
         build_all(ws.core, ws.manifests, out_root, "prod")
-    assert (out_root / "profile_1/voice_telephony").is_dir()
-    assert (out_root / "profile_2/digital_app").is_dir()
+    assert (
+        (out_root / "profile_1/voice_telephony").is_dir(),
+        (out_root / "profile_2/digital_app").is_dir(),
+    ) == (True, True)
     ws.w(_GI, orig_gi)
     reps = build_all(ws.core, ws.manifests, out_root, "prod")
     assert [(r.profile_id, r.channel) for r in reps] == [
         ("profile_1", "DIGITAL_APP")
     ]
-    assert not (out_root / "profile_1/voice_telephony").exists()
-    assert not (out_root / "profile_2").exists()
-    assert (out_root / "profile_1/digital_app").is_dir()
+    assert (
+        (out_root / "profile_1/voice_telephony").exists(),
+        (out_root / "profile_2").exists(),
+        (out_root / "profile_1/digital_app").is_dir(),
+        sym_ch.is_symlink(),
+    ) == (False, False, True, True)
     assert all(p.is_file() for p in (custom_var, bk))
-    assert sym_ch.is_symlink()
     assert all(
         _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
     )
+
+
+def test_build_all_logs_warning_when_stale_dir_removal_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws, out_root, m = (
+        _ws(tmp_path),
+        tmp_path / "dist_stale_warn",
+        ".cxas-build-output",
+    )
+    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
+    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    build_all(ws.core, ws.manifests, out_root, "prod")
     _write(out_root / f"profile_1/web/{m}", "cxas\n")
     real_rm = staging_mod.shutil.rmtree
 
