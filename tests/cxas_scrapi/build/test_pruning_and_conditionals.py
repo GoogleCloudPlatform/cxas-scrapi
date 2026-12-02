@@ -2082,3 +2082,73 @@ def test_literal_double_at_in_text_file_not_marked_as_token_provenance(
     kinds = {e.kind for e in bm.provenance["agents/default_agent/notes.txt"]}
     assert ProvenanceKind.TOKEN not in kinds
     assert ProvenanceKind.VERBATIM in kinds
+
+
+@pytest.mark.parametrize("app_file", ["app.json", "app.yaml"])
+def test_app_config_dynamic_display_name_preserves_app_resource_name(
+    tmp_path: Path, app_file: str
+) -> None:
+    ws = _ws(tmp_path)
+    app_name = "projects/p/locations/l/apps/my_app"
+    full_entry = f"{app_name}/agents/custom_entry"
+    dyn_title = f"{_TOOL_ENABLED_START}My App{_TOOL_ENABLED_END}"
+    if app_file == "app.yaml":
+        (ws.core / "app.json").unlink()
+        ws.w(
+            app_file,
+            f'name: {app_name}\ndisplayName: "{dyn_title}"\nrootAgent: default_agent\n',
+        )
+    else:
+        ws.w(
+            app_file,
+            {
+                "name": app_name,
+                "displayName": dyn_title,
+                "rootAgent": "default_agent",
+            },
+        )
+    ws.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: d["channels"]["VOICE_TELEPHONY"].__setitem__(
+            "entry_agent", full_entry
+        ),
+    )
+    rep = ws.build("out_app_dyn", ch="VOICE_TELEPHONY")
+    reader = _ry if app_file == "app.yaml" else _rj
+    cfg = reader(rep.out_dir / app_file)
+    assert cfg["rootAgent"] == full_entry
+    assert cfg["displayName"] == "My App"
+
+
+def test_yaml_dual_display_name_with_dynamic_conditionals(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    base = "displayName: Dual Tool\ndisplay_name: Dual Alias\n"
+    ws.w(
+        "tools/dual_ok/dual_ok.yaml",
+        f"{base}{_TOOL_ENABLED_START}\ndescription: Uses active tool\n{_TOOL_ENABLED_END}\n",
+    )
+    rep = ws.build("out_dual_ok", ch="VOICE_TELEPHONY")
+    assert (
+        _ry(rep.out_dir / "tools/dual_ok/dual_ok.yaml")["description"]
+        == "Uses active tool"
+    )
+
+    ws.w(
+        "tools/dual_bad/dual_bad.yaml",
+        f"{base}{_TOOL_ENABLED_START}\ndisplay_name: Extra Alias\n{_TOOL_ENABLED_END}\n",
+    )
+    with pytest.raises(BuildError, match=_TOOL_ENABLED_ID_ERR):
+        ws.build("out_dual_bad", ch="VOICE_TELEPHONY")
+
+
+@pytest.mark.parametrize("col", ["agents", "tools"])
+def test_non_directory_resource_collection_fails_with_build_error(
+    tmp_path: Path, col: str
+) -> None:
+    ws = _ws(tmp_path)
+    shutil.rmtree(ws.core / col)
+    (ws.core / col).write_text("not a directory\n", "utf-8")
+    with pytest.raises(BuildError, match=rf"disabled_{col}.*unmatched"):
+        ws.build("out_non_dir", ch="VOICE_TELEPHONY")

@@ -250,7 +250,7 @@ def _inspect_collection(
     renderer: BuildRenderer,
 ) -> tuple[list[_InspectedResource], list[tuple[Path, _InspectedResource]]]:
     res_dir = staging_dir / col
-    if not res_dir.exists():
+    if not res_dir.is_dir():
         raise _unmatched_disabled_error(
             staging_dir, col, sorted(disabled), renderer.app_resource_name
         )
