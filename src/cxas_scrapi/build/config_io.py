@@ -64,7 +64,7 @@ def read_yaml_text(path: Path, text: str) -> Any:
 
 def read_config_data(path: Path) -> Any:
     """Read a JSON or YAML config file with strict parsing."""
-    if path.suffix == ".json":
+    if path.suffix.lower() == ".json":
         return read_json_strict(path)
     try:
         text = path.read_text("utf-8")

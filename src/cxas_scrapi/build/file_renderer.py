@@ -47,6 +47,7 @@ from cxas_scrapi.build.template_engine import (
     AGENTS_DIR,
     TOOLS_DIR,
     BuildRenderer,
+    ConditionalSyntaxError,
     RenderResult,
     collect_pruned_mentions,
     find_unrendered_conditionals,
@@ -261,8 +262,9 @@ def _render_text_file(path: Path, ctx: StagingContext) -> list[str]:
         parts = [ctx.renderer.substitute_tokens(part) for part in segments]
     except BuildError as exc:
         raise BuildError(f"{path}: {exc}") from exc
+    has_tokens = len(parts) > 1 or parts != segments
     _record_config_provenance(
-        ctx, rel_posix, has_tokens="@@" in prepared, cond_kept=cond_kept
+        ctx, rel_posix, has_tokens=has_tokens, cond_kept=cond_kept
     )
     template = _IDENTITY_BLOCK_TOKEN.join(parts)
     warnings = collect_pruned_mentions(template, rel_path, ctx.renderer)
@@ -371,7 +373,9 @@ def _render_extensionless_openapi(path: Path, ctx: StagingContext) -> bool:
             if is_json
             else read_yaml_with_conditionals(path, text, ctx.renderer)[0]
         )
-    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
+        if isinstance(exc, ConditionalSyntaxError):
+            raise
         return False
     if not is_openapi_schema_document(data):
         return False
