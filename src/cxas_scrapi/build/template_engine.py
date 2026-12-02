@@ -57,6 +57,7 @@ AGENTS_DIR = "agents"
 TOOLS_DIR = "tools"
 _COND_START = "{@start"
 _COND_END = "{@end"
+_MALFORMED_COND_RE = re.compile(r"\{@(?:start|end)[^\r\n}]*\}?")
 _MENTION_RE = re.compile(r"\{@(AGENT|TOOL):\s*([^}]+?)\s*\}")
 DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
 IDENTITY_COND_ERROR_TEMPLATE = (
@@ -111,12 +112,16 @@ def matches_resource_ref(
 
 
 def find_unrendered_conditionals(text: str) -> list[str]:
-    """Return non-Modality conditional block tags found in ``text``."""
+    """Return non-Modality or malformed conditional tags found in ``text``."""
     if not has_conditional_markers(text):
         return []
-    return [
+    found = [
         m.group(0) for m in TAG_RE.finditer(text) if m.group(2) != MODALITY_KIND
     ]
+    residual = TAG_RE.sub("", text)
+    if has_conditional_markers(residual):
+        found.extend(m.group(0) for m in _MALFORMED_COND_RE.finditer(residual))
+    return found
 
 
 @dataclass(frozen=True)
@@ -268,8 +273,10 @@ class BuildRenderer(TokenRenderer):
     def _eval_line(
         self, idx: int, line: str, stack: list[_CondFrame]
     ) -> tuple[str | None, bool]:
-        stripped = line.strip()
         outer_active = all(item[2] for item in stack)
+        if not has_conditional_markers(line):
+            return (line if outer_active else None), False
+        stripped = line.strip()
         match = TAG_RE.fullmatch(stripped)
         if match is not None and match.group(2) != MODALITY_KIND:
             err = (
@@ -278,6 +285,10 @@ class BuildRenderer(TokenRenderer):
             )
             return None, self._apply_cond_tag(
                 match, err, stack, parent_active=outer_active
+            )
+        if has_conditional_markers(TAG_RE.sub("", line)):
+            raise ConditionalSyntaxError(
+                f"Line {idx}: Malformed conditional tag on line: {stripped!r}."
             )
         rendered, inline_kept = self._process_inline_conditionals(
             line, idx, outer_active
