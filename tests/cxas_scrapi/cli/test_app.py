@@ -1260,7 +1260,7 @@ def test_app_push_zip_timestamp_touch(
             assert info.date_time[0] >= 1980, err_msg
 
 
-@mock.patch("cxas_scrapi.cli.app.Versions", autospec=True)
+@mock.patch("cxas_scrapi.cli.archive_push.Versions", autospec=True)
 def test_app_push_create_version(
     mock_versions_cls: typing.Any,
     mock_apps_client: typing.Any,
@@ -1310,7 +1310,7 @@ def test_app_push_create_version(
     assert args.created_version_name == expected
 
 
-@mock.patch("cxas_scrapi.cli.app.Versions", autospec=True)
+@mock.patch("cxas_scrapi.cli.archive_push.Versions", autospec=True)
 def test_app_push_create_version_default_name(
     mock_versions_cls: typing.Any,
     mock_apps_client: typing.Any,

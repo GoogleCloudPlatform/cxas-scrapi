@@ -289,12 +289,18 @@ def run_push_in_process(
         version_name=spec.version_name,
         version_description=spec.version_description,
     )
-    original_versions = app_mod.Versions
-    app_mod.Versions = client.make_versions_cls()
+    try:
+        versions_mod: Any = importlib.import_module(
+            "cxas_scrapi.cli.archive_push"
+        )
+    except ModuleNotFoundError:
+        versions_mod = app_mod
+    original_versions = versions_mod.Versions
+    versions_mod.Versions = client.make_versions_cls()
     try:
         outcome = _invoke_push(app_mod._app_push, app_dir, client, spec, ns)
     finally:
-        app_mod.Versions = original_versions
+        versions_mod.Versions = original_versions
     return PushRun(
         outcome=outcome,
         calls=copy.deepcopy(client.calls),

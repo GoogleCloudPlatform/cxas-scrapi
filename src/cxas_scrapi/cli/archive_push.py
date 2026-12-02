@@ -146,18 +146,14 @@ def load_verified_archive(
 ) -> tuple[bytes, Path, ArtifactDescriptor]:
     """Load an archive ZIP and verify its SHA-256 against ``.artifact.json``."""
     zip_path = Path(archive)
+    if not zip_path.is_file():
+        raise FileNotFoundError(f"Archive file not found: {zip_path}")
     desc_path = zip_path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-    required_files = (
-        (zip_path, f"Archive file not found: {zip_path}"),
-        (
-            desc_path,
+    if not desc_path.is_file():
+        raise FileNotFoundError(
             f"Artifact descriptor not found: {desc_path} "
-            f"(expected sibling descriptor for '{zip_path.name}')",
-        ),
-    )
-    for required_path, missing_msg in required_files:
-        if not required_path.is_file():
-            raise FileNotFoundError(missing_msg)
+            f"(expected sibling descriptor for '{zip_path.name}')"
+        )
     descriptor = ArtifactDescriptor.load_json(desc_path)
     app_content = zip_path.read_bytes()
     actual_sha = hashlib.sha256(app_content).hexdigest()
@@ -268,15 +264,10 @@ def create_pushed_version(
     apps_client: Apps,
     app_name: str,
     args: argparse.Namespace | None = None,
-    *,
-    versions_cls: type[Versions] | None = None,
 ) -> str:
     """Create an AppVersion for ``app_name`` and record it on ``args``."""
     print(f"Creating version for {app_name}...")
-    resolved_versions_cls = (
-        versions_cls if versions_cls is not None else Versions
-    )
-    versions_client = resolved_versions_cls(
+    versions_client = Versions(
         app_name=app_name,
         creds=apps_client.creds,
     )
@@ -307,10 +298,11 @@ def _pin_deployment_version(
 ) -> tuple[str, str]:
     """Pin ``deployment`` to a concrete ``app_version`` via ``Deployments``."""
     concrete_version = validate_pinnable_app_version(app_version)
+    normalized = deployment.strip()
     deployment_id = (
-        deployment.rsplit(DEPLOYMENTS_SEGMENT, 1)[-1]
-        if DEPLOYMENTS_SEGMENT in deployment
-        else deployment
+        normalized.rsplit(DEPLOYMENTS_SEGMENT, 1)[-1]
+        if DEPLOYMENTS_SEGMENT in normalized
+        else normalized
     )
     deployments_client = Deployments(
         app_name=app_name,
@@ -336,18 +328,18 @@ def _finalize_archive_push(
 ) -> None:
     """Create an AppVersion and/or pin a deployment, persisting updates."""
     descriptor = ready.descriptor
-    created_version: str | None = None
+    post_error: Exception | None = None
     try:
         if ready.create_version:
-            created_version = create_pushed_version(apps_client, app_name, args)
-            descriptor = replace(descriptor, app_version=created_version)
+            version_name = create_pushed_version(apps_client, app_name, args)
+            descriptor = replace(descriptor, app_version=version_name)
 
         if ready.deployment is not None:
             concrete_version, pinned_name = _pin_deployment_version(
                 apps_client,
                 app_name,
                 ready.deployment,
-                created_version or descriptor.app_version,
+                descriptor.app_version,
             )
             descriptor = replace(
                 descriptor,
@@ -355,13 +347,31 @@ def _finalize_archive_push(
                 deployment=pinned_name,
             )
     except ARCHIVE_PUSH_ERRORS as exc:
-        raise ValueError(
-            f"Uploaded archive to {app_name}, "
-            f"but post-upload step failed: {exc}"
-        ) from exc
-    finally:
+        post_error = exc
+
+    save_error: OSError | None = None
+    try:
         if descriptor != ready.descriptor:
             descriptor.save_json(ready.desc_path)
+    except OSError as exc:
+        save_error = exc
+
+    if post_error is not None:
+        detail = (
+            f"{post_error} (also failed to update {ready.desc_path}: "
+            f"{save_error})"
+            if save_error is not None
+            else str(post_error)
+        )
+        raise ValueError(
+            f"Uploaded archive to {app_name}, "
+            f"but post-upload step failed: {detail}"
+        ) from post_error
+    if save_error is not None:
+        raise ValueError(
+            f"Uploaded archive to {app_name}, "
+            f"but failed to update {ready.desc_path}: {save_error}"
+        ) from save_error
 
 
 def push_archive(
@@ -375,14 +385,12 @@ def push_archive(
 ) -> str | None:
     """Upload a verified ``.zip`` archive verbatim and update its descriptor."""
     if prepared.deployment is not None:
-        deployment = validate_deployment_target(
+        validate_deployment_target(
             prepared.deployment,
             target_app_name,
             descriptor_app_version=prepared.descriptor.app_version,
             create_version=prepared.create_version,
         )
-        if deployment != prepared.deployment:
-            prepared = replace(prepared, deployment=deployment)
     app_name = upload_app_bytes(
         apps_client,
         prepared.app_content,

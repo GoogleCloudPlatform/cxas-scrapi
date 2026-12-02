@@ -27,13 +27,34 @@ import os
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
+
+
+@contextlib.contextmanager
+def atomic_write_target(target: Path) -> Iterator[Path]:
+    """Yield a sibling temp path and atomically replace ``target`` on exit."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        yield tmp_path
+        os.replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 class _JsonContract:
@@ -55,26 +76,8 @@ class _JsonContract:
         return cls.from_dict(raw)
 
     def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.to_json()
-        tmp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp:
-                tmp_path = tmp.name
-                tmp.write(payload)
-            os.replace(tmp_path, path)
-        except BaseException:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-            raise
+        with atomic_write_target(path) as tmp:
+            tmp.write_text(self.to_json(), encoding="utf-8")
 
 
 CONTRACT_SCHEMA_VERSION = "1.0"

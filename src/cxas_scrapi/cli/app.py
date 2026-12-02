@@ -386,7 +386,7 @@ def _resolve_push_target(
         display_name = getattr(args, "display_name", None) or "Pushed Agent"
     return (
         apps_client,
-        app_name_arg or app_name,
+        app_name or app_name_arg,
         identifier,
         getattr(args, "display_name", None) or display_name,
     )
@@ -574,9 +574,7 @@ def _app_push(
         )
 
         if args and getattr(args, "create_version", False) and app_name:
-            create_pushed_version(
-                apps_client, app_name, args, versions_cls=Versions
-            )
+            create_pushed_version(apps_client, app_name, args)
 
         return app_name
 

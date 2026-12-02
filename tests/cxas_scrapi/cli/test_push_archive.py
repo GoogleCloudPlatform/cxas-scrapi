@@ -61,6 +61,7 @@ def _archive_ns(
     *,
     app_dir: str | None = None,
     to: str | None = "my-app-display-name",
+    app_name: str | None = None,
     project_id: str = "test-proj",
     location: str = "us",
     overwrite: bool = False,
@@ -74,6 +75,7 @@ def _archive_ns(
         archive=archive_str,
         app_dir=app_dir,
         to=to,
+        app_name=app_name,
         project_id=project_id,
         location=location,
         overwrite=overwrite,
@@ -183,6 +185,27 @@ def _make_deployments_cls(
 
 def _forbid_api_call(*_args: Any, **_kwargs: Any) -> Any:
     raise AssertionError("No Apps client or API resolution should occur")
+
+
+def _expect_push_value_error(
+    prepared: archive_push.PreparedArchivePush,
+    client: RecordingAppsClient,
+    *,
+    match: str,
+    target_app_name: str | None = _APP_NAME,
+    display_name: str | None = None,
+    args: argparse.Namespace | None = None,
+) -> ValueError:
+    with pytest.raises(ValueError, match=match) as exc_info:
+        archive_push.push_archive(
+            prepared,
+            client,
+            target_app_name=target_app_name,
+            identifier=target_app_name,
+            display_name=display_name,
+            args=args,
+        )
+    return exc_info.value
 
 
 def _scenario_sha_mismatch(tmp_path: Path) -> argparse.Namespace:
@@ -497,16 +520,15 @@ def test_push_archive_rejects_cross_app_descriptor_version_before_import(
 
     args = _archive_ns(zip_path, deployment="prod-web", create_version=False)
     prepared = archive_push.prepare_archive_push(str(zip_path), args)
-    with pytest.raises(ValueError, match="--create-version") as exc_info:
-        archive_push.push_archive(
-            prepared,
-            client,
-            target_app_name=_OTHER_APP_NAME,
-            identifier=_OTHER_APP_NAME,
-            args=args,
-        )
+    exc = _expect_push_value_error(
+        prepared,
+        client,
+        match="--create-version",
+        target_app_name=_OTHER_APP_NAME,
+        args=args,
+    )
 
-    assert "different app" in str(exc_info.value)
+    assert "different app" in str(exc)
     assert client.calls == []
     assert dep_calls == []
 
@@ -526,14 +548,13 @@ def test_push_archive_rejects_cross_app_deployment_resource_before_import(
         create_version=True,
     )
     prepared = archive_push.prepare_archive_push(str(zip_path), args)
-    with pytest.raises(ValueError, match="different app"):
-        archive_push.push_archive(
-            prepared,
-            client,
-            target_app_name=_OTHER_APP_NAME,
-            identifier=_OTHER_APP_NAME,
-            args=args,
-        )
+    _expect_push_value_error(
+        prepared,
+        client,
+        match="different app",
+        target_app_name=_OTHER_APP_NAME,
+        args=args,
+    )
 
     assert client.calls == []
     assert dep_calls == []
@@ -558,14 +579,12 @@ def test_push_archive_rejects_blank_or_malformed_deployment_before_import(
     )
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
 
-    with pytest.raises(ValueError, match="--deployment"):
-        archive_push.push_archive(
-            prepared,
-            client,
-            target_app_name=_APP_NAME,
-            identifier=_APP_NAME,
-            args=_archive_ns(zip_path, deployment=bad_deployment),
-        )
+    _expect_push_value_error(
+        prepared,
+        client,
+        match="--deployment",
+        args=_archive_ns(zip_path, deployment=bad_deployment),
+    )
 
     assert client.calls == []
 
@@ -606,15 +625,14 @@ def test_push_archive_new_app_rejects_incompatible_deployment_before_import(
     prepared = archive_push.prepare_archive_push(str(zip_path), args)
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
 
-    with pytest.raises(ValueError, match=expected_fragment):
-        archive_push.push_archive(
-            prepared,
-            client,
-            target_app_name=None,
-            identifier=None,
-            display_name="New App",
-            args=args,
-        )
+    _expect_push_value_error(
+        prepared,
+        client,
+        match=expected_fragment,
+        target_app_name=None,
+        display_name="New App",
+        args=args,
+    )
 
     assert client.calls == []
 
@@ -771,3 +789,103 @@ def test_ordinary_push_rejects_deployment_flag_without_archive(
 
     assert exc_info.value.code == 1
     assert "--deployment requires --archive" in capsys.readouterr().out
+
+
+def test_app_push_archive_resolves_bare_app_name_before_deployment_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    dep_cls, dep_calls = _make_deployments_cls()
+    resolved_identifiers: list[str] = []
+
+    def _fake_resolve(
+        identifier: str, _args: argparse.Namespace
+    ) -> tuple[RecordingAppsClient, str, str]:
+        resolved_identifiers.append(identifier)
+        return client, _APP_NAME, "Archive App"
+
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _fake_resolve)
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        app_name="my-app-display-name",
+        create_version=True,
+        deployment=f"{_APP_NAME}/deployments/prod-web",
+    )
+    returned = app_mod.app_push(args)
+
+    assert returned == _APP_NAME
+    assert resolved_identifiers == ["my-app-display-name"]
+    assert client.calls[0] == (
+        "import_app",
+        {"app_name": _APP_NAME, "conflict_strategy": None},
+    )
+    assert dep_calls == [
+        (
+            _APP_NAME,
+            "prod-web",
+            f"{_APP_NAME}/versions/v1",
+            f"{_APP_NAME}/deployments/prod-web",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pin_error", "save_error_msg", "expected_cause_type", "expected_parts"),
+    [
+        pytest.param(
+            GoogleAPIError("deployment not found"),
+            "disk full",
+            GoogleAPIError,
+            ("deployment not found", "disk full"),
+            id="save_failure_preserves_prior_pin_error",
+        ),
+        pytest.param(
+            None,
+            "read-only filesystem",
+            OSError,
+            ("failed to update", "read-only filesystem"),
+            id="save_failure_without_prior_error",
+        ),
+    ],
+)
+def test_push_archive_descriptor_save_failure_preserves_error_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pin_error: Exception | None,
+    save_error_msg: str,
+    expected_cause_type: type[Exception],
+    expected_parts: tuple[str, ...],
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    dep_cls, _ = _make_deployments_cls(error=pin_error)
+
+    def _fail_save(self: ArtifactDescriptor, path: Path) -> None:
+        raise OSError(save_error_msg)
+
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+    monkeypatch.setattr(ArtifactDescriptor, "save_json", _fail_save)
+
+    args = _archive_ns(
+        zip_path,
+        create_version=True,
+        deployment="prod-web" if pin_error is not None else None,
+    )
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
+    exc = _expect_push_value_error(
+        prepared,
+        client,
+        match=f"Uploaded archive to {_APP_NAME}",
+        args=args,
+    )
+
+    message = str(exc)
+    for fragment in expected_parts:
+        assert fragment in message
+    assert isinstance(exc.__cause__, expected_cause_type)

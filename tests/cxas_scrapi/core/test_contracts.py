@@ -36,6 +36,7 @@ from cxas_scrapi.core.contracts import (
     ProvenanceKind,
     PrunedResources,
     SourceInfo,
+    atomic_write_target,
 )
 
 
@@ -357,3 +358,26 @@ def test_save_json_writes_atomically_and_preserves_existing_on_failure(
 
     assert ArtifactDescriptor.load_json(target) == original
     assert sorted(tmp_path.iterdir()) == [target]
+
+
+def test_atomic_write_target_replaces_atomically_and_cleans_up_on_error(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "nested" / "payload.txt"
+    with atomic_write_target(target) as tmp:
+        tmp.write_text("v1", encoding="utf-8")
+        assert not target.exists()
+
+    assert target.read_text(encoding="utf-8") == "v1"
+    assert sorted(target.parent.iterdir()) == [target]
+
+    def _abort_write() -> None:
+        with atomic_write_target(target) as tmp:
+            tmp.write_text("partial", encoding="utf-8")
+            raise RuntimeError("mid-write abort")
+
+    with pytest.raises(RuntimeError, match="mid-write abort"):
+        _abort_write()
+
+    assert target.read_text(encoding="utf-8") == "v1"
+    assert sorted(target.parent.iterdir()) == [target]
