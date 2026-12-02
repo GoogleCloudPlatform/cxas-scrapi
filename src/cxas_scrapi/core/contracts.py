@@ -390,6 +390,8 @@ class ArtifactDescriptor(_JsonContract):
     member: MemberSpec | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
     build_manifest_sha256: str = ""
+    app_version: str | None = None
+    deployment: str | None = None
 
     def __post_init__(self) -> None:
         _validate_schema_version(
@@ -408,6 +410,10 @@ class ArtifactDescriptor(_JsonContract):
         }
         if self.member is not None:
             payload["member"] = self.member.to_dict()
+        if self.app_version is not None:
+            payload["app_version"] = self.app_version
+        if self.deployment is not None:
+            payload["deployment"] = self.deployment
         return payload
 
     @classmethod
@@ -427,4 +433,6 @@ class ArtifactDescriptor(_JsonContract):
                 data, "zip_sha256", context="Artifact descriptor"
             ),
             build_manifest_sha256=_optional_str(data, "build_manifest_sha256"),
+            app_version=_nullable_str(data, "app_version"),
+            deployment=_nullable_str(data, "deployment"),
         )
