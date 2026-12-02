@@ -156,9 +156,15 @@ and re-serializes `$env_var` placeholder YAML files via the existing
 such values. Symlinks
 confined inside `--app-dir` and symlinked `--env-file` paths are allowed by
 `cxas package`, while escaping/broken/looping/hidden symlinks and symlinked
-output paths are rejected. When ordinary `cxas push` detects a `cxas build`
-output directory (`.cxas-build-output`), it prints a hint to use `cxas package`
-+ `cxas push --archive <zip>` for deterministic packaged uploads.
+output paths are rejected. Unlike legacy `cxas push` (which copies archived root
+directories verbatim), archives packaged for `cxas push --archive` via
+`cxas package` / `cxas build --zip` (`package_app_archive`) exclude hidden
+dotfiles/dot-directories (other than `.github/workflows` and
+`.cxas-build-manifest.json`), `__pycache__`, and `.pyc`/`.pyo` files, and reject
+manifest references targeting hidden dot paths. When ordinary `cxas push`
+detects a `cxas build` output directory (`.cxas-build-output`), it prints a hint
+to use `cxas package` + `cxas push --archive <zip>` for deterministic packaged
+uploads.
 
 ## Python API
 
