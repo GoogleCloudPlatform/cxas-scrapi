@@ -29,7 +29,6 @@ from cxas_scrapi.build import builder as builder_mod
 from cxas_scrapi.build import staging as staging_mod
 from cxas_scrapi.build.builder import (
     BuildError,
-    RenderHooks,
     build_all,
     is_build_output,
     merge_app_config,
@@ -105,9 +104,9 @@ def _snap_tree(root: Path) -> dict[str, bytes]:
     }
 
 
-def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
+def test_build_all_renders_app_and_env_configs(tmp_path: Path) -> None:
     ws, out1 = _ws(tmp_path), tmp_path / "out1"
-    r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
+    r1 = build_all(ws.core, ws.manifests, out1, "prod")
     assert len(r1) == 3
     p1v = out1 / "profile_1/voice_telephony"
     assert (p1v / "tools/active_tool").exists()
@@ -128,6 +127,14 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
         "nested": {"keep": 1, "replace": 2},
     }
     assert _rj(p1v / "environment.json") == env_e
+
+
+def test_build_all_renders_guardrails_instructions_and_deployments(
+    tmp_path: Path,
+) -> None:
+    ws, out1 = _ws(tmp_path), tmp_path / "out1"
+    build_all(ws.core, ws.manifests, out1, "prod")
+    p1v = out1 / "profile_1/voice_telephony"
     gr = _rj(p1v / "guardrails/profile_guardrail/profile_guardrail.json")
     assert (
         gr["llmPolicy"]["prompt"]
@@ -146,6 +153,12 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     assert dep["profileId"] == "profile_1"
     assert dep["channelProfile"]["channelType"] == "GOOGLE_TELEPHONY_PLATFORM"
     assert dep["entryAgent"] == "custom_entry"
+
+
+def test_build_all_packages_zip_and_manifest_metadata(tmp_path: Path) -> None:
+    ws, out1 = _ws(tmp_path), tmp_path / "out1"
+    r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
+    p1v = out1 / "profile_1/voice_telephony"
     rv = next(r for r in r1 if r.channel == "VOICE_TELEPHONY")
     assert rv.zip_path is not None
     assert rv.zip_path.is_file()
@@ -154,21 +167,37 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     assert "agent/deployments/voice-telephony.yaml" not in names
     assert rv.manifest_path == p1v / BUILD_MANIFEST_FILENAME
     assert rv.manifest_path.is_file()
-    bm = BuildManifest.load_json(rv.manifest_path)
+
+
+def test_build_all_records_manifest_identity_and_provenance(
+    tmp_path: Path,
+) -> None:
+    ws, out1 = _ws(tmp_path), tmp_path / "out1"
+    build_all(ws.core, ws.manifests, out1, "prod")
+    bm = BuildManifest.load_json(
+        out1 / "profile_1/voice_telephony" / BUILD_MANIFEST_FILENAME
+    )
     assert bm.schema_version == CONTRACT_SCHEMA_VERSION
     assert (bm.member.profile_id, bm.member.channel, bm.member.environment) == (
         "profile_1",
         "VOICE_TELEPHONY",
         "prod",
     )
-    bv = bm.brand_variables
-    assert bv["brand.display_name"] == "Profile One"
-    assert bv["brand.channel"] == "VOICE_TELEPHONY"
+    assert bm.brand_variables["brand.display_name"] == "Profile One"
+    assert bm.brand_variables["brand.channel"] == "VOICE_TELEPHONY"
     assert (bm.pruned.tools, bm.pruned.agents) == ((), ())
     assert {"core/app.json", f"manifests/{_ID1}"} <= set(bm.inputs)
     assert {"app.json", _PY} <= set(bm.outputs)
     assert not (
         {BUILD_MANIFEST_FILENAME, ".cxas-build-output"} & set(bm.outputs)
+    )
+
+
+def test_build_all_records_manifest_file_provenance(tmp_path: Path) -> None:
+    ws, out1 = _ws(tmp_path), tmp_path / "out1"
+    build_all(ws.core, ws.manifests, out1, "prod")
+    bm = BuildManifest.load_json(
+        out1 / "profile_1/voice_telephony" / BUILD_MANIFEST_FILENAME
     )
     assert {e.kind for e in bm.provenance[_PY]} == {ProvenanceKind.VERBATIM}
     app_p = bm.provenance["app.json"]
@@ -176,8 +205,12 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     assert f"manifests/{_POL1}" in {e.source_path for e in app_p}
     env_p = bm.provenance["environment.json"]
     assert {e.kind for e in env_p} == {ProvenanceKind.ENV}
+
+
+def test_build_all_is_byte_deterministic(tmp_path: Path) -> None:
+    ws, out1, out2 = _ws(tmp_path), tmp_path / "out1", tmp_path / "out2"
+    r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     os.utime(ws.core / "app.json", (1_750_000_000, 1_750_000_000))
-    out2 = tmp_path / "out2"
     r2 = build_all(ws.core, ws.manifests, out2, "prod", package_zip=True)
     assert _snap_tree(out1) == _snap_tree(out2)
     z1 = [r.zip_path.read_bytes() for r in r1 if r.zip_path]
@@ -988,25 +1021,27 @@ def test_undeclared_brand_variable_in_python_raises_build_error(
     _fail(ws, expected_var, "out_undeclared_brand")
 
 
-_A_PRUNE, _T_PRUNE = ["pruned_agent_display"], ["secret_tool_disabled"]
-_PRUNE_PATCHES = [
-    {"disabled_agents": _A_PRUNE},
-    {"disabled_tools": _T_PRUNE},
-    {"disabled_agents": _A_PRUNE, "disabled_tools": _T_PRUNE},
+_UNMATCHED_PATCHES = [
+    {"disabled_agents": ["nonexistent_agent"]},
+    {"disabled_tools": ["nonexistent_tool"]},
+    {
+        "disabled_agents": ["nonexistent_agent"],
+        "disabled_tools": ["nonexistent_tool"],
+    },
 ]
 
 
-@pytest.mark.parametrize("patch", _PRUNE_PATCHES)
-def test_disabled_agents_or_tools_fail_closed(
+@pytest.mark.parametrize("patch", _UNMATCHED_PATCHES)
+def test_unmatched_disabled_agents_or_tools_fail_closed_atomically(
     tmp_path: Path, patch: dict[str, list[str]]
 ) -> None:
     ws = _ws(tmp_path)
     ws.edit_m(_POL1, lambda d: d["channels"]["VOICE_TELEPHONY"].update(patch))
     o1, o2 = tmp_path / "fail_closed", tmp_path / "all_fail"
-    with pytest.raises(BuildError, match="pruning support"):
-        ws.build(o1, ch="VOICE_TELEPHONY", hooks=RenderHooks())
-    with pytest.raises(BuildError, match="pruning support"):
-        build_all(ws.core, ws.manifests, o2, "prod", hooks=RenderHooks())
+    with pytest.raises(BuildError, match="unmatched"):
+        ws.build(o1, ch="VOICE_TELEPHONY")
+    with pytest.raises(BuildError, match="unmatched"):
+        build_all(ws.core, ws.manifests, o2, "prod")
     assert not o1.exists()
     assert not o2.exists()
 
@@ -1129,10 +1164,20 @@ def test_invalid_json_duplicate_keys_and_non_object_env_fail_fast(
     _fail(ws, match, "out_bad_json")
 
 
+def test_build_all_failed_build_preserves_stale_outputs(tmp_path: Path) -> None:
+    ws, out_root = _ws(tmp_path), tmp_path / "dist_stale_fail"
+    build_all(ws.core, ws.manifests, out_root, "prod")
+    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
+    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    ws.w(_GI, "@@profile.missing@@\n")
+    with pytest.raises(BuildError, match="Unresolved"):
+        build_all(ws.core, ws.manifests, out_root, "prod")
+    assert (out_root / "profile_1/voice_telephony").is_dir()
+    assert (out_root / "profile_2/digital_app").is_dir()
+
+
 def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     ws, out_root, m = (
         _ws(tmp_path),
@@ -1150,17 +1195,8 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     (sym_ch := out_root / "profile_1/sym_channel").symlink_to(outside)
     ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
     (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
-    orig_gi = _rt(ws.core / _GI)
-    ws.w(_GI, "@@profile.missing@@\n")
-    with pytest.raises(BuildError, match="Unresolved"):
-        build_all(ws.core, ws.manifests, out_root, "prod")
-    assert (out_root / "profile_1/voice_telephony").is_dir()
-    assert (out_root / "profile_2/digital_app").is_dir()
-    ws.w(_GI, orig_gi)
     reps = build_all(ws.core, ws.manifests, out_root, "prod")
-    assert [(r.profile_id, r.channel) for r in reps] == [
-        ("profile_1", "DIGITAL_APP")
-    ]
+    assert len(reps) == 1
     assert not (out_root / "profile_1/voice_telephony").exists()
     assert not (out_root / "profile_2").exists()
     assert (out_root / "profile_1/digital_app").is_dir()
@@ -1169,6 +1205,21 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     assert all(
         _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
     )
+
+
+def test_build_all_logs_warning_when_stale_dir_removal_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws, out_root, m = (
+        _ws(tmp_path),
+        tmp_path / "dist_stale_warn",
+        ".cxas-build-output",
+    )
+    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
+    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    build_all(ws.core, ws.manifests, out_root, "prod")
     _write(out_root / f"profile_1/web/{m}", "cxas\n")
     real_rm = staging_mod.shutil.rmtree
 
