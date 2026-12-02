@@ -17,11 +17,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, NoReturn, TypeAlias
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, NoReturn
 
+from cxas_scrapi.build.app_config import KEY_ROOT_AGENT
 from cxas_scrapi.build.brand_variables import KEY_VAR_DECLS_CAMEL
+from cxas_scrapi.build.context import ENV_JSON_FILENAME
 from cxas_scrapi.build.resource_identity import DISPLAY_NAME_KEYS
 from cxas_scrapi.build.template_engine import (
+    AGENTS_DIR,
+    TOOLS_DIR,
     BuildRenderer,
     matches_resource_ref,
 )
@@ -34,12 +39,9 @@ if TYPE_CHECKING:
 
 __all__ = ["check_dangling_pruned_refs"]
 
-_AnyMapping: TypeAlias = Mapping[Any, Any]
-_AnyList: TypeAlias = list[Any]
-
 _AGENT_REF_FIELDS = frozenset(
     {
-        "rootAgent",
+        KEY_ROOT_AGENT,
         "root_agent",
         "entryAgent",
         "entry_agent",
@@ -50,23 +52,12 @@ _AGENT_REF_FIELDS = frozenset(
         "childAgents",
         "child_agents",
         "agent",
-        "agents",
+        AGENTS_DIR,
     }
 )
-_TOOL_REF_FIELDS = frozenset(
-    {
-        "tool",
-        "tools",
-        "toolId",
-        "tool_id",
-        "toolIds",
-        "tool_ids",
-    }
-)
+_TOOL_REF_FIELDS = frozenset({"tool", TOOLS_DIR})
 _REF_OBJ_ID_KEYS: tuple[str, ...] = ("name", *DISPLAY_NAME_KEYS)
 _SKIPPED_TOP_DIRS = frozenset({"deployments", ".github"})
-_ENV_JSON_NAME = "environment.json"
-_KEY_ROOT_AGENT = "rootAgent"
 _VAR_DECL_KEYS = frozenset({KEY_VAR_DECLS_CAMEL, "variable_declarations"})
 _BRAND_VAR_PREFIX = "brand."
 
@@ -80,97 +71,45 @@ def _fail_dangling_ref(
     )
 
 
-def _check_ref_str(
-    candidate: Any,
-    field_path: str,
-    rel_path: Path,
-    disabled: frozenset[str],
-    col: str,
-    app_resource_name: str | None,
-) -> None:
-    if isinstance(candidate, str) and matches_resource_ref(
-        candidate, disabled, col, app_resource_name=app_resource_name
-    ):
-        _fail_dangling_ref(rel_path, field_path, col, candidate)
+@dataclass(frozen=True)
+class _RefChecker:
+    rel_path: Path
+    disabled: frozenset[str]
+    collection: str
+    app_resource_name: str | None
 
+    def _check_str(self, candidate: Any, field_path: str) -> None:
+        if isinstance(candidate, str) and matches_resource_ref(
+            candidate,
+            self.disabled,
+            self.collection,
+            app_resource_name=self.app_resource_name,
+        ):
+            _fail_dangling_ref(
+                self.rel_path, field_path, self.collection, candidate
+            )
 
-def _check_dict_obj_ref(
-    item: _AnyMapping,
-    field_path: str,
-    rel_path: Path,
-    disabled: frozenset[str],
-    col: str,
-    app_resource_name: str | None,
-) -> None:
-    for id_key in _REF_OBJ_ID_KEYS:
-        _check_ref_str(
-            item.get(id_key),
-            f"{field_path}.{id_key}",
-            rel_path,
-            disabled,
-            col,
-            app_resource_name,
-        )
+    def _check_obj(self, item: Mapping[Any, Any], field_path: str) -> None:
+        for id_key in _REF_OBJ_ID_KEYS:
+            self._check_str(item.get(id_key), f"{field_path}.{id_key}")
 
-
-def _check_ref_list(
-    items: _AnyList,
-    field_path: str,
-    rel_path: Path,
-    disabled: frozenset[str],
-    col: str,
-    app_resource_name: str | None,
-) -> None:
-    for idx, item in enumerate(items):
-        item_path = f"{field_path}[{idx}]"
+    def _check_list_item(self, item: Any, item_path: str) -> None:
         if isinstance(item, Mapping):
-            _check_dict_obj_ref(
-                item, item_path, rel_path, disabled, col, app_resource_name
-            )
+            self._check_obj(item, item_path)
         else:
-            _check_ref_str(
-                item, item_path, rel_path, disabled, col, app_resource_name
-            )
+            self._check_str(item, item_path)
 
-
-def _check_ref_mapping(
-    mapping: _AnyMapping,
-    field_path: str,
-    rel_path: Path,
-    disabled: frozenset[str],
-    col: str,
-    app_resource_name: str | None,
-) -> None:
-    for dk in mapping:
-        _check_ref_str(
-            dk, f"{field_path}.{dk}", rel_path, disabled, col, app_resource_name
-        )
-    _check_dict_obj_ref(
-        mapping, field_path, rel_path, disabled, col, app_resource_name
-    )
-
-
-def _check_ref_field_value(
-    val: Any,
-    field_path: str,
-    rel_path: Path,
-    disabled: frozenset[str],
-    col: str,
-    app_resource_name: str | None,
-) -> None:
-    match val:
-        case str():
-            _check_ref_str(
-                val, field_path, rel_path, disabled, col, app_resource_name
-            )
-        case list():
-            _check_ref_list(
-                val, field_path, rel_path, disabled, col, app_resource_name
-            )
-        case Mapping():
-            _check_ref_mapping(
-                val, field_path, rel_path, disabled, col, app_resource_name
-            )
+    def check(self, val: Any, field_path: str) -> None:
+        match val:
+            case str():
+                self._check_str(val, field_path)
+            case list():
+                for idx, item in enumerate(val):
+                    self._check_list_item(item, f"{field_path}[{idx}]")
+            case Mapping():
+                for dk in val:
+                    self._check_str(dk, f"{field_path}.{dk}")
+                self._check_obj(val, field_path)
 
 
 def _ref_target_for_key(
@@ -178,9 +117,9 @@ def _ref_target_for_key(
 ) -> tuple[frozenset[str], str] | None:
     if isinstance(raw_key, str):
         if raw_key in _AGENT_REF_FIELDS and renderer.disabled_agents:
-            return renderer.disabled_agents, "agents"
+            return renderer.disabled_agents, AGENTS_DIR
         if raw_key in _TOOL_REF_FIELDS and renderer.disabled_tools:
-            return renderer.disabled_tools, "tools"
+            return renderer.disabled_tools, TOOLS_DIR
     return None
 
 
@@ -188,8 +127,8 @@ def _check_string_node(
     value: str, field_path: str, rel_path: Path, renderer: BuildRenderer
 ) -> None:
     for col, disabled in (
-        ("agents", renderer.disabled_agents),
-        ("tools", renderer.disabled_tools),
+        (AGENTS_DIR, renderer.disabled_agents),
+        (TOOLS_DIR, renderer.disabled_tools),
     ):
         is_qualified = value.startswith(f"{col}/") or f"/{col}/" in value
         if is_qualified and matches_resource_ref(
@@ -199,7 +138,7 @@ def _check_string_node(
 
 
 def _walk_var_decls(
-    items: _AnyList,
+    items: list[Any],
     child_path: str,
     rel_path: Path,
     renderer: BuildRenderer,
@@ -229,7 +168,7 @@ def _walk_mapping_entry(
     *,
     is_app_root: bool,
 ) -> None:
-    if is_app_root and child_path == _KEY_ROOT_AGENT:
+    if is_app_root and child_path == KEY_ROOT_AGENT:
         return
     if is_app_root and raw_key in _VAR_DECL_KEYS and isinstance(val, list):
         _walk_var_decls(val, child_path, rel_path, renderer)
@@ -237,13 +176,8 @@ def _walk_mapping_entry(
     target = _ref_target_for_key(raw_key, renderer)
     if target is not None:
         disabled, col = target
-        _check_ref_field_value(
-            val,
-            child_path,
-            rel_path,
-            disabled,
-            col,
-            renderer.app_resource_name,
+        _RefChecker(rel_path, disabled, col, renderer.app_resource_name).check(
+            val, child_path
         )
     _walk_node(val, child_path, rel_path, renderer, is_app_root=False)
 
@@ -292,7 +226,7 @@ def check_dangling_pruned_refs(
         return
     rel_posix = rel_path.as_posix()
     if (
-        rel_posix == _ENV_JSON_NAME
+        rel_posix == ENV_JSON_FILENAME
         or (rel_path.parts and rel_path.parts[0] in _SKIPPED_TOP_DIRS)
         or is_openapi_schema_document(data)
     ):
