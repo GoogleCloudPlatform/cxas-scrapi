@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 _AnyDict: TypeAlias = dict[Any, Any]
 
 __all__ = [
+    "MODALITY_KIND",
     "TAG_RE",
     "BuildError",
     "TokenRenderer",
@@ -54,7 +55,7 @@ _ENV_TOKEN_PREFIX = "env."
 TAG_RE = re.compile(r"\{@(start|end)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}")
 _TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
 _TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
-_MODALITY_KIND = "Modality"
+MODALITY_KIND = "Modality"
 
 
 class BuildError(ValueError):
@@ -235,15 +236,18 @@ class TokenRenderer:
         """Run structural text preparation, then substitute tokens."""
         return self.substitute_tokens(self.prepare_text(text))
 
+    def _put_unique_key(self, rendered: _AnyDict, key: Any, value: Any) -> None:
+        if key in rendered:
+            raise BuildError(
+                f"Duplicate key '{key}' after placeholder substitution."
+            )
+        rendered[key] = value
+
     def _render_mapping(self, mapping: _AnyDict) -> _AnyDict:
         rendered: _AnyDict = {}
         for k, v in mapping.items():
             rk = self.render_string(k) if isinstance(k, str) else k
-            if rk in rendered:
-                raise BuildError(
-                    f"Duplicate key '{rk}' after placeholder substitution."
-                )
-            rendered[rk] = self.render_data(v)
+            self._put_unique_key(rendered, rk, self.render_data(v))
         return rendered
 
     def render_data(self, val: Any) -> Any:
@@ -266,7 +270,7 @@ def validate_modalities(content: str, path: Path) -> None:
         (line_no, line, match)
         for line_no, line in enumerate(content.split("\n"), start=1)
         for match in TAG_RE.finditer(line)
-        if match.group(2) == _MODALITY_KIND
+        if match.group(2) == MODALITY_KIND
     )
     for line_no, line, match in modality_tags:
         tag = match.group(0)
