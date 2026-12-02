@@ -132,6 +132,8 @@ channel, profile, or active resource without runtime branching:
 - `{@startAgentEnabled_<AGENT>} ... {@endAgentEnabled_<AGENT>}`
 - `{@startToolEnabled_<TOOL>} ... {@endToolEnabled_<TOOL>}`
 
+`AgentEnabled` and `ToolEnabled` check whether the referenced resource was disabled for the channel: unknown resource names evaluate as enabled, whereas `disabled_agents` and `disabled_tools` fail closed on unmatched entries.
+
 ## Output Artifacts
 
 Each built app directory includes:
@@ -139,7 +141,7 @@ Each built app directory includes:
 - Pruned `agents/` and `tools/` when `disabled_agents` / `disabled_tools` are configured on a channel:
   - Every `disabled_agents` / `disabled_tools` entry must match a resource under `agents/` or `tools/` (unmatched entries fail the build); `BuildManifest.pruned` records the actually removed resource IDs.
   - Channels with no disabled list for a collection skip pruning for that collection (and skip strict `rootAgent` survival checks when `disabled_agents` is empty).
-  - Agent configs have pruned references cleaned across `childAgents`, `transferRules`, `tools`, and `toolsets[].toolIds` (dropping any toolset entry whose non-empty `toolIds` allowlist becomes empty), and `environment.json` drops pruned `agents` / `tools` entries.
+  - Agent configs have pruned references cleaned across `childAgents`, `transferRules`, and `tools` (`disabled_tools` targets `tools/` resources, not `toolsets[].toolIds` OpenAPI operation IDs), and `environment.json` drops pruned `agents` / `tools` entries.
   - Stale `{@AGENT: ...}` / `{@TOOL: ...}` mentions in surviving `.txt`/`.md` files and rendered JSON/YAML string values emit `BuildReport.warnings`.
   - Any remaining structural reference to a pruned agent or tool in rendered JSON/YAML files (for example `evaluations/`, `examples/`, or `agentTool.rootAgent`) fails the build closed.
 - Updated `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to any configured `entry_agent`—which must match a surviving agent under `agents/` when agent pruning is active)

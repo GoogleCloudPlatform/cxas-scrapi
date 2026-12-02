@@ -19,16 +19,19 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from cxas_scrapi.build.config_io import (
-    read_config_data as read_plain_config_data,
-)
+from cxas_scrapi.build.config_io import read_config_data
 from cxas_scrapi.build.template_engine import (
+    AGENTS_DIR,
     DYNAMIC_COND_KINDS,
+    IDENTITY_COND_ERROR_TEMPLATE,
+    TOOLS_DIR,
     BuildRenderer,
+    ConditionalSyntaxError,
+    has_conditional_markers,
     matches_resource_ref,
 )
 from cxas_scrapi.build.tokens import TAG_RE, BuildError
@@ -47,34 +50,21 @@ if TYPE_CHECKING:
 
     from cxas_scrapi.build.context import ConfigMap
 
-_AnyMapping: TypeAlias = Mapping[Any, Any]
-_ToolContainers: TypeAlias = tuple[tuple[str, Any], ...]
-_ValueRenderer: TypeAlias = Callable[[Any], Any]
-_YamlCondOutcome: TypeAlias = tuple[Any, bool, bool]
-
 __all__ = [
     "DISPLAY_NAME_KEYS",
-    "IDENTITY_KEYS",
     "ResourceIdentity",
     "assert_rendered_resource_not_disabled",
-    "check_unpruned_resource_identity_conditionals",
     "collect_raw_identity_ids",
     "is_resource_config_file",
-    "read_config_data",
+    "read_config_with_conditionals",
     "read_entry_identities",
     "read_yaml_with_conditionals",
+    "record_expected_identity_if_dynamic",
     "render_string_for_path",
     "resolve_identity_key",
 ]
 
-_COND_START = "{@start"
-_COND_END = "{@end"
-_ILLEGAL_COND_MARKERS = ("Conditional tag", "Unbalanced", "Unknown conditional")
-_IDENTITY_COND_ERR = (
-    "Conditional tag kind '{}' is not allowed inside resource identity fields "
-    "(displayName/name); use Channel or Profile conditionals instead."
-)
-IDENTITY_KEYS = frozenset({"displayName", "display_name", "name"})
+_IDENTITY_KEYS = frozenset({"displayName", "display_name", "name"})
 DISPLAY_NAME_KEYS = ("displayName", "display_name")
 # ``systemTool.name`` names the built-in system tool being wrapped, so it is
 # only used as an identity when the tool declares no displayName.
@@ -89,7 +79,20 @@ class ResourceIdentity:
     name: Any = None
     has_display_name: bool = False
     display_name: Any = None
-    tool_containers: _ToolContainers = ()
+    tool_containers: tuple[tuple[str, Any], ...] = ()
+
+
+def _canonical_identity_key(key: Any) -> Any:
+    return "displayName" if key == "display_name" else key
+
+
+def _prefix_error(path: Path, exc: Exception) -> BuildError:
+    err_cls = (
+        ConditionalSyntaxError
+        if isinstance(exc, ConditionalSyntaxError)
+        else BuildError
+    )
+    return err_cls(f"{path}: {exc}")
 
 
 def render_string_for_path(
@@ -99,38 +102,40 @@ def render_string_for_path(
     try:
         return renderer.render_string(text)
     except BuildError as exc:
-        raise BuildError(f"{path}: {exc}") from exc
+        raise _prefix_error(path, exc) from exc
 
 
 def read_yaml_with_conditionals(
     path: Path, text: str, renderer: BuildRenderer
-) -> _YamlCondOutcome:
+) -> tuple[Any, bool, bool]:
     """Parse YAML ``text`` after evaluating conditionals.
 
     Returns ``(data, cond_changed, cond_kept)``.
     """
-    has_cond = _COND_START in text or _COND_END in text
     try:
-        if has_cond:
+        if has_conditional_markers(text):
             processed, cond_kept = renderer.eval_conditional_blocks(text)
         else:
             processed, cond_kept = text, False
         data = load_yaml_12(processed, unique_keys=True)
     except (yaml.YAMLError, BuildError) as exc:
-        raise BuildError(f"{path}: {exc}") from exc
+        raise _prefix_error(path, exc) from exc
     return data, processed != text, cond_kept
 
 
-def read_config_data(path: Path, renderer: BuildRenderer | None = None) -> Any:
+def read_config_with_conditionals(
+    path: Path, renderer: BuildRenderer | None = None
+) -> Any:
     """Read a JSON or YAML config file, optionally evaluating conditionals."""
     if renderer is None or path.suffix == ".json":
-        return read_plain_config_data(path)
+        return read_config_data(path)
     try:
         text = path.read_text("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise BuildError(f"{path}: invalid YAML: {exc}") from exc
-    has_cond = _COND_START in text or _COND_END in text
-    if not renderer.allow_resource_conditionals and has_cond:
+        raise BuildError(f"{path}: cannot read UTF-8 text: {exc}") from exc
+    if not renderer.allow_resource_conditionals and has_conditional_markers(
+        text
+    ):
         try:
             stripped, _ = renderer.with_predicates(
                 lambda _: False, lambda _: False
@@ -138,7 +143,7 @@ def read_config_data(path: Path, renderer: BuildRenderer | None = None) -> Any:
             base_data = load_yaml_12(stripped, unique_keys=True)
             _verify_yaml_dynamic_blocks(text, base_data, stripped, renderer)
         except (yaml.YAMLError, BuildError) as exc:
-            raise BuildError(f"{path}: {exc}") from exc
+            raise _prefix_error(path, exc) from exc
         else:
             return base_data
     data, _, _ = read_yaml_with_conditionals(path, text, renderer)
@@ -156,9 +161,9 @@ def _try_resolve_key_tokens(
 
 
 def _tool_container_names(
-    data: _AnyMapping,
-    render_val: _ValueRenderer | None = None,
-) -> _ToolContainers:
+    data: Mapping[Any, Any],
+    render_val: Callable[[Any], Any] | None = None,
+) -> tuple[tuple[str, Any], ...]:
     containers: list[tuple[str, Any]] = []
     for key in TOOL_NAME_CONTAINERS:
         sub = data.get(key)
@@ -168,14 +173,13 @@ def _tool_container_names(
 
 
 def _extract_resource_identity(
-    data: _AnyMapping,
+    data: Mapping[Any, Any],
     renderer: BuildRenderer | None = None,
-    render_val: _ValueRenderer | None = None,
+    render_val: Callable[[Any], Any] | None = None,
 ) -> ResourceIdentity:
     fields: ConfigMap = {}
     for raw_k, val in data.items():
-        rk = _try_resolve_key_tokens(raw_k, renderer)
-        key = "displayName" if rk == "display_name" else rk
+        key = _canonical_identity_key(_try_resolve_key_tokens(raw_k, renderer))
         if isinstance(key, str) and key in ("name", "displayName"):
             fields[key] = render_val(val) if render_val else val
     return ResourceIdentity(
@@ -194,11 +198,11 @@ def _has_duplicate_root_identity(
         root = yaml.compose(branch_text, Loader=Yaml12SafeLoader)
         if isinstance(root, yaml.MappingNode):
             keys = [
-                "displayName" if rk == "display_name" else rk
+                _canonical_identity_key(rk)
                 for key_node, _ in root.value
                 if isinstance(key_node, yaml.ScalarNode)
                 and (rk := _try_resolve_key_tokens(key_node.value, renderer))
-                in IDENTITY_KEYS
+                in _IDENTITY_KEYS
             ]
             return len(keys) != len(set(keys))
     return False
@@ -213,16 +217,22 @@ def _verify_branch_identity(
     ignore_yaml_error: bool = False,
 ) -> None:
     if _has_duplicate_root_identity(branch_text, renderer):
-        raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
+        raise ConditionalSyntaxError(
+            IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
+        )
     branch_data: Any = None
     with contextlib.suppress(yaml.YAMLError):
         branch_data = load_yaml_12(branch_text)
     if not isinstance(branch_data, dict):
         if not ignore_yaml_error:
-            raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
+            raise ConditionalSyntaxError(
+                IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
+            )
         return
     if _extract_resource_identity(branch_data, renderer) != base_ids:
-        raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
+        raise ConditionalSyntaxError(
+            IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
+        )
 
 
 def _verify_yaml_dynamic_blocks(
@@ -275,16 +285,20 @@ def _check_inline_dynamic_key(
             for flag in (False, True)
         ]
     except BuildError as exc:
-        raise BuildError(f"{cfg_path}: {exc}") from exc
-    if any(_try_resolve_key_tokens(v, renderer) in IDENTITY_KEYS for v in vals):
-        raise BuildError(f"{cfg_path}: {_IDENTITY_COND_ERR.format(dyn)}")
+        raise _prefix_error(cfg_path, exc) from exc
+    if any(
+        _try_resolve_key_tokens(v, renderer) in _IDENTITY_KEYS for v in vals
+    ):
+        raise ConditionalSyntaxError(
+            f"{cfg_path}: {IDENTITY_COND_ERROR_TEMPLATE.format(dyn)}"
+        )
 
 
 def resolve_identity_key(
     raw_key: Any, cfg_path: Path, renderer: BuildRenderer
 ) -> str | None:
     """Resolve ``raw_key`` to a canonical identity field name, or ``None``."""
-    if raw_key in IDENTITY_KEYS:
+    if raw_key in _IDENTITY_KEYS:
         return str(raw_key)
     if not isinstance(raw_key, str) or (
         "@@" not in raw_key and "{@" not in raw_key
@@ -296,7 +310,7 @@ def resolve_identity_key(
         _check_inline_dynamic_key(raw_key, cfg_path, renderer)
         return None
     rendered_key = render_string_for_path(renderer, raw_key, cfg_path)
-    return rendered_key if rendered_key in IDENTITY_KEYS else None
+    return rendered_key if rendered_key in _IDENTITY_KEYS else None
 
 
 def _record_identity_ids(identity_key: str, val: Any, ids: set[str]) -> None:
@@ -312,7 +326,7 @@ def _record_identity_ids(identity_key: str, val: Any, ids: set[str]) -> None:
 
 
 def _container_identity_ids(
-    containers: _ToolContainers, *, has_display: bool
+    containers: tuple[tuple[str, Any], ...], *, has_display: bool
 ) -> set[str]:
     ids: set[str] = set()
     for key, name in containers:
@@ -321,7 +335,9 @@ def _container_identity_ids(
     return ids
 
 
-def collect_raw_identity_ids(data: _AnyMapping, collection: str) -> set[str]:
+def collect_raw_identity_ids(
+    data: Mapping[Any, Any], collection: str
+) -> set[str]:
     """Collect every identity id (``name``, both displayName spellings, and
     tool container names) without collapsing ``displayName``/``display_name``.
     """
@@ -329,7 +345,7 @@ def collect_raw_identity_ids(data: _AnyMapping, collection: str) -> set[str]:
     for key in DISPLAY_NAME_KEYS:
         _record_identity_ids("displayName", data.get(key), ids)
     _record_identity_ids("name", data.get("name"), ids)
-    if collection == "tools":
+    if collection == TOOLS_DIR:
         has_display = any(
             isinstance(data.get(k), str) and data.get(k)
             for k in DISPLAY_NAME_KEYS
@@ -343,7 +359,7 @@ def collect_raw_identity_ids(data: _AnyMapping, collection: str) -> set[str]:
 
 
 def _extract_rendered_config_identities(
-    data: _AnyMapping,
+    data: Mapping[Any, Any],
     cfg_path: Path,
     renderer: BuildRenderer,
     collection: str,
@@ -357,7 +373,7 @@ def _extract_rendered_config_identities(
         try:
             return renderer.render_data(val)
         except BuildError as exc:
-            raise BuildError(f"{cfg_path}: {exc}") from exc
+            raise _prefix_error(cfg_path, exc) from exc
 
     ids: set[str] = set()
     fields: ConfigMap = {}
@@ -366,13 +382,11 @@ def _extract_rendered_config_identities(
         if id_key is None:
             continue
         rendered_val = _render_val(raw_val)
-        fields["displayName" if id_key == "display_name" else id_key] = (
-            rendered_val
-        )
+        fields[_canonical_identity_key(id_key)] = rendered_val
         _record_identity_ids(id_key, rendered_val, ids)
     containers = _tool_container_names(data, _render_val)
     display = fields.get("displayName")
-    if collection == "tools":
+    if collection == TOOLS_DIR:
         has_display = isinstance(display, str) and bool(display)
         ids.update(_container_identity_ids(containers, has_display=has_display))
     ident = ResourceIdentity(
@@ -399,21 +413,23 @@ def is_resource_config_file(rel_path: Path, collection: str) -> bool:
 
 
 def _resource_collection(rel_path: Path) -> str | None:
-    for col in ("agents", "tools"):
+    for col in (AGENTS_DIR, TOOLS_DIR):
         if is_resource_config_file(rel_path, col):
             return col
     return None
 
 
 def _check_rendered_identity_enabled(
-    data: _AnyMapping,
+    data: Mapping[Any, Any],
     rel_path: Path,
     col: str,
     renderer: BuildRenderer,
     channel: str,
 ) -> None:
     disabled = (
-        renderer.disabled_agents if col == "agents" else renderer.disabled_tools
+        renderer.disabled_agents
+        if col == AGENTS_DIR
+        else renderer.disabled_tools
     )
     if not disabled:
         return
@@ -449,11 +465,8 @@ def assert_rendered_resource_not_disabled(
         return
     expected = expected_resource_ids.get(rel_path)
     if expected is not None and _extract_resource_identity(data) != expected:
-        raise BuildError(
-            f"{rel_path}: Conditional tag kind 'AgentEnabled/ToolEnabled' is "
-            "not allowed inside resource identity fields (displayName/name); "
-            "use Channel or Profile conditionals instead."
-        )
+        err = IDENTITY_COND_ERROR_TEMPLATE.format("AgentEnabled/ToolEnabled")
+        raise ConditionalSyntaxError(f"{rel_path}: {err}")
     _check_rendered_identity_enabled(data, rel_path, col, renderer, channel)
 
 
@@ -466,7 +479,7 @@ def read_entry_identities(
 ) -> tuple[set[str], ResourceIdentity | None]:
     """Read and render identity fields for a single resource config file."""
     try:
-        data = read_config_data(cfg_path, renderer)
+        data = read_config_with_conditionals(cfg_path, renderer)
         if is_openapi_schema_document(data):
             return set(), None
         if isinstance(data, Mapping):
@@ -474,24 +487,24 @@ def read_entry_identities(
                 data, cfg_path, renderer, collection
             )
         return set(), ResourceIdentity()
-    except BuildError as exc:
-        if not allow_token_error or any(
-            m in str(exc) for m in _ILLEGAL_COND_MARKERS
-        ):
+    except ConditionalSyntaxError:
+        raise
+    except BuildError:
+        if not allow_token_error:
             raise
         return set(), None
 
 
-def check_unpruned_resource_identity_conditionals(
+def record_expected_identity_if_dynamic(
     path: Path,
     rel_path: Path,
     raw_text: str,
     renderer: BuildRenderer,
     expected_resource_ids: dict[Path, ResourceIdentity],
 ) -> None:
-    """Reject dynamic conditionals inside identity fields on unpruned builds."""
-    if rel_path in expected_resource_ids or (
-        _COND_START not in raw_text and _COND_END not in raw_text
+    """Validate dynamic conditionals on unpruned resources and record ID."""
+    if rel_path in expected_resource_ids or not has_conditional_markers(
+        raw_text
     ):
         return
     col = _resource_collection(rel_path)
