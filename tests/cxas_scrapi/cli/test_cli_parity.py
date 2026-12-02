@@ -27,6 +27,7 @@ Verifies that with ``CXAS_EXPERIMENTAL_PROFILES`` unset:
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import importlib
 import io
@@ -36,9 +37,12 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 import pytest
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 _PROFILES_FLAG = "CXAS_EXPERIMENTAL_PROFILES"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -55,12 +59,15 @@ _SCENARIO_APP_DIRS: tuple[Path, ...] = tuple(
 )
 
 
+class _LintResult(TypedDict):
+    returncode: int
+    stdout: str
+    stderr: str
+
+
 def _collect_tree_bytes(root: Path) -> dict[str, bytes]:
-    return {
-        p.relative_to(root).as_posix(): p.read_bytes()
-        for p in sorted(root.rglob("*"))
-        if p.is_file()
-    }
+    files = [p for p in sorted(root.rglob("*")) if p.is_file()]
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in files}
 
 
 def _make_pull_fixture_zip(path: Path) -> Path:
@@ -122,7 +129,7 @@ def _run_cli_isolated(
 @pytest.fixture(scope="module")
 def scenario_lint_results(
     oracle_src_dir: Path,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+) -> tuple[dict[str, _LintResult], dict[str, _LintResult]]:
     """Run ``cxas lint --json`` across all 11 scenarios once per codebase."""
     app_args = [str(p) for p in _SCENARIO_APP_DIRS]
     base = _run_cli_isolated(oracle_src_dir, app_args, batch_lint=True)
@@ -164,7 +171,7 @@ def test_flag_off_help_contains_no_experimental_surface(
         ["init", "--help"],
         ["lint", "--help"],
     ],
-    ids=lambda args: " ".join(args),
+    ids=" ".join,
 )
 def test_help_byte_identical_to_base(
     oracle_src_dir: Path, help_args: list[str]
@@ -183,7 +190,7 @@ def test_help_byte_identical_to_base(
 )
 def test_lint_json_byte_identical_to_base_across_scenarios(
     scenario_lint_results: tuple[
-        dict[str, dict[str, Any]], dict[str, dict[str, Any]]
+        dict[str, _LintResult], dict[str, _LintResult]
     ],
     app_dir: Path,
 ) -> None:
@@ -211,8 +218,9 @@ def test_pull_byte_identical_to_base(
         pull_zip=fixture_zip,
     )
     assert head.returncode == base.returncode == 0, head.stderr.decode("utf-8")
-    assert _collect_tree_bytes(head_dir) == _collect_tree_bytes(base_dir)
-    assert len(_collect_tree_bytes(head_dir)) == 4
+    head_files = _collect_tree_bytes(head_dir)
+    assert head_files == _collect_tree_bytes(base_dir)
+    assert len(head_files) == 4
 
 
 def test_init_byte_identical_to_base(
@@ -230,25 +238,22 @@ def test_init_byte_identical_to_base(
     assert head.returncode == base.returncode == 0, head.stderr.decode("utf-8")
     assert head.stdout == base.stdout
     assert head.stderr == base.stderr
-    assert _collect_tree_bytes(head_dir) == _collect_tree_bytes(base_dir)
-    assert len(_collect_tree_bytes(head_dir)) > 0
+    head_files = _collect_tree_bytes(head_dir)
+    assert head_files == _collect_tree_bytes(base_dir)
+    assert head_files
 
 
-# ---------------------------------------------------------------------------
-# Isolated subprocess harness (invoked via ``python test_cli_parity.py``).
-# ---------------------------------------------------------------------------
-
-
-class _FakeExportResponse:
-    def __init__(self, app_content: bytes) -> None:
-        self.app_content = app_content
+class _FakeExportResponse(NamedTuple):
+    app_content: bytes
 
 
 class _FakeLro:
     def __init__(self, app_content: bytes) -> None:
         self._content = app_content
+        self.completed = False
 
     def result(self) -> _FakeExportResponse:
+        self.completed = True
         return _FakeExportResponse(self._content)
 
 
@@ -258,6 +263,7 @@ def _install_stub_apps(zip_bytes: bytes) -> None:
     class _StubApps:
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             self.creds = None
+            self.exported: list[tuple[str, str | None]] = []
 
         def export_app(
             self,
@@ -265,7 +271,7 @@ def _install_stub_apps(zip_bytes: bytes) -> None:
             app_name: str,
             app_version: str | None = None,
         ) -> _FakeLro:
-            del app_name, app_version
+            self.exported.append((app_name, app_version))
             return _FakeLro(zip_bytes)
 
     app_mod.Apps = _StubApps
@@ -275,29 +281,21 @@ def _parse_harness_args(
     argv: list[str],
 ) -> tuple[Path, Path | None, bool, list[str]]:
     sep = argv.index("--")
-    opts, cli_args = argv[:sep], argv[sep + 1 :]
-    expect_src: Path | None = None
-    pull_zip: Path | None = None
-    batch_lint = False
-    idx = 0
-    while idx < len(opts):
-        if opts[idx] == "--expect-src":
-            expect_src = Path(opts[idx + 1]).resolve()
-            idx += 2
-        elif opts[idx] == "--pull-zip":
-            pull_zip = Path(opts[idx + 1]).resolve()
-            idx += 2
-        elif opts[idx] == "--batch-lint":
-            batch_lint = True
-            idx += 1
-        else:
-            raise ValueError(f"Unknown harness option: {opts[idx]}")
-    if expect_src is None:
-        raise ValueError("--expect-src is required")
-    return expect_src, pull_zip, batch_lint, cli_args
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--expect-src", required=True)
+    parser.add_argument("--pull-zip")
+    parser.add_argument("--batch-lint", action="store_true")
+    ns = parser.parse_args(argv[:sep])
+    pull_zip = Path(ns.pull_zip).resolve() if ns.pull_zip else None
+    return (
+        Path(ns.expect_src).resolve(),
+        pull_zip,
+        ns.batch_lint,
+        argv[sep + 1 :],
+    )
 
 
-def _invoke_main_once(main_mod: Any, cli_args: list[str]) -> int:
+def _invoke_main_once(main_mod: ModuleType, cli_args: list[str]) -> int:
     sys.argv = ["cxas", *cli_args]
     try:
         main_mod.main()
@@ -307,8 +305,8 @@ def _invoke_main_once(main_mod: Any, cli_args: list[str]) -> int:
     return 0
 
 
-def _run_batch_lint(main_mod: Any, app_dirs: list[str]) -> int:
-    results: dict[str, dict[str, Any]] = {}
+def _run_batch_lint(main_mod: ModuleType, app_dirs: list[str]) -> int:
+    results: dict[str, _LintResult] = {}
     for app_dir in app_dirs:
         out_buf, err_buf = io.StringIO(), io.StringIO()
         with (

@@ -18,16 +18,21 @@ from __future__ import annotations
 
 import io
 import subprocess
+import sys
 import tarfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, NamedTuple
 
 import pytest
 
-BASE_COMMIT = "5278cea8"
+BASE_COMMIT = "5278cea80181b3cff0c190f94f097e221b2e01fc"
 REPO_ROOT = Path(__file__).resolve().parents[3]
+BUILD_PACKAGE_NAME = "cxas_scrapi.build"
+BUILD_PACKAGE_PREFIX = f"{BUILD_PACKAGE_NAME}."
+
+CallRecord = tuple[str, dict[str, str | None]]
 
 
 @dataclass(frozen=True)
@@ -41,17 +46,32 @@ class ZipEntry:
 
 def extract_zip_entries(zip_bytes: bytes) -> dict[str, ZipEntry]:
     """Extract file entries (name, bytes, POSIX mode bits) from ZIP bytes."""
-    entries: dict[str, ZipEntry] = {}
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            entries[info.filename] = ZipEntry(
+        return {
+            info.filename: ZipEntry(
                 name=info.filename,
                 data=zf.read(info.filename),
                 mode=(info.external_attr >> 16) & 0o777,
             )
-    return entries
+            for info in zf.infolist()
+            if not info.is_dir()
+        }
+
+
+def loaded_build_modules() -> list[str]:
+    """Return sorted names of currently imported ``cxas_scrapi.build`` modules."""
+    names = sorted(sys.modules)
+    return [
+        name
+        for name in names
+        if name == BUILD_PACKAGE_NAME or name.startswith(BUILD_PACKAGE_PREFIX)
+    ]
+
+
+def clear_build_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove ``cxas_scrapi.build`` modules from ``sys.modules`` for a test."""
+    for mod_name in loaded_build_modules():
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
 
 
 class _FakeResponse:
@@ -63,14 +83,38 @@ class _FakeResponse:
 class _FakeOperation:
     def __init__(self, response: _FakeResponse) -> None:
         self._response = response
+        self.result_calls = 0
 
     def result(self) -> _FakeResponse:
+        self.result_calls += 1
         return self._response
 
 
-class _FakeVersion:
-    def __init__(self, name: str) -> None:
-        self.name = name
+class _FakeVersion(NamedTuple):
+    name: str
+
+
+@dataclass(kw_only=True)
+class RecordingVersions:
+    """Stand-in ``Versions`` client bound to a ``RecordingAppsClient``."""
+
+    app_name: str
+    creds: Any = None
+    recorder: ClassVar[RecordingAppsClient]
+
+    def create_version(
+        self,
+        *,
+        display_name: str | None = None,
+        description: str | None = None,
+    ) -> _FakeVersion:
+        payload: dict[str, str | None] = {
+            "app_name": self.app_name,
+            "display_name": display_name,
+            "description": description,
+        }
+        self.recorder.calls.append(("create_version", payload))
+        return _FakeVersion(name=f"{self.app_name}/versions/v1")
 
 
 class RecordingAppsClient:
@@ -85,7 +129,7 @@ class RecordingAppsClient:
         self.creds = object()
         self.imported_app_name = imported_app_name
         self.warnings = list(warnings or [])
-        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.calls: list[CallRecord] = []
         self.uploaded_zips: list[bytes] = []
 
     def import_app(
@@ -96,12 +140,11 @@ class RecordingAppsClient:
         conflict_strategy: str | None = None,
     ) -> _FakeOperation:
         self.uploaded_zips.append(app_content)
-        self.calls.append(
-            (
-                "import_app",
-                {"app_name": app_name, "conflict_strategy": conflict_strategy},
-            )
-        )
+        payload: dict[str, str | None] = {
+            "app_name": app_name,
+            "conflict_strategy": conflict_strategy,
+        }
+        self.calls.append(("import_app", payload))
         return _FakeOperation(
             _FakeResponse(name=app_name, warnings=self.warnings)
         )
@@ -110,52 +153,20 @@ class RecordingAppsClient:
         self, *, display_name: str | None, app_content: bytes
     ) -> _FakeOperation:
         self.uploaded_zips.append(app_content)
-        self.calls.append(("import_as_new_app", {"display_name": display_name}))
+        payload: dict[str, str | None] = {"display_name": display_name}
+        self.calls.append(("import_as_new_app", payload))
         return _FakeOperation(
             _FakeResponse(name=self.imported_app_name, warnings=self.warnings)
         )
 
-    def create_app_version(
-        self,
-        *,
-        app_name: str,
-        display_name: str | None = None,
-        description: str | None = None,
-    ) -> _FakeVersion:
-        self.calls.append(
-            (
-                "create_version",
-                {
-                    "app_name": app_name,
-                    "display_name": display_name,
-                    "description": description,
-                },
-            )
-        )
-        return _FakeVersion(name=f"{app_name}/versions/v1")
-
-    def make_versions_cls(self) -> type[Any]:
+    def make_versions_cls(self) -> type[RecordingVersions]:
         """Return a ``Versions`` stand-in recording calls on this client."""
-        recorder = self
-
-        class _RecordingVersions:
-            def __init__(self, *, app_name: str, creds: Any = None) -> None:
-                self._app_name = app_name
-                self._creds = creds
-
-            def create_version(
-                self,
-                *,
-                display_name: str | None = None,
-                description: str | None = None,
-            ) -> _FakeVersion:
-                return recorder.create_app_version(
-                    app_name=self._app_name,
-                    display_name=display_name,
-                    description=description,
-                )
-
-        return _RecordingVersions
+        bound = type(
+            "BoundRecordingVersions",
+            (RecordingVersions,),
+            {"recorder": self},
+        )
+        return bound
 
 
 def _has_base_commit() -> bool:

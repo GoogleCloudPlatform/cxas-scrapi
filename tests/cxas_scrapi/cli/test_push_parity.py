@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import copy
 import json
 import os
 import subprocess
@@ -37,16 +38,23 @@ import pytest
 
 from cxas_scrapi.cli import app as app_mod
 from tests.cxas_scrapi.cli.conftest import (
+    BUILD_PACKAGE_NAME,
+    BUILD_PACKAGE_PREFIX,
     REPO_ROOT,
     RecordingAppsClient,
+    clear_build_modules,
     extract_zip_entries,
+    loaded_build_modules,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from tests.cxas_scrapi.cli.conftest import CallRecord
+
 _PROFILES_FLAG = "CXAS_EXPERIMENTAL_PROFILES"
 _EXISTING_APP_NAME = "projects/test-proj/locations/us/apps/app-existing"
+_FORBIDDEN_PACKAGING_SYMBOL = "package_app_archive"
 _RUNTIME_ERRORS = (OSError, ValueError, RuntimeError, TypeError, KeyError)
 
 
@@ -78,29 +86,30 @@ class _PushRun:
     """JSON-portable record of one ``_app_push`` run (baseline or live)."""
 
     outcome: _PushOutcome
-    calls: list[Any]
+    calls: list[CallRecord]
     uploaded_zips: list[bytes]
     created_version_name: str | None
 
     def to_json(self) -> str:
-        return json.dumps(
-            {
-                "outcome": asdict(self.outcome),
-                "calls": self.calls,
-                "uploaded_zips": [
-                    base64.b64encode(z).decode("ascii")
-                    for z in self.uploaded_zips
-                ],
-                "created_version_name": self.created_version_name,
-            }
-        )
+        payload = {
+            "outcome": asdict(self.outcome),
+            "calls": self.calls,
+            "uploaded_zips": [
+                base64.b64encode(z).decode("ascii") for z in self.uploaded_zips
+            ],
+            "created_version_name": self.created_version_name,
+        }
+        return json.dumps(payload)
 
     @classmethod
     def from_json(cls, text: str) -> _PushRun:
         data = json.loads(text)
+        calls: list[CallRecord] = [
+            (str(method), dict(kwargs)) for method, kwargs in data["calls"]
+        ]
         return cls(
             outcome=_PushOutcome(**data["outcome"]),
-            calls=data["calls"],
+            calls=calls,
             uploaded_zips=[base64.b64decode(z) for z in data["uploaded_zips"]],
             created_version_name=data["created_version_name"],
         )
@@ -116,17 +125,9 @@ def _write_file(path: Path, content: str | bytes, mode: int = 0o644) -> Path:
     return path
 
 
-def _write_json(path: Path, data: dict[str, Any], mode: int = 0o644) -> Path:
-    return _write_file(path, json.dumps(data, indent=2) + "\n", mode=mode)
-
-
-def _make_namespace(spec: _PushInvocation) -> argparse.Namespace:
-    return argparse.Namespace(
-        overwrite=spec.overwrite,
-        create_version=spec.create_version,
-        version_name=spec.version_name,
-        version_description=spec.version_description,
-    )
+def _write_json(path: Path, data: Any, mode: int = 0o644) -> Path:
+    rendered = json.dumps(data, indent=2) + "\n"
+    return _write_file(path, rendered, mode=mode)
 
 
 def _invoke_push(
@@ -160,17 +161,21 @@ def _invoke_push(
 def _run_push_in_process(app_dir: Path, spec: _PushInvocation) -> _PushRun:
     """Run ``app_mod._app_push`` (whatever ``cxas_scrapi`` resolves to)."""
     client = RecordingAppsClient()
-    ns = _make_namespace(spec)
+    ns = argparse.Namespace(
+        overwrite=spec.overwrite,
+        create_version=spec.create_version,
+        version_name=spec.version_name,
+        version_description=spec.version_description,
+    )
     original_versions = app_mod.Versions
     app_mod.Versions = client.make_versions_cls()
     try:
         outcome = _invoke_push(app_mod._app_push, app_dir, client, spec, ns)
     finally:
         app_mod.Versions = original_versions
-    # JSON round-trip so tuples match the baseline's deserialized lists.
     return _PushRun(
         outcome=outcome,
-        calls=json.loads(json.dumps(client.calls)),
+        calls=copy.deepcopy(client.calls),
         uploaded_zips=list(client.uploaded_zips),
         created_version_name=getattr(ns, "created_version_name", None),
     )
@@ -344,7 +349,7 @@ def _fixture_dual_manifests_bool_env_var(app_dir: Path) -> _PushInvocation:
     )
     _write_file(
         app_dir / "tools" / "api" / "api.yaml",
-        ("displayName: api\nopenApiTool:\n  ignoreUnknownFields: '$env_var'\n"),
+        "displayName: api\nopenApiTool:\n  ignoreUnknownFields: '$env_var'\n",
     )
     _write_json(
         app_dir / "environment.json",
@@ -408,17 +413,16 @@ def _build_missing_app_var_fixture(
             ],
         },
     )
-    if env_file_mode == "none":
-        return _PushInvocation()
+    env_file: str | None = None
     if env_file_mode == "missing_file":
-        return _PushInvocation(
-            env_file=str(app_dir.parent / "does_not_exist.json")
+        env_file = str(app_dir.parent / "does_not_exist.json")
+    elif env_file_mode != "none":
+        env_path = _write_json(
+            app_dir.parent / "incomplete_env.json",
+            {"app": {"variableDeclarations": []}},
         )
-    env_path = _write_json(
-        app_dir.parent / "incomplete_env.json",
-        {"app": {"variableDeclarations": []}},
-    )
-    return _PushInvocation(env_file=str(env_path))
+        env_file = str(env_path)
+    return _PushInvocation(env_file=env_file)
 
 
 def _fixture_country_no_yaml11(app_dir: Path) -> _PushInvocation:
@@ -498,82 +502,45 @@ def _build_version_mode_fixture(
 
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
-def test_parity_symlink_file_and_dir(
+@pytest.mark.parametrize(
+    "build_fixture",
+    [
+        pytest.param(_fixture_symlink_file_and_dir, id="symlink_file_and_dir"),
+        pytest.param(
+            _fixture_parent_relative_openapi_schema,
+            id="parent_relative_openapi_schema",
+        ),
+        pytest.param(
+            _fixture_env_var_openapi_schema_path,
+            id="env_var_openapi_schema_path",
+        ),
+        pytest.param(
+            _fixture_dual_manifests_bool_env_var,
+            id="dual_manifests_bool_env_var",
+        ),
+        pytest.param(_fixture_dotfiles_and_pycache, id="dotfiles_and_pycache"),
+        pytest.param(
+            _fixture_country_no_yaml11, id="country_no_yaml11_coercion"
+        ),
+        pytest.param(
+            _fixture_flat_tools_openapi_schema, id="flat_tools_openapi_schema"
+        ),
+        pytest.param(_fixture_python_env_files, id="python_env_files_omitted"),
+    ],
+)
+def test_parity_ordinary_push_fixtures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     oracle_src_dir: Path,
     profiles_env: str,
+    build_fixture: Callable[[Path], _PushInvocation],
 ) -> None:
     _assert_push_parity(
         tmp_path,
         monkeypatch,
         oracle_src_dir,
         profiles_env,
-        _fixture_symlink_file_and_dir,
-    )
-
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-def test_parity_parent_relative_openapi_schema(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        _fixture_parent_relative_openapi_schema,
-    )
-
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-def test_parity_env_var_openapi_schema_path(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        _fixture_env_var_openapi_schema_path,
-    )
-
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-def test_parity_dual_manifests_bool_env_var(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        _fixture_dual_manifests_bool_env_var,
-    )
-
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-def test_parity_dotfiles_and_pycache(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        _fixture_dotfiles_and_pycache,
+        build_fixture,
     )
 
 
@@ -618,60 +585,11 @@ def test_parity_missing_app_env_var(
 
 
 @pytest.mark.parametrize("profiles_env", ["", "1"])
-def test_parity_country_no_yaml11_coercion(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        _fixture_country_no_yaml11,
-    )
-
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-def test_parity_flat_tools_openapi_schema(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        _fixture_flat_tools_openapi_schema,
-    )
-
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-def test_parity_python_env_files_omitted(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        _fixture_python_env_files,
-    )
-
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
 @pytest.mark.parametrize(
-    ("case_id", "spec"),
+    "spec",
     [
-        ("new_app_no_version", _PushInvocation()),
-        (
-            "existing_overwrite_with_version",
+        pytest.param(_PushInvocation(), id="new_app_no_version"),
+        pytest.param(
             _PushInvocation(
                 target_app_name=_EXISTING_APP_NAME,
                 identifier=_EXISTING_APP_NAME,
@@ -680,15 +598,16 @@ def test_parity_python_env_files_omitted(
                 version_name="v-parity",
                 version_description="parity version",
             ),
+            id="existing_overwrite_with_version",
         ),
-        (
-            "existing_no_overwrite_no_version",
+        pytest.param(
             _PushInvocation(
                 target_app_name=_EXISTING_APP_NAME,
                 identifier=_EXISTING_APP_NAME,
                 overwrite=False,
                 create_version=False,
             ),
+            id="existing_no_overwrite_no_version",
         ),
     ],
 )
@@ -697,10 +616,8 @@ def test_parity_version_creation_and_target_modes(
     monkeypatch: pytest.MonkeyPatch,
     oracle_src_dir: Path,
     profiles_env: str,
-    case_id: str,
     spec: _PushInvocation,
 ) -> None:
-    del case_id
     _assert_push_parity(
         tmp_path,
         monkeypatch,
@@ -710,69 +627,75 @@ def test_parity_version_creation_and_target_modes(
     )
 
 
-def test_cli_app_has_no_build_or_packaging_imports() -> None:
-    """``cli/app.py`` must stay decoupled from ``cxas_scrapi.build`` and ``package_app_archive``."""
+class _ForbiddenReferenceFinder(ast.NodeVisitor):
+    """Collect forbidden ``cxas_scrapi.build`` imports and packaging refs."""
+
+    def __init__(self) -> None:
+        self.build_imports: list[str] = []
+        self.packaging_refs: list[str] = []
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self.build_imports.extend(
+            alias.name
+            for alias in node.names
+            if alias.name == BUILD_PACKAGE_NAME
+            or alias.name.startswith(BUILD_PACKAGE_PREFIX)
+        )
+        self.packaging_refs.extend(
+            alias.name
+            for alias in node.names
+            if alias.name == _FORBIDDEN_PACKAGING_SYMBOL
+        )
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod = node.module or ""
+        if mod == BUILD_PACKAGE_NAME or mod.startswith(BUILD_PACKAGE_PREFIX):
+            self.build_imports.append(mod)
+        self.packaging_refs.extend(
+            f"{mod}.{alias.name}"
+            for alias in node.names
+            if alias.name == _FORBIDDEN_PACKAGING_SYMBOL
+        )
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if node.id == _FORBIDDEN_PACKAGING_SYMBOL:
+            self.packaging_refs.append(node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr == _FORBIDDEN_PACKAGING_SYMBOL:
+            self.packaging_refs.append(node.attr)
+        self.generic_visit(node)
+
+
+@pytest.mark.parametrize("module_filename", ["app.py", "archive_push.py"])
+def test_cli_app_has_no_build_or_packaging_imports(
+    module_filename: str,
+) -> None:
+    """``cli/app.py`` and ``cli/archive_push.py`` must stay decoupled from build/packaging."""
     assert app_mod.__file__ is not None
-    tree = ast.parse(Path(app_mod.__file__).read_text(encoding="utf-8"))
-    build_imports: list[str] = []
-    packaging_refs: list[str] = []
+    module_path = Path(app_mod.__file__).resolve().with_name(module_filename)
+    assert module_path.is_file()
+    tree = ast.parse(module_path.read_text(encoding="utf-8"))
+    finder = _ForbiddenReferenceFinder()
+    finder.visit(tree)
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "cxas_scrapi.build" or alias.name.startswith(
-                    "cxas_scrapi.build."
-                ):
-                    build_imports.append(alias.name)
-                if alias.name == "package_app_archive":
-                    packaging_refs.append(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod == "cxas_scrapi.build" or mod.startswith(
-                "cxas_scrapi.build."
-            ):
-                build_imports.append(mod)
-            for alias in node.names:
-                if alias.name == "package_app_archive":
-                    packaging_refs.append(f"{mod}.{alias.name}")
-        elif isinstance(node, ast.Name) and node.id == "package_app_archive":
-            packaging_refs.append(node.id)
-        elif (
-            isinstance(node, ast.Attribute)
-            and node.attr == "package_app_archive"
-        ):
-            packaging_refs.append(node.attr)
-
-    assert build_imports == []
-    assert packaging_refs == []
+    assert finder.build_imports == []
+    assert finder.packaging_refs == []
 
 
 def test_ordinary_push_does_not_import_build_package(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Running ordinary ``_app_push`` must never load ``cxas_scrapi.build``."""
-    for mod_name in list(sys.modules):
-        if mod_name == "cxas_scrapi.build" or mod_name.startswith(
-            "cxas_scrapi.build."
-        ):
-            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    clear_build_modules(monkeypatch)
 
     app_dir = tmp_path / "ordinary_app"
     _write_json(app_dir / "app.json", {"displayName": "Ordinary App"})
-    client = RecordingAppsClient()
-    spec = _PushInvocation()
-    outcome = _invoke_push(
-        app_mod._app_push, app_dir, client, spec, _make_namespace(spec)
-    )
+    run = _run_push_in_process(app_dir, _PushInvocation())
 
-    assert outcome.exc_type is None
-    assert outcome.returned == client.imported_app_name
-    loaded_build_mods = [
-        name
-        for name in sys.modules
-        if name == "cxas_scrapi.build" or name.startswith("cxas_scrapi.build.")
-    ]
-    assert loaded_build_mods == []
+    assert run.outcome.exc_type is None
+    assert run.outcome.returned == "projects/p/locations/us/apps/app-1"
+    assert loaded_build_modules() == []
 
 
 if __name__ == "__main__":

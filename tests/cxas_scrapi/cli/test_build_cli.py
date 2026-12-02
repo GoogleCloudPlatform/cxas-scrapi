@@ -337,10 +337,7 @@ def test_cli_hides_and_blocks_when_flag_disabled(
     assert "usage:" in capsys.readouterr().out
 
 
-def test_cli_subprocess_e2e_flag_off_and_flag_on(tmp_path: Path) -> None:
-    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
-
-    # Flag OFF: hidden from --help and rejected with one-line opt-in hint
+def test_cli_subprocess_e2e_flag_off() -> None:
     help_off = _run_cli(["--help"], env_override=None)
     assert help_off.returncode == 0
     assert ",build," not in help_off.stdout
@@ -357,7 +354,9 @@ def test_cli_subprocess_e2e_flag_off_and_flag_on(tmp_path: Path) -> None:
         assert expected_hint in blocked.stderr
         assert "Traceback" not in blocked.stderr
 
-    # Flag ON: build --zip + package with env resolution end-to-end
+
+def test_cli_subprocess_e2e_flag_on(tmp_path: Path) -> None:
+    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
     out_dir = tmp_path / "e2e_out"
     res_build = _run_cli(
         [
@@ -392,7 +391,7 @@ def test_cli_subprocess_e2e_flag_off_and_flag_on(tmp_path: Path) -> None:
         assert "agent/app.json" in zf.namelist()
 
 
-def test_cli_package_symlink_policy(
+def test_cli_package_accepts_symlinked_app_dir_and_env_file(
     tmp_path: Path,
 ) -> None:
     app_dir = tmp_path / "real_app"
@@ -402,7 +401,6 @@ def test_cli_package_symlink_policy(
     outside = tmp_path / "outside_env.json"
     outside.write_text('{"secret": "ok"}', encoding="utf-8")
 
-    # Symlinked --app-dir and --env-file are resolved and accepted.
     link_app = tmp_path / "link_app"
     link_app.symlink_to(app_dir)
     zip_from_link_app = tmp_path / "from_link_app.zip"
@@ -435,7 +433,16 @@ def test_cli_package_symlink_policy(
     assert res_env.returncode == 0, res_env.stderr
     assert zip_from_link_env.is_file()
 
-    # Escaping symlink inside --app-dir must be rejected cleanly.
+
+def test_cli_package_rejects_escaping_and_output_symlinks(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "real_app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text("{}", encoding="utf-8")
+    outside = tmp_path / "outside_env.json"
+    outside.write_text('{"secret": "ok"}', encoding="utf-8")
+
     escaping_app = tmp_path / "escaping_app"
     (escaping_app / "agents" / "a").mkdir(parents=True)
     (escaping_app / "app.json").write_text("{}", encoding="utf-8")
@@ -453,7 +460,6 @@ def test_cli_package_symlink_policy(
     assert "escapes" in res_escape.stderr
     assert "Traceback" not in res_escape.stderr
 
-    # Symlinked --zip target must be rejected without modifying target.
     precious = tmp_path / "precious_zip_target.txt"
     precious.write_text("keep intact", encoding="utf-8")
     link_zip = tmp_path / "link_out.zip"
