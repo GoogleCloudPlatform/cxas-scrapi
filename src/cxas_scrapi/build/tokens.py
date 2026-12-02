@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 import string
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
         Manifests,
         ProfileIdentity,
     )
+
+_AnyDict: TypeAlias = dict[Any, Any]
 
 __all__ = [
     "TAG_RE",
@@ -59,6 +61,21 @@ class BuildError(ValueError):
     """Raised when building a profile/channel app fails."""
 
 
+def _resolve_template_field(
+    key: str,
+    name: str,
+    spec: str | None,
+    conv: str | None,
+    values: Mapping[str, str],
+) -> str:
+    if conv is not None or spec or name not in _ALLOWED_ENV_TEMPLATE_VARS:
+        raise BuildError(
+            f"Invalid placeholder '{{{name}}}' in env template '{key}'; "
+            f"allowed: {sorted(_ALLOWED_ENV_TEMPLATE_VARS)}"
+        )
+    return values[name]
+
+
 def render_env_template(
     key: str, template: str, values: Mapping[str, str]
 ) -> str:
@@ -75,14 +92,8 @@ def render_env_template(
                 f"Unmatched brace in env template '{key}': {template!r}"
             )
         parts.append(literal)
-        if name is None:
-            continue
-        if conv is not None or spec or name not in _ALLOWED_ENV_TEMPLATE_VARS:
-            raise BuildError(
-                f"Invalid placeholder '{{{name}}}' in env template '{key}'; "
-                f"allowed: {sorted(_ALLOWED_ENV_TEMPLATE_VARS)}"
-            )
-        parts.append(values[name])
+        if name is not None:
+            parts.append(_resolve_template_field(key, name, spec, conv, values))
     return "".join(parts)
 
 
@@ -220,10 +231,14 @@ class TokenRenderer:
         """Structural pass before token substitution (no-op by default)."""
         return text
 
-    def _render_mapping(self, mapping: dict[Any, Any]) -> dict[Any, Any]:
-        rendered: dict[Any, Any] = {}
+    def render_string(self, text: str) -> str:
+        """Run structural text preparation, then substitute tokens."""
+        return self.substitute_tokens(self.prepare_text(text))
+
+    def _render_mapping(self, mapping: _AnyDict) -> _AnyDict:
+        rendered: _AnyDict = {}
         for k, v in mapping.items():
-            rk = self.substitute_tokens(k) if isinstance(k, str) else k
+            rk = self.render_string(k) if isinstance(k, str) else k
             if rk in rendered:
                 raise BuildError(
                     f"Duplicate key '{rk}' after placeholder substitution."
@@ -233,11 +248,15 @@ class TokenRenderer:
 
     def render_data(self, val: Any) -> Any:
         """Render every string (keys and values) inside nested config data."""
-        if isinstance(val, dict):
-            return self._render_mapping(val)
-        if isinstance(val, list):
-            return [self.render_data(i) for i in val]
-        return self.substitute_tokens(val) if isinstance(val, str) else val
+        match val:
+            case dict():
+                return self._render_mapping(val)
+            case list():
+                return [self.render_data(i) for i in val]
+            case str():
+                return self.render_string(val)
+            case _:
+                return val
 
 
 def validate_modalities(content: str, path: Path) -> None:
