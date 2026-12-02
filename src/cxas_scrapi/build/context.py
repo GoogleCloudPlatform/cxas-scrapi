@@ -76,7 +76,7 @@ def _no_kinds(_text: str) -> tuple[ProvenanceKind, ...]:
 
 
 def _accept_root_agent(_root: str, _owner: str, _ctx: StagingContext) -> None:
-    return None
+    """No-op default rootAgent validator."""
 
 
 @dataclass(frozen=True)
@@ -122,7 +122,7 @@ class StagingContext:
     hooks: RenderHooks = field(default_factory=RenderHooks)
     has_agents: bool = False
     pruned: PrunedResources = field(default_factory=PrunedResources)
-    brand_variables: dict[str, Any] = field(default_factory=dict)
+    brand_variables: ConfigMap = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(
         default_factory=dict
     )

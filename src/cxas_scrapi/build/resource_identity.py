@@ -1,0 +1,446 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Resource identity extraction and dynamic-conditional checks for build."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, TypeAlias
+
+import yaml
+
+from cxas_scrapi.build.config_io import (
+    read_config_data as read_plain_config_data,
+)
+from cxas_scrapi.build.template_engine import (
+    DYNAMIC_COND_KINDS,
+    BuildRenderer,
+    matches_resource_ref,
+)
+from cxas_scrapi.build.tokens import TAG_RE, BuildError
+from cxas_scrapi.core.app_tree import TOOL_NAME_CONTAINERS
+from cxas_scrapi.utils.yaml_utils import (
+    CONFIG_EXTENSIONS,
+    Yaml12SafeLoader,
+    load_yaml_12,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from cxas_scrapi.build.context import ConfigMap
+
+_AnyMapping: TypeAlias = Mapping[Any, Any]
+_ToolContainers: TypeAlias = tuple[tuple[str, Any], ...]
+_ValueRenderer: TypeAlias = Callable[[Any], Any]
+
+__all__ = [
+    "DISPLAY_NAME_KEYS",
+    "IDENTITY_KEYS",
+    "ResourceIdentity",
+    "assert_rendered_resource_not_disabled",
+    "collect_raw_identity_ids",
+    "is_resource_config_file",
+    "read_config_data",
+    "read_entry_identities",
+    "render_string_for_path",
+    "resolve_identity_key",
+]
+
+_COND_START = "{@start"
+_COND_END = "{@end"
+_ILLEGAL_COND_MARKERS = ("Conditional tag", "Unbalanced", "Unknown conditional")
+_IDENTITY_COND_ERR = (
+    "Conditional tag kind '{}' is not allowed inside resource identity fields "
+    "(displayName/name); use Channel or Profile conditionals instead."
+)
+IDENTITY_KEYS = frozenset({"displayName", "display_name", "name"})
+DISPLAY_NAME_KEYS = ("displayName", "display_name")
+# ``systemTool.name`` names the built-in system tool being wrapped, so it is
+# only used as an identity when the tool declares no displayName.
+_SYSTEM_TOOL_CONTAINERS = frozenset({"systemTool", "system_tool"})
+
+
+@dataclass(frozen=True)
+class ResourceIdentity:
+    """Extracted identity fields for dynamic-conditional and pruning checks."""
+
+    has_name: bool = False
+    name: Any = None
+    has_display_name: bool = False
+    display_name: Any = None
+    tool_containers: _ToolContainers = ()
+
+
+def render_string_for_path(
+    renderer: BuildRenderer, text: str, path: Path
+) -> str:
+    """Render ``text`` with ``renderer``, prefixing errors with ``path``."""
+    try:
+        return renderer.render_string(text)
+    except BuildError as exc:
+        raise BuildError(f"{path}: {exc}") from exc
+
+
+def _parse_yaml_with_conditionals(
+    path: Path, text: str, renderer: BuildRenderer, *, has_tokens: bool
+) -> Any:
+    try:
+        if has_tokens and (_COND_START in text or _COND_END in text):
+            text = renderer.process_conditional_blocks(text)
+        return load_yaml_12(text, unique_keys=True)
+    except (yaml.YAMLError, BuildError) as exc:
+        raise BuildError(f"{path}: {exc}") from exc
+
+
+def read_config_data(path: Path, renderer: BuildRenderer | None = None) -> Any:
+    """Read a JSON or YAML config file, optionally evaluating conditionals."""
+    if renderer is None or path.suffix == ".json":
+        return read_plain_config_data(path)
+    try:
+        text = path.read_text("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BuildError(f"{path}: invalid YAML: {exc}") from exc
+    has_cond = _COND_START in text or _COND_END in text
+    if not renderer.allow_resource_conditionals and has_cond:
+        try:
+            stripped = renderer.with_predicates(
+                lambda _: False, lambda _: False
+            ).process_conditional_blocks(text)
+            base_data = load_yaml_12(stripped, unique_keys=True)
+            _verify_yaml_dynamic_blocks(text, base_data, stripped, renderer)
+        except (yaml.YAMLError, BuildError) as exc:
+            raise BuildError(f"{path}: {exc}") from exc
+        else:
+            return base_data
+    return _parse_yaml_with_conditionals(
+        path, text, renderer, has_tokens=has_cond
+    )
+
+
+def _try_resolve_key_tokens(
+    raw_key: Any, renderer: BuildRenderer | None
+) -> Any:
+    if renderer is None or not isinstance(raw_key, str) or "@@" not in raw_key:
+        return raw_key
+    with contextlib.suppress(BuildError):
+        return renderer.substitute_tokens(raw_key)
+    return raw_key
+
+
+def _tool_container_names(
+    data: _AnyMapping,
+    render_val: _ValueRenderer | None = None,
+) -> _ToolContainers:
+    containers: list[tuple[str, Any]] = []
+    for key in TOOL_NAME_CONTAINERS:
+        sub = data.get(key)
+        if isinstance(sub, Mapping) and (name := sub.get("name")) is not None:
+            containers.append((key, render_val(name) if render_val else name))
+    return tuple(containers)
+
+
+def _extract_resource_identity(
+    data: _AnyMapping,
+    renderer: BuildRenderer | None = None,
+    render_val: _ValueRenderer | None = None,
+) -> ResourceIdentity:
+    fields: ConfigMap = {}
+    for raw_k, val in data.items():
+        rk = _try_resolve_key_tokens(raw_k, renderer)
+        key = "displayName" if rk == "display_name" else rk
+        if isinstance(key, str) and key in ("name", "displayName"):
+            fields[key] = render_val(val) if render_val else val
+    return ResourceIdentity(
+        has_name="name" in fields,
+        name=fields.get("name"),
+        has_display_name="displayName" in fields,
+        display_name=fields.get("displayName"),
+        tool_containers=_tool_container_names(data, render_val),
+    )
+
+
+def _has_duplicate_root_identity(
+    branch_text: str, renderer: BuildRenderer | None
+) -> bool:
+    with contextlib.suppress(yaml.YAMLError):
+        root = yaml.compose(branch_text, Loader=Yaml12SafeLoader)
+        if isinstance(root, yaml.MappingNode):
+            keys = [
+                "displayName" if rk == "display_name" else rk
+                for key_node, _ in root.value
+                if isinstance(key_node, yaml.ScalarNode)
+                and (rk := _try_resolve_key_tokens(key_node.value, renderer))
+                in IDENTITY_KEYS
+            ]
+            return len(keys) != len(set(keys))
+    return False
+
+
+def _verify_branch_identity(
+    base_ids: ResourceIdentity,
+    dyn_kind: str,
+    branch_text: str,
+    renderer: BuildRenderer | None,
+    *,
+    ignore_yaml_error: bool = False,
+) -> None:
+    if _has_duplicate_root_identity(branch_text, renderer):
+        raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
+    branch_data: Any = None
+    with contextlib.suppress(yaml.YAMLError):
+        branch_data = load_yaml_12(branch_text)
+    if not isinstance(branch_data, dict):
+        if not ignore_yaml_error:
+            raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
+        return
+    if _extract_resource_identity(branch_data, renderer) != base_ids:
+        raise BuildError(_IDENTITY_COND_ERR.format(dyn_kind))
+
+
+def _verify_yaml_dynamic_blocks(
+    text: str, base_data: Any, stripped: str, renderer: BuildRenderer
+) -> None:
+    dyn_tags = sorted(
+        {
+            (m.group(2), m.group(3))
+            for m in TAG_RE.finditer(text)
+            if m.group(2) in DYNAMIC_COND_KINDS
+        }
+    )
+    if not dyn_tags:
+        return
+    base_ids = (
+        _extract_resource_identity(base_data, renderer)
+        if isinstance(base_data, Mapping)
+        else ResourceIdentity()
+    )
+    for kind, arg in dyn_tags:
+        single = renderer.with_predicates(
+            lambda a, k=kind, t=arg: k == "AgentEnabled" and a == t,
+            lambda a, k=kind, t=arg: k == "ToolEnabled" and a == t,
+        )
+        branch = single.process_conditional_blocks(text)
+        if branch != stripped:
+            _verify_branch_identity(base_ids, kind, branch, renderer)
+    all_on = renderer.with_predicates(
+        lambda _: True, lambda _: True
+    ).process_conditional_blocks(text)
+    if all_on != stripped:
+        _verify_branch_identity(
+            base_ids, dyn_tags[0][0], all_on, renderer, ignore_yaml_error=True
+        )
+
+
+def _check_inline_dynamic_key(
+    raw_key: str, cfg_path: Path, renderer: BuildRenderer
+) -> None:
+    dyn = next(
+        m.group(2)
+        for m in TAG_RE.finditer(raw_key)
+        if m.group(2) in DYNAMIC_COND_KINDS
+    )
+    try:
+        vals = [
+            renderer.with_predicates(
+                lambda _, v=flag: v, lambda _, v=flag: v
+            ).process_conditional_blocks(raw_key)
+            for flag in (False, True)
+        ]
+    except BuildError as exc:
+        raise BuildError(f"{cfg_path}: {exc}") from exc
+    if any(_try_resolve_key_tokens(v, renderer) in IDENTITY_KEYS for v in vals):
+        raise BuildError(f"{cfg_path}: {_IDENTITY_COND_ERR.format(dyn)}")
+
+
+def resolve_identity_key(
+    raw_key: Any, cfg_path: Path, renderer: BuildRenderer
+) -> str | None:
+    """Resolve ``raw_key`` to a canonical identity field name, or ``None``."""
+    if raw_key in IDENTITY_KEYS:
+        return str(raw_key)
+    if not isinstance(raw_key, str) or (
+        "@@" not in raw_key and "{@" not in raw_key
+    ):
+        return None
+    if not renderer.allow_resource_conditionals and any(
+        m.group(2) in DYNAMIC_COND_KINDS for m in TAG_RE.finditer(raw_key)
+    ):
+        _check_inline_dynamic_key(raw_key, cfg_path, renderer)
+        return None
+    rendered_key = render_string_for_path(renderer, raw_key, cfg_path)
+    return rendered_key if rendered_key in IDENTITY_KEYS else None
+
+
+def _record_identity_ids(identity_key: str, val: Any, ids: set[str]) -> None:
+    if not isinstance(val, str) or not val:
+        return
+    ids.add(val)
+    if (
+        identity_key == "name"
+        and "/" in val
+        and (tail := val.rsplit("/", 1)[-1])
+    ):
+        ids.add(tail)
+
+
+def _container_identity_ids(
+    containers: _ToolContainers, *, has_display: bool
+) -> set[str]:
+    ids: set[str] = set()
+    for key, name in containers:
+        if not has_display or key not in _SYSTEM_TOOL_CONTAINERS:
+            _record_identity_ids("displayName", name, ids)
+    return ids
+
+
+def collect_raw_identity_ids(data: _AnyMapping, collection: str) -> set[str]:
+    """Collect every identity id (``name``, both displayName spellings, and
+    tool container names) without collapsing ``displayName``/``display_name``.
+    """
+    ids: set[str] = set()
+    for key in DISPLAY_NAME_KEYS:
+        _record_identity_ids("displayName", data.get(key), ids)
+    _record_identity_ids("name", data.get("name"), ids)
+    if collection == "tools":
+        has_display = any(
+            isinstance(data.get(k), str) and data.get(k)
+            for k in DISPLAY_NAME_KEYS
+        )
+        ids.update(
+            _container_identity_ids(
+                _tool_container_names(data), has_display=has_display
+            )
+        )
+    return ids
+
+
+def _extract_rendered_config_identities(
+    data: _AnyMapping,
+    cfg_path: Path,
+    renderer: BuildRenderer,
+    collection: str,
+) -> tuple[set[str], ResourceIdentity]:
+    """Render identity fields, recording an id for every occurrence of an
+    identity key in file order; the last occurrence wins for the collapsed
+    ``name``/``displayName`` identity (and thus the systemTool decision).
+    """
+
+    def _render_val(val: Any) -> Any:
+        try:
+            return renderer.render_data(val)
+        except BuildError as exc:
+            raise BuildError(f"{cfg_path}: {exc}") from exc
+
+    ids: set[str] = set()
+    fields: ConfigMap = {}
+    for raw_key, raw_val in data.items():
+        id_key = resolve_identity_key(raw_key, cfg_path, renderer)
+        if id_key is None:
+            continue
+        rendered_val = _render_val(raw_val)
+        fields["displayName" if id_key == "display_name" else id_key] = (
+            rendered_val
+        )
+        _record_identity_ids(id_key, rendered_val, ids)
+    containers = _tool_container_names(data, _render_val)
+    display = fields.get("displayName")
+    if collection == "tools":
+        has_display = isinstance(display, str) and bool(display)
+        ids.update(_container_identity_ids(containers, has_display=has_display))
+    ident = ResourceIdentity(
+        has_name="name" in fields,
+        name=fields.get("name"),
+        has_display_name="displayName" in fields,
+        display_name=display,
+        tool_containers=containers,
+    )
+    return ids, ident
+
+
+def is_resource_config_file(rel_path: Path, collection: str) -> bool:
+    """Return True if ``rel_path`` is a top-level or folder resource config."""
+    if (
+        rel_path.suffix not in CONFIG_EXTENSIONS
+        or not rel_path.parts
+        or rel_path.parts[0] != collection
+    ):
+        return False
+    if len(rel_path.parts) == 2:
+        return bool(rel_path.stem)
+    return len(rel_path.parts) == 3 and rel_path.stem == rel_path.parts[1]
+
+
+def assert_rendered_resource_not_disabled(
+    data: Any,
+    rel_path: Path,
+    renderer: BuildRenderer,
+    expected_resource_ids: dict[Path, ResourceIdentity],
+    channel: str,
+) -> None:
+    """Verify rendered resource identity stayed stable and is not disabled."""
+    if not isinstance(data, Mapping):
+        return
+    if is_resource_config_file(rel_path, "agents"):
+        col, disabled = "agents", renderer.disabled_agents
+    elif is_resource_config_file(rel_path, "tools"):
+        col, disabled = "tools", renderer.disabled_tools
+    else:
+        return
+    ident = _extract_resource_identity(data)
+    expected = expected_resource_ids.get(rel_path)
+    if expected is not None and ident != expected:
+        raise BuildError(
+            f"{rel_path}: Conditional tag kind 'AgentEnabled/ToolEnabled' is "
+            "not allowed inside resource identity fields (displayName/name); "
+            "use Channel or Profile conditionals instead."
+        )
+    if not disabled:
+        return
+    raw_ids = collect_raw_identity_ids(data, col)
+    bad = next(
+        (i for i in sorted(raw_ids) if matches_resource_ref(i, disabled, col)),
+        None,
+    )
+    if bad is not None:
+        raise BuildError(
+            f"{rel_path}: rendered resource identity '{bad}' matches a "
+            f"disabled {col[:-1]} for channel '{channel}'."
+        )
+
+
+def read_entry_identities(
+    cfg_path: Path,
+    renderer: BuildRenderer,
+    collection: str,
+    *,
+    allow_token_error: bool,
+) -> tuple[set[str], ResourceIdentity | None]:
+    """Read and render identity fields for a single resource config file."""
+    try:
+        data = read_config_data(cfg_path, renderer)
+        if isinstance(data, Mapping):
+            return _extract_rendered_config_identities(
+                data, cfg_path, renderer, collection
+            )
+        return set(), ResourceIdentity()
+    except BuildError as exc:
+        if not allow_token_error or any(
+            m in str(exc) for m in _ILLEGAL_COND_MARKERS
+        ):
+            raise
+        return set(), None
