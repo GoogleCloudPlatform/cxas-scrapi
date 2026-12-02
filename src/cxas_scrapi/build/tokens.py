@@ -216,6 +216,10 @@ class TokenRenderer:
             )
         return result
 
+    def prepare_text(self, text: str) -> str:
+        """Structural pass before token substitution (no-op by default)."""
+        return text
+
     def _render_mapping(self, mapping: dict[Any, Any]) -> dict[Any, Any]:
         rendered: dict[Any, Any] = {}
         for k, v in mapping.items():
