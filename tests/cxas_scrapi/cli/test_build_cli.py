@@ -521,3 +521,130 @@ def test_subcommand_invalid_choice_not_hijacked_by_experimental_hint(
     err = capsys.readouterr().err
     assert ENV_EXPERIMENTAL_PROFILES not in err
     assert expected_fragment in err
+
+
+@pytest.mark.parametrize(
+    "conflicting_args",
+    [
+        pytest.param(["--all", "--profile", "profile_1"], id="all_and_profile"),
+        pytest.param(["--all", "--channel", "WEB"], id="all_and_channel"),
+        pytest.param(
+            ["--all", "--profile", "profile_1", "--channel", "WEB"],
+            id="all_profile_and_channel",
+        ),
+    ],
+)
+def test_cli_build_rejects_all_combined_with_profile_or_channel(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    conflicting_args: list[str],
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+    out_dir = tmp_path / "conflicting_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "cxas",
+            "build",
+            "--core-dir",
+            str(core_dir),
+            "--manifests-dir",
+            str(manifests_dir),
+            "--env",
+            "prod",
+            "--out",
+            str(out_dir),
+            *conflicting_args,
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code in (1, 2)
+    assert capsys.readouterr().err.strip()
+    assert not out_dir.exists()
+
+
+def test_cli_package_rejects_empty_zip_and_env_file_flags(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    app_dir = tmp_path / "sample_app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        '{"displayName": "App"}\n', encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["cxas", "package", "--app-dir", str(app_dir), "--zip", ""],
+    )
+    with pytest.raises(SystemExit) as exc_zip:
+        main()
+    assert exc_zip.value.code in (1, 2)
+    assert capsys.readouterr().err.strip()
+    assert not (tmp_path / "sample_app.zip").exists()
+
+    explicit_zip = tmp_path / "explicit.zip"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "cxas",
+            "package",
+            "--app-dir",
+            str(app_dir),
+            "--env-file",
+            "",
+            "--zip",
+            str(explicit_zip),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_env:
+        main()
+    assert exc_env.value.code in (1, 2)
+    assert capsys.readouterr().err.strip()
+    assert not explicit_zip.exists()
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root ignores chmod 000 permissions",
+)
+def test_cli_build_reports_unreadable_core_file_without_traceback(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+    secret = core_dir / "global_instruction.txt"
+    os.chmod(secret, 0o000)
+    try:
+        res = _run_cli(
+            [
+                "build",
+                "--core-dir",
+                str(core_dir),
+                "--manifests-dir",
+                str(manifests_dir),
+                "--profile",
+                "profile_1",
+                "--channel",
+                "WEB",
+                "--env",
+                "prod",
+                "--out",
+                str(tmp_path / "unreadable_out"),
+            ]
+        )
+    finally:
+        os.chmod(secret, 0o644)
+
+    assert res.returncode == 1
+    assert "Build Error:" in res.stderr
+    assert "Traceback" not in res.stderr

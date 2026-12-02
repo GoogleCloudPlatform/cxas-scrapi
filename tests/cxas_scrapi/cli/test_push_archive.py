@@ -28,7 +28,7 @@ import yaml
 from google.api_core.exceptions import GoogleAPIError
 
 from cxas_scrapi.cli import app as app_mod
-from cxas_scrapi.cli import archive_push
+from cxas_scrapi.cli import archive_push, hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
@@ -69,6 +69,8 @@ def _archive_ns(
     deployment: str | None = None,
     version_name: str | None = None,
     version_description: str | None = None,
+    patch: bool = False,
+    env_file: str | None = None,
 ) -> argparse.Namespace:
     archive_str = str(archive) if archive is not None else None
     return argparse.Namespace(
@@ -83,6 +85,8 @@ def _archive_ns(
         deployment=deployment,
         version_name=version_name,
         version_description=version_description,
+        patch=patch,
+        env_file=env_file,
     )
 
 
@@ -1016,3 +1020,218 @@ def test_push_archive_descriptor_save_failure_preserves_error_context(
     for fragment in expected_parts:
         assert fragment in message
     assert isinstance(exc.__cause__, expected_cause_type)
+
+
+@pytest.mark.parametrize("deployment", [None, "prod-web"])
+def test_app_push_rejects_empty_archive_without_falling_back_to_dir_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    deployment: str | None,
+) -> None:
+    app_dir = tmp_path / "plain_app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Plain App"}), encoding="utf-8"
+    )
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
+
+    args = _archive_ns(
+        "",
+        app_dir=str(app_dir),
+        to=_APP_NAME,
+        deployment=deployment,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+
+    assert exc_info.value.code == 1
+    combined = capsys.readouterr().out
+    assert "Pushing app from" not in combined
+    assert "--deployment requires --archive" not in combined
+
+
+@pytest.mark.parametrize(
+    ("to", "app_name", "deployment", "create_version", "app_version"),
+    [
+        pytest.param(
+            None,
+            None,
+            f"{_APP_NAME}/deployments/prod-web",
+            True,
+            None,
+            id="new_app_full_deployment",
+        ),
+        pytest.param(
+            None,
+            None,
+            "prod-web",
+            False,
+            f"{_APP_NAME}/versions/v1",
+            id="new_app_without_create_version",
+        ),
+        pytest.param(
+            _OTHER_APP_NAME,
+            None,
+            f"{_APP_NAME}/deployments/prod-web",
+            True,
+            None,
+            id="cross_app_deployment_with_full_to",
+        ),
+        pytest.param(
+            _OTHER_APP_NAME,
+            None,
+            "prod-web",
+            False,
+            f"{_APP_NAME}/versions/v1",
+            id="cross_app_descriptor_version_with_full_to",
+        ),
+        pytest.param(
+            None,
+            _OTHER_APP_NAME,
+            f"{_APP_NAME}/deployments/prod-web",
+            True,
+            None,
+            id="cross_app_deployment_with_full_app_name",
+        ),
+    ],
+)
+def test_app_push_archive_rejects_incompatible_deployment_before_apps_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    to: str | None,
+    app_name: str | None,
+    deployment: str,
+    create_version: bool,
+    app_version: str | None,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path, app_version=app_version)
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
+
+    args = _archive_ns(
+        zip_path,
+        to=to,
+        app_name=app_name,
+        deployment=deployment,
+        create_version=create_version,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+
+    assert exc_info.value.code == 1
+
+
+def _prepare_and_push_archive(
+    zip_path: Path,
+    client: RecordingAppsClient,
+    args: argparse.Namespace,
+    *,
+    target_app_name: str = _APP_NAME,
+) -> str | None:
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
+    return archive_push.push_archive(
+        prepared,
+        client,
+        target_app_name=target_app_name,
+        identifier=target_app_name,
+        args=args,
+    )
+
+
+def test_push_archive_rejects_double_deployments_segment_before_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    dep_cls, dep_calls = _make_deployments_cls()
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        create_version=True,
+        deployment=f"{_APP_NAME}/deployments/prod/deployments/canary",
+    )
+
+    with pytest.raises(ValueError, match="deployment"):
+        _prepare_and_push_archive(zip_path, client, args)
+
+    assert client.calls == []
+    assert dep_calls == []
+
+
+@pytest.mark.parametrize(
+    "malformed_version",
+    [
+        pytest.param(f"{_APP_NAME}/versions/", id="trailing_empty_version_id"),
+        pytest.param(f"{_APP_NAME}/versions/   ", id="whitespace_version_id"),
+        pytest.param(f"{_APP_NAME}/versions/-/", id="draft_trailing_slash"),
+        pytest.param(
+            f"{_APP_NAME}/versions/v1/extra", id="extra_nested_segment"
+        ),
+    ],
+)
+def test_push_archive_rejects_malformed_descriptor_app_version_before_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    malformed_version: str,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path, app_version=malformed_version)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    dep_cls, dep_calls = _make_deployments_cls()
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        create_version=False,
+        deployment="prod-web",
+    )
+
+    with pytest.raises(ValueError, match=r"(?i)version"):
+        _prepare_and_push_archive(zip_path, client, args)
+
+    assert client.calls == []
+    assert dep_calls == []
+
+
+@pytest.mark.parametrize(
+    ("patch_flag", "use_archive", "deployment", "use_env_file"),
+    [
+        pytest.param(True, True, None, False, id="patch_with_archive"),
+        pytest.param(
+            True, False, "prod-web", False, id="patch_with_deployment"
+        ),
+        pytest.param(False, True, None, True, id="archive_with_env_file"),
+    ],
+)
+def test_app_push_rejects_conflicting_patch_env_file_and_archive_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_flag: bool,
+    use_archive: bool,
+    deployment: str | None,
+    use_env_file: bool,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    env_path = tmp_path / "prod.json"
+    env_path.write_text('{"app": {}}\n', encoding="utf-8")
+
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
+    monkeypatch.setattr(hot_patch_cli, "run_hot_patch_cli", _forbid_api_call)
+
+    args = _archive_ns(
+        zip_path if use_archive else None,
+        to=_APP_NAME,
+        deployment=deployment,
+        patch=patch_flag,
+        env_file=str(env_path) if use_env_file else None,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+
+    assert exc_info.value.code == 1
