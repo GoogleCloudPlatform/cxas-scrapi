@@ -212,6 +212,35 @@ Each built app directory includes:
 - `.cxas-build-manifest.json` (source, tokens, brand variables, per-file provenance)
 - Optional `<profile_id>_<channel-slug>.zip` and sibling `<profile_id>_<channel-slug>.artifact.json` descriptor when `--zip` / `package_zip=True` is passed
 
+## Shared Python Bundler
+
+`cxas build` automatically bundles shared Python modules from a `python_lib/`
+directory into callback entrypoints (`agents/*/*_callbacks*/**/python_code.py`)
+and Python tool entrypoints (`tools/*/python_function/python_code.py`).
+
+Bundling uses AST-based topological tree-shaking inside a single self-contained
+top-level `class _CXAS_SHARED_BUNDLE:` block (with full 64-character lowercase
+SHA-256 `DIGEST` and per-module transitive digests, `MODULES` and `NAMESPACES`
+tuples, a lazy PEP 451 `sys.meta_path` `MetaPathFinder`/`InspectLoader` with
+`__file__` / `linecache` traceback support that preserves standard Python import
+timing, and automatic cleanup of internal class helpers). For each entrypoint,
+the bundler computes the transitive dependency closure from `python_lib/`,
+validates compile-time Python syntax, enforces a `64 KiB` per-file bundle
+budget (`32 MiB` total archive budget on `cxas build --zip`), preserves leading
+BOM/shebang/coding-cookie/docstring/`from __future__` headers and CRLF line
+endings, and emits a deterministic AST block.
+
+Re-running bundling on an already-bundled entrypoint replaces any valid prior
+`class _CXAS_SHARED_BUNDLE:` block idempotently while rejecting tampered or
+malformed blocks with `BundleDigestMismatchError`.
+
+In parallel, `pythonEnvFiles/pythonEnvFiles.yaml` and
+`pythonEnvFiles/content/python_lib/*.py` are synthesized from `python_lib/`
+while preserving any existing non-`python_lib/` entries declared in
+`pythonEnvFiles.yaml`. Passing `--native-python-env` on `cxas build` bypasses
+inline AST bundle injection and leaves `python_code.py` entrypoints untouched
+for native `PythonEnvFile` imports.
+
 ## Follow-ups
 
 - `$env_var` resolution inside `cxas package` currently uses the same YAML 1.1 parser as `cxas push`; YAML 1.2 for env resolution is tracked as a follow-up.
