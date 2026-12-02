@@ -26,9 +26,7 @@ import yaml
 from cxas_scrapi.build.resource_identity import (
     DISPLAY_NAME_KEYS,
     ResourceIdentity,
-    assert_rendered_resource_not_disabled,
     collect_raw_identity_ids,
-    is_resource_config_file,
     read_config_data,
     read_entry_identities,
     render_string_for_path,
@@ -49,13 +47,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AGENT_PRUNE_MARKERS",
-    "ResourceIdentity",
-    "assert_rendered_resource_not_disabled",
-    "is_resource_config_file",
+    "PruneResult",
     "prune_agent_config_refs",
     "prune_env_section",
     "prune_resource_dir",
-    "read_config_data",
     "validate_entry_agent",
 ]
 
@@ -64,32 +59,85 @@ _TRANSFER_RULE_KEYS = (
     ("transferRules", "childAgent"),
     ("transfer_rules", "child_agent"),
 )
+_TOOLSET_LIST_KEY = "toolsets"
+_TOOLSET_TOOL_ID_KEYS = ("toolIds", "tool_ids")
+_TOOLSETS_DIRNAME = "toolsets"
 AGENT_PRUNE_MARKERS = (
     "tools",
+    _TOOLSET_LIST_KEY,
     *_CHILD_AGENT_LIST_KEYS,
     *(k for k, _ in _TRANSFER_RULE_KEYS),
 )
 
 
 @dataclass(frozen=True)
+class PruneResult:
+    """Outcome of pruning one resource collection directory."""
+
+    disabled_ids: frozenset[str] = frozenset()
+    removed_ids: frozenset[str] = frozenset()
+    surviving_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class _InspectedResource:
     entry: Path
+    entry_id: str
     cfg_path: Path | None
-    matched: bool
+    matched_disabled: frozenset[str]
     all_ids: set[str]
     surviving_ids: set[str]
     expected_identity: ResourceIdentity | None
 
 
-def _any_disabled_match(
-    entry_ids: frozenset[str], disabled_set: frozenset[str], col: str
-) -> bool:
-    matched_entry = any(
-        matches_resource_ref(i, disabled_set, col) for i in entry_ids
+def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
+    if entry.is_file():
+        return entry.stem, entry
+    cfg = next(
+        (
+            c
+            for s in CONFIG_EXTENSIONS
+            if (c := entry / f"{entry.name}{s}").is_file()
+        ),
+        None,
     )
-    return matched_entry or any(
-        matches_resource_ref(r, entry_ids, col) for r in disabled_set
-    )
+    return entry.name, cfg
+
+
+def _read_raw_identity_ids(cfg: Path, col: str) -> set[str]:
+    with contextlib.suppress(BuildError, yaml.YAMLError):
+        raw_data = read_config_data(cfg)
+        if isinstance(raw_data, dict):
+            return collect_raw_identity_ids(raw_data, col)
+    return set()
+
+
+def _matched_disabled_entries(
+    entry_ids: frozenset[str],
+    disabled_set: frozenset[str],
+    col: str,
+    app_resource_name: str | None,
+) -> frozenset[str]:
+    matched: set[str] = set()
+    for disabled_entry in disabled_set:
+        direct = matches_resource_ref(
+            disabled_entry,
+            entry_ids,
+            col,
+            app_resource_name=app_resource_name,
+        )
+        reverse = any(
+            matches_resource_ref(
+                ident,
+                frozenset({disabled_entry}),
+                col,
+                app_resource_name=app_resource_name,
+            )
+            for ident in entry_ids
+        )
+        if direct or reverse:
+            matched.add(disabled_entry)
+    return frozenset(matched)
 
 
 def _inspect_resource_entry(
@@ -98,44 +146,43 @@ def _inspect_resource_entry(
     col: str,
     renderer: BuildRenderer,
 ) -> _InspectedResource:
-    if entry.is_file():
-        entry_id, cfg = entry.stem, entry
-    else:
-        entry_id = entry.name
-        cfg = next(
-            (
-                c
-                for s in CONFIG_EXTENSIONS
-                if (c := entry / f"{entry.name}{s}").is_file()
-            ),
-            None,
-        )
+    entry_id, cfg = _entry_id_and_config(entry)
+    app_name = renderer.app_resource_name
     raw_ids: set[str] = {entry_id}
     if cfg is None:
-        m = _any_disabled_match(frozenset(raw_ids), disabled_set, col)
-        return _InspectedResource(entry, None, m, raw_ids, set(), None)
-    with contextlib.suppress(BuildError, yaml.YAMLError):
-        raw_data = read_config_data(cfg)
-        if isinstance(raw_data, dict):
-            raw_ids.update(collect_raw_identity_ids(raw_data, col))
-    m_raw = _any_disabled_match(frozenset(raw_ids), disabled_set, col)
+        matched = _matched_disabled_entries(
+            frozenset(raw_ids), disabled_set, col, app_name
+        )
+        return _InspectedResource(
+            entry, entry_id, None, matched, raw_ids, set(), None
+        )
+    raw_ids.update(_read_raw_identity_ids(cfg, col))
+    raw_matched = _matched_disabled_entries(
+        frozenset(raw_ids), disabled_set, col, app_name
+    )
     r_ids, ident = read_entry_identities(
-        cfg, renderer, col, allow_token_error=m_raw
+        cfg, renderer, col, allow_token_error=bool(raw_matched)
     )
     all_ids = raw_ids | r_ids
-    m = m_raw or _any_disabled_match(frozenset(all_ids), disabled_set, col)
-    return _InspectedResource(entry, cfg, m, all_ids, {entry_id} | r_ids, ident)
+    matched = raw_matched | _matched_disabled_entries(
+        frozenset(all_ids), disabled_set, col, app_name
+    )
+    return _InspectedResource(
+        entry, entry_id, cfg, matched, all_ids, {entry_id} | r_ids, ident
+    )
 
 
 def _apply_resource_outcome(
     info: _InspectedResource,
     staging_dir: Path,
-    pruned: set[str],
+    disabled_ids: set[str],
+    removed_ids: set[str],
     surviving: set[str],
     expected_ids: dict[Path, ResourceIdentity],
 ) -> None:
-    if info.matched:
-        pruned.update(info.all_ids)
+    if info.matched_disabled:
+        disabled_ids.update(info.all_ids)
+        removed_ids.add(info.entry_id)
         if info.entry.is_dir():
             shutil.rmtree(info.entry)
         else:
@@ -177,18 +224,63 @@ def _record_owner_ids(
         owners[ident] = entry_name
 
 
+def _collect_toolset_ids(staging_dir: Path) -> frozenset[str]:
+    toolsets_dir = staging_dir / _TOOLSETS_DIRNAME
+    if not toolsets_dir.is_dir():
+        return frozenset()
+    ids: set[str] = set()
+    for entry in sorted(toolsets_dir.iterdir()):
+        if not _is_resource_candidate(entry):
+            continue
+        entry_id, cfg = _entry_id_and_config(entry)
+        ids.add(entry_id)
+        if cfg is not None:
+            ids.update(_read_raw_identity_ids(cfg, _TOOLSETS_DIRNAME))
+    return frozenset(ids)
+
+
+def _unmatched_disabled_error(
+    staging_dir: Path,
+    col: str,
+    unmatched: list[str],
+    app_resource_name: str | None,
+) -> BuildError:
+    hint = ""
+    if col == "tools":
+        ts_ids = _collect_toolset_ids(staging_dir)
+        if ts_ids and any(
+            matches_resource_ref(
+                entry, ts_ids, c, app_resource_name=app_resource_name
+            )
+            for entry in unmatched
+            for c in (_TOOLSETS_DIRNAME, "tools")
+        ):
+            hint = (
+                " Note: 'disabled_tools' only matches entries under "
+                "'tools/' (not 'toolsets/')."
+            )
+    noun = "entry" if len(unmatched) == 1 else "entries"
+    return BuildError(
+        f"disabled_{col} contains unmatched {noun} not found under "
+        f"'{col}/': {unmatched}.{hint}"
+    )
+
+
 def prune_resource_dir(
     staging_dir: Path,
     disabled: set[str],
     col: str,
     renderer: BuildRenderer,
     expected_ids: dict[Path, ResourceIdentity],
-) -> tuple[frozenset[str], frozenset[str]]:
+) -> PruneResult:
     """Prune disabled resource entries under ``staging_dir / col``."""
+    if not disabled:
+        return PruneResult()
     res_dir = staging_dir / col
-    pruned, surviving = set(disabled), set()
     if not res_dir.exists():
-        return frozenset(pruned), frozenset(surviving)
+        raise _unmatched_disabled_error(
+            staging_dir, col, sorted(disabled), renderer.app_resource_name
+        )
     dis_set = frozenset(disabled)
     owners: dict[str, str] = {}
     candidates = sorted(
@@ -200,22 +292,50 @@ def prune_resource_dir(
     ]
     for info in inspected:
         _record_owner_ids(info.entry.name, info.all_ids, owners, col)
+    matched_disabled = {
+        entry for info in inspected for entry in info.matched_disabled
+    }
+    if unmatched := sorted(disabled - matched_disabled):
+        raise _unmatched_disabled_error(
+            staging_dir, col, unmatched, renderer.app_resource_name
+        )
+    disabled_ids: set[str] = set()
+    removed_ids: set[str] = set()
+    surviving: set[str] = set()
     for info in inspected:
         _apply_resource_outcome(
-            info, staging_dir, pruned, surviving, expected_ids
+            info,
+            staging_dir,
+            disabled_ids,
+            removed_ids,
+            surviving,
+            expected_ids,
         )
-    return frozenset(pruned), frozenset(surviving)
+    return PruneResult(
+        disabled_ids=frozenset(disabled_ids),
+        removed_ids=frozenset(removed_ids),
+        surviving_ids=frozenset(surviving),
+    )
 
 
 def validate_entry_agent(
-    entry: str | None, ch: str, dis: frozenset[str], surv: frozenset[str]
+    entry: str | None,
+    ch: str,
+    dis: frozenset[str],
+    surv: frozenset[str],
+    *,
+    app_resource_name: str | None = None,
 ) -> None:
     """Ensure channel ``entry_agent`` is enabled and exists among survivors."""
     if not entry:
         return
-    if matches_resource_ref(entry, dis, "agents"):
+    if matches_resource_ref(
+        entry, dis, "agents", app_resource_name=app_resource_name
+    ):
         reason = "cannot also be in disabled_agents."
-    elif not matches_resource_ref(entry, surv, "agents"):
+    elif not matches_resource_ref(
+        entry, surv, "agents", app_resource_name=app_resource_name
+    ):
         reason = "does not match any surviving agent under 'agents/'."
     else:
         return
@@ -223,14 +343,24 @@ def validate_entry_agent(
 
 
 def _ref_is_disabled(
-    item: Any, disabled: frozenset[str], collection: str
+    item: Any,
+    disabled: frozenset[str],
+    collection: str,
+    app_resource_name: str | None,
 ) -> bool:
     if isinstance(item, dict):
         return any(
-            matches_resource_ref(item.get(key), disabled, collection)
+            matches_resource_ref(
+                item.get(key),
+                disabled,
+                collection,
+                app_resource_name=app_resource_name,
+            )
             for key in (*DISPLAY_NAME_KEYS, "name")
         )
-    return matches_resource_ref(item, disabled, collection)
+    return matches_resource_ref(
+        item, disabled, collection, app_resource_name=app_resource_name
+    )
 
 
 def _prune_mapping_key(
@@ -238,6 +368,7 @@ def _prune_mapping_key(
     key: str,
     disabled: frozenset[str],
     collection: str,
+    app_resource_name: str | None,
     *,
     allow_dict: bool = False,
 ) -> bool:
@@ -246,13 +377,17 @@ def _prune_mapping_key(
         filtered: Any = [
             item
             for item in value
-            if not _ref_is_disabled(item, disabled, collection)
+            if not _ref_is_disabled(
+                item, disabled, collection, app_resource_name
+            )
         ]
     elif allow_dict and isinstance(value, dict):
         filtered = {
             k: v
             for k, v in value.items()
-            if not matches_resource_ref(k, disabled, collection)
+            if not matches_resource_ref(
+                k, disabled, collection, app_resource_name=app_resource_name
+            )
         }
     else:
         return False
@@ -263,7 +398,11 @@ def _prune_mapping_key(
 
 
 def _prune_transfer_rules(
-    data: ConfigMap, key: str, child_key: str, disabled: frozenset[str]
+    data: ConfigMap,
+    key: str,
+    child_key: str,
+    disabled: frozenset[str],
+    app_resource_name: str | None,
 ) -> bool:
     rules = data.get(key)
     if isinstance(rules, list):
@@ -272,7 +411,12 @@ def _prune_transfer_rules(
             for r in rules
             if not (
                 isinstance(r, dict)
-                and matches_resource_ref(r.get(child_key), disabled, "agents")
+                and matches_resource_ref(
+                    r.get(child_key),
+                    disabled,
+                    "agents",
+                    app_resource_name=app_resource_name,
+                )
             )
         ]
         if len(kept) != len(rules):
@@ -281,23 +425,82 @@ def _prune_transfer_rules(
     return False
 
 
+def _prune_toolset_entry(
+    entry: ConfigMap,
+    disabled_tools: frozenset[str],
+    app_resource_name: str | None,
+) -> tuple[bool, bool]:
+    changed = False
+    for key in _TOOLSET_TOOL_ID_KEYS:
+        raw_ids = entry.get(key)
+        if not isinstance(raw_ids, list) or not raw_ids:
+            continue
+        filtered = [
+            item
+            for item in raw_ids
+            if not _ref_is_disabled(
+                item, disabled_tools, "tools", app_resource_name
+            )
+        ]
+        if len(filtered) == len(raw_ids):
+            continue
+        # Empty repeated tool_ids in proto3 is indistinguishable from unset
+        # (exposing every tool in the toolset), so drop the entry instead.
+        if not filtered:
+            return True, True
+        entry[key] = filtered
+        changed = True
+    return changed, False
+
+
+def _prune_agent_toolsets(
+    data: ConfigMap,
+    disabled_tools: frozenset[str],
+    app_resource_name: str | None,
+) -> bool:
+    toolsets = data.get(_TOOLSET_LIST_KEY)
+    if not disabled_tools or not isinstance(toolsets, list):
+        return False
+    kept = []
+    changed = False
+    for entry in toolsets:
+        entry_changed, drop_entry = (
+            _prune_toolset_entry(entry, disabled_tools, app_resource_name)
+            if isinstance(entry, dict)
+            else (False, False)
+        )
+        changed |= entry_changed
+        if not drop_entry:
+            kept.append(entry)
+    if changed:
+        data[_TOOLSET_LIST_KEY] = kept
+    return changed
+
+
 def prune_agent_config_refs(data: Any, renderer: BuildRenderer) -> bool:
-    """Remove disabled child-agent, transfer-rule, and tool refs in place."""
+    """Remove disabled child-agent, transfer-rule, tool, and toolset refs."""
     if isinstance(data, dict):
         dis_a = renderer.disabled_agents
+        app_name = renderer.app_resource_name
         changed = [
-            _prune_mapping_key(data, k, dis_a, "agents")
-            for k in _CHILD_AGENT_LIST_KEYS
-        ]
-        changed.extend(
-            _prune_transfer_rules(data, k, child_k, dis_a)
-            for k, child_k in _TRANSFER_RULE_KEYS
-        )
-        changed.append(
+            *(
+                _prune_mapping_key(data, k, dis_a, "agents", app_name)
+                for k in _CHILD_AGENT_LIST_KEYS
+            ),
+            *(
+                _prune_transfer_rules(data, k, child_k, dis_a, app_name)
+                for k, child_k in _TRANSFER_RULE_KEYS
+            ),
             _prune_mapping_key(
-                data, "tools", renderer.disabled_tools, "tools", allow_dict=True
-            )
-        )
+                data,
+                "tools",
+                renderer.disabled_tools,
+                "tools",
+                app_name,
+                allow_dict=True,
+            ),
+            _prune_agent_toolsets(data, renderer.disabled_tools, app_name),
+        ]
         return any(changed)
     return False
 
@@ -309,10 +512,15 @@ def _env_key_disabled(
     path: Path,
     renderer: BuildRenderer,
 ) -> bool:
-    matched = matches_resource_ref(key, disabled, col)
+    app_name = renderer.app_resource_name
+    matched = matches_resource_ref(
+        key, disabled, col, app_resource_name=app_name
+    )
     if not matched and isinstance(key, str):
         rendered = render_string_for_path(renderer, key, path)
-        matched = matches_resource_ref(rendered, disabled, col)
+        matched = matches_resource_ref(
+            rendered, disabled, col, app_resource_name=app_name
+        )
     return matched
 
 
@@ -343,12 +551,16 @@ def _env_item_disabled(
     renderer: BuildRenderer,
 ) -> bool:
     if isinstance(item, dict):
+        app_name = renderer.app_resource_name
         id_vals = [
             val
             for k, val in item.items()
             if resolve_identity_key(k, path, renderer) is not None
         ]
-        raw_match = any(matches_resource_ref(v, disabled, col) for v in id_vals)
+        raw_match = any(
+            matches_resource_ref(v, disabled, col, app_resource_name=app_name)
+            for v in id_vals
+        )
         return raw_match or _any_rendered_id_disabled(
             id_vals, disabled, col, path, renderer
         )
