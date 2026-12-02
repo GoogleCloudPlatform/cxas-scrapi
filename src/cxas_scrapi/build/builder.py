@@ -19,9 +19,9 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
@@ -30,7 +30,7 @@ from cxas_scrapi.build.app_config import (
     validate_final_app_configs,
 )
 from cxas_scrapi.build.brand_variables import compute_brand_variables
-from cxas_scrapi.build.context import ConfigMap, StagingContext
+from cxas_scrapi.build.context import ENV_JSON_FILENAME, StagingContext
 from cxas_scrapi.build.file_renderer import (
     extract_app_resource_name,
     render_single_file,
@@ -62,8 +62,9 @@ from cxas_scrapi.build.staging import (
     validate_output_target,
 )
 from cxas_scrapi.build.template_engine import (
+    AGENTS_DIR,
+    TOOLS_DIR,
     BuildRenderer,
-    matches_resource_ref,
 )
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import (
@@ -85,10 +86,6 @@ __all__ = [
     "merge_app_config",
 ]
 
-_ENV_JSON_FILE = Path("environment.json")
-_AGENTS_DIRNAME = "agents"
-_TOOLS_DIRNAME = "tools"
-
 
 class BuildReport(BaseModel):
     """Summary of one built profile/channel CES app."""
@@ -100,7 +97,15 @@ class BuildReport(BaseModel):
     zip_path: Path | None = None
     manifest_path: Path | None = None
     warnings: list[str] = Field(default_factory=list)
-    brand_variables: ConfigMap = Field(default_factory=dict)
+    brand_variables: dict[str, Any] = Field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _StagedPruning:
+    agents: PruneResult
+    tools: PruneResult
+    expected_ids: dict[Path, ResourceIdentity]
+    has_agents: bool
 
 
 def _resolve_channel_caps(
@@ -119,31 +124,40 @@ def _prune_staged_collections(
     caps: ChannelCapabilities,
     channel: str,
     prelim: BuildRenderer,
-    app_name: str | None,
-) -> tuple[PruneResult, PruneResult, dict[Path, ResourceIdentity], bool]:
+) -> _StagedPruning:
     exp: dict[Path, ResourceIdentity] = {}
     tools_res = (
         prune_resource_dir(
-            staging_dir, set(caps.disabled_tools), _TOOLS_DIRNAME, prelim, exp
+            staging_dir, set(caps.disabled_tools), TOOLS_DIR, prelim, exp
         )
         if caps.disabled_tools
         else PruneResult()
     )
     if caps.disabled_agents:
         agents_res = prune_resource_dir(
-            staging_dir, set(caps.disabled_agents), _AGENTS_DIRNAME, prelim, exp
+            staging_dir, set(caps.disabled_agents), AGENTS_DIR, prelim, exp
         )
         validate_entry_agent(
             caps.entry_agent,
             channel,
             agents_res.disabled_ids,
             agents_res.surviving_ids,
-            app_resource_name=app_name,
+            app_resource_name=prelim.app_resource_name,
         )
-        return agents_res, tools_res, exp, bool(agents_res.surviving_ids)
-    agents_dir = staging_dir / _AGENTS_DIRNAME
+        return _StagedPruning(
+            agents=agents_res,
+            tools=tools_res,
+            expected_ids=exp,
+            has_agents=bool(agents_res.surviving_ids),
+        )
+    agents_dir = staging_dir / AGENTS_DIR
     has_agents = agents_dir.is_dir() and any(agents_dir.iterdir())
-    return PruneResult(), tools_res, exp, has_agents
+    return _StagedPruning(
+        agents=PruneResult(),
+        tools=tools_res,
+        expected_ids=exp,
+        has_agents=has_agents,
+    )
 
 
 def _prepare_staging_context(
@@ -166,36 +180,17 @@ def _prepare_staging_context(
         ignore=stage_ignore(core_dir, manifests.root),
     )
     make_tree_writable(staging_dir)
-    if env_m.overrides and not (staging_dir / _ENV_JSON_FILE).exists():
-        (staging_dir / _ENV_JSON_FILE).write_text("{}\n", "utf-8")
+    if env_m.overrides and not (staging_dir / ENV_JSON_FILENAME).exists():
+        (staging_dir / ENV_JSON_FILENAME).write_text("{}\n", "utf-8")
     prelim = BuildRenderer.from_context(
         p, pol, env_m, ch, env, allow_resource_conditionals=False
     )
     app_name = extract_app_resource_name(staging_dir, prelim)
     if app_name is not None:
         prelim = replace(prelim, app_resource_name=app_name)
-    agents_res, tools_res, exp, has_agents = _prune_staged_collections(
-        staging_dir, caps, ch, prelim, app_name
-    )
-    renderer = prelim.with_predicates(
-        lambda a: (
-            not matches_resource_ref(
-                a,
-                agents_res.disabled_ids,
-                _AGENTS_DIRNAME,
-                app_resource_name=app_name,
-            )
-        ),
-        lambda a: (
-            not matches_resource_ref(
-                a,
-                tools_res.disabled_ids,
-                _TOOLS_DIRNAME,
-                app_resource_name=app_name,
-            )
-        ),
-        disabled_agents=agents_res.disabled_ids,
-        disabled_tools=tools_res.disabled_ids,
+    pruning = _prune_staged_collections(staging_dir, caps, ch, prelim)
+    renderer = prelim.with_disabled(
+        pruning.agents.disabled_ids, pruning.tools.disabled_ids
     )
     env_lbl = str(manifests.root / "envs" / f"{env}.yaml")
     layers = ((env_lbl, env_m.app),) if env_m.app is not None else ()
@@ -212,15 +207,14 @@ def _prepare_staging_context(
         channel_caps=caps,
         env_source_label=env_lbl,
         app_layers=layers,
-        has_agents=has_agents,
+        has_agents=pruning.has_agents,
         pruned=PrunedResources(
-            agents=tuple(sorted(agents_res.removed_ids)),
-            tools=tuple(sorted(tools_res.removed_ids)),
+            agents=tuple(sorted(pruning.agents.removed_ids)),
+            tools=tuple(sorted(pruning.tools.removed_ids)),
         ),
         brand_variables=compute_brand_variables(p, ch, env),
-        expected_resource_ids=exp,
-        surviving_agents=agents_res.surviving_ids,
-        app_resource_name=app_name,
+        expected_resource_ids=pruning.expected_ids,
+        surviving_agents=pruning.agents.surviving_ids,
     )
 
 
@@ -367,7 +361,10 @@ def build_app(
     validate_build_paths(core, mpath, out)
     tgt = (profile_id, channel, environment)
     return _build_targets(
-        core, load_manifests(mpath), [(tgt, out)], package_zip=package_zip
+        core,
+        load_manifests(mpath),
+        [(tgt, out)],
+        package_zip=package_zip,
     )[0]
 
 
@@ -395,7 +392,12 @@ def build_all(
                 p_out / ch.lower(), "output directory", require_marker=True
             )
             targets.append(((pid, ch, environment), c_out))
-    reports = _build_targets(core, manifests, targets, package_zip=package_zip)
+    reports = _build_targets(
+        core,
+        manifests,
+        targets,
+        package_zip=package_zip,
+    )
     prune_stale_build_outputs(
         out_root_path, {out_dir.resolve() for _, out_dir in targets}
     )

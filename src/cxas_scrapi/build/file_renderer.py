@@ -19,20 +19,24 @@ from __future__ import annotations
 import contextlib
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from cxas_scrapi.build.app_config import finalize_app_config, merge_app_config
 from cxas_scrapi.build.config_io import read_json_strict
-from cxas_scrapi.build.context import StagingContext, record_provenance
+from cxas_scrapi.build.context import (
+    ENV_JSON_FILENAME,
+    StagingContext,
+    record_provenance,
+)
 from cxas_scrapi.build.dangling_refs import check_dangling_pruned_refs
 from cxas_scrapi.build.resource_identity import (
     assert_rendered_resource_not_disabled,
-    check_unpruned_resource_identity_conditionals,
     is_resource_config_file,
-    read_config_data,
+    read_config_with_conditionals,
     read_yaml_with_conditionals,
+    record_expected_identity_if_dynamic,
     render_string_for_path,
 )
 from cxas_scrapi.build.resource_pruning import (
@@ -40,9 +44,13 @@ from cxas_scrapi.build.resource_pruning import (
     prune_env_section,
 )
 from cxas_scrapi.build.template_engine import (
+    AGENTS_DIR,
+    TOOLS_DIR,
     BuildRenderer,
+    RenderResult,
     collect_pruned_mentions,
     find_unrendered_conditionals,
+    has_conditional_markers,
 )
 from cxas_scrapi.build.tokens import (
     BuildError,
@@ -59,24 +67,16 @@ if TYPE_CHECKING:
 
 __all__ = ["extract_app_resource_name", "render_single_file"]
 
-_DataAndBool: TypeAlias = tuple[Any, bool]
-_DataAndWarnings: TypeAlias = tuple[Any, list[str]]
-
 _GLOBAL_INSTRUCTION_FILE = Path("global_instruction.txt")
 _IDENTITY_BLOCK_TOKEN = "@@profile.identity_block@@"
-_ENV_JSON_FILE = Path("environment.json")
 _APP_JSON_FILE = Path("app.json")
 _APP_YAML_FILES = (Path("app.yaml"), Path("app.yml"))
-_AGENTS_DIRNAME = "agents"
-_TOOLS_DIRNAME = "tools"
-_COND_START = "{@start"
-_COND_END = "{@end"
 _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 
 
 def _read_app_name(app_path: Path, renderer: BuildRenderer) -> str | None:
     with contextlib.suppress(BuildError, yaml.YAMLError):
-        data = read_config_data(app_path, renderer)
+        data = read_config_with_conditionals(app_path, renderer)
         raw = data.get("name") if isinstance(data, dict) else None
         if isinstance(raw, str):
             rendered = raw
@@ -112,8 +112,8 @@ def _prepare_env_json(data: Any, path: Path, ctx: StagingContext) -> ConfigMap:
     disabled_sections = {
         col
         for col, disabled in (
-            (_AGENTS_DIRNAME, renderer.disabled_agents),
-            (_TOOLS_DIRNAME, renderer.disabled_tools),
+            (AGENTS_DIR, renderer.disabled_agents),
+            (TOOLS_DIR, renderer.disabled_tools),
         )
         if disabled
     }
@@ -150,7 +150,7 @@ def _record_config_provenance(
 
 def _render_config_data_with_status(
     path: Path, data: Any, ctx: StagingContext
-) -> _DataAndBool:
+) -> RenderResult:
     try:
         return ctx.renderer.render_data_with_status(data)
     except BuildError as exc:
@@ -164,7 +164,7 @@ def _finish_resource_config(
         data, rel_path, ctx.renderer, ctx.expected_resource_ids, ctx.channel
     )
     return is_resource_config_file(
-        rel_path, _AGENTS_DIRNAME
+        rel_path, AGENTS_DIR
     ) and prune_agent_config_refs(data, ctx.renderer)
 
 
@@ -180,13 +180,13 @@ def _finalize_json_payload(
     rel_path: Path,
     ctx: StagingContext,
     *,
-    raw_text: str,
+    has_tokens: bool,
     cond_kept: bool,
-) -> _DataAndWarnings:
+) -> tuple[Any, list[str]]:
     _record_config_provenance(
         ctx,
         rel_path.as_posix(),
-        has_tokens="@@" in raw_text,
+        has_tokens=has_tokens,
         cond_kept=cond_kept,
     )
     _finish_resource_config(rendered, rel_path, ctx)
@@ -204,9 +204,8 @@ def _finalize_json_payload(
 def _render_json_file(path: Path, ctx: StagingContext) -> list[str]:
     rel_path = path.relative_to(ctx.staging_dir)
     rel_posix = rel_path.as_posix()
-    is_env = rel_path == _ENV_JSON_FILE
+    is_env = rel_posix == ENV_JSON_FILENAME
     data = read_json_strict(path)
-    raw_text = "" if is_env else _read_utf8_text(path)
     if is_env:
         data = _prepare_env_json(data, path, ctx)
         record_provenance(
@@ -216,14 +215,27 @@ def _render_json_file(path: Path, ctx: StagingContext) -> list[str]:
             ProvenanceKind.ENV,
         )
     else:
-        check_unpruned_resource_identity_conditionals(
-            path, rel_path, raw_text, ctx.renderer, ctx.expected_resource_ids
+        record_expected_identity_if_dynamic(
+            path,
+            rel_path,
+            _read_utf8_text(path),
+            ctx.renderer,
+            ctx.expected_resource_ids,
         )
-    rendered, cond_kept = _render_config_data_with_status(path, data, ctx)
+    res = _render_config_data_with_status(path, data, ctx)
+    rendered = res.value
     warnings: list[str] = []
-    if not is_env:
+    if is_env:
+        _record_config_provenance(
+            ctx, rel_posix, has_tokens=False, cond_kept=res.cond_kept
+        )
+    else:
         rendered, warnings = _finalize_json_payload(
-            rendered, rel_path, ctx, raw_text=raw_text, cond_kept=cond_kept
+            rendered,
+            rel_path,
+            ctx,
+            has_tokens=res.tokens_substituted,
+            cond_kept=res.cond_kept,
         )
     try:
         payload = json.dumps(
@@ -285,20 +297,21 @@ def _transform_yaml_data(
     cond_changed: bool,
     yaml_cond_kept: bool,
     is_app: bool,
-) -> _DataAndBool:
+) -> tuple[Any, bool]:
     rel_posix = rel.as_posix()
-    token_changed = False
+    data_changed = False
+    tokens_substituted = False
     data_cond_kept = False
     if needs_render:
-        rendered, data_cond_kept = _render_config_data_with_status(
-            path, data, ctx
-        )
-        token_changed = rendered != data
-        data = rendered
+        res = _render_config_data_with_status(path, data, ctx)
+        data_changed = res.value != data
+        tokens_substituted = res.tokens_substituted
+        data_cond_kept = res.cond_kept
+        data = res.value
     _record_config_provenance(
         ctx,
         rel_posix,
-        has_tokens=token_changed,
+        has_tokens=tokens_substituted,
         cond_kept=yaml_cond_kept or data_cond_kept,
     )
     modified = _finish_resource_config(data, rel, ctx)
@@ -307,7 +320,7 @@ def _transform_yaml_data(
         data, app_updated = finalize_app_config(
             data if data is not None else {}, rel.name, ctx
         )
-    return data, any((cond_changed, token_changed, modified, app_updated))
+    return data, any((cond_changed, data_changed, modified, app_updated))
 
 
 def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
@@ -317,10 +330,10 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     has_pruning = bool(
         ctx.renderer.disabled_agents or ctx.renderer.disabled_tools
     )
-    needs_render = _COND_START in text or _COND_END in text or "@@" in text
+    needs_render = has_conditional_markers(text) or "@@" in text
     if not any((needs_render, is_app, has_pruning)):
         return []
-    check_unpruned_resource_identity_conditionals(
+    record_expected_identity_if_dynamic(
         path, rel, text, ctx.renderer, ctx.expected_resource_ids
     )
     data, cond_changed, yaml_cond_kept = read_yaml_with_conditionals(
