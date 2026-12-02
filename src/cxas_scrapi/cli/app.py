@@ -46,6 +46,7 @@ from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
 )
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -960,6 +961,27 @@ def apps_get(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _configure_lint_profile_context(
+    context: Any,
+    args: argparse.Namespace,
+    app_root: Path,
+    *,
+    json_output: bool,
+) -> None:
+    """Populate profile/channel lint context; validation is injected by main."""
+    if not is_profiles_enabled():
+        return
+    manifests_arg = getattr(args, "manifests_dir", None)
+    context.manifests_dir = (
+        Path(manifests_arg).resolve() if manifests_arg else None
+    )
+    context.profile_id = getattr(args, "profile", None)
+    context.channel = getattr(args, "channel", None)
+    validate = getattr(args, "validate_lint_profile_context", None)
+    if validate is not None:
+        validate(context, app_root, json_output=json_output)
+
+
 def app_lint(args: argparse.Namespace) -> None:
     """Handles the 'lint' command."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
@@ -1068,6 +1090,9 @@ def app_lint(args: argparse.Namespace) -> None:
         discovery,
         model_override=model_override,
         env_file=resolved_env_file,
+    )
+    _configure_lint_profile_context(
+        context, args, discovery.app_root, json_output=json_output
     )
 
     if not json_output:

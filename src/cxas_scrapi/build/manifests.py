@@ -185,6 +185,9 @@ class ProfileIdentity(_StrictModel):
     urls: dict[str, str] = Field(default_factory=dict)
     tts_voices: dict[str, TtsVoice] = Field(default_factory=dict)
     languages: list[str] = Field(default_factory=list)
+    # Brand tokens that must never leak into this profile's built bundle
+    # (consumed by lint rule P001 ``brand-token-leak``).
+    forbidden_tokens: list[str] = Field(default_factory=list)
 
     @field_validator("languages")
     @classmethod
