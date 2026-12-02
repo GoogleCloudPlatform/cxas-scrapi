@@ -64,8 +64,9 @@ __all__ = [
     "resolve_identity_key",
 ]
 
-_IDENTITY_KEYS = frozenset({"displayName", "display_name", "name"})
 DISPLAY_NAME_KEYS = ("displayName", "display_name")
+_IDENTITY_KEYS = frozenset({*DISPLAY_NAME_KEYS, "name"})
+_CANONICAL_IDENTITY_KEYS = ("name", DISPLAY_NAME_KEYS[0])
 # ``systemTool.name`` names the built-in system tool being wrapped, so it is
 # only used as an identity when the tool declares no displayName.
 _SYSTEM_TOOL_CONTAINERS = frozenset({"systemTool", "system_tool"})
@@ -83,7 +84,7 @@ class ResourceIdentity:
 
 
 def _canonical_identity_key(key: Any) -> Any:
-    return "displayName" if key == "display_name" else key
+    return DISPLAY_NAME_KEYS[0] if key == DISPLAY_NAME_KEYS[1] else key
 
 
 def _prefix_error(path: Path, exc: Exception) -> BuildError:
@@ -180,13 +181,14 @@ def _extract_resource_identity(
     fields: ConfigMap = {}
     for raw_k, val in data.items():
         key = _canonical_identity_key(_try_resolve_key_tokens(raw_k, renderer))
-        if isinstance(key, str) and key in ("name", "displayName"):
+        if isinstance(key, str) and key in _CANONICAL_IDENTITY_KEYS:
             fields[key] = render_val(val) if render_val else val
+    display_key = DISPLAY_NAME_KEYS[0]
     return ResourceIdentity(
         has_name="name" in fields,
         name=fields.get("name"),
-        has_display_name="displayName" in fields,
-        display_name=fields.get("displayName"),
+        has_display_name=display_key in fields,
+        display_name=fields.get(display_key),
         tool_containers=_tool_container_names(data, render_val),
     )
 
@@ -331,7 +333,7 @@ def _container_identity_ids(
     ids: set[str] = set()
     for key, name in containers:
         if not has_display or key not in _SYSTEM_TOOL_CONTAINERS:
-            _record_identity_ids("displayName", name, ids)
+            _record_identity_ids(DISPLAY_NAME_KEYS[0], name, ids)
     return ids
 
 
@@ -343,7 +345,7 @@ def collect_raw_identity_ids(
     """
     ids: set[str] = set()
     for key in DISPLAY_NAME_KEYS:
-        _record_identity_ids("displayName", data.get(key), ids)
+        _record_identity_ids(DISPLAY_NAME_KEYS[0], data.get(key), ids)
     _record_identity_ids("name", data.get("name"), ids)
     if collection == TOOLS_DIR:
         has_display = any(
@@ -385,14 +387,15 @@ def _extract_rendered_config_identities(
         fields[_canonical_identity_key(id_key)] = rendered_val
         _record_identity_ids(id_key, rendered_val, ids)
     containers = _tool_container_names(data, _render_val)
-    display = fields.get("displayName")
+    display_key = DISPLAY_NAME_KEYS[0]
+    display = fields.get(display_key)
     if collection == TOOLS_DIR:
         has_display = isinstance(display, str) and bool(display)
         ids.update(_container_identity_ids(containers, has_display=has_display))
     ident = ResourceIdentity(
         has_name="name" in fields,
         name=fields.get("name"),
-        has_display_name="displayName" in fields,
+        has_display_name=display_key in fields,
         display_name=display,
         tool_containers=containers,
     )

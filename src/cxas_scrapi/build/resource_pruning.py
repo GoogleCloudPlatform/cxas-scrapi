@@ -48,6 +48,8 @@ if TYPE_CHECKING:
     from cxas_scrapi.build.context import ConfigMap
 
 __all__ = [
+    "CHILD_AGENT_KEYS",
+    "CHILD_AGENT_LIST_KEYS",
     "PruneResult",
     "prune_agent_config_refs",
     "prune_env_section",
@@ -55,10 +57,10 @@ __all__ = [
     "validate_entry_agent",
 ]
 
-_CHILD_AGENT_LIST_KEYS = ("childAgents", "child_agents")
-_TRANSFER_RULE_KEYS = (
-    ("transferRules", "childAgent"),
-    ("transfer_rules", "child_agent"),
+CHILD_AGENT_KEYS = ("childAgent", "child_agent")
+CHILD_AGENT_LIST_KEYS = ("childAgents", "child_agents")
+_TRANSFER_RULE_KEYS = tuple(
+    zip(("transferRules", "transfer_rules"), CHILD_AGENT_KEYS, strict=True)
 )
 _TOOLSETS_DIRNAME = "toolsets"
 
@@ -423,7 +425,7 @@ def prune_agent_config_refs(data: Any, renderer: BuildRenderer) -> bool:
         changed = [
             *(
                 _prune_mapping_key(data, k, dis_a, AGENTS_DIR, app_name)
-                for k in _CHILD_AGENT_LIST_KEYS
+                for k in CHILD_AGENT_LIST_KEYS
             ),
             *(
                 _prune_transfer_rules(data, k, child_k, dis_a, app_name)
