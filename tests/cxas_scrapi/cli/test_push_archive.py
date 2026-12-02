@@ -187,6 +187,25 @@ def _forbid_api_call(*_args: Any, **_kwargs: Any) -> Any:
     raise AssertionError("No Apps client or API resolution should occur")
 
 
+def _stub_resolve_app_args(
+    monkeypatch: pytest.MonkeyPatch,
+    client: RecordingAppsClient,
+    *,
+    resolved_app_name: str = _APP_NAME,
+    display_name: str = "Archive App",
+) -> list[str]:
+    resolved_identifiers: list[str] = []
+
+    def _fake_resolve(
+        identifier: str, _args: argparse.Namespace
+    ) -> tuple[RecordingAppsClient, str, str]:
+        resolved_identifiers.append(identifier)
+        return client, resolved_app_name, display_name
+
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _fake_resolve)
+    return resolved_identifiers
+
+
 def _expect_push_value_error(
     prepared: archive_push.PreparedArchivePush,
     client: RecordingAppsClient,
@@ -797,15 +816,7 @@ def test_app_push_archive_resolves_bare_app_name_before_deployment_validation(
     zip_path, _, _ = _make_archive_pair(tmp_path)
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
     dep_cls, dep_calls = _make_deployments_cls()
-    resolved_identifiers: list[str] = []
-
-    def _fake_resolve(
-        identifier: str, _args: argparse.Namespace
-    ) -> tuple[RecordingAppsClient, str, str]:
-        resolved_identifiers.append(identifier)
-        return client, _APP_NAME, "Archive App"
-
-    monkeypatch.setattr(app_mod, "_resolve_app_args", _fake_resolve)
+    resolved_identifiers = _stub_resolve_app_args(monkeypatch, client)
     monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
     monkeypatch.setattr(archive_push, "Deployments", dep_cls)
 
@@ -830,6 +841,122 @@ def test_app_push_archive_resolves_bare_app_name_before_deployment_validation(
             "prod-web",
             f"{_APP_NAME}/versions/v1",
             f"{_APP_NAME}/deployments/prod-web",
+        )
+    ]
+
+
+def test_app_push_archive_app_name_overrides_to_for_import_and_deployment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_OTHER_APP_NAME)
+    dep_cls, dep_calls = _make_deployments_cls()
+    resolved_identifiers = _stub_resolve_app_args(
+        monkeypatch, client, resolved_app_name=_APP_NAME
+    )
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+
+    mismatched_args = _archive_ns(
+        zip_path,
+        to="source-app-display-name",
+        app_name=_OTHER_APP_NAME,
+        overwrite=True,
+        create_version=True,
+        deployment=f"{_APP_NAME}/deployments/prod-web",
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(mismatched_args)
+
+    assert exc_info.value.code == 1
+    assert "different app" in capsys.readouterr().out
+    assert client.calls == []
+    assert dep_calls == []
+
+    matching_args = _archive_ns(
+        zip_path,
+        to="source-app-display-name",
+        app_name=_OTHER_APP_NAME,
+        overwrite=True,
+        create_version=True,
+        deployment=f"{_OTHER_APP_NAME}/deployments/prod-web",
+    )
+    returned = app_mod.app_push(matching_args)
+
+    assert returned == _OTHER_APP_NAME
+    assert resolved_identifiers == [
+        "source-app-display-name",
+        "source-app-display-name",
+    ]
+    assert client.calls[0] == (
+        "import_app",
+        {"app_name": _OTHER_APP_NAME, "conflict_strategy": "OVERWRITE"},
+    )
+    assert dep_calls == [
+        (
+            _OTHER_APP_NAME,
+            "prod-web",
+            f"{_OTHER_APP_NAME}/versions/v1",
+            f"{_OTHER_APP_NAME}/deployments/prod-web",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("to", "app_name", "expected_resolved", "expected_target"),
+    [
+        pytest.param(
+            "source-app-display-name",
+            _OTHER_APP_NAME,
+            "source-app-display-name",
+            _OTHER_APP_NAME,
+            id="app_name_overrides_to",
+        ),
+        pytest.param(
+            None,
+            "bare-app-name",
+            "bare-app-name",
+            "bare-app-name",
+            id="bare_app_name_preserved",
+        ),
+    ],
+)
+def test_ordinary_push_preserves_app_name_precedence_when_flag_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    to: str | None,
+    app_name: str,
+    expected_resolved: str,
+    expected_target: str,
+) -> None:
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    app_dir = tmp_path / "plain_app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Plain App"}), encoding="utf-8"
+    )
+    client = RecordingAppsClient(imported_app_name=expected_target)
+    resolved_identifiers = _stub_resolve_app_args(
+        monkeypatch, client, resolved_app_name=_APP_NAME
+    )
+
+    args = _archive_ns(
+        None,
+        app_dir=str(app_dir),
+        to=to,
+        app_name=app_name,
+        overwrite=True,
+    )
+    returned = app_mod.app_push(args)
+
+    assert returned == expected_target
+    assert resolved_identifiers == [expected_resolved]
+    assert client.calls == [
+        (
+            "import_app",
+            {"app_name": expected_target, "conflict_strategy": "OVERWRITE"},
         )
     ]
 

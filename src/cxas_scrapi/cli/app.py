@@ -25,7 +25,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from cxas_scrapi.cli.archive_push import (
     ARCHIVE_PUSH_ERRORS,
@@ -368,9 +368,15 @@ def _app_pull(
         sys.exit(1)
 
 
-def _resolve_push_target(
-    args: argparse.Namespace,
-) -> tuple[Apps, str | None, str | None, str]:
+class _PushTarget(NamedTuple):
+    apps_client: Apps
+    target_app_name: str | None
+    identifier: str | None
+    display_name: str
+    resolved_app_name: str | None
+
+
+def _resolve_push_target(args: argparse.Namespace) -> _PushTarget:
     """Resolve client, target app name, identifier, and display name."""
     app_name_arg = getattr(args, "app_name", None)
     identifier = getattr(args, "to", None) or app_name_arg
@@ -384,11 +390,12 @@ def _resolve_push_target(
         app_name = None
         print("No target specified, using existing name if needed.")
         display_name = getattr(args, "display_name", None) or "Pushed Agent"
-    return (
-        apps_client,
-        app_name or app_name_arg,
-        identifier,
-        getattr(args, "display_name", None) or display_name,
+    return _PushTarget(
+        apps_client=apps_client,
+        target_app_name=app_name_arg or app_name,
+        identifier=identifier,
+        display_name=getattr(args, "display_name", None) or display_name,
+        resolved_app_name=app_name,
     )
 
 
@@ -404,15 +411,18 @@ def app_push(args: argparse.Namespace) -> str | None:
         print(f"Pushing archive {archive}...")
         try:
             prepared = prepare_archive_push(archive, args)
-            apps_client, target_app_name, identifier, display_name = (
-                _resolve_push_target(args)
+            target = _resolve_push_target(args)
+            archive_target = (
+                target.resolved_app_name
+                if target.resolved_app_name and not getattr(args, "to", None)
+                else target.target_app_name
             )
             return push_archive(
                 prepared,
-                apps_client,
-                target_app_name=target_app_name,
-                identifier=identifier,
-                display_name=display_name,
+                target.apps_client,
+                target_app_name=archive_target,
+                identifier=target.identifier,
+                display_name=target.display_name,
                 args=args,
             )
         except ARCHIVE_PUSH_ERRORS as e:
@@ -425,15 +435,13 @@ def app_push(args: argparse.Namespace) -> str | None:
 
     app_dir = getattr(args, "app_dir", None) or "."
     print(f"Pushing app from {app_dir}...")
-    apps_client, target_app_name, identifier, display_name = (
-        _resolve_push_target(args)
-    )
+    target = _resolve_push_target(args)
     return _app_push(
         app_dir=app_dir,
-        apps_client=apps_client,
-        target_app_name=target_app_name,
-        identifier=identifier,
-        display_name=display_name,
+        apps_client=target.apps_client,
+        target_app_name=target.target_app_name,
+        identifier=target.identifier,
+        display_name=target.display_name,
         env_file=getattr(args, "env_file", None),
         args=args,
     )
