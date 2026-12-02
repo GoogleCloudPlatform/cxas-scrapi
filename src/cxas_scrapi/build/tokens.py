@@ -50,10 +50,11 @@ _ALLOWED_ENV_TEMPLATE_VARS = frozenset(
 _SERVICE_PLACEHOLDER = "{service}"
 _ENV_TOKEN_PREFIX = "env."
 # ``{@start<Kind>_<arg>}`` / ``{@end<Kind>_<arg>}`` block tags.
-TAG_RE = re.compile(r"\{@(start|end)([A-Za-z][A-Za-z0-9]*)_([^}]+)\}")
+TAG_RE = re.compile(r"\{@(start|end)([A-Za-z][A-Za-z0-9]*)_([^}\r\n]+)\}")
 _TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
 _TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
 MODALITY_KIND = "Modality"
+_MODALITY_MARKER_RE = re.compile(rf"\{{@(?:start|end){MODALITY_KIND}")
 
 
 class BuildError(ValueError):
@@ -250,31 +251,46 @@ class TokenRenderer:
         return self.render_string(val) if isinstance(val, str) else val
 
 
+def _apply_modality_tag(
+    stack: list[str],
+    line_no: int,
+    line: str,
+    match: re.Match[str],
+    path: Path,
+) -> None:
+    if match.group(2) != MODALITY_KIND:
+        return
+    tag = match.group(0)
+    if tag != line.strip():
+        raise BuildError(
+            f"{path}:{line_no}: Modality tag {tag} must be on its own line "
+            "(found inline)."
+        )
+    if match.group(1) == "start":
+        stack.append(match.group(3))
+        return
+    if not stack or stack[-1] != match.group(3):
+        raise BuildError(
+            f"{path}:{line_no}: Unbalanced or mismatched modality tag {tag}."
+        )
+    stack.pop()
+
+
 def validate_modalities(content: str, path: Path) -> None:
     """Validate that ``{@startModality_*}`` / ``{@endModality_*}`` balance."""
+    if MODALITY_KIND not in content:
+        return
     stack: list[str] = []
-    modality_tags = (
-        (line_no, line, match)
-        for line_no, line in enumerate(content.split("\n"), start=1)
-        for match in TAG_RE.finditer(line)
-        if match.group(2) == MODALITY_KIND
-    )
-    for line_no, line, match in modality_tags:
-        tag = match.group(0)
-        if tag != line.strip():
-            raise BuildError(
-                f"{path}:{line_no}: Modality tag {tag} must be on its own line "
-                "(found inline)."
-            )
-        if match.group(1) == "start":
-            stack.append(match.group(3))
+    for line_no, line in enumerate(content.split("\n"), start=1):
+        if MODALITY_KIND not in line:
             continue
-        if not stack or stack[-1] != match.group(3):
+        if _MODALITY_MARKER_RE.search(TAG_RE.sub("", line)):
             raise BuildError(
-                f"{path}:{line_no}: Unbalanced or mismatched modality tag "
-                f"{tag}."
+                f"{path}:{line_no}: Malformed modality tag on line: "
+                f"{line.strip()!r}."
             )
-        stack.pop()
+        for match in TAG_RE.finditer(line):
+            _apply_modality_tag(stack, line_no, line, match, path)
     if stack:
         raise BuildError(f"{path}: Unbalanced modality tags remain: {stack}")
 

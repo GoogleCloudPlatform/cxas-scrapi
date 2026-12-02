@@ -62,6 +62,7 @@ CHILD_AGENT_LIST_KEYS = ("childAgents", "child_agents")
 _TRANSFER_RULE_KEYS = tuple(
     zip(("transferRules", "transfer_rules"), CHILD_AGENT_KEYS, strict=True)
 )
+_RESOURCE_ID_KEYS = (*DISPLAY_NAME_KEYS, "name")
 _TOOLSETS_DIRNAME = "toolsets"
 
 
@@ -88,15 +89,14 @@ class _InspectedResource:
 def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
     if entry.is_file():
         return entry.stem, entry
-    cfg = next(
-        (
-            c
-            for s in CONFIG_EXTENSIONS
-            if (c := entry / f"{entry.name}{s}").is_file()
-        ),
-        None,
-    )
-    return entry.name, cfg
+    candidates = [
+        (CONFIG_EXTENSIONS.index(ext), c.suffix != ext, c.name, c)
+        for c in entry.iterdir()
+        if c.stem == entry.name
+        and (ext := c.suffix.lower()) in CONFIG_EXTENSIONS
+        and c.is_file()
+    ]
+    return entry.name, min(candidates)[3] if candidates else None
 
 
 def _read_raw_identity_ids(cfg: Path, col: str) -> set[str]:
@@ -140,7 +140,7 @@ def _inspect_resource_entry(
     disabled_set: frozenset[str],
     col: str,
     renderer: BuildRenderer,
-) -> _InspectedResource:
+) -> _InspectedResource | None:
     entry_id, cfg = _entry_id_and_config(entry)
     app_name = renderer.app_resource_name
     raw_ids: set[str] = {entry_id}
@@ -155,13 +155,19 @@ def _inspect_resource_entry(
     raw_matched = _matched_disabled_entries(
         frozenset(raw_ids), disabled_set, col, app_name
     )
-    r_ids, ident = read_entry_identities(
+    entry_ident = read_entry_identities(
         cfg, renderer, col, allow_token_error=bool(raw_matched)
     )
-    all_ids = raw_ids | r_ids
-    matched = raw_matched | _matched_disabled_entries(
-        frozenset(all_ids), disabled_set, col, app_name
-    )
+    if entry_ident is None and entry.is_file():
+        return None
+    r_ids, ident = entry_ident if entry_ident is not None else (set(), None)
+    if ident is None:
+        all_ids, matched = raw_ids, raw_matched
+    else:
+        all_ids = {entry_id} | r_ids
+        matched = _matched_disabled_entries(
+            frozenset(all_ids), disabled_set, col, app_name
+        )
     return _InspectedResource(
         entry, entry_id, cfg, matched, all_ids, {entry_id} | r_ids, ident
     )
@@ -172,7 +178,7 @@ def _is_resource_candidate(entry: Path) -> bool:
         return False
     return entry.is_dir() or (
         entry.is_file()
-        and entry.suffix in CONFIG_EXTENSIONS
+        and entry.suffix.lower() in CONFIG_EXTENSIONS
         and bool(entry.stem)
         # Flat OpenAPI schemas are referenced files, not resources.
         and not is_openapi_schema_file(entry, yaml12=True)
@@ -253,13 +259,14 @@ def _inspect_collection(
     removed: list[_InspectedResource] = []
     kept: list[tuple[Path, _InspectedResource]] = []
     matched: set[str] = set()
-    candidates = [
-        entry
+    entries = [
+        info
         for entry in sorted(res_dir.iterdir())
         if _is_resource_candidate(entry)
+        and (info := _inspect_resource_entry(entry, dis_set, col, renderer))
+        is not None
     ]
-    for entry in candidates:
-        info = _inspect_resource_entry(entry, dis_set, col, renderer)
+    for info in entries:
         _record_owner_ids(info.entry.name, info.all_ids, owners, col)
         matched.update(info.matched_disabled)
         if info.matched_disabled:
@@ -348,7 +355,7 @@ def _ref_is_disabled(
                 collection,
                 app_resource_name=app_resource_name,
             )
-            for key in (*DISPLAY_NAME_KEYS, "name")
+            for key in _RESOURCE_ID_KEYS
         )
     return matches_resource_ref(
         item, disabled, collection, app_resource_name=app_resource_name
@@ -463,17 +470,22 @@ def _env_key_disabled(
     return matched
 
 
-def _any_rendered_id_disabled(
-    id_vals: list[Any],
+def _env_dict_disabled(
+    item: dict[Any, Any],
     disabled: frozenset[str],
     col: str,
     path: Path,
     renderer: BuildRenderer,
 ) -> bool:
     first_err: BuildError | None = None
-    for val in id_vals:
+    for k, val in sorted(
+        item.items(), key=lambda kv: kv[0] not in _RESOURCE_ID_KEYS
+    ):
         try:
-            if _env_key_disabled(val, disabled, col, path, renderer):
+            if (
+                k in _RESOURCE_ID_KEYS
+                or resolve_identity_key(k, path, renderer) is not None
+            ) and _env_key_disabled(val, disabled, col, path, renderer):
                 return True
         except BuildError as exc:
             first_err = first_err or exc
@@ -490,12 +502,7 @@ def _env_item_disabled(
     renderer: BuildRenderer,
 ) -> bool:
     if isinstance(item, dict):
-        id_vals = [
-            val
-            for k, val in item.items()
-            if resolve_identity_key(k, path, renderer) is not None
-        ]
-        return _any_rendered_id_disabled(id_vals, disabled, col, path, renderer)
+        return _env_dict_disabled(item, disabled, col, path, renderer)
     return _env_key_disabled(item, disabled, col, path, renderer)
 
 
