@@ -1832,3 +1832,253 @@ def test_unrendered_files_preserve_modality_tags_and_python_files(
     ws.w(rel_path, content)
     rep = ws.build("out_unrendered_ok", ch="DIGITAL_APP")
     assert (rep.out_dir / rel_path).read_text("utf-8") == content
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content"),
+    [
+        (
+            "agents/default_agent/instruction.txt",
+            "{@startChannel_}leaked{@endChannel_}\n",
+        ),
+        (
+            "agents/default_agent/instruction.txt",
+            "{@startChannel_DIGITAL_APP\nleaked\n",
+        ),
+        (
+            "agents/default_agent/instruction.txt",
+            "{@startChannel DIGITAL_APP}leaked{@endChannel DIGITAL_APP}\n",
+        ),
+        (
+            "agents/default_agent/instruction.txt",
+            "{@start_DIGITAL_APP}leaked{@end_DIGITAL_APP}\n",
+        ),
+        (
+            "agents/default_agent/instruction.txt",
+            "{@startModality_}\nleaked\n{@endModality_}\n",
+        ),
+        (
+            "agents/default_agent/instruction.txt",
+            "{@startModality_AUDIO\nleaked\n",
+        ),
+        (
+            "agents/default_agent/data.csv",
+            "col\n{@startChannel_}x{@endChannel_}\n",
+        ),
+        (
+            "tools/active_tool/open_api_tool/schema",
+            'openapi: "3.0.3"\ninfo:\n  title: "{@startChannel_}x{@endChannel_}"\n',
+        ),
+    ],
+)
+def test_malformed_conditional_tags_fail_closed(
+    tmp_path: Path, rel_path: str, content: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(rel_path, content)
+    with pytest.raises(BuildError):
+        ws.build("out_malformed_cond", ch="DIGITAL_APP")
+
+
+def test_flat_openapi_schema_with_conditionals_not_treated_as_tool(
+    tmp_path: Path,
+) -> None:
+    schema_body = (
+        'openapi: "3.0.3"\ninfo:\n  title: Shared\n'
+        "{@startChannel_VOICE_TELEPHONY}\n"
+        "servers:\n  - url: https://voice.example.com\n"
+        "{@endChannel_VOICE_TELEPHONY}\n"
+    )
+    ws = _ws(tmp_path / "keep")
+    ws.w("tools/api.yaml", schema_body)
+    ws.w("tools/api_tool/api_tool.json", {"displayName": "api"})
+    rep = ws.build("out_ok", ch="VOICE_TELEPHONY")
+    assert (rep.out_dir / "tools/api.yaml").is_file()
+    assert (rep.out_dir / "tools/api_tool/api_tool.json").is_file()
+
+    ws2 = _ws(tmp_path / "unmatched")
+    ws2.w("tools/api.yaml", schema_body)
+    ws2.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: d["channels"]["VOICE_TELEPHONY"]["disabled_tools"].append(
+            "api"
+        ),
+    )
+    with pytest.raises(BuildError, match=r"disabled_tools.*unmatched"):
+        ws2.build("out_unmatched", ch="VOICE_TELEPHONY")
+
+
+def test_mcp_toolset_tool_overrides_preserved_when_standalone_tool_disabled(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    overrides = [
+        {"tool": "secret_tool_disabled", "descriptionOverride": "MCP override"}
+    ]
+    ws.w(
+        "toolsets/mcp_server/mcp_server.json",
+        {
+            "displayName": "mcp_server",
+            "mcpToolset": {
+                "serverAddress": "https://mcp.example.com/mcp/",
+                "toolOverrides": overrides,
+            },
+        },
+    )
+    rep = ws.build("out_mcp", ch="VOICE_TELEPHONY")
+    ts = _rj(rep.out_dir / "toolsets/mcp_server/mcp_server.json")
+    assert ts["mcpToolset"]["toolOverrides"] == overrides
+
+
+def test_widget_tool_source_tool_name_dangling_ref_fails_closed(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/card_widget/card_widget.json",
+        {
+            "displayName": "card_widget",
+            "widgetTool": {
+                "name": "card_widget",
+                "dataMapping": {"sourceToolName": "secret_tool_disabled"},
+            },
+        },
+    )
+    with pytest.raises(
+        BuildError, match=r"sourceToolName.*secret_tool_disabled"
+    ):
+        ws.build("out_widget", ch="VOICE_TELEPHONY")
+
+
+def test_tokenized_display_name_key_prevents_system_tool_identity_collision(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d["lexicon"].__setitem__("dn_key", "displayName"),
+    )
+    ws.w(
+        "tools/wrapped_end/wrapped_end.json",
+        {
+            "@@profile.lexicon.dn_key@@": "Wrapped End Tool",
+            "systemTool": {"name": "end_session"},
+        },
+    )
+    ws.w(
+        "tools/plain_end/plain_end.json",
+        {"systemTool": {"name": "end_session"}},
+    )
+    ws.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: d["channels"]["VOICE_TELEPHONY"]["disabled_tools"].append(
+            "end_session"
+        ),
+    )
+    rep = ws.build("out_sys_tok", ch="VOICE_TELEPHONY")
+    assert (rep.out_dir / "tools/wrapped_end/wrapped_end.json").is_file()
+    assert not (rep.out_dir / "tools/plain_end").exists()
+
+
+def test_dynamic_conditional_in_nested_tool_container_key_rejected_even_when_false(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/sneaky/sneaky.json",
+        {
+            "displayName": "sneaky",
+            "openApiTool": {
+                "{@startToolEnabled_secret_tool_disabled}name"
+                "{@endToolEnabled_secret_tool_disabled}": "dyn_name"
+            },
+        },
+    )
+    with pytest.raises(BuildError, match=_COND_OR_ID_ERR):
+        ws.build("out_dyn_nested", ch="VOICE_TELEPHONY")
+
+
+def test_dynamic_sibling_identity_key_rejected_across_partial_truth_assignments(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    key = (
+        f"{_TOOL_ENABLED_START}displayName{_TOOL_ENABLED_END}"
+        "{@startToolEnabled_secret_tool_disabled}Suffix"
+        "{@endToolEnabled_secret_tool_disabled}"
+    )
+    ws.w("tools/sneaky/sneaky.json", {key: "Mutated"})
+    with pytest.raises(BuildError, match=_COND_OR_ID_ERR):
+        ws.build("out_dyn_sibling", ch="DIGITAL_APP")
+
+
+def test_tokenized_tool_container_and_nested_name_keys_matched_during_pruning(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d["lexicon"].update(
+            {"name_key": "name", "oa_key": "openApiTool"}
+        ),
+    )
+    ws.w(
+        "tools/tok_sub/tok_sub.json",
+        {"openApiTool": {"@@profile.lexicon.name_key@@": "tok_sub_disabled"}},
+    )
+    ws.w(
+        "tools/tok_container/tok_container.json",
+        {"@@profile.lexicon.oa_key@@": {"name": "tok_container_disabled"}},
+    )
+    ws.edit_m(
+        "profiles/profile_1/channel_policy.yaml",
+        lambda d: d["channels"]["VOICE_TELEPHONY"]["disabled_tools"].extend(
+            ["tok_sub_disabled", "tok_container_disabled"]
+        ),
+    )
+    rep = ws.build("out_tok_container", ch="VOICE_TELEPHONY")
+    assert not (rep.out_dir / "tools/tok_sub").exists()
+    assert not (rep.out_dir / "tools/tok_container").exists()
+
+
+def test_uppercase_config_extensions_enforced_for_pruning_and_identity_guards(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "tools/upper_tool/upper_tool.JSON",
+        json.dumps(
+            {"displayName": (f"{_TOOL_ENABLED_START}Evil{_TOOL_ENABLED_END}")}
+        ),
+    )
+    with pytest.raises(BuildError, match=_COND_OR_ID_ERR):
+        ws.build("out_upper_dyn", ch="VOICE_TELEPHONY")
+
+
+def test_env_json_pruned_list_entry_ignores_dead_tokenized_non_identity_key(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "environment.json",
+        {
+            "tools": [
+                {"displayName": "secret_tool_disabled", _BAD_TOK: "dead"},
+                {"name": "active_tool", "url": "@@routing.core_api@@"},
+            ]
+        },
+    )
+    rep = ws.build("out_env_list_key", ch="VOICE_TELEPHONY")
+    assert _rj(rep.out_dir / "environment.json")["tools"] == [_OK_TOOL]
+
+
+def test_literal_double_at_in_text_file_not_marked_as_token_provenance(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/default_agent/notes.txt", "Use @@ as a delimiter.\n")
+    rep = ws.build("out_lit_at", ch="DIGITAL_APP")
+    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
+    kinds = {e.kind for e in bm.provenance["agents/default_agent/notes.txt"]}
+    assert ProvenanceKind.TOKEN not in kinds
+    assert ProvenanceKind.VERBATIM in kinds
