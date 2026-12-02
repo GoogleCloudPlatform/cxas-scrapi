@@ -140,7 +140,7 @@ required and its SHA-256 is checked before any API call), optionally pinning a
 deployment to the created version:
 
 ```bash
-cxas push --archive dist/profile_1_web.zip --to my-ces-app [--deployment <id>]
+cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --deployment <id>]
 ```
 
 **YAML parsing and serialization**: `cxas build` parses manifests and rendered

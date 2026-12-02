@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -43,6 +44,12 @@ def _print_build_report(report: BuildReport) -> None:
 
 
 def _run_all_builds(args: argparse.Namespace) -> None:
+    if args.profile is not None or args.channel is not None:
+        print(
+            "Error: --all cannot be combined with --profile or --channel.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     reports = build_all(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
@@ -88,15 +95,21 @@ def app_build(args: argparse.Namespace) -> None:
             _run_all_builds(args)
         else:
             _run_single_build(args)
-    except (BuildError, ManifestError) as exc:
+    except (BuildError, ManifestError, OSError, shutil.Error) as exc:
         print(f"Build Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
 
-def app_package(args: argparse.Namespace) -> None:
-    """Package a CES app directory into a deterministic ZIP archive."""
+def _resolve_package_paths(
+    args: argparse.Namespace,
+) -> tuple[Path, Path, Path | None]:
+    if not args.app_dir or not args.app_dir.strip():
+        raise ValueError("--app-dir must be a non-empty directory path.")
+    for flag, value in (("--zip", args.zip), ("--env-file", args.env_file)):
+        if value is not None and not value.strip():
+            raise ValueError(f"{flag} must be a non-empty file path.")
     raw_app_dir = Path(args.app_dir)
-    raw_env_file = Path(args.env_file) if args.env_file else None
+    raw_env_file = Path(args.env_file) if args.env_file is not None else None
     # ``os.path.abspath`` collapses ``..`` lexically while preserving a
     # symlinked app-dir's caller basename; ``.parent.resolve()`` resolves any
     # symlinked parent dirs so ``package_app_archive``'s no-symlink output-path
@@ -104,11 +117,16 @@ def app_package(args: argparse.Namespace) -> None:
     abs_app_dir = Path(os.path.abspath(raw_app_dir))
     zip_path = (
         Path(args.zip)
-        if args.zip
+        if args.zip is not None
         else abs_app_dir.parent.resolve() / f"{abs_app_dir.name}.zip"
     )
+    return raw_app_dir, zip_path, raw_env_file
 
+
+def app_package(args: argparse.Namespace) -> None:
+    """Package a CES app directory into a deterministic ZIP archive."""
     try:
+        raw_app_dir, zip_path, raw_env_file = _resolve_package_paths(args)
         out = package_app_archive(
             raw_app_dir, zip_path, raw_env_file, wrapper_dir="agent"
         )

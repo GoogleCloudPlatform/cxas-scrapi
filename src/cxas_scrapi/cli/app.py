@@ -33,6 +33,8 @@ from cxas_scrapi.cli.archive_push import (
     prepare_archive_push,
     push_archive,
     upload_app_bytes,
+    validate_local_deployment_target,
+    validate_push_flags,
 )
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
@@ -401,16 +403,23 @@ def _resolve_push_target(args: argparse.Namespace) -> _PushTarget:
 
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
+    try:
+        validate_push_flags(args)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+
     if getattr(args, "patch", False):
         from cxas_scrapi.cli.hot_patch_cli import run_hot_patch_cli
 
         return run_hot_patch_cli(args)
 
     archive = getattr(args, "archive", None)
-    if archive:
-        print(f"Pushing archive {archive}...")
+    if archive is not None:
         try:
             prepared = prepare_archive_push(archive, args)
+            validate_local_deployment_target(prepared, args)
+            print(f"Pushing archive {archive}...")
             target = _resolve_push_target(args)
             archive_target = (
                 target.resolved_app_name
@@ -428,10 +437,6 @@ def app_push(args: argparse.Namespace) -> str | None:
         except ARCHIVE_PUSH_ERRORS as e:
             print(f"Failed to push app: {e}")
             sys.exit(1)
-
-    if getattr(args, "deployment", None) is not None:
-        print("Error: --deployment requires --archive.")
-        sys.exit(1)
 
     app_dir = getattr(args, "app_dir", None) or "."
     print(f"Pushing app from {app_dir}...")

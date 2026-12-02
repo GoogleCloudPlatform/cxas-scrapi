@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from cxas_scrapi.core.apps import Apps
 
 OVERWRITE_CONFLICT_STRATEGY = "OVERWRITE"
+PROJECTS_PREFIX = "projects/"
 DEPLOYMENTS_SEGMENT = "/deployments/"
 VERSIONS_SEGMENT = "/versions/"
 DRAFT_VERSION_SUFFIX = "/versions/-"
@@ -121,30 +122,52 @@ def upload_app_bytes(
     return handle_import_result(result, "pushed to" if identifier else "pushed")
 
 
+def _is_valid_resource_or_id(value: str, segment: str) -> bool:
+    """Return ``True`` for a bare ID or ``<prefix><segment><leaf_id>``."""
+    if segment not in value:
+        return "/" not in value
+    prefix, leaf_id = value.rsplit(segment, 1)
+    return bool(
+        prefix
+        and segment not in prefix
+        and leaf_id
+        and "/" not in leaf_id
+        and leaf_id == leaf_id.strip()
+    )
+
+
 def validate_pinnable_app_version(app_version: str | None) -> str:
     """Return ``app_version`` when it names a concrete immutable version."""
-    if not app_version or not app_version.strip():
-        raise ValueError(
+    normalized = (app_version or "").strip()
+    if not normalized:
+        reason = (
             "Cannot pin --deployment without a concrete app_version "
             "(pass --create-version or provide an artifact descriptor "
             "with a concrete app_version)."
         )
-    normalized = app_version.strip()
-    if normalized in DRAFT_VERSION_LITERALS or normalized.endswith(
+    elif normalized in DRAFT_VERSION_LITERALS or normalized.endswith(
         DRAFT_VERSION_SUFFIX
     ):
-        raise ValueError(
+        reason = (
             f"Refusing to pin --deployment to draft version '{normalized}'; "
             "CES serves the mutable draft at 'versions/-'. Pass "
             "--create-version to create a concrete immutable version first."
         )
-    return normalized
+    elif not _is_valid_resource_or_id(normalized, VERSIONS_SEGMENT):
+        reason = (
+            f"Invalid app_version '{normalized}': expected a version ID or "
+            "'<app>/versions/<version_id>' with a single non-empty "
+            "concrete version ID."
+        )
+    else:
+        return normalized
+    raise ValueError(reason)
 
 
-def load_verified_archive(
-    archive: str,
-) -> tuple[bytes, Path, ArtifactDescriptor]:
-    """Load an archive ZIP and verify its SHA-256 against ``.artifact.json``."""
+def _resolve_archive_paths(archive: str) -> tuple[Path, Path]:
+    """Validate ``archive`` and locate its sibling ``.artifact.json`` file."""
+    if not archive or not archive.strip():
+        raise ValueError("--archive must be a non-empty file path.")
     zip_path = Path(archive)
     if not zip_path.is_file():
         raise FileNotFoundError(f"Archive file not found: {zip_path}")
@@ -154,6 +177,14 @@ def load_verified_archive(
             f"Artifact descriptor not found: {desc_path} "
             f"(expected sibling descriptor for '{zip_path.name}')"
         )
+    return zip_path, desc_path
+
+
+def load_verified_archive(
+    archive: str,
+) -> tuple[bytes, Path, ArtifactDescriptor]:
+    """Load an archive ZIP and verify its SHA-256 against ``.artifact.json``."""
+    zip_path, desc_path = _resolve_archive_paths(archive)
     descriptor = ArtifactDescriptor.load_json(desc_path)
     app_content = zip_path.read_bytes()
     actual_sha = hashlib.sha256(app_content).hexdigest()
@@ -169,35 +200,35 @@ def _normalize_deployment_arg(deployment: str) -> str:
     """Validate and trim a ``--deployment`` ID or full resource name."""
     normalized = deployment.strip()
     if not normalized:
-        raise ValueError(
+        reason = (
             "--deployment must be a non-empty deployment ID or resource name."
         )
-    if DEPLOYMENTS_SEGMENT in normalized:
-        app_prefix, deployment_id = normalized.rsplit(DEPLOYMENTS_SEGMENT, 1)
-        if app_prefix and deployment_id and "/" not in deployment_id:
-            return normalized
-    elif "/" not in normalized:
+    elif not _is_valid_resource_or_id(normalized, DEPLOYMENTS_SEGMENT):
+        reason = (
+            f"Invalid --deployment '{deployment}': expected a non-empty "
+            "deployment ID or '<app>/deployments/<id>' resource name."
+        )
+    else:
         return normalized
-    raise ValueError(
-        f"Invalid --deployment '{deployment}': expected a non-empty "
-        "deployment ID or '<app>/deployments/<id>' resource name."
-    )
+    raise ValueError(reason)
 
 
 def _validate_new_app_deployment(
     normalized: str, *, has_full_path: bool, create_version: bool
 ) -> str:
     if has_full_path:
-        raise ValueError(
+        reason = (
             f"--deployment '{normalized}' specifies an existing app "
             "resource and cannot be used when importing a new app."
         )
-    if not create_version:
-        raise ValueError(
+    elif not create_version:
+        reason = (
             "Cannot pin --deployment on a newly created app without "
             "--create-version (a prior app's app_version cannot be reused)."
         )
-    return normalized
+    else:
+        return normalized
+    raise ValueError(reason)
 
 
 def validate_deployment_target(
@@ -217,8 +248,10 @@ def validate_deployment_target(
             create_version=create_version,
         )
 
-    expected_dep_prefix = f"{target_app_name}{DEPLOYMENTS_SEGMENT}"
-    if has_full_path and not normalized.startswith(expected_dep_prefix):
+    if (
+        has_full_path
+        and normalized.rsplit(DEPLOYMENTS_SEGMENT, 1)[0] != target_app_name
+    ):
         raise ValueError(
             f"--deployment '{normalized}' belongs to a different app than "
             f"target '{target_app_name}'."
@@ -227,13 +260,67 @@ def validate_deployment_target(
         return normalized
 
     concrete = validate_pinnable_app_version(descriptor_app_version)
-    if not concrete.startswith(f"{target_app_name}{VERSIONS_SEGMENT}"):
+    if (
+        VERSIONS_SEGMENT not in concrete
+        or concrete.rsplit(VERSIONS_SEGMENT, 1)[0] != target_app_name
+    ):
         raise ValueError(
             f"Artifact descriptor app_version '{concrete}' belongs to a "
             f"different app than target '{target_app_name}'. "
             "Pass --create-version to create a version on the target app."
         )
     return normalized
+
+
+def validate_push_flags(args: argparse.Namespace) -> None:
+    """Reject mutually incompatible ``cxas push`` archive/deployment flags."""
+    has_archive = getattr(args, "archive", None) is not None
+    has_deployment = getattr(args, "deployment", None) is not None
+    has_env_file = getattr(args, "env_file", None) is not None
+    is_patch = bool(getattr(args, "patch", False))
+    conflicts: tuple[tuple[bool, str], ...] = (
+        (
+            is_patch and (has_archive or has_deployment),
+            "--patch cannot be combined with --archive or --deployment.",
+        ),
+        (
+            has_deployment and not has_archive,
+            "--deployment requires --archive.",
+        ),
+        (
+            has_archive and has_env_file,
+            "--env-file cannot be used with --archive; pass --env-file to "
+            "'cxas package' instead so the packaged archive stays verifiable.",
+        ),
+    )
+    for violated, message in conflicts:
+        if violated:
+            raise ValueError(message)
+
+
+def validate_local_deployment_target(
+    prepared: PreparedArchivePush, args: argparse.Namespace
+) -> None:
+    """Reject locally-detectable deployment/app mismatches before client setup."""
+    if prepared.deployment is None:
+        return
+    to_arg = getattr(args, "to", None)
+    app_name_arg = getattr(args, "app_name", None)
+    identifier = to_arg or app_name_arg
+    if not identifier:
+        local_target: str | None = None
+    elif PROJECTS_PREFIX in identifier and PROJECTS_PREFIX in (
+        app_name_arg or to_arg
+    ):
+        local_target = app_name_arg or to_arg
+    else:
+        return
+    validate_deployment_target(
+        prepared.deployment,
+        local_target,
+        descriptor_app_version=prepared.descriptor.app_version,
+        create_version=prepared.create_version,
+    )
 
 
 def prepare_archive_push(
@@ -298,7 +385,7 @@ def _pin_deployment_version(
 ) -> tuple[str, str]:
     """Pin ``deployment`` to a concrete ``app_version`` via ``Deployments``."""
     concrete_version = validate_pinnable_app_version(app_version)
-    normalized = deployment.strip()
+    normalized = _normalize_deployment_arg(deployment)
     deployment_id = (
         normalized.rsplit(DEPLOYMENTS_SEGMENT, 1)[-1]
         if DEPLOYMENTS_SEGMENT in normalized
