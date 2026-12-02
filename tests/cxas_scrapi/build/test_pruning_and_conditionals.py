@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import filecmp
 import json
-import shutil
 import zipfile
 from typing import TYPE_CHECKING, Any
 
@@ -52,7 +51,23 @@ def _ws(tmp_path: Path) -> _bf.BuildWorkspace:
     return ws
 
 
-def test_build_all_pruning_tokens_deployments_and_determinism(
+def _cmp_dirs(d1: Path, d2: Path) -> None:
+    dc = filecmp.dircmp(d1, d2)
+    assert (dc.left_only, dc.right_only, dc.diff_files) == ([], [], [])
+    for sub in dc.common_dirs:
+        _cmp_dirs(d1 / sub, d2 / sub)
+
+
+def _assert_ambiguous_build(
+    ws: _WS, collection: str, ident: str, out: str, ch: str
+) -> None:
+    with pytest.raises(
+        BuildError, match=f"Ambiguous {collection} identifier '{ident}'"
+    ):
+        ws.build(out, ch=ch)
+
+
+def test_build_all_prunes_disabled_resources_and_updates_configs(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -66,107 +81,138 @@ def test_build_all_pruning_tokens_deployments_and_determinism(
     assert (p1v / "tools/active_tool").exists()
 
     a_json = _rj(p1v / "app.json")
-    assert a_json["rootAgent"] == "custom_entry"
-    assert (
-        _rj(out1 / "profile_1/digital_app/app.json")["rootAgent"]
-        == "default_agent"
-    )
     speech = a_json["audioProcessingConfig"]["synthesizeSpeechConfigs"]
-    assert speech["en"]["voice"] == "en-US-Standard-A"
+    assert (
+        a_json["rootAgent"],
+        _rj(out1 / "profile_1/digital_app/app.json")["rootAgent"],
+        speech["en"]["voice"],
+    ) == ("custom_entry", "default_agent", "en-US-Standard-A")
     assert a_json["languageSettings"] == {
         "defaultLanguageCode": "en",
         "supportedLanguageCodes": ["en", "es"],
         "enableMultilingualSupport": True,
     }
     d_json = _rj(p1v / "agents/default_agent/default_agent.json")
-    assert d_json["childAgents"] == []
-    assert d_json["tools"] == ["active_tool"]
+    assert (d_json["childAgents"], d_json["tools"]) == ([], ["active_tool"])
     assert _rj(p1v / "environment.json") == {
         "some_key": "val1",
         "overridden_key": "prod_val",
         "nested": {"keep": 1, "replace": 2},
     }
+
+
+def test_build_all_renders_guardrails_instructions_and_deployments(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    out1 = tmp_path / "out1"
+    reports1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
+    p1v = out1 / "profile_1/voice_telephony"
+
     g = _rj(p1v / "guardrails/profile_guardrail/profile_guardrail.json")
     assert (
         g["llmPolicy"]["prompt"]
         == "Guardrail for Profile One (Checking Account)."
     )
     gi = (p1v / "global_instruction.txt").read_text("utf-8")
-    for s in (
+    expected_gi = (
         "# Profile: Profile One",
         "[US-en] disclosure: Regulated disclosure.",
         "URL: https://api.example.com/profile-1/prod/auth",
         "Support: https://support.profile1.example.com",
         "Routing: https://core.profile1.example.com",
-    ):
-        assert s in gi
+    )
+    assert all(s in gi for s in expected_gi)
     dep = _ry(p1v / "deployments/voice-telephony.yaml")
-    assert dep["profileId"] == "profile_1"
-    assert dep["channelProfile"]["channelType"] == "GOOGLE_TELEPHONY_PLATFORM"
-    assert dep["entryAgent"] == "custom_entry"
+    assert (
+        dep["profileId"],
+        dep["channelProfile"]["channelType"],
+        dep["entryAgent"],
+    ) == ("profile_1", "GOOGLE_TELEPHONY_PLATFORM", "custom_entry")
     rv = next(r for r in reports1 if r.channel == "VOICE_TELEPHONY")
     assert any(
         "mentions pruned tool secret_tool_disabled" in w for w in rv.warnings
     )
+
+
+def test_build_all_packages_zip_without_deployments(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    reports = build_all(
+        ws.core, ws.manifests, tmp_path / "out1", "prod", package_zip=True
+    )
+    rv = next(r for r in reports if r.channel == "VOICE_TELEPHONY")
     assert rv.zip_path is not None
     assert rv.zip_path.is_file()
     with zipfile.ZipFile(rv.zip_path, "r") as zf:
-        assert "agent/app.json" in zf.namelist()
-        assert "agent/deployments/voice-telephony.yaml" not in zf.namelist()
+        names = set(zf.namelist())
+    assert "agent/app.json" in names
+    assert "agent/deployments/voice-telephony.yaml" not in names
 
-    out2 = tmp_path / "out2"
+
+def test_build_all_is_byte_deterministic(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    out1, out2 = tmp_path / "out1", tmp_path / "out2"
+    reports1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     reports2 = build_all(ws.core, ws.manifests, out2, "prod", package_zip=True)
 
-    def _cmp(d1: Path, d2: Path) -> None:
-        dc = filecmp.dircmp(d1, d2)
-        assert (dc.left_only, dc.right_only, dc.diff_files) == ([], [], [])
-        for sub in dc.common_dirs:
-            _cmp(d1 / sub, d2 / sub)
-
-    _cmp(out1, out2)
+    _cmp_dirs(out1, out2)
     for r1, r2 in zip(reports1, reports2, strict=True):
-        assert r1.zip_path
-        assert r2.zip_path
+        assert r1.zip_path is not None
+        assert r2.zip_path is not None
         assert r1.zip_path.read_bytes() == r2.zip_path.read_bytes()
 
 
-def test_conditional_blocks_and_py_copied_verbatim(tmp_path: Path) -> None:
+_COND_INSTRUCTION = (
+    "{@startChannel_VOICE_TELEPHONY}\nVoice mode for @@profile.display_name@@.\n"
+    "{@startAgentEnabled_pruned_agent_display}\nRoute to {@AGENT: pruned_agent_display}.\n"
+    "{@endAgentEnabled_pruned_agent_display}\n{@startProfile_profile_1}\n"
+    "Profile One voice fallback.\n{@endProfile_profile_1}\n{@endChannel_VOICE_TELEPHONY}\n"
+    "{@startChannel_DIGITAL_APP}\nDigital mode for @@profile.display_name@@.\n"
+    "{@startToolEnabled_secret_tool_disabled}\nCall {@TOOL: secret_tool_disabled}.\n"
+    "{@endToolEnabled_secret_tool_disabled}\n{@endChannel_DIGITAL_APP}\n"
+    "Inline: {@startProfile_profile_1}P1{@endProfile_profile_1}"
+    "{@startProfile_profile_2}P2{@endProfile_profile_2}\n"
+)
+
+
+def test_conditional_blocks_voice_channel_keeps_matching_blocks(
+    tmp_path: Path,
+) -> None:
     ws = _ws(tmp_path)
-    ws.w(
-        "agents/default_agent/instruction.txt",
-        "{@startChannel_VOICE_TELEPHONY}\nVoice mode for @@profile.display_name@@.\n"
-        "{@startAgentEnabled_pruned_agent_display}\nRoute to {@AGENT: pruned_agent_display}.\n"
-        "{@endAgentEnabled_pruned_agent_display}\n{@startProfile_profile_1}\n"
-        "Profile One voice fallback.\n{@endProfile_profile_1}\n{@endChannel_VOICE_TELEPHONY}\n"
-        "{@startChannel_DIGITAL_APP}\nDigital mode for @@profile.display_name@@.\n"
-        "{@startToolEnabled_secret_tool_disabled}\nCall {@TOOL: secret_tool_disabled}.\n"
-        "{@endToolEnabled_secret_tool_disabled}\n{@endChannel_DIGITAL_APP}\n"
-        "Inline: {@startProfile_profile_1}P1{@endProfile_profile_1}"
-        "{@startProfile_profile_2}P2{@endProfile_profile_2}\n",
-    )
+    ws.w("agents/default_agent/instruction.txt", _COND_INSTRUCTION)
 
     rep_v = ws.build("out_v", ch="VOICE_TELEPHONY")
     assert not rep_v.warnings
     bv = (tmp_path / "out_v/agents/default_agent/instruction.txt").read_text(
         "utf-8"
     )
-    for s in (
+    expected = (
         "Voice mode for Profile One.",
         "Profile One voice fallback.",
         "Inline: P1",
-    ):
-        assert s in bv
-    for s in ("Digital mode", "pruned_agent_display", "{@start"):
-        assert s not in bv
+    )
+    excluded = ("Digital mode", "pruned_agent_display", "{@start")
+    assert all(s in bv for s in expected)
+    assert all(s not in bv for s in excluded)
+
+
+def test_conditional_blocks_digital_channel_keeps_matching_blocks(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/default_agent/instruction.txt", _COND_INSTRUCTION)
 
     rep_d = ws.build("out_d", profile="profile_2")
     assert not rep_d.warnings
     bd = (tmp_path / "out_d/agents/default_agent/instruction.txt").read_text(
         "utf-8"
     )
-    assert "Digital mode for Profile Two." in bd
-    assert "Call {@TOOL: secret_tool_disabled}." in bd
-    assert "Inline: P2" in bd
+    expected = (
+        "Digital mode for Profile Two.",
+        "Call {@TOOL: secret_tool_disabled}.",
+        "Inline: P2",
+    )
+    assert all(s in bd for s in expected)
     assert "Voice mode" not in bd
 
 
@@ -280,10 +326,8 @@ def test_yaml_pruning_and_app_yaml_settings(tmp_path: Path) -> None:
     }
     app = _ry(out / "app.yaml")
     assert app["rootAgent"] == "custom_entry"
-    assert (
-        app["audioProcessingConfig"]["synthesizeSpeechConfigs"]["en"]["voice"]
-        == "en-US-Standard-A"
-    )
+    speech = app["audioProcessingConfig"]["synthesizeSpeechConfigs"]
+    assert speech["en"]["voice"] == "en-US-Standard-A"
     assert app["languageSettings"] == {
         "defaultLanguageCode": "en",
         "supportedLanguageCodes": ["en", "es"],
@@ -444,7 +488,7 @@ def test_env_json_overrides_without_base_agents_pruning_and_unicode_dep(
     assert app["languageSettings"]["supportedLanguageCodes"] == ["en", "es"]
     env_out = _rj(tmp_path / "out2/environment.json")
     assert env_out["agents"] == {"default_agent": {"temp": 0.5, "kept": True}}
-    assert list(env_out["tools"].keys()) == ["active_tool"]
+    assert list(env_out["tools"]) == ["active_tool"]
     assert "Nordic ÅÄÖ Bank VOICE_TELEPHONY" in (
         tmp_path / "out2/deployments/voice-telephony.yaml"
     ).read_text("utf-8")
@@ -522,13 +566,29 @@ def test_env_json_disabled_entries_pruned_before_render(
     assert _rj(tmp_path / "out/environment.json")["tools"] == expected_tools
 
 
-def test_tokenized_identities_exported_names_block_cond_and_duplicate_siblings(
+def test_env_json_without_disabled_resources_renders_and_rejects_bad_key_token(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    pol_rel = "profiles/profile_1/channel_policy.yaml"
+    ws.env_prod(templates={"api": _API_TPL, "tools_key": "tools"})
+    ws.w(
+        "environment.json",
+        {"@@env.tools_key@@": {"active_tool": {"url": "@@routing.core_api@@"}}},
+    )
+    ws.build("out_ok", ch="DIGITAL_APP")
+    assert _rj(tmp_path / "out_ok/environment.json")["tools"] == {
+        "active_tool": {"url": _CORE_API_URL}
+    }
 
-    # 1. Tokenized displayName + templated identity key resolve for entry_agent
+    ws.w("environment.json", {"@@env.missing_key@@": {"active_tool": {}}})
+    with pytest.raises(BuildError, match=r"environment\.json:.*Unresolved"):
+        ws.build("out_bad", ch="DIGITAL_APP")
+
+
+def test_tokenized_display_name_and_key_resolve_for_entry_agent(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
     ws.edit_m(
         "profiles/profile_1/identity.yaml",
         lambda d: d["lexicon"].__setitem__("display_key", "displayName"),
@@ -538,7 +598,7 @@ def test_tokenized_identities_exported_names_block_cond_and_duplicate_siblings(
         {"@@profile.lexicon.display_key@@": "@@profile.display_name@@ Support"},
     )
     ws.edit_m(
-        pol_rel,
+        "profiles/profile_1/channel_policy.yaml",
         lambda d: d["channels"]["VOICE_TELEPHONY"].__setitem__(
             "entry_agent", "Profile One Support"
         ),
@@ -552,21 +612,23 @@ def test_tokenized_identities_exported_names_block_cond_and_duplicate_siblings(
         == "Profile One Support"
     )
 
-    # 2. Configless folder under agents/ cannot be entry_agent
+
+def test_configless_agent_folder_cannot_be_entry_agent(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     (ws.core / "agents/empty_agent").mkdir()
     ws.edit_m(
-        pol_rel,
+        "profiles/profile_1/channel_policy.yaml",
         lambda d: d["channels"]["VOICE_TELEPHONY"].__setitem__(
             "entry_agent", "empty_agent"
         ),
     )
     with pytest.raises(BuildError, match="does not match any surviving agent"):
         ws.build("out_empty", ch="VOICE_TELEPHONY")
-    (ws.core / "agents/empty_agent").rmdir()
 
-    # 3. Exported `name` ID mismatch + post-render tool pruning + YAML block cond
+
+def _setup_exported_and_conditional_resources(ws: _WS) -> None:
     exp_ref = "projects/p/locations/l/apps/a/agents/exported_uuid_42"
-    files: dict[str, str | dict[str, Any]] = {
+    files: dict[str, str | dict[str, object]] = {
         "agents/billing_dir/billing_dir.json": {
             "displayName": "Billing",
             "name": exp_ref,
@@ -595,7 +657,7 @@ def test_tokenized_identities_exported_names_block_cond_and_duplicate_siblings(
     for rel, body in files.items():
         ws.w(rel, body)
     ws.edit_m(
-        pol_rel,
+        "profiles/profile_1/channel_policy.yaml",
         lambda d: (
             d["api_routing"].__setitem__(
                 "disabled_tool", "secret_tool_disabled"
@@ -618,22 +680,31 @@ def test_tokenized_identities_exported_names_block_cond_and_duplicate_siblings(
         ),
     )
 
+
+def test_exported_name_post_render_pruning_and_yaml_block_conditionals(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    _setup_exported_and_conditional_resources(ws)
+
     ws.build("out_v", ch="VOICE_TELEPHONY")
     ov = tmp_path / "out_v"
     assert not (ov / "agents/billing_dir").exists()
     assert _rj(ov / "app.json")["rootAgent"] == "Voice Cond Agent"
-    assert _ry(ov / "agents/cond_agent/cond_agent.yaml") == {
-        "displayName": "Voice Cond Agent"
-    }
-    assert _ry(ov / "agents/tok_agent/tok_agent.yaml") == {
-        "displayName": "VoiceAgent"
-    }
-    assert _ry(ov / "tools/tok_tool/tok_tool.yaml") == {
-        "displayName": "VoiceTool"
-    }
+    assert (
+        _ry(ov / "agents/cond_agent/cond_agent.yaml"),
+        _ry(ov / "agents/tok_agent/tok_agent.yaml"),
+        _ry(ov / "tools/tok_tool/tok_tool.yaml"),
+    ) == (
+        {"displayName": "Voice Cond Agent"},
+        {"displayName": "VoiceAgent"},
+        {"displayName": "VoiceTool"},
+    )
     def_ag = _rj(ov / "agents/default_agent/default_agent.json")
-    assert def_ag["childAgents"] == ["custom_entry"]
-    assert def_ag["tools"] == ["active_tool"]
+    assert (def_ag["childAgents"], def_ag["tools"]) == (
+        ["custom_entry"],
+        ["active_tool"],
+    )
     assert _ry(ov / "agents/yaml_tok_agent/yaml_tok_agent.yaml")["tools"] == [
         "active_tool"
     ]
@@ -642,7 +713,11 @@ def test_tokenized_identities_exported_names_block_cond_and_duplicate_siblings(
     assert not (tmp_path / "out_d/agents/tok_agent").exists()
     assert not (tmp_path / "out_d/tools/tok_tool").exists()
 
-    # 4. Disabled resources ignore undefined profile tokens when matched by folder
+
+def test_disabled_resources_ignore_undefined_tokens_when_matched_by_folder(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
     ws.w(
         "tools/secret_tool_dir/secret_tool_dir.json",
         {"displayName": "@@routing.missing@@"},
@@ -652,7 +727,7 @@ def test_tokenized_identities_exported_names_block_cond_and_duplicate_siblings(
         {"displayName": "@@routing.missing@@"},
     )
     ws.edit_m(
-        pol_rel,
+        "profiles/profile_1/channel_policy.yaml",
         lambda d: d["channels"]["VOICE_TELEPHONY"].update(
             {
                 "disabled_agents": ["pruned_agent_dir"],
@@ -664,20 +739,37 @@ def test_tokenized_identities_exported_names_block_cond_and_duplicate_siblings(
     assert not (tmp_path / "out_ign/tools/secret_tool_dir").exists()
     assert not (tmp_path / "out_ign/agents/pruned_agent_dir").exists()
 
-    # 5. Ambiguous duplicate sibling identifiers fail fast (tools & agents)
-    ws.w("tools/tool_a/tool_a.json", {"displayName": "tool_a"})
-    ws.w("tools/tool_b/tool_b.json", {"displayName": "tool_a"})
-    with pytest.raises(BuildError, match="Ambiguous tools identifier 'tool_a'"):
-        ws.build("out_dup_t", ch="VOICE_TELEPHONY")
-    shutil.rmtree(ws.core / "tools/tool_a")
-    shutil.rmtree(ws.core / "tools/tool_b")
 
-    ws.w("agents/ag_a/ag_a.json", {"displayName": "Shared Agent"})
-    ws.w("agents/ag_b/ag_b.json", {"displayName": "Shared Agent"})
-    with pytest.raises(
-        BuildError, match="Ambiguous agents identifier 'Shared Agent'"
-    ):
-        ws.build("out_dup_a", ch="VOICE_TELEPHONY")
+@pytest.mark.parametrize(
+    ("collection", "first_rel", "second_rel", "shared_id"),
+    [
+        (
+            "tools",
+            "tools/tool_a/tool_a.json",
+            "tools/tool_b/tool_b.json",
+            "tool_a",
+        ),
+        (
+            "agents",
+            "agents/ag_a/ag_a.json",
+            "agents/ag_b/ag_b.json",
+            "Shared Agent",
+        ),
+    ],
+)
+def test_ambiguous_duplicate_sibling_identifiers_fail_fast(
+    tmp_path: Path,
+    collection: str,
+    first_rel: str,
+    second_rel: str,
+    shared_id: str,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(first_rel, {"displayName": shared_id})
+    ws.w(second_rel, {"displayName": shared_id})
+    _assert_ambiguous_build(
+        ws, collection, shared_id, "out_dup", "VOICE_TELEPHONY"
+    )
 
 
 _TE_S = "{@startToolEnabled_active_tool}"
@@ -778,7 +870,7 @@ def test_dynamic_identity_conditionals_rejected(
         ws.build("out", ch="VOICE_TELEPHONY")
 
 
-def test_dynamic_conditionals_outside_identity_and_static_identity_allowed(
+def test_static_channel_conditional_identity_and_json_dynamic_conditionals(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -788,7 +880,7 @@ def test_dynamic_conditionals_outside_identity_and_static_identity_allowed(
             "static_voice_disabled"
         ),
     )
-    files: dict[str, str | dict[str, Any]] = {
+    files: dict[str, str | dict[str, object]] = {
         "agents/static_cond_agent/static_cond_agent.yaml": (
             'displayName: "{@startChannel_VOICE_TELEPHONY}static_voice_disabled'
             '{@endChannel_VOICE_TELEPHONY}{@startChannel_DIGITAL_APP}Digital Static{@endChannel_DIGITAL_APP}"\n'
@@ -813,6 +905,35 @@ def test_dynamic_conditionals_outside_identity_and_static_identity_allowed(
             "displayName": "custom_entry",
             f"description{_TE_S}Extra{_TE_E}": "ok",
         },
+    }
+    for rel, body in files.items():
+        ws.w(rel, body)
+    ws.build("out_d")
+    assert _ry(
+        tmp_path / "out_d/agents/static_cond_agent/static_cond_agent.yaml"
+    ) == {"displayName": "Digital Static"}
+
+    ws.build("out_v", ch="VOICE_TELEPHONY")
+    ov = tmp_path / "out_v"
+    assert not (ov / "agents/static_cond_agent").exists()
+    assert (
+        _rj(ov / "agents/default_agent/default_agent.json")["description"]
+        == "Base ACTIVE_OK"
+    )
+    instr = (ov / "agents/default_agent/instruction.txt").read_text("utf-8")
+    assert "LEAK" not in instr
+    assert "KEEP_ACTIVE" in instr
+    assert (
+        _rj(ov / "agents/custom_entry/custom_entry.json")["descriptionExtra"]
+        == "ok"
+    )
+
+
+def test_yaml_dynamic_conditionals_outside_identity_fields(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    files: dict[str, str] = {
         "agents/yaml_desc_agent/yaml_desc_agent.yaml": (
             f'displayName: YamlDescAgent\ndescription: "Base{_TE_S} INLINE_ACTIVE{_TE_E}'
             '{@startToolEnabled_secret_tool_dir} INLINE_LEAK{@endToolEnabled_secret_tool_dir}"\n'
@@ -836,33 +957,15 @@ def test_dynamic_conditionals_outside_identity_and_static_identity_allowed(
             f'{{\n  "displayName": "Root Flow Tool",\n{_TE_S}\n'
             f'  "parameters": {{"properties": {{"name": {{"type": "STRING"}}}}}},\n{_TE_E}\n  "description": "Ok"\n}}\n'
         ),
+        "tools/nested_param/nested_param.yaml": (
+            f"displayName: Nested Param Tool\nparameters:\n  {_TE_S}\n  name: active_param\n  {_TE_E}\n"
+            "  {@startToolEnabled_secret_tool_disabled}\n  name: secret_param\n  {@endToolEnabled_secret_tool_disabled}\n"
+        ),
     }
     for rel, body in files.items():
         ws.w(rel, body)
-    ws.build("out_d")
-    assert _ry(
-        tmp_path / "out_d/agents/static_cond_agent/static_cond_agent.yaml"
-    ) == {"displayName": "Digital Static"}
-
-    ws.w(
-        "tools/nested_param/nested_param.yaml",
-        f"displayName: Nested Param Tool\nparameters:\n  {_TE_S}\n  name: active_param\n  {_TE_E}\n"
-        "  {@startToolEnabled_secret_tool_disabled}\n  name: secret_param\n  {@endToolEnabled_secret_tool_disabled}\n",
-    )
     ws.build("out_v", ch="VOICE_TELEPHONY")
     ov = tmp_path / "out_v"
-    assert not (ov / "agents/static_cond_agent").exists()
-    assert (
-        _rj(ov / "agents/default_agent/default_agent.json")["description"]
-        == "Base ACTIVE_OK"
-    )
-    instr = (ov / "agents/default_agent/instruction.txt").read_text("utf-8")
-    assert "LEAK" not in instr
-    assert "KEEP_ACTIVE" in instr
-    assert (
-        _rj(ov / "agents/custom_entry/custom_entry.json")["descriptionExtra"]
-        == "ok"
-    )
     assert _ry(ov / "agents/yaml_desc_agent/yaml_desc_agent.yaml") == {
         "displayName": "YamlDescAgent",
         "description": "Base INLINE_ACTIVE",
@@ -940,19 +1043,10 @@ def test_tool_subcontainer_identities_and_system_tool_non_collision(
     assert (out / "tools/sys_wrapped/sys_wrapped.json").is_file()
 
 
-def test_snake_case_transfer_rules_scoped_conditionals_mentions_and_nested_manifests(
+def test_snake_case_agent_refs_and_transfer_rules_pruned(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    ws.edit_m(
-        "profiles/profile_1/identity.yaml",
-        lambda d: d["lexicon"].update(
-            {
-                "disabled_tool_ref": "tools/secret_tool_dir",
-                "disabled_agent_ref": "agents/pruned_agent_dir",
-            }
-        ),
-    )
     ws.edit_m(
         "profiles/profile_1/channel_policy.yaml",
         lambda d: d["channels"]["VOICE_TELEPHONY"]["disabled_agents"].append(
@@ -982,23 +1076,9 @@ def test_snake_case_transfer_rules_scoped_conditionals_mentions_and_nested_manif
             ],
         },
     )
-    ws.w(
-        "agents/snake_agent/instruction.txt",
-        "{@startAgentEnabled_agents/pruned_agent_dir}HIDE_A{@endAgentEnabled_agents/pruned_agent_dir}\n"
-        "{@startAgentEnabled_agents/default_agent}KEEP_A{@endAgentEnabled_agents/default_agent}\n"
-        "{@startToolEnabled_tools/secret_tool_dir}HIDE_T{@endToolEnabled_tools/secret_tool_dir}\n"
-        "{@startToolEnabled_tools/active_tool}KEEP_T{@endToolEnabled_tools/active_tool}\n"
-        "Mention {@AGENT: @@profile.lexicon.disabled_agent_ref@@} and "
-        "{@TOOL: @@profile.lexicon.disabled_tool_ref@@}.\n",
-    )
-    ws.w("manifests/should_not_copy.txt", "root manifests ignored\n")
-    ws.w(
-        "tools/manifests/manifests.json",
-        {"displayName": "manifests_tool"},
-    )
 
-    report = ws.build("out_scoped", ch="VOICE_TELEPHONY")
-    out = tmp_path / "out_scoped"
+    ws.build("out_snake", ch="VOICE_TELEPHONY")
+    out = tmp_path / "out_snake"
 
     snake_cfg = _rj(out / "agents/snake_agent/snake_agent.json")
     assert snake_cfg["child_agents"] == ["custom_entry"]
@@ -1008,22 +1088,53 @@ def test_snake_case_transfer_rules_scoped_conditionals_mentions_and_nested_manif
     assert snake_cfg["transfer_rules"] == [
         {"child_agent": "custom_entry", "condition": "d"}
     ]
+    assert not (out / "agents/snake_pruned").exists()
+
+
+def test_scoped_conditionals_and_pruned_mentions(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(
+        "profiles/profile_1/identity.yaml",
+        lambda d: d["lexicon"].update(
+            {
+                "disabled_tool_ref": "tools/secret_tool_dir",
+                "disabled_agent_ref": "agents/pruned_agent_dir",
+            }
+        ),
+    )
+    ws.w(
+        "agents/snake_agent/snake_agent.json",
+        {"display_name": "snake_agent_display"},
+    )
+    ws.w(
+        "agents/snake_agent/instruction.txt",
+        "{@startAgentEnabled_agents/pruned_agent_dir}HIDE_A{@endAgentEnabled_agents/pruned_agent_dir}\n"
+        "{@startAgentEnabled_agents/default_agent}KEEP_A{@endAgentEnabled_agents/default_agent}\n"
+        "{@startToolEnabled_tools/secret_tool_dir}HIDE_T{@endToolEnabled_tools/secret_tool_dir}\n"
+        "{@startToolEnabled_tools/active_tool}KEEP_T{@endToolEnabled_tools/active_tool}\n"
+        "Mention {@AGENT: @@profile.lexicon.disabled_agent_ref@@} and "
+        "{@TOOL: @@profile.lexicon.disabled_tool_ref@@}.\n",
+    )
+
+    report = ws.build("out_scoped", ch="VOICE_TELEPHONY")
+    out = tmp_path / "out_scoped"
 
     snake_inst = (out / "agents/snake_agent/instruction.txt").read_text("utf-8")
-    assert "HIDE_A" not in snake_inst
-    assert "HIDE_T" not in snake_inst
-    assert "KEEP_A" in snake_inst
-    assert "KEEP_T" in snake_inst
-    assert any(
-        "mentions pruned agent agents/pruned_agent_dir" in w
-        for w in report.warnings
-    )
-    assert any(
-        "mentions pruned tool tools/secret_tool_dir" in w
-        for w in report.warnings
-    )
+    assert all(s not in snake_inst for s in ("HIDE_A", "HIDE_T"))
+    assert all(s in snake_inst for s in ("KEEP_A", "KEEP_T"))
+    joined = "\n".join(report.warnings)
+    assert "mentions pruned agent agents/pruned_agent_dir" in joined
+    assert "mentions pruned tool tools/secret_tool_dir" in joined
 
-    assert not (out / "agents/snake_pruned").exists()
+
+def test_root_manifests_ignored_while_nested_tools_manifests_kept(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("manifests/should_not_copy.txt", "root manifests ignored\n")
+    ws.w("tools/manifests/manifests.json", {"displayName": "manifests_tool"})
+
+    out = ws.build("out_manifests", ch="VOICE_TELEPHONY").out_dir
     assert not (out / "manifests").exists()
     assert (out / "tools/manifests/manifests.json").is_file()
 
@@ -1169,11 +1280,9 @@ def test_each_dual_display_name_key_participates_in_collision_detection(
         {"displayName": "SharedTitle", "display_name": "UniqueA"},
     )
     ws.w("agents/agent_b/agent_b.json", {"displayName": "SharedTitle"})
-
-    with pytest.raises(
-        BuildError, match="Ambiguous agents identifier 'SharedTitle'"
-    ):
-        ws.build("out_dual_collision", ch="DIGITAL_APP")
+    _assert_ambiguous_build(
+        ws, "agents", "SharedTitle", "out_dual_collision", "DIGITAL_APP"
+    )
 
 
 def _write_dual_display_system_tool(
@@ -1211,11 +1320,9 @@ def test_dual_display_with_empty_last_spelling_detects_system_tool_collision(
     ws = _ws(tmp_path)
     _write_dual_display_system_tool(ws, "sys_a", "shared_sys")
     ws.w("tools/sys_b/sys_b.json", {"displayName": "shared_sys"})
-
-    with pytest.raises(
-        BuildError, match="Ambiguous tools identifier 'shared_sys'"
-    ):
-        ws.build("out_dual_sys_collision", ch="DIGITAL_APP")
+    _assert_ambiguous_build(
+        ws, "tools", "shared_sys", "out_dual_sys_collision", "DIGITAL_APP"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1305,7 +1412,7 @@ def test_build_does_not_prune_flat_openapi_schema_as_a_tool(
     assert (rep.out_dir / "tools/api_tool/api_tool.json").is_file()
 
 
-def test_build_emits_cxas_build_manifest_with_hashes_and_provenance(
+def test_build_manifest_records_member_inputs_outputs_and_pruned(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -1316,19 +1423,34 @@ def test_build_emits_cxas_build_manifest_with_hashes_and_provenance(
     assert manifest_path.is_file()
 
     manifest = BuildManifest.load_json(manifest_path)
-    assert manifest.schema_version == CONTRACT_SCHEMA_VERSION
-    assert manifest.member.profile_id == "profile_1"
-    assert manifest.member.channel == "VOICE_TELEPHONY"
-    assert manifest.member.environment == "prod"
-    assert "core/app.json" in manifest.inputs
-    assert "manifests/profiles/profile_1/identity.yaml" in manifest.inputs
+    assert (
+        manifest.schema_version,
+        manifest.member.profile_id,
+        manifest.member.channel,
+        manifest.member.environment,
+    ) == (CONTRACT_SCHEMA_VERSION, "profile_1", "VOICE_TELEPHONY", "prod")
+    assert {
+        "core/app.json",
+        "manifests/profiles/profile_1/identity.yaml",
+    } <= set(manifest.inputs)
     assert "app.json" in manifest.outputs
-    assert BUILD_MANIFEST_FILENAME not in manifest.outputs
-    assert ".cxas-build-output" not in manifest.outputs
-    assert manifest.brand_variables["brand.display_name"] == "Profile One"
-    assert manifest.brand_variables["brand.channel"] == "VOICE_TELEPHONY"
+    assert {BUILD_MANIFEST_FILENAME, ".cxas-build-output"}.isdisjoint(
+        manifest.outputs
+    )
     assert "secret_tool_disabled" in manifest.pruned.tools
 
+
+def test_build_manifest_records_brand_variables_and_provenance(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    rep = ws.build("out_manifest", ch="VOICE_TELEPHONY")
+    manifest = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
+
+    assert (
+        manifest.brand_variables["brand.display_name"],
+        manifest.brand_variables["brand.channel"],
+    ) == ("Profile One", "VOICE_TELEPHONY")
     py_rel = "tools/active_tool/python_function/python_code.py"
     assert py_rel in manifest.outputs
     assert {e.kind for e in manifest.provenance[py_rel]} == {
