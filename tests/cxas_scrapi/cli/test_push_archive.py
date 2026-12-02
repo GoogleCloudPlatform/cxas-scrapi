@@ -1235,3 +1235,59 @@ def test_app_push_rejects_conflicting_patch_env_file_and_archive_flags(
         app_mod.app_push(args)
 
     assert exc_info.value.code == 1
+
+
+def test_push_archive_raises_when_import_omits_app_name_for_post_upload_steps(
+    tmp_path: Path,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name="")
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        create_version=True,
+        deployment="prod-web",
+    )
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
+
+    with pytest.raises(ValueError, match="did not return an app resource name"):
+        archive_push.push_archive(
+            prepared,
+            client,
+            target_app_name=None,
+            identifier=None,
+            display_name="New App",
+            args=args,
+        )
+
+
+def test_push_archive_create_version_clears_stale_deployment_in_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zip_path, desc_path, _ = _make_archive_pair(
+        tmp_path,
+        app_version=f"{_APP_NAME}/versions/v1",
+        deployment=f"{_APP_NAME}/deployments/prod-web",
+    )
+    client = RecordingAppsClient(imported_app_name=_OTHER_APP_NAME)
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    args = _archive_ns(
+        zip_path,
+        to=_OTHER_APP_NAME,
+        create_version=True,
+        deployment=None,
+    )
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
+
+    archive_push.push_archive(
+        prepared,
+        client,
+        target_app_name=_OTHER_APP_NAME,
+        identifier=_OTHER_APP_NAME,
+        args=args,
+    )
+
+    persisted = ArtifactDescriptor.load_json(desc_path)
+    assert persisted.app_version == f"{_OTHER_APP_NAME}/versions/v1"
+    assert persisted.deployment is None

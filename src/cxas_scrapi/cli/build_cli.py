@@ -88,8 +88,22 @@ def _run_single_build(args: argparse.Namespace) -> None:
         _print_build_report(report)
 
 
+def _require_non_empty_build_args(args: argparse.Namespace) -> None:
+    """Exit with an error when a required build path/name flag is blank."""
+    for flag, value in (
+        ("--core-dir", args.core_dir),
+        ("--manifests-dir", args.manifests_dir),
+        ("--env", args.env),
+        ("--out", args.out),
+    ):
+        if not value or not value.strip():
+            print(f"Error: {flag} must be a non-empty value.", file=sys.stderr)
+            sys.exit(1)
+
+
 def app_build(args: argparse.Namespace) -> None:
     """Build one target or the full profile/channel matrix and emit reports."""
+    _require_non_empty_build_args(args)
     try:
         if args.all:
             _run_all_builds(args)

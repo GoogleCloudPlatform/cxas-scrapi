@@ -648,3 +648,56 @@ def test_cli_build_reports_unreadable_core_file_without_traceback(
     assert res.returncode == 1
     assert "Build Error:" in res.stderr
     assert "Traceback" not in res.stderr
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["--core-dir", "--manifests-dir", "--env", "--out"],
+)
+@pytest.mark.parametrize(
+    "blank_value", ["", "   "], ids=["empty", "whitespace"]
+)
+def test_cli_build_rejects_empty_or_whitespace_required_flags(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    blank_value: str,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+    work_dir = tmp_path / "cwd_sandbox"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+
+    values = {
+        "--core-dir": str(core_dir),
+        "--manifests-dir": str(manifests_dir),
+        "--env": "prod",
+        "--out": str(tmp_path / "out"),
+    }
+    values[flag] = blank_value
+    argv = [
+        "cxas",
+        "build",
+        "--core-dir",
+        values["--core-dir"],
+        "--manifests-dir",
+        values["--manifests-dir"],
+        "--env",
+        values["--env"],
+        "--out",
+        values["--out"],
+        "--all",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert flag in err
+    assert "non-empty" in err
+    assert list(work_dir.iterdir()) == []
+    assert not (tmp_path / "out").exists()

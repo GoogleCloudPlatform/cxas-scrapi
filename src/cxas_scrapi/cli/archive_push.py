@@ -419,7 +419,11 @@ def _finalize_archive_push(
     try:
         if ready.create_version:
             version_name = create_pushed_version(apps_client, app_name, args)
-            descriptor = replace(descriptor, app_version=version_name)
+            # A prior deployment pin refers to an older version (possibly of
+            # another app); drop it until a pin for the new version succeeds.
+            descriptor = replace(
+                descriptor, app_version=version_name, deployment=None
+            )
 
         if ready.deployment is not None:
             concrete_version, pinned_name = _pin_deployment_version(
@@ -486,6 +490,12 @@ def push_archive(
         display_name=display_name,
         overwrite=bool(args and getattr(args, "overwrite", False)),
     )
-    if app_name:
-        _finalize_archive_push(apps_client, app_name, prepared, args)
+    if prepared.create_version or prepared.deployment is not None:
+        resolved_app_name = app_name or target_app_name
+        if not resolved_app_name:
+            raise ValueError(
+                "Uploaded archive, but the import did not return an app "
+                "resource name; cannot run --create-version or --deployment."
+            )
+        _finalize_archive_push(apps_client, resolved_app_name, prepared, args)
     return app_name
