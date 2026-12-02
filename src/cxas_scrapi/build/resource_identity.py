@@ -220,11 +220,9 @@ def _extract_resource_identity(
     )
 
 
-def _has_duplicate_root_identity(
-    branch_text: str, renderer: BuildRenderer | None
-) -> bool:
+def _duplicate_identity_count(text: str, renderer: BuildRenderer | None) -> int:
     with contextlib.suppress(yaml.YAMLError):
-        root = yaml.compose(branch_text, Loader=Yaml12SafeLoader)
+        root = yaml.compose(text, Loader=Yaml12SafeLoader)
         if isinstance(root, yaml.MappingNode):
             keys = [
                 _canonical_identity_key(rk)
@@ -233,8 +231,8 @@ def _has_duplicate_root_identity(
                 and (rk := _try_resolve_key_tokens(key_node.value, renderer))
                 in _IDENTITY_KEYS
             ]
-            return len(keys) != len(set(keys))
-    return False
+            return len(keys) - len(set(keys))
+    return 0
 
 
 def _verify_branch_identity(
@@ -242,10 +240,11 @@ def _verify_branch_identity(
     dyn_kind: str,
     branch_text: str,
     renderer: BuildRenderer | None,
+    base_dups: int,
     *,
     ignore_yaml_error: bool = False,
 ) -> None:
-    if _has_duplicate_root_identity(branch_text, renderer):
+    if _duplicate_identity_count(branch_text, renderer) > base_dups:
         raise ConditionalSyntaxError(
             IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
         )
@@ -281,6 +280,7 @@ def _verify_yaml_dynamic_blocks(
         if isinstance(base_data, Mapping)
         else ResourceIdentity()
     )
+    dups = _duplicate_identity_count(stripped, renderer)
     for kind, arg in dyn_tags:
         single = renderer.with_predicates(
             lambda a, k=kind, t=arg: k == "AgentEnabled" and a == t,
@@ -288,13 +288,18 @@ def _verify_yaml_dynamic_blocks(
         )
         branch, _ = single.eval_conditional_blocks(text)
         if branch != stripped:
-            _verify_branch_identity(base_ids, kind, branch, renderer)
+            _verify_branch_identity(base_ids, kind, branch, renderer, dups)
     all_on, _ = renderer.with_predicates(
         lambda _: True, lambda _: True
     ).eval_conditional_blocks(text)
     if all_on != stripped:
         _verify_branch_identity(
-            base_ids, dyn_tags[0][0], all_on, renderer, ignore_yaml_error=True
+            base_ids,
+            dyn_tags[0][0],
+            all_on,
+            renderer,
+            dups,
+            ignore_yaml_error=True,
         )
 
 

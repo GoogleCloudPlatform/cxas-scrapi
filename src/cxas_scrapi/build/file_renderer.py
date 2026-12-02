@@ -74,8 +74,11 @@ _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 
 
 def _read_app_name(app_path: Path, renderer: BuildRenderer) -> str | None:
+    # The app config is never pruned, so resource conditionals are not
+    # identity-checked here; read the base config with them all disabled.
+    base = renderer.with_predicates(lambda _: False, lambda _: False)
     with contextlib.suppress(BuildError, yaml.YAMLError):
-        data = read_config_with_conditionals(app_path, renderer)
+        data = read_config_with_conditionals(app_path, base)
         raw = data.get("name") if isinstance(data, dict) else None
         if isinstance(raw, str):
             rendered = raw
