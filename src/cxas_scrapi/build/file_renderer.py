@@ -69,8 +69,6 @@ __all__ = ["extract_app_resource_name", "render_single_file"]
 
 _GLOBAL_INSTRUCTION_FILE = Path("global_instruction.txt")
 _IDENTITY_BLOCK_TOKEN = "@@profile.identity_block@@"
-_APP_JSON_FILE = Path("app.json")
-_APP_YAML_FILES = (Path("app.yaml"), Path("app.yml"))
 _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 
 
@@ -183,14 +181,15 @@ def _finalize_json_payload(
     has_tokens: bool,
     cond_kept: bool,
 ) -> tuple[Any, list[str]]:
+    rel_posix = rel_path.as_posix()
     _record_config_provenance(
         ctx,
-        rel_path.as_posix(),
+        rel_posix,
         has_tokens=has_tokens,
         cond_kept=cond_kept,
     )
     _finish_resource_config(rendered, rel_path, ctx)
-    if rel_path == _APP_JSON_FILE and isinstance(rendered, dict):
+    if rel_posix in APP_CONFIG_FILENAMES and isinstance(rendered, dict):
         rendered, _ = finalize_app_config(rendered, rel_path.name, ctx)
     check_dangling_pruned_refs(rendered, rel_path, ctx.renderer)
     warnings = (
@@ -324,7 +323,7 @@ def _transform_yaml_data(
 def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     text = _read_utf8_text(path)
     rel = path.relative_to(ctx.staging_dir)
-    is_app = rel in _APP_YAML_FILES
+    is_app = rel.as_posix() in APP_CONFIG_FILENAMES
     has_pruning = bool(
         ctx.renderer.disabled_agents or ctx.renderer.disabled_tools
     )
