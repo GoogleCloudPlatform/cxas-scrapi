@@ -34,6 +34,7 @@ from cxas_scrapi.build.app_config import (
 from cxas_scrapi.build.brand_variables import compute_brand_variables
 from cxas_scrapi.build.config_io import read_json_strict
 from cxas_scrapi.build.context import (
+    ConfigMap,
     RenderHooks,
     StagingContext,
     record_provenance,
@@ -93,7 +94,6 @@ _APP_JSON_FILE = Path("app.json")
 _APP_YAML_FILES = (Path("app.yaml"), Path("app.yml"))
 _AGENTS_DIRNAME = "agents"
 _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
-_PYTHON_EXTENSION = ".py"
 
 
 class BuildReport(BaseModel):
@@ -106,7 +106,7 @@ class BuildReport(BaseModel):
     zip_path: Path | None = None
     manifest_path: Path | None = None
     warnings: list[str] = Field(default_factory=list)
-    brand_variables: dict[str, Any] = Field(default_factory=dict)
+    brand_variables: ConfigMap = Field(default_factory=dict)
 
 
 def default_hooks() -> RenderHooks:
@@ -251,20 +251,21 @@ def _render_text_file(path: Path, ctx: StagingContext) -> list[str]:
     return warnings
 
 
-def _render_yaml_file(path: Path, ctx: StagingContext) -> None:
-    text = _read_utf8_text(path)
-    rel = path.relative_to(ctx.staging_dir)
-    is_app = rel in _APP_YAML_FILES
-    hook_needs_render = ctx.hooks.yaml_needs_render(text, rel, ctx)
-    needs_render = "@@" in text or hook_needs_render
-    needs_inspect = ctx.hooks.yaml_needs_inspection(text, rel, ctx)
-    data = ctx.hooks.load_yaml(path, text, ctx)
-    if not (needs_render or is_app or needs_inspect):
-        return
+def _transform_yaml_data(
+    path: Path,
+    rel: Path,
+    text: str,
+    data: Any,
+    ctx: StagingContext,
+    *,
+    needs_render: bool,
+    hook_render: bool,
+    is_app: bool,
+) -> tuple[Any, bool]:
     rel_posix = rel.as_posix()
     for kind in ctx.hooks.text_provenance_kinds(text):
         record_provenance(ctx, rel_posix, f"core/{rel_posix}", kind)
-    data_changed = hook_needs_render
+    token_changed = False
     if needs_render:
         rendered = _render_config_data(path, data, ctx)
         token_changed = rendered != data
@@ -273,12 +274,36 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> None:
             record_provenance(
                 ctx, rel_posix, f"core/{rel_posix}", ProvenanceKind.TOKEN
             )
-        data_changed = data_changed or token_changed
     modified = ctx.hooks.finish_resource_config(data, rel, ctx)
+    app_updated = False
     if is_app and isinstance(data, (dict, type(None))):
-        data, app_updated = finalize_app_config(data or {}, rel.name, ctx)
-        modified = modified or app_updated
-    if data_changed or modified:
+        data, app_updated = finalize_app_config(
+            data if data is not None else {}, rel.name, ctx
+        )
+    return data, any((hook_render, token_changed, modified, app_updated))
+
+
+def _render_yaml_file(path: Path, ctx: StagingContext) -> None:
+    text = _read_utf8_text(path)
+    rel = path.relative_to(ctx.staging_dir)
+    is_app = rel in _APP_YAML_FILES
+    hook_render = ctx.hooks.yaml_needs_render(text, rel, ctx)
+    needs_render = hook_render or "@@" in text
+    needs_inspect = ctx.hooks.yaml_needs_inspection(text, rel, ctx)
+    data = ctx.hooks.load_yaml(path, text, ctx)
+    if not any((needs_render, is_app, needs_inspect)):
+        return
+    data, changed = _transform_yaml_data(
+        path,
+        rel,
+        text,
+        data,
+        ctx,
+        needs_render=needs_render,
+        hook_render=hook_render,
+        is_app=is_app,
+    )
+    if changed:
         path.write_text(
             yaml.safe_dump(data, sort_keys=False, allow_unicode=True), "utf-8"
         )
@@ -295,10 +320,10 @@ def _render_extensionless_openapi(path: Path, ctx: StagingContext) -> bool:
         )
     except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
         return False
-    if not is_openapi_schema_document(data):
-        return False
-    (_render_json_file if is_json else _render_yaml_file)(path, ctx)
-    return True
+    if is_openapi_schema_document(data):
+        (_render_json_file if is_json else _render_yaml_file)(path, ctx)
+        return True
+    return False
 
 
 def _check_unrendered_tokens(path: Path) -> None:
@@ -315,19 +340,19 @@ def _check_unrendered_tokens(path: Path) -> None:
 
 
 def _render_single_file(path: Path, ctx: StagingContext) -> list[str]:
-    suffix = path.suffix.lower()
-    if suffix == ".json":
-        _render_json_file(path, ctx)
-    elif suffix in _TEXT_EXTENSIONS:
-        return _render_text_file(path, ctx)
-    elif suffix in YAML_EXTENSIONS:
-        _render_yaml_file(path, ctx)
-    elif suffix == _PYTHON_EXTENSION or (
-        not suffix and _render_extensionless_openapi(path, ctx)
-    ):
-        return []
-    else:
-        _check_unrendered_tokens(path)
+    match path.suffix.lower():
+        case ".json":
+            _render_json_file(path, ctx)
+        case s if s in _TEXT_EXTENSIONS:
+            return _render_text_file(path, ctx)
+        case s if s in YAML_EXTENSIONS:
+            _render_yaml_file(path, ctx)
+        case ".py":
+            return []
+        case "" if _render_extensionless_openapi(path, ctx):
+            return []
+        case _:
+            _check_unrendered_tokens(path)
     return []
 
 
