@@ -82,9 +82,9 @@ class BuildWorkspace:
             )
         data: dict[str, Any] = {
             "environment": "prod",
-            "templates": templates
-            if templates is not None
-            else {"api": API_TEMPLATE},
+            "templates": {"api": API_TEMPLATE}
+            if templates is None
+            else templates,
             **({"overrides": overrides} if overrides is not None else {}),
             **({"app": app} if app is not None else {}),
         }
@@ -103,8 +103,8 @@ class BuildWorkspace:
     ) -> BuildReport:
         out_p = self.tmp / out if isinstance(out, str) else out
         return build_app(
-            core if core is not None else self.core,
-            manifests if manifests is not None else self.manifests,
+            self.core if core is None else core,
+            self.manifests if manifests is None else manifests,
             profile,
             ch,
             env,

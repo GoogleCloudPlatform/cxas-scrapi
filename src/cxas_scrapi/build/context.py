@@ -41,8 +41,10 @@ if TYPE_CHECKING:
 
 ConfigMap: TypeAlias = dict[str, Any]
 AppLayer: TypeAlias = tuple[str, Mapping[str, Any]]
+ENV_JSON_FILENAME = "environment.json"
 
 __all__ = [
+    "ENV_JSON_FILENAME",
     "AppLayer",
     "ConfigMap",
     "StagingContext",
@@ -68,7 +70,7 @@ class StagingContext:
     app_layers: tuple[AppLayer, ...] = ()
     has_agents: bool = False
     pruned: PrunedResources = field(default_factory=PrunedResources)
-    brand_variables: ConfigMap = field(default_factory=dict)
+    brand_variables: dict[str, Any] = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(
         default_factory=dict
     )
@@ -77,7 +79,6 @@ class StagingContext:
         default_factory=dict
     )
     surviving_agents: frozenset[str] = field(default_factory=frozenset)
-    app_resource_name: str | None = None
 
 
 def record_provenance(

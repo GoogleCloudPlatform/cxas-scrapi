@@ -38,20 +38,49 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "AGENTS_DIR",
     "DYNAMIC_COND_KINDS",
+    "IDENTITY_COND_ERROR_TEMPLATE",
+    "TOOLS_DIR",
     "BuildRenderer",
+    "ConditionalSyntaxError",
+    "RenderResult",
     "collect_pruned_mentions",
     "find_unrendered_conditionals",
+    "has_conditional_markers",
     "matches_resource_ref",
 ]
 
 _CondFrame: TypeAlias = tuple[str, str, bool]
-_AnyDict: TypeAlias = dict[Any, Any]
-_AnyList: TypeAlias = list[Any]
-_DataAndBool: TypeAlias = tuple[Any, bool]
 
+AGENTS_DIR = "agents"
+TOOLS_DIR = "tools"
+_COND_START = "{@start"
+_COND_END = "{@end"
 _MENTION_RE = re.compile(r"\{@(AGENT|TOOL):\s*([^}]+?)\s*\}")
 DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
+IDENTITY_COND_ERROR_TEMPLATE = (
+    "Conditional tag kind '{}' is not allowed inside resource identity fields "
+    "(displayName/name); use Channel or Profile conditionals instead."
+)
+
+
+class ConditionalSyntaxError(BuildError):
+    """Raised for malformed, unknown, or disallowed conditional tags."""
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    """Result of rendering nested config data with provenance flags."""
+
+    value: Any
+    cond_kept: bool = False
+    tokens_substituted: bool = False
+
+
+def has_conditional_markers(text: str) -> bool:
+    """Return True if ``text`` contains any conditional block delimiter."""
+    return _COND_START in text or _COND_END in text
 
 
 def matches_resource_ref(
@@ -83,7 +112,7 @@ def matches_resource_ref(
 
 def find_unrendered_conditionals(text: str) -> list[str]:
     """Return non-Modality conditional block tags found in ``text``."""
-    if "{@start" not in text and "{@end" not in text:
+    if not has_conditional_markers(text):
         return []
     return [
         m.group(0) for m in TAG_RE.finditer(text) if m.group(2) != MODALITY_KIND
@@ -135,42 +164,53 @@ class BuildRenderer(TokenRenderer):
         self,
         agent_pred: Callable[[str], bool],
         tool_pred: Callable[[str], bool],
-        *,
-        disabled_agents: frozenset[str] | None = None,
-        disabled_tools: frozenset[str] | None = None,
     ) -> BuildRenderer:
-        da = (
-            disabled_agents
-            if disabled_agents is not None
-            else self.disabled_agents
-        )
-        dt = (
-            disabled_tools
-            if disabled_tools is not None
-            else self.disabled_tools
-        )
+        """Return a copy with custom ``AgentEnabled``/``ToolEnabled`` probes."""
         preds = {
             **self.cond_predicates,
             "AgentEnabled": agent_pred,
             "ToolEnabled": tool_pred,
         }
         return replace(
-            self,
-            disabled_agents=da,
-            disabled_tools=dt,
-            cond_predicates=preds,
-            allow_resource_conditionals=True,
+            self, cond_predicates=preds, allow_resource_conditionals=True
+        )
+
+    def with_disabled(
+        self,
+        disabled_agents: frozenset[str],
+        disabled_tools: frozenset[str],
+    ) -> BuildRenderer:
+        """Return a copy with resource conditionals derived from pruned IDs."""
+        app_name = self.app_resource_name
+        return replace(
+            self.with_predicates(
+                lambda a: (
+                    not matches_resource_ref(
+                        a,
+                        disabled_agents,
+                        AGENTS_DIR,
+                        app_resource_name=app_name,
+                    )
+                ),
+                lambda t: (
+                    not matches_resource_ref(
+                        t, disabled_tools, TOOLS_DIR, app_resource_name=app_name
+                    )
+                ),
+            ),
+            disabled_agents=disabled_agents,
+            disabled_tools=disabled_tools,
         )
 
     def _eval_cond(self, kind: str, arg: str) -> bool:
         if not self.allow_resource_conditionals and kind in DYNAMIC_COND_KINDS:
-            raise BuildError(
-                f"Conditional tag kind '{kind}' is not allowed inside resource "
-                "identity fields (displayName/name) or resource-config block "
-                "conditionals; use Channel or Profile conditionals instead."
+            raise ConditionalSyntaxError(
+                IDENTITY_COND_ERROR_TEMPLATE.format(kind)
             )
         if kind not in self.cond_predicates:
-            raise BuildError(f"Unknown conditional tag kind: {kind}")
+            raise ConditionalSyntaxError(
+                f"Unknown conditional tag kind: {kind}"
+            )
         return self.cond_predicates[kind](arg)
 
     def _apply_cond_tag(
@@ -187,7 +227,7 @@ class BuildRenderer(TokenRenderer):
             stack.append((kind, arg, active))
             return parent_active and active
         if not stack or stack[-1][0] != kind or stack[-1][1] != arg:
-            raise BuildError(error_msg)
+            raise ConditionalSyntaxError(error_msg)
         stack.pop()
         return False
 
@@ -216,7 +256,7 @@ class BuildRenderer(TokenRenderer):
             )
         if inline_stack:
             unclosed = [f"{{@start{k}_{a}}}" for k, a, _ in inline_stack]
-            raise BuildError(
+            raise ConditionalSyntaxError(
                 f"Line {line_no}: Unbalanced inline conditional tag(s): "
                 f"{unclosed}"
             )
@@ -246,7 +286,7 @@ class BuildRenderer(TokenRenderer):
 
     def eval_conditional_blocks(self, content: str) -> tuple[str, bool]:
         """Evaluate conditional blocks and report if any branch was kept."""
-        if "{@start" not in content and "{@end" not in content:
+        if not has_conditional_markers(content):
             return content, False
         out_lines: list[str] = []
         stack: list[_CondFrame] = []
@@ -258,50 +298,57 @@ class BuildRenderer(TokenRenderer):
                 out_lines.append(rendered)
         if stack:
             unclosed = [f"{{@start{k}_{a}}}" for k, a, _ in stack]
-            raise BuildError(f"Unbalanced conditional tags remain: {unclosed}")
+            raise ConditionalSyntaxError(
+                f"Unbalanced conditional tags remain: {unclosed}"
+            )
         return "\n".join(out_lines), kept
 
     def prepare_text(self, text: str) -> str:
         rendered, _ = self.eval_conditional_blocks(text)
         return rendered
 
-    def _render_string_with_status(self, text: str) -> tuple[str, bool]:
+    def _render_string_with_status(self, text: str) -> RenderResult:
         prepared, kept = self.eval_conditional_blocks(text)
-        return self.substitute_tokens(prepared), kept
+        rendered = self.substitute_tokens(prepared)
+        return RenderResult(rendered, kept, rendered != prepared)
 
     def _render_mapping_with_status(
-        self, mapping: _AnyDict
-    ) -> tuple[_AnyDict, bool]:
-        rendered: _AnyDict = {}
+        self, mapping: dict[Any, Any]
+    ) -> RenderResult:
+        rendered: dict[Any, Any] = {}
         kept = False
+        tokens = False
         for k, v in mapping.items():
             if isinstance(k, str):
-                rk, k_kept = self._render_string_with_status(k)
-                kept |= k_kept
+                k_res = self._render_string_with_status(k)
+                rk = k_res.value
+                kept |= k_res.cond_kept
+                tokens |= k_res.tokens_substituted
             else:
                 rk = k
-            rv, v_kept = self.render_data_with_status(v)
-            kept |= v_kept
-            self._put_unique_key(rendered, rk, rv)
-        return rendered, kept
+            v_res = self.render_data_with_status(v)
+            kept |= v_res.cond_kept
+            tokens |= v_res.tokens_substituted
+            self._put_unique_key(rendered, rk, v_res.value)
+        return RenderResult(rendered, kept, tokens)
 
-    def render_data_with_status(self, val: Any) -> _DataAndBool:
-        """Render nested config data and report whether any branch was kept."""
-        match val:
-            case dict():
-                return self._render_mapping_with_status(val)
-            case list():
-                items: _AnyList = []
-                kept = False
-                for item in val:
-                    rv, i_kept = self.render_data_with_status(item)
-                    kept |= i_kept
-                    items.append(rv)
-                return items, kept
-            case str():
-                return self._render_string_with_status(val)
-            case _:
-                return val, False
+    def render_data_with_status(self, val: Any) -> RenderResult:
+        """Render nested config data and report branch/token provenance."""
+        if isinstance(val, dict):
+            return self._render_mapping_with_status(val)
+        if isinstance(val, list):
+            items: list[Any] = []
+            kept = False
+            tokens = False
+            for item in val:
+                i_res = self.render_data_with_status(item)
+                kept |= i_res.cond_kept
+                tokens |= i_res.tokens_substituted
+                items.append(i_res.value)
+            return RenderResult(items, kept, tokens)
+        if isinstance(val, str):
+            return self._render_string_with_status(val)
+        return RenderResult(val)
 
 
 def _scan_mentions_in_text(
@@ -310,15 +357,15 @@ def _scan_mentions_in_text(
     if "{@" not in text:
         return
     disabled_by_tag = {
-        "AGENT": ("agent", renderer.disabled_agents),
-        "TOOL": ("tool", renderer.disabled_tools),
+        "AGENT": ("agent", AGENTS_DIR, renderer.disabled_agents),
+        "TOOL": ("tool", TOOLS_DIR, renderer.disabled_tools),
     }
     for match in _MENTION_RE.finditer(text):
-        label, disabled = disabled_by_tag[match.group(1)]
+        label, collection, disabled = disabled_by_tag[match.group(1)]
         if matches_resource_ref(
             match.group(2),
             disabled,
-            f"{label}s",
+            collection,
             app_resource_name=renderer.app_resource_name,
         ):
             found.add((label, match.group(2)))
