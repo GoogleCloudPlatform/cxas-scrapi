@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import yaml
@@ -32,7 +32,10 @@ from cxas_scrapi.build.template_engine import (
     matches_resource_ref,
 )
 from cxas_scrapi.build.tokens import TAG_RE, BuildError
-from cxas_scrapi.core.app_tree import TOOL_NAME_CONTAINERS
+from cxas_scrapi.core.app_tree import (
+    TOOL_NAME_CONTAINERS,
+    is_openapi_schema_document,
+)
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     Yaml12SafeLoader,
@@ -47,16 +50,19 @@ if TYPE_CHECKING:
 _AnyMapping: TypeAlias = Mapping[Any, Any]
 _ToolContainers: TypeAlias = tuple[tuple[str, Any], ...]
 _ValueRenderer: TypeAlias = Callable[[Any], Any]
+_YamlCondOutcome: TypeAlias = tuple[Any, bool, bool]
 
 __all__ = [
     "DISPLAY_NAME_KEYS",
     "IDENTITY_KEYS",
     "ResourceIdentity",
     "assert_rendered_resource_not_disabled",
+    "check_unpruned_resource_identity_conditionals",
     "collect_raw_identity_ids",
     "is_resource_config_file",
     "read_config_data",
     "read_entry_identities",
+    "read_yaml_with_conditionals",
     "render_string_for_path",
     "resolve_identity_key",
 ]
@@ -96,15 +102,23 @@ def render_string_for_path(
         raise BuildError(f"{path}: {exc}") from exc
 
 
-def _parse_yaml_with_conditionals(
-    path: Path, text: str, renderer: BuildRenderer, *, has_tokens: bool
-) -> Any:
+def read_yaml_with_conditionals(
+    path: Path, text: str, renderer: BuildRenderer
+) -> _YamlCondOutcome:
+    """Parse YAML ``text`` after evaluating conditionals.
+
+    Returns ``(data, cond_changed, cond_kept)``.
+    """
+    has_cond = _COND_START in text or _COND_END in text
     try:
-        if has_tokens and (_COND_START in text or _COND_END in text):
-            text = renderer.process_conditional_blocks(text)
-        return load_yaml_12(text, unique_keys=True)
+        if has_cond:
+            processed, cond_kept = renderer.eval_conditional_blocks(text)
+        else:
+            processed, cond_kept = text, False
+        data = load_yaml_12(processed, unique_keys=True)
     except (yaml.YAMLError, BuildError) as exc:
         raise BuildError(f"{path}: {exc}") from exc
+    return data, processed != text, cond_kept
 
 
 def read_config_data(path: Path, renderer: BuildRenderer | None = None) -> Any:
@@ -118,18 +132,17 @@ def read_config_data(path: Path, renderer: BuildRenderer | None = None) -> Any:
     has_cond = _COND_START in text or _COND_END in text
     if not renderer.allow_resource_conditionals and has_cond:
         try:
-            stripped = renderer.with_predicates(
+            stripped, _ = renderer.with_predicates(
                 lambda _: False, lambda _: False
-            ).process_conditional_blocks(text)
+            ).eval_conditional_blocks(text)
             base_data = load_yaml_12(stripped, unique_keys=True)
             _verify_yaml_dynamic_blocks(text, base_data, stripped, renderer)
         except (yaml.YAMLError, BuildError) as exc:
             raise BuildError(f"{path}: {exc}") from exc
         else:
             return base_data
-    return _parse_yaml_with_conditionals(
-        path, text, renderer, has_tokens=has_cond
-    )
+    data, _, _ = read_yaml_with_conditionals(path, text, renderer)
+    return data
 
 
 def _try_resolve_key_tokens(
@@ -234,12 +247,12 @@ def _verify_yaml_dynamic_blocks(
             lambda a, k=kind, t=arg: k == "AgentEnabled" and a == t,
             lambda a, k=kind, t=arg: k == "ToolEnabled" and a == t,
         )
-        branch = single.process_conditional_blocks(text)
+        branch, _ = single.eval_conditional_blocks(text)
         if branch != stripped:
             _verify_branch_identity(base_ids, kind, branch, renderer)
-    all_on = renderer.with_predicates(
+    all_on, _ = renderer.with_predicates(
         lambda _: True, lambda _: True
-    ).process_conditional_blocks(text)
+    ).eval_conditional_blocks(text)
     if all_on != stripped:
         _verify_branch_identity(
             base_ids, dyn_tags[0][0], all_on, renderer, ignore_yaml_error=True
@@ -258,7 +271,7 @@ def _check_inline_dynamic_key(
         vals = [
             renderer.with_predicates(
                 lambda _, v=flag: v, lambda _, v=flag: v
-            ).process_conditional_blocks(raw_key)
+            ).eval_conditional_blocks(raw_key)[0]
             for flag in (False, True)
         ]
     except BuildError as exc:
@@ -385,6 +398,42 @@ def is_resource_config_file(rel_path: Path, collection: str) -> bool:
     return len(rel_path.parts) == 3 and rel_path.stem == rel_path.parts[1]
 
 
+def _resource_collection(rel_path: Path) -> str | None:
+    for col in ("agents", "tools"):
+        if is_resource_config_file(rel_path, col):
+            return col
+    return None
+
+
+def _check_rendered_identity_enabled(
+    data: _AnyMapping,
+    rel_path: Path,
+    col: str,
+    renderer: BuildRenderer,
+    channel: str,
+) -> None:
+    disabled = (
+        renderer.disabled_agents if col == "agents" else renderer.disabled_tools
+    )
+    if not disabled:
+        return
+    bad = next(
+        (
+            i
+            for i in sorted(collect_raw_identity_ids(data, col))
+            if matches_resource_ref(
+                i, disabled, col, app_resource_name=renderer.app_resource_name
+            )
+        ),
+        None,
+    )
+    if bad is not None:
+        raise BuildError(
+            f"{rel_path}: rendered resource identity '{bad}' matches a "
+            f"disabled {col[:-1]} for channel '{channel}'."
+        )
+
+
 def assert_rendered_resource_not_disabled(
     data: Any,
     rel_path: Path,
@@ -393,34 +442,19 @@ def assert_rendered_resource_not_disabled(
     channel: str,
 ) -> None:
     """Verify rendered resource identity stayed stable and is not disabled."""
-    if not isinstance(data, Mapping):
+    if not isinstance(data, Mapping) or is_openapi_schema_document(data):
         return
-    if is_resource_config_file(rel_path, "agents"):
-        col, disabled = "agents", renderer.disabled_agents
-    elif is_resource_config_file(rel_path, "tools"):
-        col, disabled = "tools", renderer.disabled_tools
-    else:
+    col = _resource_collection(rel_path)
+    if col is None:
         return
-    ident = _extract_resource_identity(data)
     expected = expected_resource_ids.get(rel_path)
-    if expected is not None and ident != expected:
+    if expected is not None and _extract_resource_identity(data) != expected:
         raise BuildError(
             f"{rel_path}: Conditional tag kind 'AgentEnabled/ToolEnabled' is "
             "not allowed inside resource identity fields (displayName/name); "
             "use Channel or Profile conditionals instead."
         )
-    if not disabled:
-        return
-    raw_ids = collect_raw_identity_ids(data, col)
-    bad = next(
-        (i for i in sorted(raw_ids) if matches_resource_ref(i, disabled, col)),
-        None,
-    )
-    if bad is not None:
-        raise BuildError(
-            f"{rel_path}: rendered resource identity '{bad}' matches a "
-            f"disabled {col[:-1]} for channel '{channel}'."
-        )
+    _check_rendered_identity_enabled(data, rel_path, col, renderer, channel)
 
 
 def read_entry_identities(
@@ -433,6 +467,8 @@ def read_entry_identities(
     """Read and render identity fields for a single resource config file."""
     try:
         data = read_config_data(cfg_path, renderer)
+        if is_openapi_schema_document(data):
+            return set(), None
         if isinstance(data, Mapping):
             return _extract_rendered_config_identities(
                 data, cfg_path, renderer, collection
@@ -444,3 +480,28 @@ def read_entry_identities(
         ):
             raise
         return set(), None
+
+
+def check_unpruned_resource_identity_conditionals(
+    path: Path,
+    rel_path: Path,
+    raw_text: str,
+    renderer: BuildRenderer,
+    expected_resource_ids: dict[Path, ResourceIdentity],
+) -> None:
+    """Reject dynamic conditionals inside identity fields on unpruned builds."""
+    if rel_path in expected_resource_ids or (
+        _COND_START not in raw_text and _COND_END not in raw_text
+    ):
+        return
+    col = _resource_collection(rel_path)
+    if col is None or not any(
+        m.group(2) in DYNAMIC_COND_KINDS for m in TAG_RE.finditer(raw_text)
+    ):
+        return
+    prelim = replace(renderer, allow_resource_conditionals=False)
+    _, expected = read_entry_identities(
+        path, prelim, col, allow_token_error=False
+    )
+    if expected is not None:
+        expected_resource_ids[rel_path] = expected
