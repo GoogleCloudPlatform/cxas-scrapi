@@ -40,7 +40,7 @@ from cxas_scrapi.build.manifests import (
     ProfileIdentity,
     validate_app_overlay_mapping,
 )
-from cxas_scrapi.build.template_engine import matches_resource_ref
+from cxas_scrapi.build.resource_pruning import validate_entry_agent
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import ProvenanceKind
 from cxas_scrapi.utils.yaml_utils import (
@@ -67,34 +67,27 @@ _AGENTS_DIRNAME = "agents"
 _AGENT_NAME_KEYS = ("displayName", "display_name", "name")
 
 
-_ConfigMapping = Mapping[str, Any]
-
-
-def _merge_value(existing: Any, val: Any, *, delete_none: bool) -> Any:
-    if isinstance(val, Mapping) and (
-        delete_none or isinstance(existing, Mapping)
-    ):
-        nested: ConfigMap = existing if isinstance(existing, dict) else {}
-        return _merge_into(nested, val, delete_none=delete_none)
-    return copy.deepcopy(val)
-
-
 def _merge_into(
-    target: ConfigMap, layer: _ConfigMapping, *, delete_none: bool
+    target: ConfigMap, layer: Mapping[str, Any], *, delete_none: bool
 ) -> ConfigMap:
     for key, val in layer.items():
         if delete_none and val is None:
             target.pop(key, None)
+            continue
+        existing = target.get(key)
+        if isinstance(val, Mapping) and (
+            delete_none or isinstance(existing, Mapping)
+        ):
+            nested: ConfigMap = existing if isinstance(existing, dict) else {}
+            target[key] = _merge_into(nested, val, delete_none=delete_none)
         else:
-            target[key] = _merge_value(
-                target.get(key), val, delete_none=delete_none
-            )
+            target[key] = copy.deepcopy(val)
     return target
 
 
 def merge_app_config(
-    base: _ConfigMapping,
-    *layers: _ConfigMapping | None,
+    base: Mapping[str, Any],
+    *layers: Mapping[str, Any] | None,
     delete_none: bool = True,
 ) -> ConfigMap:
     """Deep-merge ordered ``app:`` overlays onto a deep copy of ``base``."""
@@ -106,11 +99,11 @@ def merge_app_config(
 
 
 def _ensure_dict_section(data: ConfigMap, key: str) -> ConfigMap:
-    if key not in data or data[key] is None:
-        section: ConfigMap = {}
+    section = data.get(key)
+    if section is None:
+        section = {}
         data[key] = section
         return section
-    section = data[key]
     if not isinstance(section, dict):
         raise BuildError(
             f"Expected '{key}' to be an object/mapping, got "
@@ -119,7 +112,7 @@ def _ensure_dict_section(data: ConfigMap, key: str) -> ConfigMap:
     return section
 
 
-def _reject_snake_root_agent(data: _ConfigMapping, owner_label: str) -> None:
+def _reject_snake_root_agent(data: Mapping[str, Any], owner_label: str) -> None:
     if _KEY_ROOT_AGENT_SNAKE in data:
         raise BuildError(
             f"{owner_label}: unsupported snake_case key "
@@ -135,28 +128,14 @@ def _validate_existing_root_agent(
             f"{owner_label}: rootAgent cannot be empty or null for channel "
             f"'{ctx.channel}' when no replacement entry_agent is configured."
         )
-    if not ctx.renderer.disabled_agents:
-        return
-    if matches_resource_ref(
-        current_root,
-        ctx.renderer.disabled_agents,
-        "agents",
-        app_resource_name=ctx.app_resource_name,
-    ):
-        raise BuildError(
-            f"{owner_label}: rootAgent '{current_root}' is disabled for "
-            f"channel '{ctx.channel}' and no replacement entry_agent is "
-            "configured."
-        )
-    if not matches_resource_ref(
-        current_root,
-        ctx.surviving_agents,
-        "agents",
-        app_resource_name=ctx.app_resource_name,
-    ):
-        raise BuildError(
-            f"{owner_label}: rootAgent '{current_root}' does not match any "
-            f"surviving agent for channel '{ctx.channel}'."
+    if ctx.renderer.disabled_agents:
+        validate_entry_agent(
+            current_root,
+            ctx.channel,
+            ctx.renderer.disabled_agents,
+            ctx.surviving_agents,
+            app_resource_name=ctx.renderer.app_resource_name,
+            subject=f"{owner_label}: rootAgent",
         )
 
 
@@ -192,7 +171,7 @@ def _collect_staged_agent_names(staging_dir: Path) -> set[str]:
 
 
 def _validate_final_root_agent(
-    data: _ConfigMapping,
+    data: Mapping[str, Any],
     core_app_path: Path,
     ctx: StagingContext,
     root_agent_source: tuple[str, bool] | None,
@@ -286,35 +265,6 @@ def _apply_app_layers(
     return merged, root_agent_source
 
 
-def _record_app_provenance(
-    ctx: StagingContext,
-    rel_name: str,
-    *,
-    prof_changed: bool,
-    root_changed: bool,
-    brand_changed: bool,
-) -> None:
-    prof_prefix = f"manifests/profiles/{ctx.profile.profile_id}"
-    id_src = f"{prof_prefix}/identity.yaml"
-    if prof_changed:
-        record_provenance(ctx, rel_name, id_src, ProvenanceKind.MERGED)
-    if root_changed:
-        record_provenance(
-            ctx,
-            rel_name,
-            f"{prof_prefix}/channel_policy.yaml",
-            ProvenanceKind.MERGED,
-        )
-    if brand_changed:
-        record_provenance(
-            ctx,
-            rel_name,
-            id_src,
-            ProvenanceKind.GENERATED,
-            locator=KEY_VAR_DECLS_CAMEL,
-        )
-
-
 def finalize_app_config(
     data: ConfigMap, rel_name: str, ctx: StagingContext
 ) -> tuple[ConfigMap, bool]:
@@ -337,14 +287,26 @@ def finalize_app_config(
     prof_changed = _apply_profile_sections(data, ctx.profile)
     brand_changed = merge_brand_variable_declarations(data, ctx.brand_variables)
     if rel_name:
-        _record_app_provenance(
-            ctx,
-            rel_name,
-            prof_changed=prof_changed,
-            root_changed=root_changed,
-            brand_changed=brand_changed,
-        )
-    return data, any((layered, prof_changed, root_changed, brand_changed))
+        prof_prefix = f"manifests/profiles/{ctx.profile.profile_id}"
+        id_src = f"{prof_prefix}/identity.yaml"
+        if prof_changed:
+            record_provenance(ctx, rel_name, id_src, ProvenanceKind.MERGED)
+        if root_changed:
+            record_provenance(
+                ctx,
+                rel_name,
+                f"{prof_prefix}/channel_policy.yaml",
+                ProvenanceKind.MERGED,
+            )
+        if brand_changed:
+            record_provenance(
+                ctx,
+                rel_name,
+                id_src,
+                ProvenanceKind.GENERATED,
+                locator=KEY_VAR_DECLS_CAMEL,
+            )
+    return data, layered or prof_changed or root_changed or brand_changed
 
 
 def _validate_single_app_config(
