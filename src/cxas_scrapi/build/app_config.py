@@ -40,6 +40,7 @@ from cxas_scrapi.build.manifests import (
     ProfileIdentity,
     validate_app_overlay_mapping,
 )
+from cxas_scrapi.build.template_engine import matches_resource_ref
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import (
     is_openapi_schema_document,
@@ -138,7 +139,29 @@ def _validate_existing_root_agent(
             f"{owner_label}: rootAgent cannot be empty or null for channel "
             f"'{ctx.channel}' when no replacement entry_agent is configured."
         )
-    ctx.hooks.validate_root_agent(current_root, owner_label, ctx)
+    if not ctx.renderer.disabled_agents:
+        return
+    if matches_resource_ref(
+        current_root,
+        ctx.renderer.disabled_agents,
+        "agents",
+        app_resource_name=ctx.app_resource_name,
+    ):
+        raise BuildError(
+            f"{owner_label}: rootAgent '{current_root}' is disabled for "
+            f"channel '{ctx.channel}' and no replacement entry_agent is "
+            "configured."
+        )
+    if not matches_resource_ref(
+        current_root,
+        ctx.surviving_agents,
+        "agents",
+        app_resource_name=ctx.app_resource_name,
+    ):
+        raise BuildError(
+            f"{owner_label}: rootAgent '{current_root}' does not match any "
+            f"surviving agent for channel '{ctx.channel}'."
+        )
 
 
 def _add_manifest_agent_names(

@@ -20,7 +20,12 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from cxas_scrapi.build.tokens import TAG_RE, BuildError, TokenRenderer
+from cxas_scrapi.build.tokens import (
+    MODALITY_KIND,
+    TAG_RE,
+    BuildError,
+    TokenRenderer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -36,28 +41,53 @@ __all__ = [
     "DYNAMIC_COND_KINDS",
     "BuildRenderer",
     "collect_pruned_mentions",
+    "find_unrendered_conditionals",
     "matches_resource_ref",
 ]
 
 _CondFrame: TypeAlias = tuple[str, str, bool]
+_AnyDict: TypeAlias = dict[Any, Any]
+_AnyList: TypeAlias = list[Any]
+_DataAndBool: TypeAlias = tuple[Any, bool]
 
 _MENTION_RE = re.compile(r"\{@(AGENT|TOOL):\s*([^}]+?)\s*\}")
 DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
-_MODALITY_KIND = "Modality"
 
 
 def matches_resource_ref(
-    ref: Any, names: frozenset[str], collection: str
+    ref: Any,
+    names: frozenset[str],
+    collection: str,
+    *,
+    app_resource_name: str | None = None,
 ) -> bool:
     """Return True if ``ref`` identifies any entry in ``names``."""
-    if isinstance(ref, str):
-        prefix = f"{collection}/"
-        return (
-            ref in names
-            or (ref.startswith(prefix) and ref.removeprefix(prefix) in names)
-            or (f"/{collection}/" in ref and ref.rsplit("/", 1)[-1] in names)
+    if not isinstance(ref, str) or not names:
+        return False
+    rel_prefix = f"{collection}/"
+    full_prefix = (
+        f"{app_resource_name}/{collection}/" if app_resource_name else ""
+    )
+    return (
+        ref in names
+        or (
+            ref.startswith(rel_prefix) and ref.removeprefix(rel_prefix) in names
         )
-    return False
+        or (
+            bool(full_prefix)
+            and ref.startswith(full_prefix)
+            and ref.removeprefix(full_prefix) in names
+        )
+    )
+
+
+def find_unrendered_conditionals(text: str) -> list[str]:
+    """Return non-Modality conditional block tags found in ``text``."""
+    if "{@start" not in text and "{@end" not in text:
+        return []
+    return [
+        m.group(0) for m in TAG_RE.finditer(text) if m.group(2) != MODALITY_KIND
+    ]
 
 
 @dataclass(frozen=True)
@@ -68,6 +98,7 @@ class BuildRenderer(TokenRenderer):
     disabled_tools: frozenset[str]
     cond_predicates: dict[str, Callable[[str], bool]]
     allow_resource_conditionals: bool = True
+    app_resource_name: str | None = None
 
     @classmethod
     def from_context(
@@ -79,6 +110,7 @@ class BuildRenderer(TokenRenderer):
         env: str,
         *,
         allow_resource_conditionals: bool = True,
+        app_resource_name: str | None = None,
     ) -> BuildRenderer:
         reps, tpls = cls.build_replacements(p, pol, env_m, channel, env)
         preds: dict[str, Callable[[str], bool]] = {
@@ -96,6 +128,7 @@ class BuildRenderer(TokenRenderer):
             disabled_tools=frozenset(),
             cond_predicates=preds,
             allow_resource_conditionals=allow_resource_conditionals,
+            app_resource_name=app_resource_name,
         )
 
     def with_predicates(
@@ -141,33 +174,45 @@ class BuildRenderer(TokenRenderer):
         return self.cond_predicates[kind](arg)
 
     def _apply_cond_tag(
-        self, match: re.Match[str], error_msg: str, stack: list[_CondFrame]
-    ) -> None:
+        self,
+        match: re.Match[str],
+        error_msg: str,
+        stack: list[_CondFrame],
+        *,
+        parent_active: bool,
+    ) -> bool:
         action, kind, arg = match.group(1), match.group(2), match.group(3)
         if action == "start":
-            stack.append((kind, arg, self._eval_cond(kind, arg)))
-            return
+            active = self._eval_cond(kind, arg)
+            stack.append((kind, arg, active))
+            return parent_active and active
         if not stack or stack[-1][0] != kind or stack[-1][1] != arg:
             raise BuildError(error_msg)
         stack.pop()
+        return False
 
     def _process_inline_conditionals(
         self, line: str, line_no: int, outer_active: bool
-    ) -> str:
+    ) -> tuple[str, bool]:
         inline_stack: list[_CondFrame] = []
         parts: list[str] = []
         pos = 0
+        kept = False
         for match in TAG_RE.finditer(line):
-            if match.group(2) == _MODALITY_KIND:
+            if match.group(2) == MODALITY_KIND:
                 continue
-            if outer_active and all(item[2] for item in inline_stack):
+            inline_active = outer_active and all(
+                item[2] for item in inline_stack
+            )
+            if inline_active:
                 parts.append(line[pos : match.start()])
             pos = match.end()
-            self._apply_cond_tag(
-                match,
+            err = (
                 f"Line {line_no}: Unbalanced or overlapping inline "
-                f"conditional tag {match.group(0)}.",
-                inline_stack,
+                f"conditional tag {match.group(0)}."
+            )
+            kept |= self._apply_cond_tag(
+                match, err, inline_stack, parent_active=inline_active
             )
         if inline_stack:
             unclosed = [f"{{@start{k}_{a}}}" for k, a, _ in inline_stack]
@@ -176,54 +221,131 @@ class BuildRenderer(TokenRenderer):
                 f"{unclosed}"
             )
         if not outer_active:
-            return ""
+            return "", False
         parts.append(line[pos:])
-        return "".join(parts)
+        return "".join(parts), kept
 
-    def process_conditional_blocks(self, content: str) -> str:
+    def _eval_line(
+        self, idx: int, line: str, stack: list[_CondFrame]
+    ) -> tuple[str | None, bool]:
+        stripped = line.strip()
+        outer_active = all(item[2] for item in stack)
+        match = TAG_RE.fullmatch(stripped)
+        if match is not None and match.group(2) != MODALITY_KIND:
+            err = (
+                f"Line {idx}: Unbalanced or mismatched conditional tag "
+                f"{stripped}."
+            )
+            return None, self._apply_cond_tag(
+                match, err, stack, parent_active=outer_active
+            )
+        rendered, inline_kept = self._process_inline_conditionals(
+            line, idx, outer_active
+        )
+        return (rendered if outer_active else None), inline_kept
+
+    def eval_conditional_blocks(self, content: str) -> tuple[str, bool]:
+        """Evaluate conditional blocks and report if any branch was kept."""
         if "{@start" not in content and "{@end" not in content:
-            return content
+            return content, False
         out_lines: list[str] = []
         stack: list[_CondFrame] = []
+        kept = False
         for idx, line in enumerate(content.split("\n"), start=1):
-            stripped = line.strip()
-            match = TAG_RE.fullmatch(stripped)
-            if match is not None and match.group(2) != _MODALITY_KIND:
-                self._apply_cond_tag(
-                    match,
-                    f"Line {idx}: Unbalanced or mismatched conditional tag "
-                    f"{stripped}.",
-                    stack,
-                )
-                continue
-            outer_active = all(item[2] for item in stack)
-            rendered = self._process_inline_conditionals(
-                line, idx, outer_active
-            )
-            if outer_active:
+            rendered, line_kept = self._eval_line(idx, line, stack)
+            kept |= line_kept
+            if rendered is not None:
                 out_lines.append(rendered)
         if stack:
             unclosed = [f"{{@start{k}_{a}}}" for k, a, _ in stack]
             raise BuildError(f"Unbalanced conditional tags remain: {unclosed}")
-        return "\n".join(out_lines)
+        return "\n".join(out_lines), kept
 
     def prepare_text(self, text: str) -> str:
-        return self.process_conditional_blocks(text)
+        rendered, _ = self.eval_conditional_blocks(text)
+        return rendered
+
+    def _render_string_with_status(self, text: str) -> tuple[str, bool]:
+        prepared, kept = self.eval_conditional_blocks(text)
+        return self.substitute_tokens(prepared), kept
+
+    def _render_mapping_with_status(
+        self, mapping: _AnyDict
+    ) -> tuple[_AnyDict, bool]:
+        rendered: _AnyDict = {}
+        kept = False
+        for k, v in mapping.items():
+            if isinstance(k, str):
+                rk, k_kept = self._render_string_with_status(k)
+                kept |= k_kept
+            else:
+                rk = k
+            rv, v_kept = self.render_data_with_status(v)
+            kept |= v_kept
+            self._put_unique_key(rendered, rk, rv)
+        return rendered, kept
+
+    def render_data_with_status(self, val: Any) -> _DataAndBool:
+        """Render nested config data and report whether any branch was kept."""
+        match val:
+            case dict():
+                return self._render_mapping_with_status(val)
+            case list():
+                items: _AnyList = []
+                kept = False
+                for item in val:
+                    rv, i_kept = self.render_data_with_status(item)
+                    kept |= i_kept
+                    items.append(rv)
+                return items, kept
+            case str():
+                return self._render_string_with_status(val)
+            case _:
+                return val, False
 
 
-def collect_pruned_mentions(
-    text: str, rel_path: Path, renderer: BuildRenderer
-) -> list[str]:
-    """Warn about ``{@AGENT: ...}`` / ``{@TOOL: ...}`` refs to pruned items."""
+def _scan_mentions_in_text(
+    text: str, renderer: BuildRenderer, found: set[tuple[str, str]]
+) -> None:
+    if "{@" not in text:
+        return
     disabled_by_tag = {
         "AGENT": ("agent", renderer.disabled_agents),
         "TOOL": ("tool", renderer.disabled_tools),
     }
-    found: set[tuple[str, str]] = set()
     for match in _MENTION_RE.finditer(text):
         label, disabled = disabled_by_tag[match.group(1)]
-        if matches_resource_ref(match.group(2), disabled, f"{label}s"):
+        if matches_resource_ref(
+            match.group(2),
+            disabled,
+            f"{label}s",
+            app_resource_name=renderer.app_resource_name,
+        ):
             found.add((label, match.group(2)))
+
+
+def _walk_data_mentions(
+    val: Any, renderer: BuildRenderer, found: set[tuple[str, str]]
+) -> None:
+    match val:
+        case str():
+            _scan_mentions_in_text(val, renderer, found)
+        case dict():
+            for item in val.values():
+                _walk_data_mentions(item, renderer, found)
+        case list():
+            for item in val:
+                _walk_data_mentions(item, renderer, found)
+
+
+def collect_pruned_mentions(
+    target: Any, rel_path: Path, renderer: BuildRenderer
+) -> list[str]:
+    """Warn about ``{@AGENT: ...}`` / ``{@TOOL: ...}`` refs to pruned items."""
+    if not (renderer.disabled_agents or renderer.disabled_tools):
+        return []
+    found: set[tuple[str, str]] = set()
+    _walk_data_mentions(target, renderer, found)
     return [
         f"{rel_path} mentions pruned {label} {name}"
         for label, name in sorted(found)
