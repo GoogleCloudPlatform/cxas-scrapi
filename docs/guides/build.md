@@ -108,7 +108,7 @@ Output is staged and swapped atomically so failed builds never leave half-writte
 
 ## Placeholders and Conditional Blocks
 
-Tokens resolve across `.json`, `.yaml`/`.yml`, `.txt`/`.md`, and extensionless OpenAPI schema files and fail fast if any `@@...@@` token remains in any shipped non-`.py` file. Quote `@@...@@` YAML scalars (e.g. `url: "@@routing.api_base@@"`).
+Tokens and build-time conditional blocks resolve across `.json`, `.yaml`/`.yml`, `.txt`/`.md`, and extensionless OpenAPI schema files under archive roots (or referenced by manifests). Note that `.md` files inside archive roots (for example `agents/<id>/README.md` or `tools/<id>/README.md`) are rendered too, so avoid unescaped example `{@start...}` tags or `@@...@@` tokens inside archive-root `.md` files. Leftover `@@...@@` tokens or non-`Modality` conditional markers in any other shipped non-`.py` file fail closed. Quote `@@...@@` YAML scalars (e.g. `url: "@@routing.api_base@@"`). Tokens inside removed conditional branches are not evaluated.
 
 Python (`.py`) files are **copied verbatim** without token substitution or conditional block stripping; read build-injected `brand.*` app variables at runtime instead:
 
@@ -136,9 +136,14 @@ channel, profile, or active resource without runtime branching:
 
 Each built app directory includes:
 
-- Pruned `agents/` and `tools/` (and cleaned `childAgents` / `tools` references, plus warnings for stale `{@AGENT: ...}` or `{@TOOL: ...}` mentions in surviving `.txt` files)
-- Updated `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to any configured `entry_agent`—which must match a surviving agent under `agents/`)
+- Pruned `agents/` and `tools/` when `disabled_agents` / `disabled_tools` are configured on a channel:
+  - Every `disabled_agents` / `disabled_tools` entry must match a resource under `agents/` or `tools/` (unmatched entries fail the build); `BuildManifest.pruned` records the actually removed resource IDs.
+  - Channels with no disabled list for a collection skip pruning for that collection (and skip strict `rootAgent` survival checks when `disabled_agents` is empty).
+  - Agent configs have pruned references cleaned across `childAgents`, `transferRules`, `tools`, and `toolsets[].toolIds` (dropping any toolset entry whose non-empty `toolIds` allowlist becomes empty), and `environment.json` drops pruned `agents` / `tools` entries.
+  - Stale `{@AGENT: ...}` / `{@TOOL: ...}` mentions in surviving `.txt`/`.md` files and rendered JSON/YAML string values emit `BuildReport.warnings`.
+  - Any remaining structural reference to a pruned agent or tool in rendered JSON/YAML files (for example `evaluations/`, `examples/`, or `agentTool.rootAgent`) fails the build closed.
+- Updated `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to any configured `entry_agent`—which must match a surviving agent under `agents/` when agent pruning is active)
 - Merged `environment.json`
 - Generated `deployments/<channel-slug>.yaml` **build metadata** (`profileId`, `channelProfile`, countries, languages, modalities, `entryAgent`; local metadata excluded from ZIPs, **not** a live CES Deployment)
-- `.cxas-build-manifest.json` (source, tokens, brand variables, per-file provenance)
+- `.cxas-build-manifest.json` (source, tokens, brand variables, pruned resource IDs, per-file provenance)
 - Optional `<profile_id>_<channel-slug>.zip` and sibling `<profile_id>_<channel-slug>.artifact.json` descriptor when `package_zip=True`
