@@ -7567,6 +7567,7 @@ def generate_combined_report_from_dir(
     bq_dataset: str | None = None,
     bq_create_dataset: bool = False,
     bq_location: str | None = None,
+    decisions_config: Any | None = None,
 ) -> str | tuple[str, dict[str, Any]]:
     """Load results from directory and generate a combined report.
 
@@ -7671,6 +7672,8 @@ def generate_combined_report_from_dir(
             extra_run_kwargs["sim_user_voices"] = sim_user_voices
         if sim_user_tts_model is not None:
             extra_run_kwargs["sim_user_tts_model"] = sim_user_tts_model
+        if decisions_config is not None:
+            extra_run_kwargs["decisions_config"] = decisions_config
         run_results = run_all_evals(
             app_name=app_name,
             app_dir=app_dir,
@@ -8282,6 +8285,7 @@ def run_all_evals(
     exclude_files: list[str] | None = None,
     sim_user_voices: list[str] | None = None,
     sim_user_tts_model: str | None = None,
+    decisions_config: Any | None = None,
 ) -> dict[str, Any]:
     """Runs all 4 types of evaluations and returns aggregated results.
 
@@ -8341,6 +8345,8 @@ def run_all_evals(
         extra_kwargs["sim_user_voices"] = sim_user_voices
     if sim_user_tts_model is not None:
         extra_kwargs["sim_user_tts_model"] = sim_user_tts_model
+    if decisions_config is not None:
+        extra_kwargs["decisions_config"] = decisions_config
     return evals_runner.run_all_evals(
         app_name=app_name,
         modality=modality,

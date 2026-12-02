@@ -747,6 +747,44 @@ When `audio_analysis=True`:
 
 ---
 
+## Judging Expectations with the Gemini Decisions API (`--use-decisions-api`)
+
+By default, `cxas evals report` evaluates natural-language `expectations` with a generative Gemini judge (`--eval-model`). For suites with binary yes/no expectations, you can opt into the **Gemini Decisions API** (`--use-decisions-api`), which scores all text expectations for a conversation in a single prefill pass with calibrated probabilities and zero output tokens:
+
+- **Confident pass** (`P(Met) >= max(threshold, confidence_threshold)`): marked `Met` immediately with the calibrated score—no generative judge call needed.
+- **Confident fail** (`P(Met) <= min(threshold, 1 - confidence_threshold)`): keeps `Not Met` authoritative and escalates to `--eval-model` for a prose explanation.
+- **Uncertain** (strictly between the fail and pass cutoffs): escalated to `--eval-model` for both verdict and explanation.
+- Audio-requiring expectations (`requires_audio_paths: true`) and API errors/safety blocks automatically fall back to `--eval-model`.
+
+```bash
+# Requires GEMINI_API_KEY in your environment
+export GEMINI_API_KEY="your-api-key"
+cxas evals report \
+    --run \
+    --include sims \
+    --app-name "projects/my-project/locations/us/apps/my-app" \
+    --output-dir "eval-reports" \
+    --use-decisions-api
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--use-decisions-api` | `False` | Enable hybrid Gemini Decisions API judging for text expectations (`sims` and `shadows`; reads `GEMINI_API_KEY` from the environment) |
+| `--decisions-model` | `gemini-decision-1` | Optional Decisions API model ID override |
+| `--decisions-threshold` | `0.5` | Calibrated `P(Met)` pass/fail cutoff in `[0.0, 1.0]` |
+| `--decisions-confidence-threshold` | `0.8` | Confidence cutoff in `[0.0, 1.0]` below which answers are escalated to `--eval-model` |
+
+### Writing expectations for the Decisions API
+
+Because each expectation is scored independently as a literal yes/no question (`Yes = Met`, `No = Not Met`), a few small phrasing habits yield much sharper calibration:
+
+- **Phrase as a direct yes/no question:** Write `"Did the agent state the $238.15 balance?"` rather than `"Agent should be helpful with billing."`
+- **Keep each expectation atomic:** Test one observable behavior per item instead of bundling multiple unrelated checks into one sentence.
+- **Be explicit about pass/fail boundaries when helpful:** Short clarifiers like `"Pass: numeric or spoken forms."` or `"Fail: guessing a price."` reduce ambiguity.
+- **Avoid assuming "vacuously met" leniency:** Unlike generative judges, the Decisions API scores conditional questions (e.g., *"When the caller asked X, did the agent say Y?"*) literally—if the conversation ended before `X` happened, it will score `Not Met`.
+
+---
+
 ## Tips for writing good simulations
 
 **Keep steps focused**

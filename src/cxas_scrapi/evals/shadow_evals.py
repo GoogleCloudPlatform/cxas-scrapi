@@ -72,6 +72,7 @@ from cxas_scrapi.evals.simulation_evals import (
 )
 from cxas_scrapi.prompts import llm_user_prompts
 from cxas_scrapi.utils.eval_utils import (
+    DecisionsConfig,
     ExpectationResult,
     ExpectationStatus,
     evaluate_expectations,
@@ -1196,12 +1197,14 @@ class ShadowEvals(Apps):
         vertex_location: str = "global",
         naturalness: bool | dict[str, Any] | None = None,
         gcs_bucket: str | None = None,
+        decisions_config: DecisionsConfig | None = None,
         **kwargs: typing.Any,
     ) -> None:
         self.expectations_only = expectations_only
         self.vertex_location = vertex_location
         self.naturalness = naturalness
         self.default_gcs_bucket = gcs_bucket
+        self.decisions_config = decisions_config
         project_id = app_name.split("/")[1]
         location = app_name.split("/")[3]
         super().__init__(project_id=project_id, location=location, **kwargs)
@@ -1873,12 +1876,17 @@ class ShadowEvals(Apps):
         if all_expectations:
             if console_logging:
                 print("\nEvaluating Shadow Expectations...")
+            decisions_cfg = getattr(self, "decisions_config", None)
+            eval_kwargs: dict[str, Any] = {}
+            if decisions_cfg is not None:
+                eval_kwargs["decisions_config"] = decisions_cfg
             shadow_conv.expectation_results = evaluate_expectations(
                 gemini_client=self.genai_client,
                 model_name=model,
                 trace=detailed_trace,
                 expectations=all_expectations,
                 audio_paths=audio_paths,
+                **eval_kwargs,
             )
 
     def _evaluate_naturalness(
