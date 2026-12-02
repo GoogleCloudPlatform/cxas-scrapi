@@ -29,13 +29,14 @@ from typing import Any
 
 from cxas_scrapi.cli.archive_push import (
     ARCHIVE_PUSH_ERRORS,
-    BUILD_OUTPUT_MARKER,
+    create_pushed_version,
     prepare_archive_push,
     push_archive,
     upload_app_bytes,
 )
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
+from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
 from cxas_scrapi.core.versions import Versions
 from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
@@ -46,6 +47,7 @@ from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
 )
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -402,23 +404,22 @@ def app_push(args: argparse.Namespace) -> str | None:
         print(f"Pushing archive {archive}...")
         try:
             prepared = prepare_archive_push(archive, args)
+            apps_client, target_app_name, identifier, display_name = (
+                _resolve_push_target(args)
+            )
+            return push_archive(
+                prepared,
+                apps_client,
+                target_app_name=target_app_name,
+                identifier=identifier,
+                display_name=display_name,
+                args=args,
+            )
         except ARCHIVE_PUSH_ERRORS as e:
             print(f"Failed to push app: {e}")
             sys.exit(1)
-        apps_client, target_app_name, identifier, display_name = (
-            _resolve_push_target(args)
-        )
-        return push_archive(
-            archive=archive,
-            apps_client=apps_client,
-            target_app_name=target_app_name,
-            identifier=identifier,
-            display_name=display_name,
-            args=args,
-            prepared=prepared,
-        )
 
-    if getattr(args, "deployment", None):
+    if getattr(args, "deployment", None) is not None:
         print("Error: --deployment requires --archive.")
         sys.exit(1)
 
@@ -448,13 +449,14 @@ def _app_push(
     args: argparse.Namespace | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
-    if args is not None and getattr(args, "deployment", None):
-        print("Error: --deployment requires --archive.")
-        sys.exit(1)
-    marker_path = Path(app_dir) / BUILD_OUTPUT_MARKER
-    if not marker_path.is_symlink() and marker_path.is_file():
+    marker_path = Path(app_dir) / BUILD_MARKER_FILE
+    if (
+        is_profiles_enabled()
+        and not marker_path.is_symlink()
+        and marker_path.is_file()
+    ):
         print(
-            "Note: detected 'cxas build' output (.cxas-build-output); for "
+            f"Note: detected 'cxas build' output ({BUILD_MARKER_FILE}); for "
             "deterministic packaged uploads, use 'cxas package' + "
             "'cxas push --archive <zip>'."
         )
@@ -572,26 +574,9 @@ def _app_push(
         )
 
         if args and getattr(args, "create_version", False) and app_name:
-            print(f"Creating version for {app_name}...")
-            versions_client = Versions(
-                app_name=app_name,
-                creds=apps_client.creds,
+            create_pushed_version(
+                apps_client, app_name, args, versions_cls=Versions
             )
-            version_display_name = (
-                getattr(args, "version_name", None)
-                or f"import-{time.strftime('%Y%m%d%H%M%S')}"
-            )
-            description = getattr(args, "version_description", None)
-            version = versions_client.create_version(
-                display_name=version_display_name,
-                description=description,
-            )
-            version_name = version.name
-            print(
-                f"Created app version: {version_name} "
-                f"with display name {version_display_name}"
-            )
-            args.created_version_name = version_name
 
         return app_name
 

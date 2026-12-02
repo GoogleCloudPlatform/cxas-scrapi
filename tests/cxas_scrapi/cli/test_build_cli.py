@@ -32,8 +32,7 @@ from cxas_scrapi.utils.feature_flags import (
     is_profiles_enabled,
 )
 from tests.cxas_scrapi.build_fixtures import write_file
-
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+from tests.cxas_scrapi.cli.cli_helpers import REPO_ROOT
 
 
 def _run_cli(
@@ -44,7 +43,7 @@ def _run_cli(
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = str(_REPO_ROOT / "src")
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
     if env_override is None:
         env.pop(ENV_EXPERIMENTAL_PROFILES, None)
     else:

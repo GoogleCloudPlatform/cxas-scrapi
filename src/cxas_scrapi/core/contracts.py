@@ -20,8 +20,11 @@ push paths stay decoupled from the build package.
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import json
+import os
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -53,13 +56,32 @@ class _JsonContract:
 
     def save_json(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
+        payload = self.to_json()
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                tmp.write(payload)
+            os.replace(tmp_path, path)
+        except BaseException:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+            raise
 
 
 CONTRACT_SCHEMA_VERSION = "1.0"
 _CONTRACT_MAJOR_VERSION = CONTRACT_SCHEMA_VERSION.split(".", 1)[0]
 ARTIFACT_DESCRIPTOR_SUFFIX = ".artifact.json"
 BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
+BUILD_MARKER_FILE = ".cxas-build-output"
 
 
 class ProvenanceKind(str, enum.Enum):

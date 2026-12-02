@@ -21,21 +21,23 @@ import hashlib
 import io
 import json
 import zipfile
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
 import yaml
+from google.api_core.exceptions import GoogleAPIError
 
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push
 from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
+    BUILD_MARKER_FILE,
     ArtifactDescriptor,
     MemberSpec,
 )
-from tests.cxas_scrapi.cli.conftest import (
+from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
+from tests.cxas_scrapi.cli.cli_helpers import (
     RecordingAppsClient,
     clear_build_modules,
     loaded_build_modules,
@@ -45,8 +47,41 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-_PROFILES_FLAG = "CXAS_EXPERIMENTAL_PROFILES"
 _APP_NAME = "projects/test-proj/locations/us/apps/app-123"
+_OTHER_APP_NAME = "projects/test-proj/locations/us/apps/app-other"
+_BUILD_HINT = (
+    f"Note: detected 'cxas build' output ({BUILD_MARKER_FILE}); for "
+    "deterministic packaged uploads, use 'cxas package' + "
+    "'cxas push --archive <zip>'."
+)
+
+
+def _archive_ns(
+    archive: str | Path | None = None,
+    *,
+    app_dir: str | None = None,
+    to: str | None = "my-app-display-name",
+    project_id: str = "test-proj",
+    location: str = "us",
+    overwrite: bool = False,
+    create_version: bool = False,
+    deployment: str | None = None,
+    version_name: str | None = None,
+    version_description: str | None = None,
+) -> argparse.Namespace:
+    archive_str = str(archive) if archive is not None else None
+    return argparse.Namespace(
+        archive=archive_str,
+        app_dir=app_dir,
+        to=to,
+        project_id=project_id,
+        location=location,
+        overwrite=overwrite,
+        create_version=create_version,
+        deployment=deployment,
+        version_name=version_name,
+        version_description=version_description,
+    )
 
 
 def _make_archive_pair(
@@ -89,24 +124,61 @@ def _make_archive_pair(
     return zip_path, desc_path, zip_bytes
 
 
+def _make_built_app_dir(tmp_path: Path) -> Path:
+    app_dir = tmp_path / "built_app"
+    app_dir.mkdir()
+    (app_dir / BUILD_MARKER_FILE).write_text("cxas-build\n", encoding="utf-8")
+    (app_dir / "app.yaml").write_text(
+        "displayName: Built App\n"
+        "country: NO\n"
+        "variableDeclarations:\n"
+        "  - name: ENV\n"
+        "    schema:\n"
+        "      type: STRING\n"
+        "      default: '$env_var'\n",
+        encoding="utf-8",
+    )
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {"name": "ENV", "schema": {"default": "prod"}}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return app_dir
+
+
 class _FakeUpdatedDeployment(NamedTuple):
     name: str
 
 
-@dataclass(kw_only=True)
 class _RecordingDeployments:
-    app_name: str
-    creds: Any = None
-    calls: ClassVar[list[tuple[str, str, str, str]]] = []
+    def __init__(self, *, app_name: str, creds: Any = None) -> None:
+        self.app_name = app_name
+        self.creds = creds
 
-    def update_deployment(
-        self, *, deployment_id: str, app_version: str
-    ) -> _FakeUpdatedDeployment:
-        full_name = f"{self.app_name}/deployments/{deployment_id}"
-        self.calls.append(
-            (self.app_name, deployment_id, app_version, full_name)
-        )
-        return _FakeUpdatedDeployment(name=full_name)
+
+def _make_deployments_cls(
+    *, error: Exception | None = None
+) -> tuple[type[_RecordingDeployments], list[tuple[str, str, str, str]]]:
+    calls: list[tuple[str, str, str, str]] = []
+
+    class _BoundDeployments(_RecordingDeployments):
+        def update_deployment(
+            self, *, deployment_id: str, app_version: str
+        ) -> _FakeUpdatedDeployment:
+            full_name = f"{self.app_name}/deployments/{deployment_id}"
+            calls.append((self.app_name, deployment_id, app_version, full_name))
+            if error is not None:
+                raise error
+            return _FakeUpdatedDeployment(name=full_name)
+
+    return _BoundDeployments, calls
 
 
 def _forbid_api_call(*_args: Any, **_kwargs: Any) -> Any:
@@ -115,83 +187,64 @@ def _forbid_api_call(*_args: Any, **_kwargs: Any) -> Any:
 
 def _scenario_sha_mismatch(tmp_path: Path) -> argparse.Namespace:
     zip_path, _, _ = _make_archive_pair(tmp_path, override_sha="0" * 64)
-    return argparse.Namespace(
-        archive=str(zip_path),
-        to="my-app-display-name",
-        project_id="test-proj",
-        location="us",
-        overwrite=False,
-        create_version=False,
-        deployment=None,
-    )
+    return _archive_ns(zip_path)
 
 
 def _scenario_missing_descriptor(tmp_path: Path) -> argparse.Namespace:
     zip_path, _, _ = _make_archive_pair(tmp_path, write_descriptor=False)
-    return argparse.Namespace(
-        archive=str(zip_path),
-        to="my-app-display-name",
-        project_id="test-proj",
-        location="us",
-        overwrite=False,
-        create_version=False,
-        deployment=None,
-    )
+    return _archive_ns(zip_path)
 
 
 def _scenario_corrupted_descriptor(tmp_path: Path) -> argparse.Namespace:
     zip_path, desc_path, _ = _make_archive_pair(tmp_path)
     desc_path.write_text("{corrupted-json", encoding="utf-8")
-    return argparse.Namespace(
-        archive=str(zip_path),
-        to="my-app-display-name",
-        project_id="test-proj",
-        location="us",
-        overwrite=False,
-        create_version=False,
-        deployment=None,
-    )
-
-
-def _scenario_missing_archive(tmp_path: Path) -> argparse.Namespace:
-    missing_zip = tmp_path / "does_not_exist.zip"
-    return argparse.Namespace(
-        archive=str(missing_zip),
-        to="my-app-display-name",
-        project_id="test-proj",
-        location="us",
-        overwrite=False,
-        create_version=False,
-        deployment=None,
-    )
+    return _archive_ns(zip_path)
 
 
 def _scenario_draft_version_pin(tmp_path: Path) -> argparse.Namespace:
     zip_path, _, _ = _make_archive_pair(tmp_path, app_version="versions/-")
-    return argparse.Namespace(
-        archive=str(zip_path),
-        to="my-app-display-name",
-        project_id="test-proj",
-        location="us",
-        overwrite=False,
-        create_version=False,
-        deployment="prod-web",
+    return _archive_ns(zip_path, deployment="prod-web")
+
+
+def _scenario_bad_deployment(
+    tmp_path: Path, deployment: str
+) -> argparse.Namespace:
+    zip_path, _, _ = _make_archive_pair(
+        tmp_path, app_version=f"{_APP_NAME}/versions/v1"
     )
+    return _archive_ns(zip_path, deployment=deployment)
 
 
-def _scenario_deployment_without_archive(tmp_path: Path) -> argparse.Namespace:
+def _scenario_deployment_without_archive(
+    tmp_path: Path, deployment: str
+) -> argparse.Namespace:
     app_dir = tmp_path / "plain_app"
     app_dir.mkdir()
-    return argparse.Namespace(
-        app_dir=str(app_dir),
-        archive=None,
-        to="my-app-display-name",
-        project_id="test-proj",
-        location="us",
-        overwrite=False,
-        create_version=False,
-        deployment="prod-web",
-    )
+    return _archive_ns(None, app_dir=str(app_dir), deployment=deployment)
+
+
+_INVALID_ARCHIVE_CASES = [
+    pytest.param(
+        _scenario_sha_mismatch,
+        "SHA-256 mismatch",
+        id="sha256_mismatch",
+    ),
+    pytest.param(
+        _scenario_missing_descriptor,
+        "Artifact descriptor not found",
+        id="missing_descriptor",
+    ),
+    pytest.param(
+        _scenario_corrupted_descriptor,
+        "Expecting",
+        id="corrupted_descriptor",
+    ),
+    pytest.param(
+        lambda p: _archive_ns(p / "does_not_exist.zip"),
+        "Archive file not found",
+        id="missing_archive",
+    ),
+]
 
 
 def test_push_archive_uploads_verbatim_bytes_without_yaml_parsing(
@@ -208,15 +261,11 @@ def test_push_archive_uploads_verbatim_bytes_without_yaml_parsing(
     monkeypatch.setattr(yaml, "safe_load", _forbid_yaml)
     monkeypatch.setattr(yaml, "load", _forbid_yaml)
 
-    args = argparse.Namespace(
-        archive=str(zip_path),
-        overwrite=True,
-        create_version=False,
-        deployment=None,
-    )
+    args = _archive_ns(zip_path, overwrite=True)
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
     returned = archive_push.push_archive(
-        archive=str(zip_path),
-        apps_client=client,
+        prepared,
+        client,
         target_app_name=_APP_NAME,
         identifier=_APP_NAME,
         args=args,
@@ -234,85 +283,59 @@ def test_push_archive_uploads_verbatim_bytes_without_yaml_parsing(
 
 @pytest.mark.parametrize(
     ("setup_args", "expected_fragment"),
-    [
-        pytest.param(
-            _scenario_sha_mismatch,
-            "SHA-256 mismatch",
-            id="sha256_mismatch",
-        ),
-        pytest.param(
-            _scenario_missing_descriptor,
-            "Artifact descriptor not found",
-            id="missing_descriptor",
-        ),
-        pytest.param(
-            _scenario_corrupted_descriptor,
-            "Failed to push app:",
-            id="corrupted_descriptor",
-        ),
-        pytest.param(
-            _scenario_missing_archive,
-            "Archive file not found",
-            id="missing_archive",
-        ),
-    ],
+    _INVALID_ARCHIVE_CASES,
 )
-def test_push_archive_rejects_invalid_archive_before_import(
+def test_prepare_archive_push_rejects_invalid_archive(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
     setup_args: Callable[[Path], argparse.Namespace],
     expected_fragment: str,
 ) -> None:
     args = setup_args(tmp_path)
-    client = RecordingAppsClient(imported_app_name=_APP_NAME)
 
-    with pytest.raises(SystemExit) as exc_info:
-        archive_push.push_archive(
-            archive=args.archive,
-            apps_client=client,
-            target_app_name=_APP_NAME,
-            identifier=_APP_NAME,
-            args=args,
-        )
-
-    assert exc_info.value.code == 1
-    assert client.calls == []
-    assert client.uploaded_zips == []
-    assert expected_fragment in capsys.readouterr().out
+    with pytest.raises(
+        archive_push.ARCHIVE_PUSH_ERRORS, match=expected_fragment
+    ):
+        archive_push.prepare_archive_push(args.archive, args)
 
 
 @pytest.mark.parametrize(
     ("setup_args", "expected_fragment"),
     [
-        pytest.param(
-            _scenario_corrupted_descriptor,
-            "Failed to push app:",
-            id="corrupted_descriptor",
-        ),
-        pytest.param(
-            _scenario_missing_descriptor,
-            "Artifact descriptor not found",
-            id="missing_descriptor",
-        ),
-        pytest.param(
-            _scenario_sha_mismatch,
-            "SHA-256 mismatch",
-            id="sha256_mismatch",
-        ),
-        pytest.param(
-            _scenario_missing_archive,
-            "Archive file not found",
-            id="missing_archive",
-        ),
+        *_INVALID_ARCHIVE_CASES,
         pytest.param(
             _scenario_draft_version_pin,
             "versions/-",
             id="deployment_draft_version",
         ),
         pytest.param(
-            _scenario_deployment_without_archive,
+            lambda p: _scenario_bad_deployment(p, ""),
+            "non-empty",
+            id="deployment_empty",
+        ),
+        pytest.param(
+            lambda p: _scenario_bad_deployment(p, "   "),
+            "non-empty",
+            id="deployment_whitespace",
+        ),
+        pytest.param(
+            lambda p: _scenario_bad_deployment(p, f"{_APP_NAME}/deployments/"),
+            "Invalid --deployment",
+            id="deployment_trailing_slash",
+        ),
+        pytest.param(
+            lambda p: _scenario_bad_deployment(p, "/"),
+            "Invalid --deployment",
+            id="deployment_bare_slash",
+        ),
+        pytest.param(
+            lambda p: _scenario_deployment_without_archive(p, "prod-web"),
             "--deployment requires --archive",
             id="deployment_without_archive",
+        ),
+        pytest.param(
+            lambda p: _scenario_deployment_without_archive(p, ""),
+            "--deployment requires --archive",
+            id="deployment_empty_without_archive",
         ),
     ],
 )
@@ -345,15 +368,7 @@ def test_app_push_archive_dispatches_prepared_archive(
         lambda _ident, _args: (client, _APP_NAME, "Archive App"),
     )
 
-    args = argparse.Namespace(
-        archive=str(zip_path),
-        to="my-app-display-name",
-        project_id="test-proj",
-        location="us",
-        overwrite=True,
-        create_version=False,
-        deployment=None,
-    )
+    args = _archive_ns(zip_path, overwrite=True)
     returned = app_mod.app_push(args)
 
     assert returned == _APP_NAME
@@ -373,17 +388,16 @@ def test_push_archive_create_version_updates_descriptor(
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
     monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
 
-    args = argparse.Namespace(
-        archive=str(zip_path),
-        overwrite=False,
+    args = _archive_ns(
+        zip_path,
         create_version=True,
         version_name="release-1",
         version_description="automated archive push",
-        deployment=None,
     )
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
     archive_push.push_archive(
-        archive=str(zip_path),
-        apps_client=client,
+        prepared,
+        client,
         target_app_name=_APP_NAME,
         identifier=_APP_NAME,
         args=args,
@@ -396,26 +410,36 @@ def test_push_archive_create_version_updates_descriptor(
     assert updated.deployment is None
 
 
-def test_push_archive_deployment_with_create_version_pins_and_persists(
+def test_push_archive_deployment_with_create_version_pins_and_persists_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     zip_path, desc_path, _ = _make_archive_pair(tmp_path)
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
-    _RecordingDeployments.calls = []
+    dep_cls, dep_calls = _make_deployments_cls()
     monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
-    monkeypatch.setattr(archive_push, "Deployments", _RecordingDeployments)
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
 
-    args = argparse.Namespace(
-        archive=str(zip_path),
+    save_calls: list[Path] = []
+    orig_save = ArtifactDescriptor.save_json
+
+    def _counting_save(self: ArtifactDescriptor, path: Path) -> None:
+        save_calls.append(path)
+        orig_save(self, path)
+
+    monkeypatch.setattr(ArtifactDescriptor, "save_json", _counting_save)
+
+    args = _archive_ns(
+        zip_path,
         overwrite=True,
         create_version=True,
         version_name="release-2",
         version_description=None,
         deployment=f"{_APP_NAME}/deployments/prod-web",
     )
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
     archive_push.push_archive(
-        archive=str(zip_path),
-        apps_client=client,
+        prepared,
+        client,
         target_app_name=_APP_NAME,
         identifier=_APP_NAME,
         args=args,
@@ -423,49 +447,239 @@ def test_push_archive_deployment_with_create_version_pins_and_persists(
 
     expected_ver = f"{_APP_NAME}/versions/v1"
     expected_dep = f"{_APP_NAME}/deployments/prod-web"
-    assert _RecordingDeployments.calls == [
-        (_APP_NAME, "prod-web", expected_ver, expected_dep)
-    ]
+    assert dep_calls == [(_APP_NAME, "prod-web", expected_ver, expected_dep)]
+    assert save_calls == [desc_path]
     updated = ArtifactDescriptor.load_json(desc_path)
     assert updated.app_version == expected_ver
     assert updated.deployment == expected_dep
 
 
 @pytest.mark.parametrize(
-    "bad_version",
-    [None, "", "-", "versions/-", f"{_APP_NAME}/versions/-"],
+    ("bad_version", "expected_fragment"),
+    [
+        (None, "concrete app_version"),
+        ("", "concrete app_version"),
+        ("-", "versions/-"),
+        ("versions/-", "versions/-"),
+        (f"{_APP_NAME}/versions/-", "versions/-"),
+    ],
 )
 def test_push_archive_refuses_deployment_pin_without_concrete_version(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     bad_version: str | None,
+    expected_fragment: str,
 ) -> None:
     zip_path, _, _ = _make_archive_pair(tmp_path, app_version=bad_version)
-    client = RecordingAppsClient(imported_app_name=_APP_NAME)
-    _RecordingDeployments.calls = []
-    monkeypatch.setattr(archive_push, "Deployments", _RecordingDeployments)
+    dep_cls, dep_calls = _make_deployments_cls()
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
 
-    args = argparse.Namespace(
-        archive=str(zip_path),
-        overwrite=False,
-        create_version=False,
-        deployment="prod-web",
-    )
+    args = _archive_ns(zip_path, deployment="prod-web")
     with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+
+    assert exc_info.value.code == 1
+    assert dep_calls == []
+    assert expected_fragment in capsys.readouterr().out
+
+
+def test_push_archive_rejects_cross_app_descriptor_version_before_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, _, _ = _make_archive_pair(
+        tmp_path, app_version=f"{_APP_NAME}/versions/v1"
+    )
+    client = RecordingAppsClient(imported_app_name=_OTHER_APP_NAME)
+    dep_cls, dep_calls = _make_deployments_cls()
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+
+    args = _archive_ns(zip_path, deployment="prod-web", create_version=False)
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
+    with pytest.raises(ValueError, match="--create-version") as exc_info:
         archive_push.push_archive(
-            archive=str(zip_path),
-            apps_client=client,
-            target_app_name=_APP_NAME,
-            identifier=_APP_NAME,
+            prepared,
+            client,
+            target_app_name=_OTHER_APP_NAME,
+            identifier=_OTHER_APP_NAME,
             args=args,
         )
 
-    assert exc_info.value.code == 1
-    assert _RecordingDeployments.calls == []
+    assert "different app" in str(exc_info.value)
     assert client.calls == []
+    assert dep_calls == []
+
+
+def test_push_archive_rejects_cross_app_deployment_resource_before_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_OTHER_APP_NAME)
+    dep_cls, dep_calls = _make_deployments_cls()
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+
+    args = _archive_ns(
+        zip_path,
+        deployment=f"{_APP_NAME}/deployments/prod-web",
+        create_version=True,
+    )
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
+    with pytest.raises(ValueError, match="different app"):
+        archive_push.push_archive(
+            prepared,
+            client,
+            target_app_name=_OTHER_APP_NAME,
+            identifier=_OTHER_APP_NAME,
+            args=args,
+        )
+
+    assert client.calls == []
+    assert dep_calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_deployment",
+    ["", "   ", f"{_APP_NAME}/deployments/", "/"],
+)
+def test_push_archive_rejects_blank_or_malformed_deployment_before_import(
+    tmp_path: Path, bad_deployment: str
+) -> None:
+    zip_path, desc_path, zip_bytes = _make_archive_pair(
+        tmp_path, app_version=f"{_APP_NAME}/versions/v1"
+    )
+    prepared = archive_push.PreparedArchivePush(
+        app_content=zip_bytes,
+        desc_path=desc_path,
+        descriptor=ArtifactDescriptor.load_json(desc_path),
+        deployment=bad_deployment,
+        create_version=True,
+    )
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+
+    with pytest.raises(ValueError, match="--deployment"):
+        archive_push.push_archive(
+            prepared,
+            client,
+            target_app_name=_APP_NAME,
+            identifier=_APP_NAME,
+            args=_archive_ns(zip_path, deployment=bad_deployment),
+        )
+
+    assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("deployment", "create_version", "app_version", "expected_fragment"),
+    [
+        pytest.param(
+            "prod-web",
+            False,
+            f"{_APP_NAME}/versions/v1",
+            "--create-version",
+            id="new_app_without_create_version",
+        ),
+        pytest.param(
+            f"{_APP_NAME}/deployments/prod-web",
+            True,
+            None,
+            "importing a new app",
+            id="new_app_with_full_deployment_resource",
+        ),
+    ],
+)
+def test_push_archive_new_app_rejects_incompatible_deployment_before_import(
+    tmp_path: Path,
+    deployment: str,
+    create_version: bool,
+    app_version: str | None,
+    expected_fragment: str,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path, app_version=app_version)
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        deployment=deployment,
+        create_version=create_version,
+    )
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+
+    with pytest.raises(ValueError, match=expected_fragment):
+        archive_push.push_archive(
+            prepared,
+            client,
+            target_app_name=None,
+            identifier=None,
+            display_name="New App",
+            args=args,
+        )
+
+    assert client.calls == []
+
+
+def test_app_push_archive_handles_google_api_error_on_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(
+        imported_app_name=_APP_NAME,
+        import_error=GoogleAPIError("backend unavailable"),
+    )
+    monkeypatch.setattr(
+        app_mod,
+        "_resolve_app_args",
+        lambda _ident, _args: (client, _APP_NAME, "Archive App"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(_archive_ns(zip_path))
+
+    assert exc_info.value.code == 1
     out = capsys.readouterr().out
-    assert "concrete app_version" in out or "versions/-" in out
+    assert "Failed to push app:" in out
+    assert "backend unavailable" in out
+
+
+def test_app_push_archive_persists_version_when_deployment_pin_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, desc_path, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    dep_cls, dep_calls = _make_deployments_cls(
+        error=GoogleAPIError("deployment not found")
+    )
+    monkeypatch.setattr(
+        app_mod,
+        "_resolve_app_args",
+        lambda _ident, _args: (client, _APP_NAME, "Archive App"),
+    )
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+
+    args = _archive_ns(
+        zip_path,
+        create_version=True,
+        version_name="release-3",
+        deployment="prod-web",
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "Failed to push app:" in out
+    assert f"Uploaded archive to {_APP_NAME}" in out
+    assert "deployment not found" in out
+    assert len(dep_calls) == 1
+    persisted = ArtifactDescriptor.load_json(desc_path)
+    assert persisted.app_version == f"{_APP_NAME}/versions/v1"
+    assert persisted.deployment is None
 
 
 def test_ordinary_push_on_build_output_prints_hint_and_keeps_legacy_path(
@@ -474,35 +688,35 @@ def test_ordinary_push_on_build_output_prints_hint_and_keeps_legacy_path(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     clear_build_modules(monkeypatch)
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
 
-    app_dir = tmp_path / "built_app"
-    app_dir.mkdir()
-    (app_dir / ".cxas-build-output").write_text(
-        "cxas-build\n", encoding="utf-8"
-    )
-    (app_dir / "app.yaml").write_text(
-        "displayName: Built App\n"
-        "country: NO\n"
-        "variableDeclarations:\n"
-        "  - name: ENV\n"
-        "    schema:\n"
-        "      type: STRING\n"
-        "      default: '$env_var'\n",
-        encoding="utf-8",
-    )
-    (app_dir / "environment.json").write_text(
-        json.dumps(
-            {
-                "app": {
-                    "variableDeclarations": [
-                        {"name": "ENV", "schema": {"default": "prod"}}
-                    ]
-                }
-            }
-        ),
-        encoding="utf-8",
+    app_dir = _make_built_app_dir(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    returned = app_mod._app_push(
+        app_dir=str(app_dir),
+        apps_client=client,
+        display_name="Built App",
+        args=argparse.Namespace(overwrite=False, create_version=False),
     )
 
+    assert returned == _APP_NAME
+    assert _BUILD_HINT in capsys.readouterr().out
+    with zipfile.ZipFile(io.BytesIO(client.uploaded_zips[0])) as zf:
+        pushed_app = yaml.safe_load(zf.read("agent/app.yaml").decode("utf-8"))
+    # Legacy YAML 1.1 path is unchanged: NO is still coerced to False.
+    assert (type(pushed_app["country"]), pushed_app["country"]) == (bool, False)
+    assert loaded_build_modules() == []
+
+
+def test_ordinary_push_on_build_output_silent_when_flag_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clear_build_modules(monkeypatch)
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+
+    app_dir = _make_built_app_dir(tmp_path)
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
     returned = app_mod._app_push(
         app_dir=str(app_dir),
@@ -513,29 +727,21 @@ def test_ordinary_push_on_build_output_prints_hint_and_keeps_legacy_path(
 
     assert returned == _APP_NAME
     out = capsys.readouterr().out
-    assert (
-        "Note: detected 'cxas build' output (.cxas-build-output); for "
-        "deterministic packaged uploads, use 'cxas package' + "
-        "'cxas push --archive <zip>'."
-    ) in out
-    with zipfile.ZipFile(io.BytesIO(client.uploaded_zips[0])) as zf:
-        pushed_app = yaml.safe_load(zf.read("agent/app.yaml").decode("utf-8"))
-    # Legacy YAML 1.1 path is unchanged: NO is still coerced to False.
-    assert (type(pushed_app["country"]), pushed_app["country"]) == (bool, False)
-    assert loaded_build_modules() == []
+    assert BUILD_MARKER_FILE not in out
+    assert "cxas push --archive" not in out
 
 
 def test_push_cli_archive_and_deployment_flags_are_feature_gated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(_PROFILES_FLAG, raising=False)
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
     parser_off = cli_main.get_parser()
     with pytest.raises(SystemExit):
         parser_off.parse_args(["push", "--archive", "a.zip"])
     with pytest.raises(SystemExit):
         parser_off.parse_args(["push", "--deployment", "dep-1"])
 
-    monkeypatch.setenv(_PROFILES_FLAG, "1")
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
     parser_on = cli_main.get_parser()
     parsed = parser_on.parse_args(
         ["push", "--archive", "a.zip", "--deployment", "dep-1"]
@@ -544,26 +750,24 @@ def test_push_cli_archive_and_deployment_flags_are_feature_gated(
     assert parsed.deployment == "dep-1"
 
 
+@pytest.mark.parametrize("deployment", ["prod-web", ""])
 def test_ordinary_push_rejects_deployment_flag_without_archive(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    deployment: str,
 ) -> None:
     app_dir = tmp_path / "plain_app"
     app_dir.mkdir()
     (app_dir / "app.json").write_text(
         json.dumps({"displayName": "Plain App"}), encoding="utf-8"
     )
-    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
 
+    args = _archive_ns(None, app_dir=str(app_dir), deployment=deployment)
     with pytest.raises(SystemExit) as exc_info:
-        app_mod._app_push(
-            app_dir=str(app_dir),
-            apps_client=client,
-            display_name="Plain App",
-            args=argparse.Namespace(
-                overwrite=False, create_version=False, deployment="prod-web"
-            ),
-        )
+        app_mod.app_push(args)
 
     assert exc_info.value.code == 1
-    assert client.calls == []
     assert "--deployment requires --archive" in capsys.readouterr().out

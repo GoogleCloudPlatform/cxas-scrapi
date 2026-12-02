@@ -97,7 +97,10 @@ def app_package(args: argparse.Namespace) -> None:
     """Package a CES app directory into a deterministic ZIP archive."""
     raw_app_dir = Path(args.app_dir)
     raw_env_file = Path(args.env_file) if args.env_file else None
-    # Collapse ``..`` lexically so default ZIP naming uses the caller's path.
+    # ``os.path.abspath`` collapses ``..`` lexically while preserving a
+    # symlinked app-dir's caller basename; ``.parent.resolve()`` resolves any
+    # symlinked parent dirs so ``package_app_archive``'s no-symlink output-path
+    # guard succeeds.
     abs_app_dir = Path(os.path.abspath(raw_app_dir))
     zip_path = (
         Path(args.zip)

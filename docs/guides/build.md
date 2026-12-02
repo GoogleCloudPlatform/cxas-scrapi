@@ -161,7 +161,7 @@ directories verbatim), archives packaged for `cxas push --archive` via
 `cxas package` / `cxas build --zip` (`package_app_archive`) exclude hidden
 dotfiles/dot-directories (other than `.github/workflows` and
 `.cxas-build-manifest.json`), `__pycache__`, and `.pyc`/`.pyo` files, and reject
-manifest references targeting hidden dot paths. When ordinary `cxas push`
+manifest references targeting hidden dot paths. When `CXAS_EXPERIMENTAL_PROFILES` is enabled and ordinary `cxas push`
 detects a `cxas build` output directory (`.cxas-build-output`), it prints a hint
 to use `cxas package` + `cxas push --archive <zip>` for deterministic packaged
 uploads.

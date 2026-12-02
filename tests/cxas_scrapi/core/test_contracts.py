@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import json
 import operator
+import os
 from pathlib import Path
 from typing import Any
 
@@ -336,3 +337,23 @@ def test_artifact_descriptor_app_version_and_deployment_round_trip() -> None:
         ArtifactDescriptor.from_dict({**bare.to_dict(), "app_version": 123})
     with pytest.raises(ValueError, match="deployment"):
         ArtifactDescriptor.from_dict({**bare.to_dict(), "deployment": []})
+
+
+def test_save_json_writes_atomically_and_preserves_existing_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "artifact.json"
+    original = ArtifactDescriptor(zip_sha256="a" * 64)
+    original.save_json(target)
+    assert sorted(tmp_path.iterdir()) == [target]
+
+    def _fail_replace(_src: str | os.PathLike[str], _dst: Path) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    replacement = ArtifactDescriptor(zip_sha256="b" * 64)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        replacement.save_json(target)
+
+    assert ArtifactDescriptor.load_json(target) == original
+    assert sorted(tmp_path.iterdir()) == [target]

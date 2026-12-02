@@ -27,28 +27,29 @@ Verifies that with ``CXAS_EXPERIMENTAL_PROFILES`` unset:
 
 from __future__ import annotations
 
-import argparse
-import contextlib
-import importlib
-import io
 import json
 import os
 import subprocess
 import sys
 import zipfile
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
+from typing import TYPE_CHECKING
 
 import pytest
 
-if TYPE_CHECKING:
-    from types import ModuleType
+from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
+from tests.cxas_scrapi.cli.cli_helpers import (
+    CLI_HELPERS_PATH,
+    REPO_ROOT,
+    LintResult,
+)
 
-_PROFILES_FLAG = "CXAS_EXPERIMENTAL_PROFILES"
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-_HEAD_SRC = _REPO_ROOT / "src"
-_SCENARIOS_ROOT = _REPO_ROOT / "skill_eval" / "scenarios"
+if TYPE_CHECKING:
+    from pathlib import Path
+
+_HEAD_SRC = REPO_ROOT / "src"
+_SCENARIOS_ROOT = REPO_ROOT / "skill_eval" / "scenarios"
 _PULL_APP_NAME = "projects/parity-proj/locations/us/apps/parity-app"
+_MIN_SCENARIO_APPS = 11
 
 _SCENARIO_APP_DIRS: tuple[Path, ...] = tuple(
     sorted(
@@ -57,12 +58,6 @@ _SCENARIO_APP_DIRS: tuple[Path, ...] = tuple(
         if p.name in ("app.json", "app.yaml", "app.yml")
     )
 )
-
-
-class _LintResult(TypedDict):
-    returncode: int
-    stdout: str
-    stderr: str
 
 
 def _collect_tree_bytes(root: Path) -> dict[str, bytes]:
@@ -99,7 +94,9 @@ def _run_cli_isolated(
     pull_zip: Path | None = None,
     batch_lint: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
-    env = {k: v for k, v in os.environ.items() if k != _PROFILES_FLAG}
+    env = {
+        k: v for k, v in os.environ.items() if k != ENV_EXPERIMENTAL_PROFILES
+    }
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
         f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else str(src_dir)
@@ -107,7 +104,8 @@ def _run_cli_isolated(
     env["PYTHONWARNINGS"] = "ignore::FutureWarning"
     cmd = [
         sys.executable,
-        str(Path(__file__).resolve()),
+        str(CLI_HELPERS_PATH),
+        "cli",
         "--expect-src",
         str(src_dir),
     ]
@@ -129,8 +127,8 @@ def _run_cli_isolated(
 @pytest.fixture(scope="module")
 def scenario_lint_results(
     oracle_src_dir: Path,
-) -> tuple[dict[str, _LintResult], dict[str, _LintResult]]:
-    """Run ``cxas lint --json`` across all 11 scenarios once per codebase."""
+) -> tuple[dict[str, LintResult], dict[str, LintResult]]:
+    """Run ``cxas lint --json`` across all bundled scenario apps once per codebase."""
     app_args = [str(p) for p in _SCENARIO_APP_DIRS]
     base = _run_cli_isolated(oracle_src_dir, app_args, batch_lint=True)
     head = _run_cli_isolated(_HEAD_SRC, app_args, batch_lint=True)
@@ -189,12 +187,10 @@ def test_help_byte_identical_to_base(
     ids=[p.relative_to(_SCENARIOS_ROOT).as_posix() for p in _SCENARIO_APP_DIRS],
 )
 def test_lint_json_byte_identical_to_base_across_scenarios(
-    scenario_lint_results: tuple[
-        dict[str, _LintResult], dict[str, _LintResult]
-    ],
+    scenario_lint_results: tuple[dict[str, LintResult], dict[str, LintResult]],
     app_dir: Path,
 ) -> None:
-    assert len(_SCENARIO_APP_DIRS) == 11
+    assert len(_SCENARIO_APP_DIRS) >= _MIN_SCENARIO_APPS
     base_map, head_map = scenario_lint_results
     key = str(app_dir)
     assert head_map[key] == base_map[key]
@@ -241,115 +237,3 @@ def test_init_byte_identical_to_base(
     head_files = _collect_tree_bytes(head_dir)
     assert head_files == _collect_tree_bytes(base_dir)
     assert head_files
-
-
-class _FakeExportResponse(NamedTuple):
-    app_content: bytes
-
-
-class _FakeLro:
-    def __init__(self, app_content: bytes) -> None:
-        self._content = app_content
-        self.completed = False
-
-    def result(self) -> _FakeExportResponse:
-        self.completed = True
-        return _FakeExportResponse(self._content)
-
-
-def _install_stub_apps(zip_bytes: bytes) -> None:
-    app_mod = importlib.import_module("cxas_scrapi.cli.app")
-
-    class _StubApps:
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            self.creds = None
-            self.exported: list[tuple[str, str | None]] = []
-
-        def export_app(
-            self,
-            *,
-            app_name: str,
-            app_version: str | None = None,
-        ) -> _FakeLro:
-            self.exported.append((app_name, app_version))
-            return _FakeLro(zip_bytes)
-
-    app_mod.Apps = _StubApps
-
-
-def _parse_harness_args(
-    argv: list[str],
-) -> tuple[Path, Path | None, bool, list[str]]:
-    sep = argv.index("--")
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--expect-src", required=True)
-    parser.add_argument("--pull-zip")
-    parser.add_argument("--batch-lint", action="store_true")
-    ns = parser.parse_args(argv[:sep])
-    pull_zip = Path(ns.pull_zip).resolve() if ns.pull_zip else None
-    return (
-        Path(ns.expect_src).resolve(),
-        pull_zip,
-        ns.batch_lint,
-        argv[sep + 1 :],
-    )
-
-
-def _invoke_main_once(main_mod: ModuleType, cli_args: list[str]) -> int:
-    sys.argv = ["cxas", *cli_args]
-    try:
-        main_mod.main()
-    except SystemExit as exc:
-        code = exc.code
-        return code if isinstance(code, int) else (1 if code else 0)
-    return 0
-
-
-def _run_batch_lint(main_mod: ModuleType, app_dirs: list[str]) -> int:
-    results: dict[str, _LintResult] = {}
-    for app_dir in app_dirs:
-        out_buf, err_buf = io.StringIO(), io.StringIO()
-        with (
-            contextlib.redirect_stdout(out_buf),
-            contextlib.redirect_stderr(err_buf),
-        ):
-            rc = _invoke_main_once(main_mod, ["lint", "--json", app_dir])
-        results[app_dir] = {
-            "returncode": rc,
-            "stdout": out_buf.getvalue(),
-            "stderr": err_buf.getvalue(),
-        }
-    sys.stdout.write(json.dumps(results))
-    return 0
-
-
-def _run_harness(argv: list[str]) -> int:
-    expect_src, pull_zip, batch_lint, cli_args = _parse_harness_args(argv)
-    main_mod = importlib.import_module("cxas_scrapi.cli.main")
-    loaded_from = Path(main_mod.__file__).resolve()
-    if not loaded_from.is_relative_to(expect_src):
-        sys.stderr.write(
-            f"Harness loaded {loaded_from} instead of {expect_src}\n"
-        )
-        return 98
-
-    if pull_zip is not None:
-        _install_stub_apps(pull_zip.read_bytes())
-
-    exit_code = (
-        _run_batch_lint(main_mod, cli_args)
-        if batch_lint
-        else _invoke_main_once(main_mod, cli_args)
-    )
-
-    if any(
-        name == "cxas_scrapi.build" or name.startswith("cxas_scrapi.build.")
-        for name in sys.modules
-    ):
-        sys.stderr.write("ERROR: cxas_scrapi.build was imported!\n")
-        return 99
-    return exit_code
-
-
-if __name__ == "__main__":
-    raise SystemExit(_run_harness(sys.argv[1:]))
