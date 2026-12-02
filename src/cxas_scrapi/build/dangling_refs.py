@@ -57,10 +57,14 @@ _AGENT_REF_FIELDS = frozenset(
         AGENTS_DIR,
     }
 )
-_TOOL_REF_FIELDS = frozenset({"tool", TOOLS_DIR})
+_TOOL_REF_FIELDS = frozenset(
+    {"tool", TOOLS_DIR, "sourceToolName", "source_tool_name"}
+)
 _REF_OBJ_ID_KEYS: tuple[str, ...] = ("name", *DISPLAY_NAME_KEYS)
 _SKIPPED_TOP_DIRS = frozenset({"deployments", ".github"})
 _VAR_DECL_KEYS = frozenset({KEY_VAR_DECLS_CAMEL, "variable_declarations"})
+_MCP_TOOLSET_KEYS = frozenset({"mcpToolset", "mcp_toolset"})
+_TOOL_OVERRIDES_KEYS = frozenset({"toolOverrides", "tool_overrides"})
 _BRAND_VAR_PREFIX = "brand."
 
 
@@ -161,6 +165,45 @@ def _walk_var_decls(
             )
 
 
+def _walk_mcp_override_item(
+    item: Any, item_path: str, rel_path: Path, renderer: BuildRenderer
+) -> None:
+    if not isinstance(item, Mapping):
+        _walk_node(item, item_path, rel_path, renderer, is_app_root=False)
+        return
+    # McpToolOverride.tool names a remote MCP server tool, not a local
+    # tools/ resource.
+    for raw_k, val in item.items():
+        if raw_k != "tool":
+            _walk_mapping_entry(
+                raw_k,
+                val,
+                f"{item_path}.{raw_k}",
+                rel_path,
+                renderer,
+                is_app_root=False,
+            )
+
+
+def _walk_mcp_toolset(
+    mapping: Mapping[Any, Any],
+    child_path: str,
+    rel_path: Path,
+    renderer: BuildRenderer,
+) -> None:
+    for sub_k, sub_v in mapping.items():
+        sub_path = f"{child_path}.{sub_k}"
+        if sub_k in _TOOL_OVERRIDES_KEYS and isinstance(sub_v, list):
+            for idx, item in enumerate(sub_v):
+                _walk_mcp_override_item(
+                    item, f"{sub_path}[{idx}]", rel_path, renderer
+                )
+        else:
+            _walk_mapping_entry(
+                sub_k, sub_v, sub_path, rel_path, renderer, is_app_root=False
+            )
+
+
 def _walk_mapping_entry(
     raw_key: Any,
     val: Any,
@@ -174,6 +217,9 @@ def _walk_mapping_entry(
         return
     if is_app_root and raw_key in _VAR_DECL_KEYS and isinstance(val, list):
         _walk_var_decls(val, child_path, rel_path, renderer)
+        return
+    if raw_key in _MCP_TOOLSET_KEYS and isinstance(val, Mapping):
+        _walk_mcp_toolset(val, child_path, rel_path, renderer)
         return
     target = _ref_target_for_key(raw_key, renderer)
     if target is not None:

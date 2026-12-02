@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -67,6 +68,10 @@ __all__ = [
 DISPLAY_NAME_KEYS = ("displayName", "display_name")
 _IDENTITY_KEYS = frozenset({*DISPLAY_NAME_KEYS, "name"})
 _CANONICAL_IDENTITY_KEYS = ("name", DISPLAY_NAME_KEYS[0])
+_TOOL_CONTAINER_KEYS = frozenset(TOOL_NAME_CONTAINERS)
+_NAME_KEYS = frozenset({"name"})
+_ROOT_WATCHED_KEYS = _IDENTITY_KEYS | _TOOL_CONTAINER_KEYS
+_MAX_DYNAMIC_KEY_TAGS = 6
 # ``systemTool.name`` names the built-in system tool being wrapped, so it is
 # only used as an identity when the tool declares no displayName.
 _SYSTEM_TOOL_CONTAINERS = frozenset({"systemTool", "system_tool"})
@@ -93,7 +98,8 @@ def _prefix_error(path: Path, exc: Exception) -> BuildError:
         if isinstance(exc, ConditionalSyntaxError)
         else BuildError
     )
-    return err_cls(f"{path}: {exc}")
+    msg = str(exc)
+    return err_cls(msg if msg.startswith(f"{path}: ") else f"{path}: {msg}")
 
 
 def render_string_for_path(
@@ -128,7 +134,7 @@ def read_config_with_conditionals(
     path: Path, renderer: BuildRenderer | None = None
 ) -> Any:
     """Read a JSON or YAML config file, optionally evaluating conditionals."""
-    if renderer is None or path.suffix == ".json":
+    if renderer is None or path.suffix.lower() == ".json":
         return read_config_data(path)
     try:
         text = path.read_text("utf-8")
@@ -161,16 +167,37 @@ def _try_resolve_key_tokens(
     return raw_key
 
 
+def _find_container_name(
+    sub: Mapping[Any, Any], renderer: BuildRenderer | None
+) -> Any:
+    if renderer is None:
+        return sub.get("name")
+    found: Any = None
+    for sub_k, sub_v in sub.items():
+        if (
+            _try_resolve_key_tokens(sub_k, renderer) == "name"
+            and sub_v is not None
+        ):
+            found = sub_v
+    return found
+
+
 def _tool_container_names(
     data: Mapping[Any, Any],
+    renderer: BuildRenderer | None = None,
     render_val: Callable[[Any], Any] | None = None,
 ) -> tuple[tuple[str, Any], ...]:
-    containers: list[tuple[str, Any]] = []
-    for key in TOOL_NAME_CONTAINERS:
-        sub = data.get(key)
-        if isinstance(sub, Mapping) and (name := sub.get("name")) is not None:
-            containers.append((key, render_val(name) if render_val else name))
-    return tuple(containers)
+    found: dict[str, Any] = {}
+    for raw_k, sub in data.items():
+        key = _try_resolve_key_tokens(raw_k, renderer)
+        if (
+            isinstance(key, str)
+            and key in _TOOL_CONTAINER_KEYS
+            and isinstance(sub, Mapping)
+            and (name := _find_container_name(sub, renderer)) is not None
+        ):
+            found[key] = render_val(name) if render_val else name
+    return tuple((k, found[k]) for k in TOOL_NAME_CONTAINERS if k in found)
 
 
 def _extract_resource_identity(
@@ -189,7 +216,7 @@ def _extract_resource_identity(
         name=fields.get("name"),
         has_display_name=display_key in fields,
         display_name=fields.get(display_key),
-        tool_containers=_tool_container_names(data, render_val),
+        tool_containers=_tool_container_names(data, renderer, render_val),
     )
 
 
@@ -272,35 +299,49 @@ def _verify_yaml_dynamic_blocks(
 
 
 def _check_inline_dynamic_key(
-    raw_key: str, cfg_path: Path, renderer: BuildRenderer
+    raw_key: str,
+    cfg_path: Path,
+    renderer: BuildRenderer,
+    target_keys: frozenset[str],
 ) -> None:
-    dyn = next(
-        m.group(2)
-        for m in TAG_RE.finditer(raw_key)
-        if m.group(2) in DYNAMIC_COND_KINDS
+    dyn_tags = sorted(
+        {
+            (m.group(2), m.group(3))
+            for m in TAG_RE.finditer(raw_key)
+            if m.group(2) in DYNAMIC_COND_KINDS
+        }
     )
+    dyn = dyn_tags[0][0]
+    if len(dyn_tags) > _MAX_DYNAMIC_KEY_TAGS:
+        raise ConditionalSyntaxError(
+            f"{cfg_path}: {IDENTITY_COND_ERROR_TEMPLATE.format(dyn)}"
+        )
     try:
         vals = [
             renderer.with_predicates(
-                lambda _, v=flag: v, lambda _, v=flag: v
+                lambda a, t=truth: t.get(("AgentEnabled", a), False),
+                lambda a, t=truth: t.get(("ToolEnabled", a), False),
             ).eval_conditional_blocks(raw_key)[0]
-            for flag in (False, True)
+            for bits in itertools.product((False, True), repeat=len(dyn_tags))
+            for truth in (dict(zip(dyn_tags, bits, strict=True)),)
         ]
     except BuildError as exc:
         raise _prefix_error(cfg_path, exc) from exc
-    if any(
-        _try_resolve_key_tokens(v, renderer) in _IDENTITY_KEYS for v in vals
-    ):
+    if any(_try_resolve_key_tokens(v, renderer) in target_keys for v in vals):
         raise ConditionalSyntaxError(
             f"{cfg_path}: {IDENTITY_COND_ERROR_TEMPLATE.format(dyn)}"
         )
 
 
 def resolve_identity_key(
-    raw_key: Any, cfg_path: Path, renderer: BuildRenderer
+    raw_key: Any,
+    cfg_path: Path,
+    renderer: BuildRenderer,
+    *,
+    target_keys: frozenset[str] = _IDENTITY_KEYS,
 ) -> str | None:
-    """Resolve ``raw_key`` to a canonical identity field name, or ``None``."""
-    if raw_key in _IDENTITY_KEYS:
+    """Resolve ``raw_key`` to a matching key in ``target_keys``, or ``None``."""
+    if raw_key in target_keys:
         return str(raw_key)
     if not isinstance(raw_key, str) or (
         "@@" not in raw_key and "{@" not in raw_key
@@ -309,10 +350,10 @@ def resolve_identity_key(
     if not renderer.allow_resource_conditionals and any(
         m.group(2) in DYNAMIC_COND_KINDS for m in TAG_RE.finditer(raw_key)
     ):
-        _check_inline_dynamic_key(raw_key, cfg_path, renderer)
+        _check_inline_dynamic_key(raw_key, cfg_path, renderer, target_keys)
         return None
     rendered_key = render_string_for_path(renderer, raw_key, cfg_path)
-    return rendered_key if rendered_key in _IDENTITY_KEYS else None
+    return rendered_key if rendered_key in target_keys else None
 
 
 def _record_identity_ids(identity_key: str, val: Any, ids: set[str]) -> None:
@@ -360,6 +401,24 @@ def collect_raw_identity_ids(
     return ids
 
 
+def _extract_rendered_container_names(
+    container_key: str,
+    sub: Mapping[Any, Any],
+    cfg_path: Path,
+    renderer: BuildRenderer,
+    found: dict[str, Any],
+    all_pairs: list[tuple[str, Any]],
+) -> None:
+    for sub_k, sub_v in sub.items():
+        key = resolve_identity_key(
+            sub_k, cfg_path, renderer, target_keys=_NAME_KEYS
+        )
+        if key is not None and sub_v is not None:
+            rendered = renderer.render_data(sub_v)
+            found[container_key] = rendered
+            all_pairs.append((container_key, rendered))
+
+
 def _extract_rendered_config_identities(
     data: Mapping[Any, Any],
     cfg_path: Path,
@@ -370,42 +429,54 @@ def _extract_rendered_config_identities(
     identity key in file order; the last occurrence wins for the collapsed
     ``name``/``displayName`` identity (and thus the systemTool decision).
     """
-
-    def _render_val(val: Any) -> Any:
-        try:
-            return renderer.render_data(val)
-        except BuildError as exc:
-            raise _prefix_error(cfg_path, exc) from exc
-
     ids: set[str] = set()
     fields: ConfigMap = {}
+    found_containers: dict[str, Any] = {}
+    container_pairs: list[tuple[str, Any]] = []
     for raw_key, raw_val in data.items():
-        id_key = resolve_identity_key(raw_key, cfg_path, renderer)
-        if id_key is None:
-            continue
-        rendered_val = _render_val(raw_val)
-        fields[_canonical_identity_key(id_key)] = rendered_val
-        _record_identity_ids(id_key, rendered_val, ids)
-    containers = _tool_container_names(data, _render_val)
+        resolved = resolve_identity_key(
+            raw_key, cfg_path, renderer, target_keys=_ROOT_WATCHED_KEYS
+        )
+        if resolved in _IDENTITY_KEYS:
+            rendered_val = renderer.render_data(raw_val)
+            fields[_canonical_identity_key(resolved)] = rendered_val
+            _record_identity_ids(resolved, rendered_val, ids)
+        elif resolved is not None and isinstance(raw_val, Mapping):
+            _extract_rendered_container_names(
+                resolved,
+                raw_val,
+                cfg_path,
+                renderer,
+                found_containers,
+                container_pairs,
+            )
+    containers = tuple(
+        (k, found_containers[k])
+        for k in TOOL_NAME_CONTAINERS
+        if k in found_containers
+    )
     display_key = DISPLAY_NAME_KEYS[0]
     display = fields.get(display_key)
     if collection == TOOLS_DIR:
         has_display = isinstance(display, str) and bool(display)
-        ids.update(_container_identity_ids(containers, has_display=has_display))
-    ident = ResourceIdentity(
+        ids.update(
+            _container_identity_ids(
+                tuple(container_pairs), has_display=has_display
+            )
+        )
+    return ids, ResourceIdentity(
         has_name="name" in fields,
         name=fields.get("name"),
         has_display_name=display_key in fields,
         display_name=display,
         tool_containers=containers,
     )
-    return ids, ident
 
 
 def is_resource_config_file(rel_path: Path, collection: str) -> bool:
     """Return True if ``rel_path`` is a top-level or folder resource config."""
     if (
-        rel_path.suffix not in CONFIG_EXTENSIONS
+        rel_path.suffix.lower() not in CONFIG_EXTENSIONS
         or not rel_path.parts
         or rel_path.parts[0] != collection
     ):
@@ -416,10 +487,14 @@ def is_resource_config_file(rel_path: Path, collection: str) -> bool:
 
 
 def _resource_collection(rel_path: Path) -> str | None:
-    for col in (AGENTS_DIR, TOOLS_DIR):
-        if is_resource_config_file(rel_path, col):
-            return col
-    return None
+    return next(
+        (
+            col
+            for col in (AGENTS_DIR, TOOLS_DIR)
+            if is_resource_config_file(rel_path, col)
+        ),
+        None,
+    )
 
 
 def _check_rendered_identity_enabled(
@@ -479,22 +554,20 @@ def read_entry_identities(
     collection: str,
     *,
     allow_token_error: bool,
-) -> tuple[set[str], ResourceIdentity | None]:
-    """Read and render identity fields for a single resource config file."""
+) -> tuple[set[str], ResourceIdentity | None] | None:
+    """Read and render identity fields, or return ``None`` for OpenAPI docs."""
     try:
         data = read_config_with_conditionals(cfg_path, renderer)
         if is_openapi_schema_document(data):
-            return set(), None
+            return None
         if isinstance(data, Mapping):
             return _extract_rendered_config_identities(
                 data, cfg_path, renderer, collection
             )
         return set(), ResourceIdentity()
-    except ConditionalSyntaxError:
-        raise
-    except BuildError:
-        if not allow_token_error:
-            raise
+    except BuildError as exc:
+        if isinstance(exc, ConditionalSyntaxError) or not allow_token_error:
+            raise _prefix_error(cfg_path, exc) from exc
         return set(), None
 
 
@@ -516,8 +589,6 @@ def record_expected_identity_if_dynamic(
     ):
         return
     prelim = replace(renderer, allow_resource_conditionals=False)
-    _, expected = read_entry_identities(
-        path, prelim, col, allow_token_error=False
-    )
-    if expected is not None:
-        expected_resource_ids[rel_path] = expected
+    res = read_entry_identities(path, prelim, col, allow_token_error=False)
+    if res is not None and res[1] is not None:
+        expected_resource_ids[rel_path] = res[1]
