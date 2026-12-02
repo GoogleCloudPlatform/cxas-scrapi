@@ -24,6 +24,10 @@ from cxas_scrapi.build.app_config import KEY_ROOT_AGENT
 from cxas_scrapi.build.brand_variables import KEY_VAR_DECLS_CAMEL
 from cxas_scrapi.build.context import ENV_JSON_FILENAME
 from cxas_scrapi.build.resource_identity import DISPLAY_NAME_KEYS
+from cxas_scrapi.build.resource_pruning import (
+    CHILD_AGENT_KEYS,
+    CHILD_AGENT_LIST_KEYS,
+)
 from cxas_scrapi.build.template_engine import (
     AGENTS_DIR,
     TOOLS_DIR,
@@ -47,10 +51,8 @@ _AGENT_REF_FIELDS = frozenset(
         "entry_agent",
         "targetAgent",
         "target_agent",
-        "childAgent",
-        "child_agent",
-        "childAgents",
-        "child_agents",
+        *CHILD_AGENT_KEYS,
+        *CHILD_AGENT_LIST_KEYS,
         "agent",
         AGENTS_DIR,
     }
