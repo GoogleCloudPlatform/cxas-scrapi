@@ -42,16 +42,13 @@ from cxas_scrapi.build.manifests import (
 )
 from cxas_scrapi.build.resource_identity import collect_raw_identity_ids
 from cxas_scrapi.build.resource_pruning import (
-    find_entry_config,
+    iter_resource_entries,
     validate_entry_agent,
 )
 from cxas_scrapi.build.template_engine import AGENTS_DIR, matches_resource_ref
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import ProvenanceKind
-from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
-    CONFIG_EXTENSIONS,
-)
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -153,17 +150,6 @@ def _validate_existing_root_agent(
         )
 
 
-def _staged_agent_entry(entry: Path) -> tuple[str, Path] | None:
-    if entry.name.startswith("."):
-        return None
-    if entry.is_dir():
-        cfg = find_entry_config(entry)
-        return (entry.name, cfg) if cfg is not None else None
-    if entry.is_file() and entry.suffix.lower() in CONFIG_EXTENSIONS:
-        return entry.stem, entry
-    return None
-
-
 def _add_manifest_agent_names(
     manifest: Path, fallback_name: str, names: set[str]
 ) -> None:
@@ -181,9 +167,9 @@ def _collect_staged_agent_names(staging_dir: Path) -> frozenset[str]:
     if not agents_dir.is_dir():
         return frozenset()
     names: set[str] = set()
-    for entry in sorted(agents_dir.iterdir()):
-        if (item := _staged_agent_entry(entry)) is not None:
-            _add_manifest_agent_names(item[1], item[0], names)
+    for entry_id, cfg in iter_resource_entries(agents_dir):
+        if cfg is not None:
+            _add_manifest_agent_names(cfg, entry_id, names)
     return frozenset(names)
 
 

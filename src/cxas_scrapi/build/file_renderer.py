@@ -32,6 +32,7 @@ from cxas_scrapi.build.context import (
 )
 from cxas_scrapi.build.dangling_refs import check_dangling_pruned_refs
 from cxas_scrapi.build.resource_identity import (
+    NAME_KEYS,
     assert_rendered_resource_not_disabled,
     is_resource_config_file,
     read_config_with_conditionals,
@@ -46,7 +47,6 @@ from cxas_scrapi.build.resource_pruning import (
 )
 from cxas_scrapi.build.template_engine import (
     AGENTS_DIR,
-    IDENTITY_COND_ERROR_TEMPLATE,
     TOOLS_DIR,
     BuildRenderer,
     ConditionalSyntaxError,
@@ -73,40 +73,27 @@ __all__ = ["extract_app_resource_name", "render_single_file"]
 _GLOBAL_INSTRUCTION_FILE = Path("global_instruction.txt")
 _IDENTITY_BLOCK_TOKEN = "@@profile.identity_block@@"
 _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
-_APP_NAME_KEYS = frozenset({"name"})
-
-
-def _render_app_name_for_path(
-    raw_v: Any, app_path: Path, renderer: BuildRenderer
-) -> str | None:
-    try:
-        rendered = renderer.render_data(raw_v)
-    except ConditionalSyntaxError as exc:
-        msg = str(exc)
-        if not msg.startswith(f"{app_path}: "):
-            raise ConditionalSyntaxError(f"{app_path}: {msg}") from exc
-        raise
-    if not isinstance(rendered, str):
-        return None
-    return rendered.strip().rstrip("/") or None
 
 
 def _extract_app_name_from_mapping(
     data: Mapping[Any, Any], app_path: Path, renderer: BuildRenderer
 ) -> str | None:
-    app_name: str | None = None
+    app_name = ""
     for raw_k, raw_v in data.items():
+        val_str = raw_v if isinstance(raw_v, str) else ""
         try:
-            key = resolve_identity_key(
-                raw_k, app_path, renderer, target_keys=_APP_NAME_KEYS
-            )
-            if key is not None:
-                app_name = _render_app_name_for_path(raw_v, app_path, renderer)
+            if (
+                resolve_identity_key(
+                    raw_k, app_path, renderer, target_keys=NAME_KEYS
+                )
+                is not None
+            ):
+                app_name = render_string_for_path(renderer, val_str, app_path)
         except ConditionalSyntaxError:
             raise
         except BuildError:
-            continue
-    return app_name
+            pass
+    return app_name.strip().rstrip("/") or None
 
 
 def _read_app_name(app_path: Path, renderer: BuildRenderer) -> str | None:
@@ -125,14 +112,17 @@ def extract_app_resource_name(
     staging_dir: Path, renderer: BuildRenderer
 ) -> str | None:
     """Return the rendered ``app.{json,yaml,yml}`` ``name``, if present."""
-    resolved: str | None = None
-    for fname in APP_CONFIG_FILENAMES:
-        app_path = staging_dir / fname
-        if app_path.is_file():
-            name = _read_app_name(app_path, renderer)
-            if resolved is None and name is not None:
-                resolved = name
-    return resolved
+    names = {
+        f: n
+        for f in APP_CONFIG_FILENAMES
+        if (p := staging_dir / f).is_file()
+        and (n := _read_app_name(p, renderer))
+    }
+    if len(set(names.values())) > 1:
+        raise BuildError(
+            f"App configs declare conflicting 'name' values: {names}"
+        )
+    return next(iter(names.values()), None)
 
 
 def _assert_app_name_invariant(
@@ -149,8 +139,10 @@ def _assert_app_name_invariant(
         for f in APP_CONFIG_FILENAMES
     ):
         return
-    err = IDENTITY_COND_ERROR_TEMPLATE.format("AgentEnabled/ToolEnabled")
-    raise ConditionalSyntaxError(f"{rel_path}: {err}")
+    raise BuildError(
+        f"{rel_path}: rendered app name {rendered_name!r} differs from "
+        f"pre-pruning app name {ctx.renderer.app_resource_name!r}."
+    )
 
 
 def _prune_env_sections(
