@@ -22,10 +22,11 @@ import operator
 import os
 import stat
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from cxas_scrapi.core import artifact_lock as artifact_lock_mod
 from cxas_scrapi.core import contracts as contracts_mod
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
@@ -39,6 +40,9 @@ from cxas_scrapi.core.contracts import (
     SourceInfo,
     atomic_write_target,
 )
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 
 def test_build_manifest_golden_fixture_round_trip(tmp_path: Path) -> None:
@@ -312,9 +316,16 @@ def _internal_import_names(node: ast.AST) -> list[str]:
     return []
 
 
-def test_contracts_module_imports_nothing_from_cxas_scrapi() -> None:
-    assert contracts_mod.__file__ is not None
-    tree = ast.parse(Path(contracts_mod.__file__).read_text(encoding="utf-8"))
+@pytest.mark.parametrize(
+    "leaf_mod",
+    [contracts_mod, artifact_lock_mod],
+    ids=["contracts", "artifact_lock"],
+)
+def test_leaf_module_imports_nothing_from_cxas_scrapi(
+    leaf_mod: ModuleType,
+) -> None:
+    assert leaf_mod.__file__ is not None
+    tree = ast.parse(Path(leaf_mod.__file__).read_text(encoding="utf-8"))
     internal_imports = [
         name for node in ast.walk(tree) for name in _internal_import_names(node)
     ]

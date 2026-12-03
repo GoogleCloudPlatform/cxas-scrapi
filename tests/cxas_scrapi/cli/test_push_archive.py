@@ -23,7 +23,6 @@ import hashlib
 import io
 import json
 import os
-import tempfile
 import threading
 import zipfile
 from dataclasses import replace
@@ -64,16 +63,6 @@ _BUILD_HINT = (
     "deterministic packaged uploads, use 'cxas package' + "
     "'cxas push --archive <zip>'."
 )
-
-
-@pytest.fixture(autouse=True)
-def _isolate_lock_tmp(tmp_path: Path) -> Iterator[None]:
-    lock_tmp = tmp_path / "_locks"
-    lock_tmp.mkdir()
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("TMPDIR", str(lock_tmp))
-        mp.setattr(tempfile, "tempdir", str(lock_tmp))
-        yield
 
 
 _DEFAULT_NS: dict[str, Any] = {

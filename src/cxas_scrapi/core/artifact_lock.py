@@ -42,6 +42,7 @@ except ImportError:
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+# Shared temp lock-dir prefix kept in sync across packaging and push.
 _LOCK_DIR_PREFIX = "cxas-scrapi-package-locks"
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, tuple[threading.Lock, int]] = {}

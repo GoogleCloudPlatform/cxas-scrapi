@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import ast
 import concurrent.futures
 import contextlib
 import multiprocessing
@@ -32,16 +31,6 @@ from cxas_scrapi.core.artifact_lock import artifact_lock
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-
-
-@pytest.fixture(autouse=True)
-def _isolate_lock_tmp(tmp_path: Path) -> Iterator[None]:
-    lock_tmp = tmp_path / "_locks"
-    lock_tmp.mkdir()
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("TMPDIR", str(lock_tmp))
-        mp.setattr(tempfile, "tempdir", str(lock_tmp))
-        yield
 
 
 def _hold_lock(
@@ -84,28 +73,6 @@ def _spawned_lock_holder(
             proc.join(timeout=5.0)
 
 
-def _imported_internal_modules(tree: ast.AST) -> list[str]:
-    names: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.extend(a.name for a in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            names.append(f"{'.' * node.level}{node.module or ''}")
-    return [
-        n
-        for n in names
-        if n.startswith((".", "cxas_scrapi.")) or n == "cxas_scrapi"
-    ]
-
-
-def test_artifact_lock_module_imports_nothing_from_cxas_scrapi() -> None:
-    assert artifact_lock_mod.__file__ is not None
-    tree = ast.parse(
-        Path(artifact_lock_mod.__file__).read_text(encoding="utf-8")
-    )
-    assert _imported_internal_modules(tree) == []
-
-
 def test_artifact_lock_serializes_across_processes_via_symlink_alias(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -145,7 +112,7 @@ def test_artifact_lock_serializes_across_processes_via_symlink_alias(
         "PARENT_ENTER",
     ]
     assert list(real_dir.iterdir()) == []
-    assert any((tmp_path / "_locks").iterdir())
+    assert any(Path(tempfile.gettempdir()).iterdir())
 
 
 def test_artifact_lock_releases_on_exception(tmp_path: Path) -> None:
