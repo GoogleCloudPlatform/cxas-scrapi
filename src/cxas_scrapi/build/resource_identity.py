@@ -131,7 +131,10 @@ def read_yaml_with_conditionals(
 
 
 def read_config_with_conditionals(
-    path: Path, renderer: BuildRenderer | None = None
+    path: Path,
+    renderer: BuildRenderer | None = None,
+    *,
+    name_only: bool = False,
 ) -> Any:
     """Read a JSON or YAML config file, optionally evaluating conditionals."""
     if renderer is None or path.suffix.lower() == ".json":
@@ -148,7 +151,9 @@ def read_config_with_conditionals(
                 lambda _: False, lambda _: False
             ).eval_conditional_blocks(text)
             base_data = load_yaml_12(stripped, unique_keys=True)
-            _verify_yaml_dynamic_blocks(text, base_data, stripped, renderer)
+            _verify_yaml_dynamic_blocks(
+                text, base_data, stripped, renderer, name_only=name_only
+            )
         except (yaml.YAMLError, BuildError) as exc:
             raise _prefix_error(path, exc) from exc
         else:
@@ -204,23 +209,32 @@ def _extract_resource_identity(
     data: Mapping[Any, Any],
     renderer: BuildRenderer | None = None,
     render_val: Callable[[Any], Any] | None = None,
+    *,
+    name_only: bool = False,
 ) -> ResourceIdentity:
     fields: ConfigMap = {}
+    keys = _NAME_KEYS if name_only else _CANONICAL_IDENTITY_KEYS
     for raw_k, val in data.items():
         key = _canonical_identity_key(_try_resolve_key_tokens(raw_k, renderer))
-        if isinstance(key, str) and key in _CANONICAL_IDENTITY_KEYS:
+        if isinstance(key, str) and key in keys:
             fields[key] = render_val(val) if render_val else val
     display_key = DISPLAY_NAME_KEYS[0]
+    containers = (
+        () if name_only else _tool_container_names(data, renderer, render_val)
+    )
     return ResourceIdentity(
         has_name="name" in fields,
         name=fields.get("name"),
         has_display_name=display_key in fields,
         display_name=fields.get(display_key),
-        tool_containers=_tool_container_names(data, renderer, render_val),
+        tool_containers=containers,
     )
 
 
-def _duplicate_identity_count(text: str, renderer: BuildRenderer | None) -> int:
+def _duplicate_identity_count(
+    text: str, renderer: BuildRenderer | None, *, name_only: bool = False
+) -> int:
+    watched = _NAME_KEYS if name_only else _IDENTITY_KEYS
     with contextlib.suppress(yaml.YAMLError):
         root = yaml.compose(text, Loader=Yaml12SafeLoader)
         if isinstance(root, yaml.MappingNode):
@@ -229,7 +243,7 @@ def _duplicate_identity_count(text: str, renderer: BuildRenderer | None) -> int:
                 for key_node, _ in root.value
                 if isinstance(key_node, yaml.ScalarNode)
                 and (rk := _try_resolve_key_tokens(key_node.value, renderer))
-                in _IDENTITY_KEYS
+                in watched
             ]
             return len(keys) - len(set(keys))
     return 0
@@ -243,8 +257,10 @@ def _verify_branch_identity(
     base_dups: int,
     *,
     ignore_yaml_error: bool = False,
+    name_only: bool = False,
 ) -> None:
-    if _duplicate_identity_count(branch_text, renderer) > base_dups:
+    dups = _duplicate_identity_count(branch_text, renderer, name_only=name_only)
+    if dups > base_dups:
         raise ConditionalSyntaxError(
             IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
         )
@@ -257,14 +273,22 @@ def _verify_branch_identity(
                 IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
             )
         return
-    if _extract_resource_identity(branch_data, renderer) != base_ids:
+    if (
+        _extract_resource_identity(branch_data, renderer, name_only=name_only)
+        != base_ids
+    ):
         raise ConditionalSyntaxError(
             IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
         )
 
 
 def _verify_yaml_dynamic_blocks(
-    text: str, base_data: Any, stripped: str, renderer: BuildRenderer
+    text: str,
+    base_data: Any,
+    stripped: str,
+    renderer: BuildRenderer,
+    *,
+    name_only: bool = False,
 ) -> None:
     dyn_tags = sorted(
         {
@@ -276,11 +300,11 @@ def _verify_yaml_dynamic_blocks(
     if not dyn_tags:
         return
     base_ids = (
-        _extract_resource_identity(base_data, renderer)
+        _extract_resource_identity(base_data, renderer, name_only=name_only)
         if isinstance(base_data, Mapping)
         else ResourceIdentity()
     )
-    dups = _duplicate_identity_count(stripped, renderer)
+    dups = _duplicate_identity_count(stripped, renderer, name_only=name_only)
     for kind, arg in dyn_tags:
         single = renderer.with_predicates(
             lambda a, k=kind, t=arg: k == "AgentEnabled" and a == t,
@@ -288,7 +312,9 @@ def _verify_yaml_dynamic_blocks(
         )
         branch, _ = single.eval_conditional_blocks(text)
         if branch != stripped:
-            _verify_branch_identity(base_ids, kind, branch, renderer, dups)
+            _verify_branch_identity(
+                base_ids, kind, branch, renderer, dups, name_only=name_only
+            )
     all_on, _ = renderer.with_predicates(
         lambda _: True, lambda _: True
     ).eval_conditional_blocks(text)
@@ -300,6 +326,7 @@ def _verify_yaml_dynamic_blocks(
             renderer,
             dups,
             ignore_yaml_error=True,
+            name_only=name_only,
         )
 
 
