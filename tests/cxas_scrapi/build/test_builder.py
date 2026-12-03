@@ -1198,7 +1198,9 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
     (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
     reps = build_all(ws.core, ws.manifests, out_root, "prod")
-    assert len(reps) == 1
+    assert [(r.profile_id, r.channel) for r in reps] == [
+        ("profile_1", "DIGITAL_APP")
+    ]
     assert not (out_root / "profile_1/voice_telephony").exists()
     assert not (out_root / "profile_2").exists()
     assert (out_root / "profile_1/digital_app").is_dir()

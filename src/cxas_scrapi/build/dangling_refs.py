@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.build.app_config import KEY_ROOT_AGENT
 from cxas_scrapi.build.brand_variables import KEY_VAR_DECLS_CAMEL
-from cxas_scrapi.build.resource_identity import DISPLAY_NAME_KEYS
+from cxas_scrapi.build.resource_identity import RESOURCE_ID_KEYS
 from cxas_scrapi.build.resource_pruning import (
     CHILD_AGENT_KEYS,
     CHILD_AGENT_LIST_KEYS,
@@ -88,7 +88,6 @@ _ARBITRARY_PAYLOAD_KEYS = frozenset(
         "properties",
     }
 )
-_REF_OBJ_ID_KEYS: tuple[str, ...] = ("name", *DISPLAY_NAME_KEYS)
 _SKIPPED_TOP_DIRS = frozenset({"deployments", ".github"})
 _VAR_DECL_KEYS = frozenset({KEY_VAR_DECLS_CAMEL, "variable_declarations"})
 _MCP_TOOLSET_KEYS = frozenset({"mcpToolset", "mcp_toolset"})
@@ -137,7 +136,7 @@ class _RefChecker:
             )
 
     def _check_obj(self, item: Mapping[Any, Any], field_path: str) -> None:
-        for id_key in _REF_OBJ_ID_KEYS:
+        for id_key in RESOURCE_ID_KEYS:
             self.check_str(item.get(id_key), f"{field_path}.{id_key}")
 
     def _check_list_item(self, item: Any, item_path: str) -> None:
