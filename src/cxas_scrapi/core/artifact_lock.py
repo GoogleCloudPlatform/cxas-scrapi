@@ -42,6 +42,7 @@ except ImportError:
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+_LOCK_DIR_PREFIX = "cxas-scrapi-package-locks"
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 
@@ -54,7 +55,7 @@ def _artifact_lock_key(zip_path: Path | str) -> str:
 def _artifact_lock_dir() -> Path:
     uid = os.getuid() if hasattr(os, "getuid") else None
     dirname = (
-        f"cxas-scrapi-locks-{uid}" if uid is not None else "cxas-scrapi-locks"
+        f"{_LOCK_DIR_PREFIX}-{uid}" if uid is not None else _LOCK_DIR_PREFIX
     )
     lock_dir = Path(tempfile.gettempdir()) / dirname
     with contextlib.suppress(FileExistsError):
