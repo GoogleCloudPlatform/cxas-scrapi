@@ -1210,16 +1210,37 @@ def test_build_does_not_prune_flat_openapi_schema_as_a_tool(
     assert (rep.out_dir / "tools/api_tool/api_tool.json").is_file()
 
 
-def test_unpruned_channel_skips_collision_and_root_agent_survival_checks(
+def test_unpruned_channel_skips_collision_checks_and_validates_staged_root(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    # Duplicate displayNames across folders and a full-path rootAgent must
+    # Duplicate displayNames across folders and full/flat staged rootAgent refs
     # succeed on channels without disabled_agents / disabled_tools.
     ws.w("agents/dup_a/dup_a.json", {"displayName": "Shared Agent"})
     ws.w("agents/dup_b/dup_b.json", {"displayName": "Shared Agent"})
+    ws.w("agents/flat_root.yaml", "displayName: Flat Root\n")
     ws.w("tools/t_dup_a/t_dup_a.json", {"displayName": "Shared Tool"})
     ws.w("tools/t_dup_b/t_dup_b.json", {"displayName": "Shared Tool"})
+    ws.w(
+        "app.json",
+        {
+            "name": _APP,
+            "displayName": "Unpruned App",
+            "rootAgent": f"{_APP}/agents/default_agent",
+        },
+    )
+    rep = ws.build("out_unpruned", ch="DIGITAL_APP")
+    assert (
+        _rj(rep.out_dir / "app.json")["rootAgent"]
+        == f"{_APP}/agents/default_agent"
+    )
+    ws.w(
+        "app.json",
+        {"displayName": "Unpruned App", "rootAgent": "agents/flat_root"},
+    )
+    rep_flat = ws.build("out_unpruned_flat", ch="DIGITAL_APP")
+    assert _rj(rep_flat.out_dir / "app.json")["rootAgent"] == "agents/flat_root"
+    # Nonexistent rootAgent fails closed even on unpruned channels.
     ws.w(
         "app.json",
         {
@@ -1227,13 +1248,14 @@ def test_unpruned_channel_skips_collision_and_root_agent_survival_checks(
             "rootAgent": "projects/other/locations/us/apps/a/agents/ext_root",
         },
     )
-    rep = ws.build("out_unpruned", ch="DIGITAL_APP")
-    assert (
-        _rj(rep.out_dir / "app.json")["rootAgent"]
-        == "projects/other/locations/us/apps/a/agents/ext_root"
-    )
+    with pytest.raises(BuildError, match=r"does not match any staged agent"):
+        ws.build("out_unpruned_missing_root", ch="DIGITAL_APP")
     # Dynamic conditionals inside identity fields still fail closed even when
     # the channel has no disabled lists.
+    ws.w(
+        "app.json",
+        {"displayName": "Unpruned App", "rootAgent": "default_agent"},
+    )
     ws.w(
         "agents/dyn_bad/dyn_bad.json",
         {"displayName": (f"{_TS}Illegal{_TE}")},
@@ -1989,4 +2011,31 @@ def test_environment_json_enforces_dangling_ref_and_app_name_scoping(
     assert _rj(rep.out_dir / "environment.json")["tools"] == {
         cross_tool: {"url": "https://other"},
         "active_tool": {"url": "https://active"},
+    }
+
+
+def test_environment_json_verbatim_and_pruning_without_overrides(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.env_prod()
+    compact = (
+        '{"agents":{"pruned_agent_display":{"t":1},"default_agent":{"t":2}}}'
+    )
+    ws.w("environment.json", compact)
+    rep_dig = ws.build("out_env_verbatim", ch=_DIGITAL)
+    assert (
+        rep_dig.out_dir / "environment.json"
+    ).read_bytes() == compact.encode()
+    bm_dig = BuildManifest.load_json(rep_dig.out_dir / BUILD_MANIFEST_FILENAME)
+    assert {e.kind for e in bm_dig.provenance["environment.json"]} == {
+        ProvenanceKind.VERBATIM
+    }
+    rep_voice = ws.build("out_env_pruned", ch=_VOICE)
+    assert _rj(rep_voice.out_dir / "environment.json") == {
+        "agents": {"default_agent": {"t": 2}}
+    }
+    bm_v = BuildManifest.load_json(rep_voice.out_dir / BUILD_MANIFEST_FILENAME)
+    assert {e.kind for e in bm_v.provenance["environment.json"]} == {
+        ProvenanceKind.ENV
     }
