@@ -1780,10 +1780,11 @@ def test_unpruned_root_agent_rejects_docs_only_dir_and_accepts_uppercase_ext(
     ws.w(
         "agents/upper_agent/upper_agent.JSON", '{"displayName":"Upper Display"}'
     )
+    ws.w("agents/flat_upper.JSON", '{"displayName":"Flat Upper"}')
     ws.w("app.json", '{"displayName":"App","rootAgent":"docs_only"}')
     with pytest.raises(BuildError, match="does not match any staged agent"):
         ws.build("out_docs", ch=_DIGITAL)
-    for root in ("upper_agent", "Upper Display"):
+    for root in ("upper_agent", "Upper Display", "flat_upper"):
         ws.w("app.json", f'{{"displayName":"App","rootAgent":"{root}"}}')
         rep = ws.build(f"out_{root.replace(' ', '_')}", ch=_DIGITAL)
         assert _rj(rep.out_dir / "app.json")["rootAgent"] == root

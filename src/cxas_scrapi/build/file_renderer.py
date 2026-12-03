@@ -92,6 +92,7 @@ def _extract_app_name_from_mapping(
         except ConditionalSyntaxError:
             raise
         except BuildError:
+            # Defer token/parse errors until the full app config is rendered.
             pass
     return app_name.strip().rstrip("/") or None
 
@@ -439,9 +440,9 @@ def _render_extensionless_openapi(path: Path, ctx: StagingContext) -> bool:
             if is_json
             else read_yaml_with_conditionals(path, text, ctx.renderer)[0]
         )
-    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
-        if isinstance(exc, ConditionalSyntaxError):
-            raise
+    except ConditionalSyntaxError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
         return False
     if not is_openapi_schema_document(data):
         return False

@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DISPLAY_NAME_KEYS",
     "NAME_KEYS",
+    "RESOURCE_ID_KEYS",
     "ResourceIdentity",
     "assert_rendered_resource_not_disabled",
     "collect_raw_identity_ids",
@@ -67,8 +68,9 @@ __all__ = [
 ]
 
 DISPLAY_NAME_KEYS = ("displayName", "display_name")
+RESOURCE_ID_KEYS: tuple[str, ...] = ("name", *DISPLAY_NAME_KEYS)
 NAME_KEYS = frozenset({"name"})
-_IDENTITY_KEYS = frozenset({*DISPLAY_NAME_KEYS, "name"})
+_IDENTITY_KEYS = frozenset(RESOURCE_ID_KEYS)
 _CANONICAL_IDENTITY_KEYS = ("name", DISPLAY_NAME_KEYS[0])
 _TOOL_CONTAINER_KEYS = frozenset(TOOL_NAME_CONTAINERS)
 _ROOT_WATCHED_KEYS = _IDENTITY_KEYS | _TOOL_CONTAINER_KEYS
@@ -286,6 +288,17 @@ def _verify_branch_identity(
         )
 
 
+def _check_mapping_dynamic_keys(
+    node: yaml.MappingNode,
+    path: Path,
+    renderer: BuildRenderer,
+    target_keys: frozenset[str],
+) -> None:
+    for k, _ in node.value:
+        if isinstance(k, yaml.ScalarNode) and "{@" in k.value:
+            _check_inline_dynamic_key(k.value, path, renderer, target_keys)
+
+
 def _check_yaml_inline_dynamic_keys(
     text: str,
     path: Path,
@@ -298,25 +311,19 @@ def _check_yaml_inline_dynamic_keys(
         root = yaml.compose(text, Loader=Yaml12SafeLoader)
     if not isinstance(root, yaml.MappingNode):
         return
-    root_keys = NAME_KEYS if name_only else _ROOT_WATCHED_KEYS
-    keys = [
-        (k.value, root_keys)
-        for k, _ in root.value
-        if isinstance(k, yaml.ScalarNode) and "{@" in k.value
-    ]
-    if not name_only:
-        keys.extend(
-            (sk.value, NAME_KEYS)
-            for k, v in root.value
-            if isinstance(k, yaml.ScalarNode)
+    _check_mapping_dynamic_keys(
+        root, path, renderer, NAME_KEYS if name_only else _ROOT_WATCHED_KEYS
+    )
+    if name_only:
+        return
+    for k, v in root.value:
+        if (
+            isinstance(k, yaml.ScalarNode)
             and isinstance(v, yaml.MappingNode)
             and _try_resolve_key_tokens(k.value, renderer)
             in _TOOL_CONTAINER_KEYS
-            for sk, _ in v.value
-            if isinstance(sk, yaml.ScalarNode) and "{@" in sk.value
-        )
-    for raw_key, target_keys in keys:
-        _check_inline_dynamic_key(raw_key, path, renderer, target_keys)
+        ):
+            _check_mapping_dynamic_keys(v, path, renderer, NAME_KEYS)
 
 
 def _verify_yaml_dynamic_blocks(
