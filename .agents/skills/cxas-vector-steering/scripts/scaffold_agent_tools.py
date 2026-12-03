@@ -206,19 +206,9 @@ INTENT_EXCLUDED_TENANTS: dict[str, list[str]] = {pprint.pformat(excluded_tenants
 SUPPRESSED_INTENTS_BY_AGENT: dict[str, list[str]] = {pprint.pformat(suppressed_by_agent, width=88, sort_dicts=True)}
 
 SIMILARITY_THRESHOLD: float = {cfg.similarity_threshold}
+DISAMBIGUATION_DELTA: float = {cfg.disambiguation_delta}
+SECONDARY_MATCH_FLOOR_OFFSET: float = {cfg.secondary_match_floor_offset}
 SINGLE_MODE_MIN_CONFIDENCE: float = {cfg.single_mode_min_confidence}
-
-
-def _is_intent_allowed_for_tenant(intent_id: str, active_tenant: str) -> bool:
-    if not intent_id:
-        return False
-    allowed = INTENT_ALLOWED_TENANTS.get(intent_id)
-    if allowed and (not active_tenant or active_tenant not in allowed):
-        return False
-    excluded = INTENT_EXCLUDED_TENANTS.get(intent_id)
-    if excluded and active_tenant and active_tenant in excluded:
-        return False
-    return True
 
 
 def {fn_name}(query: str = "") -> dict[str, Any]:
@@ -247,13 +237,20 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
         zd_state = context.variables.get("_vector_steering_state")
         if not isinstance(zd_state, dict):
             zd_state = {{}}
+        else:
+            zd_state = dict(zd_state)
 
-        mode = str(zd_state.get("mode") or "")
-        active_tenant = str(context.variables.get("{tenant_var}", "") or "").strip().lower()
+        mode = str(zd_state.get("mode") or "").strip().lower()
+        active_tenant = str(context.variables.get({tenant_var!r}, "") or "").strip().lower()
+        session_id = str(getattr(context, "session_id", "") or "").strip()
 
         payload: dict[str, Any] = {{"query": clean_query}}
+        if mode in ("single", "multi"):
+            payload["mode"] = mode
         if active_tenant:
             payload["tenant_id"] = active_tenant
+        if session_id:
+            payload["session_id"] = session_id
 
         zd_state["last_query"] = clean_query
         res = tools.{toolset_call}(payload)
@@ -267,7 +264,9 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
 
         if data.get("status") == "error" or "error" in data or data.get("errorCode") == "INTERNAL":
             err_detail = str(data.get("error_code") or data.get("error") or "UPSTREAM_API_ERROR")
+            context.variables[{intent_var!r}] = ""
             zd_state["mode"] = ""
+            zd_state["previous_top_intents"] = []
             context.variables["_vector_steering_state"] = zd_state
             return {{
                 "intent": "unknown",
@@ -284,13 +283,17 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
 
         raw_matches = data.get("top_matches") or []
         filtered_matches: list[dict[str, Any]] = []
+        any_filtered = False
         for match in raw_matches:
             if not isinstance(match, dict):
+                any_filtered = True
                 continue
             m_intent = str(match.get("intent") or "").strip()
             if not m_intent or m_intent in suppressed_for_agent:
+                any_filtered = True
                 continue
             if not _is_intent_allowed_for_tenant(m_intent, active_tenant):
+                any_filtered = True
                 continue
             enriched = dict(match)
             enriched["intent_description"] = INTENT_DESCRIPTIONS.get(m_intent, "")
@@ -299,22 +302,40 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
         data["top_matches"] = filtered_matches
 
         resolved_intent = str(data.get("intent") or "unknown").strip()
-        if resolved_intent in suppressed_for_agent or not _is_intent_allowed_for_tenant(resolved_intent, active_tenant):
+        if resolved_intent != "unknown" and (
+            resolved_intent in suppressed_for_agent
+            or not _is_intent_allowed_for_tenant(resolved_intent, active_tenant)
+        ):
+            any_filtered = True
             resolved_intent = "unknown"
             data["intent"] = "unknown"
 
-        if len(filtered_matches) == 1 and float(filtered_matches[0].get("confidence", 0.0)) >= SIMILARITY_THRESHOLD:
-            resolved_intent = str(filtered_matches[0]["intent"])
-            data["intent"] = resolved_intent
-            data["confidence_score"] = float(filtered_matches[0]["confidence"])
-            data["is_match_found"] = True
-            data["requires_disambiguation"] = False
-        elif not filtered_matches:
+        if not filtered_matches:
             resolved_intent = "unknown"
             data["intent"] = "unknown"
             data["confidence_score"] = 0.0
             data["is_match_found"] = False
             data["requires_disambiguation"] = False
+        elif any_filtered:
+            best_conf = float(filtered_matches[0].get("confidence", 0.0))
+            is_match = best_conf >= SIMILARITY_THRESHOLD
+            needs_disambig = False
+            if is_match and len(filtered_matches) > 1:
+                second_conf = float(filtered_matches[1].get("confidence", 0.0))
+                score_diff = round(best_conf - second_conf, 4)
+                second_floor = max(0.0, SIMILARITY_THRESHOLD - SECONDARY_MATCH_FLOOR_OFFSET)
+                data["disambiguation_delta"] = score_diff
+                if score_diff < DISAMBIGUATION_DELTA and second_conf >= second_floor:
+                    needs_disambig = True
+            data["confidence_score"] = best_conf
+            data["is_match_found"] = is_match
+            data["requires_disambiguation"] = needs_disambig
+            if is_match and not needs_disambig:
+                resolved_intent = str(filtered_matches[0]["intent"])
+                data["intent"] = resolved_intent
+            else:
+                resolved_intent = "unknown"
+                data["intent"] = "unknown"
 
         if mode == "single":
             prior_candidates = set(zd_state.get("previous_top_intents") or [])
@@ -329,7 +350,7 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
 
             if chosen_match is not None:
                 resolved_intent = str(chosen_match["intent"])
-                context.variables["{intent_var}"] = resolved_intent
+                context.variables[{intent_var!r}] = resolved_intent
                 zd_state["no_match_count"] = 0
                 data["intent"] = resolved_intent
                 data["confidence_score"] = float(chosen_match.get("confidence", 0.0))
@@ -338,7 +359,7 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
                 data["processed_action"] = "INTENT_SET"
                 data["agent_action"] = f"INTENT_SET: Call update_intent with '{{resolved_intent}}'."
             else:
-                context.variables["{intent_var}"] = "unknown"
+                context.variables[{intent_var!r}] = ""
                 zd_state["no_match_count"] = int(zd_state.get("no_match_count", 0)) + 1
                 data["intent"] = "unknown"
                 data["is_match_found"] = False
@@ -353,13 +374,14 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
             needs_disambig = bool(data.get("requires_disambiguation", False))
 
             if is_match and not needs_disambig and resolved_intent and resolved_intent != "unknown":
-                context.variables["{intent_var}"] = resolved_intent
+                context.variables[{intent_var!r}] = resolved_intent
                 zd_state["no_match_count"] = 0
                 zd_state["mode"] = ""
                 zd_state["previous_top_intents"] = []
                 data["processed_action"] = "INTENT_SET"
                 data["agent_action"] = f"INTENT_SET: Call update_intent with '{{resolved_intent}}'."
             elif needs_disambig and filtered_matches:
+                context.variables[{intent_var!r}] = ""
                 zd_state["mode"] = "single"
                 zd_state["previous_top_intents"] = [str(m["intent"]) for m in filtered_matches]
                 data["processed_action"] = "DISAMBIGUATION_REQUIRED"
@@ -368,6 +390,7 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
                     "in top_matches and select via update_intent or ask one concise question."
                 )
             else:
+                context.variables[{intent_var!r}] = ""
                 zd_state["mode"] = ""
                 zd_state["previous_top_intents"] = []
                 zd_state["no_match_count"] = int(zd_state.get("no_match_count", 0)) + 1
@@ -381,8 +404,9 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
 
     except Exception as exc:
         print(f"Vector Steering {fn_name} unexpected error: {{exc}}")
-        context.variables["{transfer_flag_var}"] = True
-        context.variables["{transfer_reason_var}"] = "Intent Classifier Runtime Error"
+        context.variables[{intent_var!r}] = ""
+        context.variables[{transfer_flag_var!r}] = True
+        context.variables[{transfer_reason_var!r}] = "Intent Classifier Runtime Error"
         return {{
             "status": "error",
             "intent": "unknown",
@@ -393,23 +417,58 @@ def {fn_name}(query: str = "") -> dict[str, Any]:
             "processed_action": "ERROR_FALLBACK",
             "agent_action": "ERROR_FALLBACK: Apologize briefly and ask the customer to repeat.",
         }}
+
+
+def _is_intent_allowed_for_tenant(intent_id: str, active_tenant: str) -> bool:
+    if not intent_id:
+        return False
+    allowed = INTENT_ALLOWED_TENANTS.get(intent_id)
+    if allowed and (not active_tenant or active_tenant not in allowed):
+        return False
+    excluded = INTENT_EXCLUDED_TENANTS.get(intent_id)
+    if excluded and active_tenant and active_tenant in excluded:
+        return False
+    return True
 '''
 
 
 def build_update_intent_code(
-    cfg: VectorSteeringConfig, valid_intents: list[str]
+    cfg: VectorSteeringConfig,
+    catalog: dict[str, IntentSpec],
+    valid_intents: list[str],
 ) -> str:
     fn_name = cfg.agent_integration["update_intent_tool_name"]
     intent_var = cfg.agent_integration["intent_variable"]
+    tenant_var = cfg.agent_integration["tenant_variable"]
     sorted_intents = sorted(set(valid_intents))
+    allowed_tenants = {
+        k: v.allowed_tenants
+        for k, v in sorted(catalog.items())
+        if v.allowed_tenants
+    }
+    excluded_tenants = {
+        k: v.excluded_tenants
+        for k, v in sorted(catalog.items())
+        if v.excluded_tenants
+    }
+    suppressed_by_agent: dict[str, list[str]] = {}
+    for intent_id, spec in sorted(catalog.items()):
+        for agent_name in spec.suppress_in_agents:
+            suppressed_by_agent.setdefault(agent_name, []).append(intent_id)
 
     return f'''from typing import Any
 
 VALID_INTENTS: set[str] = {pprint.pformat(set(sorted_intents), width=88)}
 
+INTENT_ALLOWED_TENANTS: dict[str, list[str]] = {pprint.pformat(allowed_tenants, width=88, sort_dicts=True)}
+
+INTENT_EXCLUDED_TENANTS: dict[str, list[str]] = {pprint.pformat(excluded_tenants, width=88, sort_dicts=True)}
+
+SUPPRESSED_INTENTS_BY_AGENT: dict[str, list[str]] = {pprint.pformat(suppressed_by_agent, width=88, sort_dicts=True)}
+
 
 def {fn_name}({intent_var}: str = "") -> dict[str, Any]:
-    """Updates `{intent_var}` with strict allowlist anti-hallucination validation.
+    """Updates `{intent_var}` with strict allowlist & tenant/agent validation.
 
     Args:
         {intent_var} (str): Canonical intent identifier from `top_matches`.
@@ -422,9 +481,11 @@ def {fn_name}({intent_var}: str = "") -> dict[str, Any]:
         zd_state = context.variables.get("_vector_steering_state")
         if not isinstance(zd_state, dict):
             zd_state = {{}}
+        else:
+            zd_state = dict(zd_state)
 
         if not cleaned or cleaned.lower() in ("null", "none"):
-            context.variables["{intent_var}"] = ""
+            context.variables[{intent_var!r}] = ""
             zd_state["mode"] = ""
             zd_state["previous_top_intents"] = []
             context.variables["_vector_steering_state"] = zd_state
@@ -444,7 +505,20 @@ def {fn_name}({intent_var}: str = "") -> dict[str, Any]:
                 ),
             }}
 
-        context.variables["{intent_var}"] = cleaned
+        active_tenant = str(context.variables.get({tenant_var!r}, "") or "").strip().lower()
+        calling_agent = str(getattr(context, "agent_name", "") or "")
+        suppressed_for_agent = set(SUPPRESSED_INTENTS_BY_AGENT.get(calling_agent, []))
+        if cleaned in suppressed_for_agent or not _is_intent_allowed_for_tenant(cleaned, active_tenant):
+            return {{
+                "status": "rejected",
+                "message": f"Intent '{{cleaned}}' is not permitted for the active tenant or agent.",
+                "agent_action": (
+                    f"INTENT_ACCESS_DENIED: '{{cleaned}}' is not available for this caller. "
+                    "Ask the customer how else you can help."
+                ),
+            }}
+
+        context.variables[{intent_var!r}] = cleaned
         zd_state["mode"] = ""
         zd_state["previous_top_intents"] = []
         zd_state["no_match_count"] = 0
@@ -462,6 +536,18 @@ def {fn_name}({intent_var}: str = "") -> dict[str, Any]:
             "status": "error",
             "agent_action": "UPDATE_INTENT_ERROR: Retry or ask the user to confirm.",
         }}
+
+
+def _is_intent_allowed_for_tenant(intent_id: str, active_tenant: str) -> bool:
+    if not intent_id:
+        return False
+    allowed = INTENT_ALLOWED_TENANTS.get(intent_id)
+    if allowed and (not active_tenant or active_tenant not in allowed):
+        return False
+    excluded = INTENT_EXCLUDED_TENANTS.get(intent_id)
+    if excluded and active_tenant and active_tenant in excluded:
+        return False
+    return True
 '''
 
 
@@ -510,29 +596,76 @@ def build_variable_declarations(
     ]
 
 
-def build_tool_tests_yaml(cfg: VectorSteeringConfig, sample_intent: str) -> str:
+def build_tool_tests_yaml(
+    cfg: VectorSteeringConfig,
+    sample_intent: str,
+    *,
+    restricted_intent: str | None = None,
+) -> str:
     update_fn = cfg.agent_integration["update_intent_tool_name"]
     intent_var = cfg.agent_integration["intent_variable"]
-    test_suite = {
-        "tests": [
+    tenant_var = cfg.agent_integration["tenant_variable"]
+    tests: list[dict[str, Any]] = [
+        {
+            "name": "update_intent_accepts_valid_canonical_intent",
+            "tool": update_fn,
+            "args": {intent_var: sample_intent},
+            "expectations": {
+                "response": [
+                    {
+                        "path": "$.result.status",
+                        "operator": "equals",
+                        "value": "success",
+                    },
+                    {
+                        "path": "$.result.intent",
+                        "operator": "equals",
+                        "value": sample_intent,
+                    },
+                ],
+                "variables": [
+                    {
+                        "path": f"$.{intent_var}",
+                        "operator": "equals",
+                        "value": sample_intent,
+                    }
+                ],
+            },
+        },
+        {
+            "name": "update_intent_rejects_hallucinated_intent",
+            "tool": update_fn,
+            "args": {intent_var: "invented_hallucinated_intent_xyz"},
+            "expectations": {
+                "response": [
+                    {
+                        "path": "$.result.status",
+                        "operator": "equals",
+                        "value": "rejected",
+                    }
+                ]
+            },
+        },
+    ]
+    if restricted_intent:
+        tests.append(
             {
-                "name": "update_intent_accepts_valid_canonical_intent",
+                "name": "update_intent_rejects_disallowed_tenant_intent",
                 "tool": update_fn,
-                "args": {intent_var: sample_intent},
-                "expected_output": {
-                    "status": "success",
-                    "intent": sample_intent,
+                "args": {intent_var: restricted_intent},
+                "variables": {tenant_var: "unauthorized_tenant"},
+                "expectations": {
+                    "response": [
+                        {
+                            "path": "$.result.status",
+                            "operator": "equals",
+                            "value": "rejected",
+                        }
+                    ]
                 },
-            },
-            {
-                "name": "update_intent_rejects_hallucinated_intent",
-                "tool": update_fn,
-                "args": {intent_var: "invented_hallucinated_intent_xyz"},
-                "expected_output": {"status": "rejected"},
-            },
-        ]
-    }
-    return yaml.safe_dump(test_suite, sort_keys=False)
+            }
+        )
+    return yaml.safe_dump({"tests": tests}, sort_keys=False)
 
 
 ALLOWED_ROUTING_MODES = (
@@ -710,7 +843,7 @@ def _extract_latest_user_text(callback_context: CallbackContext) -> str:
 
 
 def _hide_classifier_tools(llm_request: LlmRequest) -> None:
-    """Hides vector retrieval tools from Gemini so the model never wastes a turn calling them."""
+    """Hides vector retrieval tools (and raw agent transfers when deterministically routed)."""
     config = getattr(llm_request, "config", None)
     if not config or not getattr(config, "tools", None) or not hasattr(config, "hide_tool"):
         return
@@ -721,9 +854,15 @@ def _hide_classifier_tools(llm_request: LlmRequest) -> None:
     for tool_group in config.tools:
         for func_decl in getattr(tool_group, "function_declarations", None) or []:
             f_name = getattr(func_decl, "name", "") or ""
-            if f_name and f_name not in excluded and (
+            if not f_name or f_name in excluded:
+                continue
+            is_raw_transfer = bool(INTENT_TARGET_AGENTS) and (
+                f_name == "transfer_to_agent" or f_name.startswith("transfer_to_")
+            )
+            if (
                 f_name in _HIDDEN_TOOL_NAMES
                 or f_name.startswith("{toolset_name}")
+                or is_raw_transfer
             ):
                 config.hide_tool(f_name)
 
@@ -764,6 +903,19 @@ def _append_candidates_to_instruction(
     parts[0].text = current_text + block
 
 
+def _is_post_tool_followup(llm_request: LlmRequest) -> bool:
+    """Returns True when llm_request is a post-tool follow-up pass on the same turn."""
+    contents = getattr(llm_request, "contents", None)
+    if not contents:
+        return False
+    last_msg = contents[-1]
+    parts = getattr(last_msg, "parts", None) or []
+    for part in parts:
+        if getattr(part, "function_response", None) is not None:
+            return True
+    return str(getattr(last_msg, "role", "") or "").lower() == "tool"
+
+
 def before_model_callback(
     callback_context: CallbackContext, llm_request: LlmRequest
 ) -> Optional[LlmResponse]:
@@ -780,22 +932,40 @@ def before_model_callback(
     zd_state = state.get("_vector_steering_state")
     if not isinstance(zd_state, dict):
         zd_state = {{}}
+    else:
+        zd_state = dict(zd_state)
 
-    # Avoid duplicate vector calls on follow-up model turns within the same utterance
+    # Only reuse cached results on post-tool follow-up model passes within the
+    # same turn (preventing stale cache hits when a user repeats text on a new turn).
     cached_query = zd_state.get("last_callback_query")
     cached_result = zd_state.get("last_callback_result")
-    if cached_query == user_text and isinstance(cached_result, dict):
+    has_contents = bool(getattr(llm_request, "contents", None))
+    is_same_turn_followup = (
+        _is_post_tool_followup(llm_request) if has_contents else True
+    )
+    if (
+        is_same_turn_followup
+        and cached_query == user_text
+        and isinstance(cached_result, dict)
+    ):
         # Once update_intent resolves a canonical intent (in either callback_fast_route
         # or callback_inject), transfer deterministically to avoid an extra steering LLM call!
-        current_intent = str(state.get("{intent_var}") or "").strip()
+        current_intent = str(state.get({intent_var!r}) or "").strip()
         if current_intent and current_intent != "unknown":
             target_agent = INTENT_TARGET_AGENTS.get(current_intent)
             if target_agent:
+                zd_state["last_callback_query"] = ""
+                zd_state["last_callback_result"] = {{}}
+                state["_vector_steering_state"] = zd_state
                 return LlmResponse.from_parts(
                     parts=[Part.from_agent_transfer(agent=target_agent)]
                 )
         _append_candidates_to_instruction(llm_request, cached_result)
         return None
+
+    # Fresh user utterance: clear stale Intent before invoking vector lookup
+    # while preserving `_vector_steering_state` (e.g. Turn-2 `mode="single"`).
+    state[{intent_var!r}] = ""
 
     try:
         raw_res = tools.{cls_tool_name}({{"query": user_text}})
@@ -813,6 +983,29 @@ def before_model_callback(
         print(f"Vector Steering callback error: {{exc}}")
         return None
 
+    # Re-read `_vector_steering_state` AFTER intent_classifier executes so we
+    # never clobber `mode="single"`, `previous_top_intents`, or `no_match_count`.
+    zd_state = state.get("_vector_steering_state")
+    if not isinstance(zd_state, dict):
+        zd_state = {{}}
+    else:
+        zd_state = dict(zd_state)
+
+    action = str(result.get("processed_action") or "")
+    resolved_intent = str(result.get("intent") or "unknown").strip()
+
+    if action == "INTENT_SET" and resolved_intent and resolved_intent != "unknown":
+        state[{intent_var!r}] = resolved_intent
+        if FAST_ROUTE_ENABLED:
+            target_agent = INTENT_TARGET_AGENTS.get(resolved_intent)
+            if target_agent:
+                zd_state["last_callback_query"] = ""
+                zd_state["last_callback_result"] = {{}}
+                state["_vector_steering_state"] = zd_state
+                return LlmResponse.from_parts(
+                    parts=[Part.from_agent_transfer(agent=target_agent)]
+                )
+
     zd_state["last_callback_query"] = user_text
     zd_state["last_callback_result"] = {{
         "processed_action": result.get("processed_action", "NO_MATCH"),
@@ -820,18 +1013,6 @@ def before_model_callback(
         "top_matches": (result.get("top_matches") or [])[:3],
     }}
     state["_vector_steering_state"] = zd_state
-
-    action = str(result.get("processed_action") or "")
-    resolved_intent = str(result.get("intent") or "unknown").strip()
-
-    if action == "INTENT_SET" and resolved_intent and resolved_intent != "unknown":
-        state["{intent_var}"] = resolved_intent
-        if FAST_ROUTE_ENABLED:
-            target_agent = INTENT_TARGET_AGENTS.get(resolved_intent)
-            if target_agent:
-                return LlmResponse.from_parts(
-                    parts=[Part.from_agent_transfer(agent=target_agent)]
-                )
 
     _append_candidates_to_instruction(llm_request, result)
     return None
@@ -880,6 +1061,8 @@ INTENT_EXCLUDED_TENANTS: dict[str, list[str]] = {pprint.pformat(excluded_tenants
 VALID_INTENTS: set[str] = {pprint.pformat(set(sorted_valid), width=88)}
 
 SIMILARITY_THRESHOLD: float = {cfg.similarity_threshold}
+DISAMBIGUATION_DELTA: float = {cfg.disambiguation_delta}
+SECONDARY_MATCH_FLOOR_OFFSET: float = {cfg.secondary_match_floor_offset}
 SINGLE_MODE_MIN_CONFIDENCE: float = {cfg.single_mode_min_confidence}
 DEFAULT_CLASSIFIER_URL: str = {server_url!r}
 
@@ -931,14 +1114,25 @@ def {cls_fn}(query: str = "", tool_context: Any = None) -> dict[str, Any]:
 
     state = getattr(tool_context, "state", {{}}) if tool_context is not None else {{}}
     zd_state = dict(state.get("_vector_steering_state") or {{}})
-    active_tenant = str(state.get("{tenant_var}", "") or "").strip().lower()
+    mode = str(zd_state.get("mode") or "").strip().lower()
+    active_tenant = str(state.get({tenant_var!r}, "") or "").strip().lower()
+    session_id = str(getattr(tool_context, "session_id", "") or "").strip()
 
     try:
         payload: dict[str, Any] = {{"query": clean_query}}
+        if mode in ("single", "multi"):
+            payload["mode"] = mode
         if active_tenant:
             payload["tenant_id"] = active_tenant
+        if session_id:
+            payload["session_id"] = session_id
+        zd_state["last_query"] = clean_query
         data = dict(_invoke_classifier_endpoint(payload) or {{}})
     except Exception as exc:
+        state[{intent_var!r}] = ""
+        zd_state["mode"] = ""
+        zd_state["previous_top_intents"] = []
+        state["_vector_steering_state"] = zd_state
         return {{
             "status": "error",
             "intent": "unknown",
@@ -946,38 +1140,104 @@ def {cls_fn}(query: str = "", tool_context: Any = None) -> dict[str, Any]:
             "agent_action": f"CLASSIFIER_UNAVAILABLE ({{type(exc).__name__}}): Ask user to clarify.",
         }}
 
+    raw_matches = data.get("top_matches") or []
     filtered: list[dict[str, Any]] = []
-    for match in data.get("top_matches") or []:
+    any_filtered = False
+    for match in raw_matches:
+        if not isinstance(match, dict):
+            any_filtered = True
+            continue
         m_intent = str(match.get("intent") or "").strip()
         if m_intent and _is_intent_allowed_for_tenant(m_intent, active_tenant):
             enriched = dict(match)
             enriched["intent_description"] = INTENT_DESCRIPTIONS.get(m_intent, "")
             filtered.append(enriched)
+        else:
+            any_filtered = True
 
     data["top_matches"] = filtered
     resolved = str(data.get("intent") or "unknown").strip()
-    if not _is_intent_allowed_for_tenant(resolved, active_tenant):
+    if resolved != "unknown" and not _is_intent_allowed_for_tenant(resolved, active_tenant):
+        any_filtered = True
         resolved = "unknown"
         data["intent"] = "unknown"
 
-    if len(filtered) == 1 and float(filtered[0].get("confidence", 0.0)) >= SIMILARITY_THRESHOLD:
-        resolved = str(filtered[0]["intent"])
-        data["intent"] = resolved
-        data["is_match_found"] = True
+    if not filtered:
+        resolved = "unknown"
+        data["intent"] = "unknown"
+        data["confidence_score"] = 0.0
+        data["is_match_found"] = False
         data["requires_disambiguation"] = False
+    elif any_filtered:
+        best_conf = float(filtered[0].get("confidence", 0.0))
+        is_match = best_conf >= SIMILARITY_THRESHOLD
+        needs_disambig = False
+        if is_match and len(filtered) > 1:
+            second_conf = float(filtered[1].get("confidence", 0.0))
+            score_diff = round(best_conf - second_conf, 4)
+            second_floor = max(0.0, SIMILARITY_THRESHOLD - SECONDARY_MATCH_FLOOR_OFFSET)
+            data["disambiguation_delta"] = score_diff
+            if score_diff < DISAMBIGUATION_DELTA and second_conf >= second_floor:
+                needs_disambig = True
+        data["confidence_score"] = best_conf
+        data["is_match_found"] = is_match
+        data["requires_disambiguation"] = needs_disambig
+        if is_match and not needs_disambig:
+            resolved = str(filtered[0]["intent"])
+            data["intent"] = resolved
+        else:
+            resolved = "unknown"
+            data["intent"] = "unknown"
 
-    if data.get("is_match_found") and not data.get("requires_disambiguation") and resolved != "unknown":
-        state["{intent_var}"] = resolved
+    if mode == "single":
+        prior_candidates = set(zd_state.get("previous_top_intents") or [])
+        chosen_match = None
+        for m in filtered:
+            if m["intent"] in prior_candidates and float(m.get("confidence", 0.0)) >= SINGLE_MODE_MIN_CONFIDENCE:
+                chosen_match = m
+                break
+        if chosen_match is None and filtered:
+            if float(filtered[0].get("confidence", 0.0)) >= SINGLE_MODE_MIN_CONFIDENCE:
+                chosen_match = filtered[0]
+
+        if chosen_match is not None:
+            resolved = str(chosen_match["intent"])
+            state[{intent_var!r}] = resolved
+            zd_state["no_match_count"] = 0
+            data["intent"] = resolved
+            data["confidence_score"] = float(chosen_match.get("confidence", 0.0))
+            data["is_match_found"] = True
+            data["requires_disambiguation"] = False
+            data["processed_action"] = "INTENT_SET"
+            data["agent_action"] = f"INTENT_SET: Call {upd_fn} with '{{resolved}}'."
+        else:
+            state[{intent_var!r}] = ""
+            zd_state["no_match_count"] = int(zd_state.get("no_match_count", 0)) + 1
+            data["intent"] = "unknown"
+            data["is_match_found"] = False
+            data["requires_disambiguation"] = False
+            data["processed_action"] = "NO_MATCH"
+            data["agent_action"] = "NO_MATCH: Ask the user to clarify their request."
+        zd_state["mode"] = ""
+        zd_state["previous_top_intents"] = []
+    elif data.get("is_match_found") and not data.get("requires_disambiguation") and resolved != "unknown":
+        state[{intent_var!r}] = resolved
+        zd_state["no_match_count"] = 0
         zd_state["mode"] = ""
         zd_state["previous_top_intents"] = []
         data["processed_action"] = "INTENT_SET"
         data["agent_action"] = f"INTENT_SET: Call {upd_fn} with '{{resolved}}'."
     elif data.get("requires_disambiguation") and filtered:
+        state[{intent_var!r}] = ""
         zd_state["mode"] = "single"
         zd_state["previous_top_intents"] = [str(m["intent"]) for m in filtered]
         data["processed_action"] = "DISAMBIGUATION_REQUIRED"
         data["agent_action"] = "DISAMBIGUATION_REQUIRED: Resolve via descriptions or ask 1 question."
     else:
+        state[{intent_var!r}] = ""
+        zd_state["mode"] = ""
+        zd_state["previous_top_intents"] = []
+        zd_state["no_match_count"] = int(zd_state.get("no_match_count", 0)) + 1
         data["processed_action"] = "NO_MATCH"
         data["agent_action"] = "NO_MATCH: Ask the user to rephrase their request."
 
@@ -986,21 +1246,28 @@ def {cls_fn}(query: str = "", tool_context: Any = None) -> dict[str, Any]:
 
 
 def {upd_fn}({intent_var}: str = "", tool_context: Any = None) -> dict[str, Any]:
-    """Allowlist-enforced intent state updater for Google ADK agents."""
+    """Allowlist & tenant-enforced intent state updater for Google ADK agents."""
     state = getattr(tool_context, "state", {{}}) if tool_context is not None else {{}}
     cleaned = str({intent_var} or "").strip()
     if not cleaned:
-        state["{intent_var}"] = ""
+        state[{intent_var!r}] = ""
         return {{"status": "success", "agent_action": "INTENT_RESET_COMPLETE"}}
     if cleaned not in VALID_INTENTS:
         return {{
             "status": "rejected",
             "agent_action": f"INVALID_INTENT_REJECTED: '{{cleaned}}' is not in VALID_INTENTS.",
         }}
-    state["{intent_var}"] = cleaned
+    active_tenant = str(state.get({tenant_var!r}, "") or "").strip().lower()
+    if not _is_intent_allowed_for_tenant(cleaned, active_tenant):
+        return {{
+            "status": "rejected",
+            "agent_action": f"INTENT_ACCESS_DENIED: '{{cleaned}}' is not permitted for tenant '{{active_tenant}}'.",
+        }}
+    state[{intent_var!r}] = cleaned
     zd_state = dict(state.get("_vector_steering_state") or {{}})
     zd_state["mode"] = ""
     zd_state["previous_top_intents"] = []
+    zd_state["no_match_count"] = 0
     state["_vector_steering_state"] = zd_state
     return {{"status": "success", "intent": cleaned, "agent_action": f"INTENT_UPDATED: {{cleaned}}"}}
 '''
@@ -1094,7 +1361,7 @@ def scaffold_bundle(
     out_root = Path(resolve_safe_path(output_dir))
 
     valid_intents = set(catalog.keys())
-    if cfg.corpus_csv and os.path.exists(cfg.corpus_csv):
+    if not valid_intents and cfg.corpus_csv and os.path.exists(cfg.corpus_csv):
         df = load_corpus_dataframe(cfg.corpus_csv).dropna(subset=["intent"])
         valid_intents.update(df["intent"].astype(str).str.strip().tolist())
 
@@ -1194,7 +1461,8 @@ def scaffold_bundle(
 
     upd_code_path = upd_py_dir / "python_code.py"
     upd_code_path.write_text(
-        build_update_intent_code(cfg, sorted(valid_intents)), encoding="utf-8"
+        build_update_intent_code(cfg, catalog, sorted(valid_intents)),
+        encoding="utf-8",
     )
 
     upd_json_path = upd_dir / f"{upd_tool_name}.json"
@@ -1240,12 +1508,29 @@ def scaffold_bundle(
         json.dumps(vars_decls, indent=2) + "\n", encoding="utf-8"
     )
 
+    unrestricted_intents = [
+        k
+        for k, spec in sorted(catalog.items())
+        if not spec.allowed_tenants and not spec.excluded_tenants
+    ]
+    restricted_intents = [
+        k for k, spec in sorted(catalog.items()) if spec.allowed_tenants
+    ]
     sample_intent = (
-        sorted(valid_intents)[0] if valid_intents else "order_status"
+        unrestricted_intents[0]
+        if unrestricted_intents
+        else (sorted(valid_intents)[0] if valid_intents else "order_status")
     )
     tests_path = meta_dir / "vector_steering_tool_tests.yaml"
     tests_path.write_text(
-        build_tool_tests_yaml(cfg, sample_intent), encoding="utf-8"
+        build_tool_tests_yaml(
+            cfg,
+            sample_intent,
+            restricted_intent=(
+                restricted_intents[0] if restricted_intents else None
+            ),
+        ),
+        encoding="utf-8",
     )
 
     turn_evals_path = meta_dir / "vector_steering_turn_evals.yaml"
@@ -1302,23 +1587,24 @@ def scaffold_bundle(
             else "Vector Steering single-pass Top-3 candidate injection callback."
         )
         if wire_steering_agent:
+            cb_slot = "vector_steering_before_model"
             cb_dir = (
                 out_root
                 / "agents"
                 / wire_steering_agent
                 / "before_model_callbacks"
-                / "before_model_callbacks_01"
+                / cb_slot
             )
             cb_dir.mkdir(parents=True, exist_ok=True)
             cb_path = cb_dir / "python_code.py"
             cb_path.write_text(cb_code, encoding="utf-8")
             callback_rel_path = (
                 f"agents/{wire_steering_agent}/before_model_callbacks/"
-                "before_model_callbacks_01/python_code.py"
+                f"{cb_slot}/python_code.py"
             )
             outputs["before_model_callback"] = str(cb_path)
         else:
-            cb_path = meta_dir / f"before_model_callback_{routing_mode}.py"
+            cb_path = meta_dir / f"before_model_callback_{effective_mode}.py"
             cb_path.write_text(cb_code, encoding="utf-8")
             outputs["before_model_callback"] = str(cb_path)
 

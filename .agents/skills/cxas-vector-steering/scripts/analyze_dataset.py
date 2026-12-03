@@ -244,11 +244,11 @@ def analyze_corpus(
         + len(undocumented_intents)
         + len(missing_from_csv)
         + len(pii_leaks)
+        + len(unmasked_entities)
     )
     warning_count = (
         len(exact_duplicates)
         + len(short_phrases)
-        + len(unmasked_entities)
         + len(low_sample_intents)
         + len(formatting_warnings)
         + (1 if imbalance_warning else 0)
@@ -256,6 +256,7 @@ def analyze_corpus(
 
     return {
         "csv_file": os.path.basename(resolved_csv),
+        "catalog_checked": catalog is not None,
         "total_rows": len(df),
         "valid_rows": len(valid_df),
         "distinct_intents": len(intent_counts),
@@ -313,7 +314,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("PASS: Zero conflicting intent mappings.")
 
     lines.extend(["", "## 3. Intent Catalog Alignment (Critical)"])
-    if report["undocumented_intents"] or report["missing_from_csv"]:
+    if not report.get("catalog_checked", True):
+        lines.append("SKIPPED: No intents catalog provided.")
+    elif report["undocumented_intents"] or report["missing_from_csv"]:
         if report["undocumented_intents"]:
             lines.append(
                 "- **Intents in CSV missing from catalog**: "
@@ -377,7 +380,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     else:
         lines.append("PASS: All phrases meet minimum word count.")
 
-    lines.extend(["", "## 7. Unmasked Domain Entities (Warning)"])
+    lines.extend(["", "## 7. Unmasked Domain Entities (Critical)"])
     if report["unmasked_entities"]:
         lines.extend(
             [
@@ -469,11 +472,14 @@ def main() -> int:
     cfg = load_vector_steering_config(args.config) if args.config else None
     csv_path = args.csv or (cfg.corpus_csv if cfg else DEFAULT_SAMPLE_CSV)
     catalog_path = args.catalog or (cfg.intents_catalog_path if cfg else None)
-    catalog = (
-        load_intents_catalog(catalog_path)
-        if (catalog_path and os.path.exists(catalog_path))
-        else None
-    )
+    catalog = None
+    if catalog_path:
+        resolved_catalog = resolve_safe_path(catalog_path)
+        if not os.path.exists(resolved_catalog):
+            raise FileNotFoundError(
+                f"Configured intents catalog not found: {resolved_catalog}"
+            )
+        catalog = load_intents_catalog(resolved_catalog)
 
     mask_patterns = list(args.mask_pattern or [])
     if cfg and cfg.entity_mask_patterns:

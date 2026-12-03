@@ -295,14 +295,19 @@ def _format_candidates_block(vec_res: dict[str, Any]) -> str:
 def _extract_chosen_intent(
     func_calls: list[dict[str, Any]], valid_intents: set[str], allowlist: bool
 ) -> tuple[str, bool]:
-    """Returns `(chosen_intent_or_empty, hallucinated_flag)`."""
+    """Returns `(chosen_intent_or_empty, raw_hallucinated_flag)`.
+
+    `raw_hallucinated_flag` is tracked symmetrically across all modes whenever
+    the LLM emits an intent outside `valid_intents`, while `allowlist=True`
+    prevents the invalid intent from propagating into `chosen_intent`.
+    """
     for fc in func_calls:
         if fc.get("name") == "update_intent":
             raw = str((fc.get("args") or {}).get("Intent") or "").strip()
             if not raw:
                 return ("", False)
             if raw not in valid_intents:
-                return ("" if allowlist else raw, not allowlist)
+                return ("" if allowlist else raw, True)
             return (raw, False)
     return ("", False)
 
@@ -329,7 +334,7 @@ def _evaluate_strict_disambig(
     query_item: dict[str, Any], chosen_intent: str, text_reply: str
 ) -> bool:
     """Strictly checks whether an ambiguous utterance asked a clarification question."""
-    return (not chosen_intent) and ("?" in text_reply or bool(text_reply))
+    return (not chosen_intent) and ("?" in (text_reply or ""))
 
 
 def run_scaling_benchmark(
@@ -468,11 +473,32 @@ def run_scaling_benchmark(
                     )
                     # Pass 2: Echo exact model parts (preserving Gemini 3.x thoughtSignature)
                     # and send live vector result back as functionResponse
-                    has_cls_call = any(
-                        fc.get("name") == "intent_classifier"
-                        for fc in g1["function_calls"]
+                    cls_call = next(
+                        (
+                            fc
+                            for fc in g1["function_calls"]
+                            if fc.get("name") == "intent_classifier"
+                        ),
+                        None,
                     )
-                    if has_cls_call:
+                    if cls_call is not None:
+                        rewritten_q = str(
+                            (cls_call.get("args") or {}).get("query") or ""
+                        ).strip()
+                        if rewritten_q and rewritten_q != q_text:
+                            active_vec_res = _call_vector_classifier(
+                                session=http,
+                                function_url=function_url,
+                                id_token=id_token,
+                                query=rewritten_q,
+                                tenant_id=scale_tenant,
+                                catalog=catalog_slice,
+                            )
+                            active_vec_ms = float(
+                                active_vec_res["client_rtt_ms"]
+                            )
+                        else:
+                            active_vec_res, active_vec_ms = vec_res, vec_ms
                         g2 = _call_gemini(
                             session=http,
                             project_id=project_id,
@@ -490,11 +516,13 @@ def run_scaling_benchmark(
                                             "functionResponse": {
                                                 "name": "intent_classifier",
                                                 "response": {
-                                                    "processed_action": vec_res[
+                                                    "processed_action": active_vec_res[
                                                         "processed_action"
                                                     ],
-                                                    "intent": vec_res["intent"],
-                                                    "top_matches": vec_res[
+                                                    "intent": active_vec_res[
+                                                        "intent"
+                                                    ],
+                                                    "top_matches": active_vec_res[
                                                         "top_matches"
                                                     ][:3],
                                                 },
@@ -512,7 +540,7 @@ def run_scaling_benchmark(
                             g2["function_calls"], slice_set, allowlist=True
                         )
                         reply = g2["text"]
-                        v_ms = vec_ms
+                        v_ms = active_vec_ms
                         llm_ms = g1["latency_ms"] + g2["latency_ms"]
                         e2e_ms = round(v_ms + llm_ms, 1)
                         p_toks = g1["prompt_tokens"] + g2["prompt_tokens"]
@@ -768,14 +796,21 @@ def run_live_ces_benchmark(
                         _walk(child)
 
                 _walk(diag.root_span)
-            if (
-                diag
-                and diag.messages
-                and any(
-                    c.agent_transfer
-                    for m in diag.messages
-                    for c in m.chunks
-                    if getattr(c, "agent_transfer", None)
+            expected_agent = str(q.get("expected_agent") or "").strip()
+            transfers = [
+                (
+                    getattr(c.agent_transfer, "display_name", "")
+                    or getattr(c.agent_transfer, "target_agent", "")
+                )
+                for m in (diag.messages if diag and diag.messages else [])
+                for c in m.chunks
+                if getattr(c, "agent_transfer", None)
+            ]
+            if transfers and (
+                not expected_agent
+                or any(
+                    expected_agent in str(t) or str(t).endswith(expected_agent)
+                    for t in transfers
                 )
             ):
                 transferred_count += 1

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -114,6 +115,39 @@ def _vertex_headers(creds: Any, project_id: str) -> dict[str, str]:
     return headers
 
 
+def _should_regenerate_embeddings(
+    cfg: VectorSteeringConfig, *, force: bool = False
+) -> bool:
+    """Returns True if local embeddings are missing, stale, or mismatched."""
+    if force or not os.path.exists(cfg.embeddings_jsonl):
+        return True
+    emb_mtime = os.path.getmtime(cfg.embeddings_jsonl)
+    for src_path in (cfg.corpus_csv, cfg.intents_catalog_path):
+        if (
+            src_path
+            and os.path.exists(src_path)
+            and os.path.getmtime(src_path) > emb_mtime
+        ):
+            return True
+    try:
+        with open(cfg.embeddings_jsonl, encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                rec = json.loads(stripped)
+                emb = rec.get("embedding")
+                if (
+                    not isinstance(emb, list)
+                    or len(emb) != cfg.embedding_dimensions
+                ):
+                    return True
+                break
+    except (OSError, json.JSONDecodeError, TypeError):
+        return True
+    return False
+
+
 def _provision_vertex_index_and_endpoint_rest(
     cfg: VectorSteeringConfig,
     env: EnvironmentSpec,
@@ -125,7 +159,6 @@ def _provision_vertex_index_and_endpoint_rest(
         f"https://{env.location}-aiplatform.googleapis.com/v1/"
         f"projects/{env.project_id}/locations/{env.location}"
     )
-    headers = _vertex_headers(creds, env.project_id)
 
     if env.resolved_index_name:
         index_resource_name = env.resolved_index_name
@@ -157,6 +190,7 @@ def _provision_vertex_index_and_endpoint_rest(
                 },
             },
         }
+        headers = _vertex_headers(creds, env.project_id)
         resp = requests.post(
             f"{base}/indexes", headers=headers, json=index_body, timeout=60
         )
@@ -166,7 +200,9 @@ def _provision_vertex_index_and_endpoint_rest(
             )
         op_name = resp.json().get("name", "")
         print(f"  Waiting for Vertex AI Index creation LRO: {op_name}")
-        res = _RestLroHandle(op_name, env.location, headers).result()
+        res = _RestLroHandle(
+            op_name, env.location, headers, creds=creds
+        ).result()
         index_resource_name = str(res.get("name", ""))
 
     if env.index_endpoint_id:
@@ -176,10 +212,12 @@ def _provision_vertex_index_and_endpoint_rest(
             else f"projects/{env.project_id}/locations/{env.location}/indexEndpoints/{env.index_endpoint_id}"
         )
     else:
-        ep_body = {
-            "displayName": env.endpoint_display_name,
-            "publicEndpointEnabled": True,
-        }
+        ep_body: dict[str, Any] = {"displayName": env.endpoint_display_name}
+        if env.public_endpoint_enabled:
+            ep_body["publicEndpointEnabled"] = True
+        else:
+            ep_body["network"] = env.vpc_network
+        headers = _vertex_headers(creds, env.project_id)
         ep_resp = requests.post(
             f"{base}/indexEndpoints", headers=headers, json=ep_body, timeout=60
         )
@@ -189,9 +227,12 @@ def _provision_vertex_index_and_endpoint_rest(
             )
         ep_op = ep_resp.json().get("name", "")
         print(f"  Waiting for Vertex AI IndexEndpoint creation LRO: {ep_op}")
-        ep_res = _RestLroHandle(ep_op, env.location, headers).result()
+        ep_res = _RestLroHandle(
+            ep_op, env.location, headers, creds=creds
+        ).result()
         endpoint_resource_name = str(ep_res.get("name", ""))
 
+    headers = _vertex_headers(creds, env.project_id)
     ep_get = requests.get(
         f"https://{env.location}-aiplatform.googleapis.com/v1/{endpoint_resource_name}",
         headers=headers,
@@ -215,6 +256,7 @@ def _provision_vertex_index_and_endpoint_rest(
                 },
             }
         }
+        headers = _vertex_headers(creds, env.project_id)
         dep_resp = requests.post(
             f"https://{env.location}-aiplatform.googleapis.com/v1/"
             f"{endpoint_resource_name}:deployIndex",
@@ -228,9 +270,41 @@ def _provision_vertex_index_and_endpoint_rest(
             )
         dep_op = dep_resp.json().get("name", "")
         print(f"  Waiting for Vertex AI Index deployment LRO: {dep_op}")
-        _RestLroHandle(dep_op, env.location, headers).result()
+        _RestLroHandle(dep_op, env.location, headers, creds=creds).result()
 
     return index_resource_name, endpoint_resource_name
+
+
+def _resolve_namespace_filter_flag(
+    env: EnvironmentSpec, catalog: dict[str, Any] | None
+) -> bool:
+    if env.enable_vector_namespace_filter is not None:
+        return bool(env.enable_vector_namespace_filter)
+    if not catalog:
+        return False
+    return any(
+        bool(spec.allowed_tenants or spec.excluded_tenants)
+        for spec in catalog.values()
+    )
+
+
+def _describe_cloud_function_url(env: EnvironmentSpec) -> str:
+    proc = subprocess.run(
+        [
+            "gcloud",
+            "functions",
+            "describe",
+            env.cloud_function_name,
+            "--gen2",
+            f"--region={env.location}",
+            f"--project={env.project_id}",
+            "--format=value(serviceConfig.uri)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
 def main() -> int:
@@ -256,6 +330,11 @@ def main() -> int:
         action="store_true",
         help="Only provision GCS and Vertex AI Vector Search",
     )
+    parser.add_argument(
+        "--force-embed",
+        action="store_true",
+        help="Force regeneration of local embeddings JSONL before upload",
+    )
     args = parser.parse_args()
 
     cfg = load_vector_steering_config(args.config)
@@ -265,6 +344,13 @@ def main() -> int:
         )
     env = cfg.environments[args.env]
     env.validate_for_cloud_ops(require_index=False)
+
+    catalog = (
+        load_intents_catalog(cfg.intents_catalog_path)
+        if os.path.exists(cfg.intents_catalog_path)
+        else None
+    )
+    enable_ns_filter = _resolve_namespace_filter_flag(env, catalog)
 
     print(
         f"=== Vector Steering Provisioning Plan: {env.env_name} "
@@ -308,12 +394,7 @@ def main() -> int:
         )
     else:
         creds = get_credentials(env.quota_project_id or env.project_id)
-        catalog = (
-            load_intents_catalog(cfg.intents_catalog_path)
-            if os.path.exists(cfg.intents_catalog_path)
-            else None
-        )
-        if not os.path.exists(cfg.embeddings_jsonl):
+        if _should_regenerate_embeddings(cfg, force=args.force_embed):
             generate_embeddings_jsonl(
                 csv_path=cfg.corpus_csv,
                 out_jsonl_path=cfg.embeddings_jsonl,
@@ -354,6 +435,7 @@ def main() -> int:
             cfg, env, gcs_delta_uri, creds
         )
 
+    cloud_function_url = ""
     if not args.skip_function:
         print(
             "\nStep 5: Deploying authenticated Gen2 Cloud Function middleware..."
@@ -373,7 +455,8 @@ def main() -> int:
             f"DISAMBIGUATION_DELTA={cfg.disambiguation_delta},"
             f"SECONDARY_MATCH_FLOOR_OFFSET={cfg.secondary_match_floor_offset},"
             f"NUM_NEIGHBORS={cfg.top_k_neighbors},"
-            f"MAX_TOP_MATCHES={cfg.max_candidates}"
+            f"MAX_TOP_MATCHES={cfg.max_candidates},"
+            f"ENABLE_VECTOR_NAMESPACE_FILTER={str(enable_ns_filter).lower()}"
         )
         deploy_cmd = [
             "gcloud",
@@ -387,6 +470,7 @@ def main() -> int:
             "--entry-point=classify_intent",
             f"--region={env.location}",
             f"--project={env.project_id}",
+            f"--memory={env.function_memory}",
             f"--set-env-vars={env_vars}",
             f"--ingress-settings={env.ingress_settings}",
             "--no-allow-unauthenticated",
@@ -411,11 +495,20 @@ def main() -> int:
                 dry_run=args.dry_run,
             )
 
+        cloud_function_url = (
+            "<GENERATED_CLOUD_FUNCTION_URL>"
+            if args.dry_run
+            else _describe_cloud_function_url(env)
+        )
+
     print("\n=== Vector Steering Provisioning Summary ===")
     print(f"  Environment         : {env.env_name}")
     print(f"  Index Resource Name : {index_resource_name}")
     print(f"  Index Endpoint      : {endpoint_resource_name}")
     print(f"  Deployed Index ID   : {env.deployed_index_id}")
+    print(f"  Namespace Filter    : {str(enable_ns_filter).lower()}")
+    if cloud_function_url:
+        print(f"  Cloud Function URL  : {cloud_function_url}")
     return 0
 
 

@@ -34,7 +34,7 @@ thresholds:
   disambiguation_delta: 0.08
   secondary_match_floor_offset: 0.15
   single_mode_min_confidence: 0.60
-  top_k_neighbors: 5
+  top_k_neighbors: 25
   max_candidates: 3
 
 dataset:

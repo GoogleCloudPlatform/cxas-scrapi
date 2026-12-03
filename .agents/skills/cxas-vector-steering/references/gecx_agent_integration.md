@@ -15,7 +15,7 @@ In CX Agent Studio (CES), Python tools execute inside a sandboxed runtime withou
    ```
    When `toolset_name: "vector_intent_router"` and `operation_id: "classify_intent"`, `scaffold_agent_tools.py` wires `tools.vector_intent_router_classify_intent(payload)` automatically.
 2. **Environment-Specific URL Resolution (`$env_var` + `environment.json`)**:
-   Passing `--sync-env-json` to `scaffold_agent_tools.py` sets `url: $env_var` inside `open_api_schema.yaml` and writes the target Cloud Function URL into `<app_dir>/environment.json` under `toolsets.vector_intent_router.openApiToolset.url`. When you run `uv run cxas push <app_dir> --to <app> --env-file <app_dir>/environment.json`, SCRAPI resolves `$env_var` cleanly per environment (dev, UAT, prod) without mutating committed schema files.
+   Passing `--sync-env-json` to `scaffold_agent_tools.py` sets `url: $env_var` inside `open_api_schema.yaml` and writes the target Cloud Function URL into `<app_dir>/environment.json` under `toolsets.vector_intent_router.openApiToolset.url`. When you run `uv run cxas push --app-dir <app_dir> --to <app> --env-file <app_dir>/environment.json`, SCRAPI resolves `$env_var` cleanly per environment (dev, UAT, prod) without mutating committed schema files.
 
 ---
 
@@ -50,9 +50,10 @@ Calling `intent_classifier` as a standard LLM tool adds an extra model round-tri
 
 | `--routing-mode` | Execution Path | Steering LLM Passes | Best For |
 | :--- | :--- | :---: | :--- |
+| **`auto`** *(Default)* | Automatically selects `callback_fast_route` when any intent defines `target_agent`, otherwise falls back to `callback_inject`. | **0/1** | Default zero-config lowest-latency mode for both multi-agent and single-agent CXAS apps. |
 | **`callback_fast_route`** *(Recommended for Voice)* | `before_model_callback` invokes `tools.intent_classifier` directly, hides vector tools from the LLM, and returns `Part.from_agent_transfer(agent=target_agent)` immediately on confident matches (`INTENT_SET`). Falls through to 1-pass candidate injection on ties/`NO_MATCH` (and triggers deterministic transfer right after `update_intent`). | **0** on confident match; **1** on tie/OOD | Voice telephony & ultra-low-latency multi-agent routing (`target_agent` set in `intents_catalog.yaml`). |
-| **`callback_inject`** | `before_model_callback` invokes `tools.intent_classifier`, hides vector tools, and injects `<vector_steering_candidates>` (Top-3 contrastive descriptions) into `system_instruction` before Gemini executes. | **1** | Eliminating tool-call round-trip overhead while keeping Gemini in the loop on every turn (or single-agent setups). |
-| **`tool_call`** *(Default)* | Gemini invokes `intent_classifier(query=...)` as a standard tool, then inspects `top_matches` on Pass 2 to call `update_intent` or clarify. | **2** | Multi-turn conversational fragment rewriting where LLM query formulation before vector search is prioritized over turn latency. |
+| **`callback_inject`** | `before_model_callback` invokes `tools.intent_classifier`, hides vector tools, and injects `<vector_steering_candidates>` (Top-3 contrastive descriptions) into `system_instruction` before Gemini executes (with deterministic post-`update_intent` transfer when `target_agent` is mapped). | **1** | Eliminating tool-call round-trip overhead while keeping Gemini in the loop on every turn (or single-agent setups). |
+| **`tool_call`** | Gemini invokes `intent_classifier(query=...)` as a standard tool, then inspects `top_matches` on Pass 2 to call `update_intent` or clarify. | **2** | Multi-turn conversational fragment rewriting where LLM query formulation before vector search is prioritized over turn latency. |
 
 > **Important CES Callback Hygiene**: In `callback_inject` and `callback_fast_route` modes, the scaffolded `before_model_callback` automatically hides **both** the Python wrapper (`intent_classifier`) **and** the raw OpenAPI toolset operation (`vector_intent_router_classify_intent`) via `llm_request.config.hide_tool(...)`, and deduplicates follow-up model calls within the same turn using `_vector_steering_state.last_callback_query`.
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -93,7 +94,10 @@ def harvest_scrapi_app(
                     f"Handles {display_name.replace('_', ' ')} customer "
                     "requests and specialist fulfillment."
                 )
-            intents[intent_id] = {"description": desc}
+            intents[intent_id] = {
+                "description": desc,
+                "target_agent": display_name,
+            }
 
             # Generate 5 clean starter phrases from description/display name
             readable = display_name.replace("_", " ").lower()
@@ -173,6 +177,12 @@ def bootstrap_workspace(
             encoding="utf-8",
         )
 
+    resolved_ws_root = Path(resolve_safe_path(workspace_root))
+
+    def _portable_rel(target: Path) -> str:
+        rel = os.path.relpath(str(target), str(resolved_ws_root))
+        return Path(rel).as_posix()
+
     cfg_obj: dict[str, Any] = {
         "version": "1.0",
         "project": {
@@ -191,13 +201,15 @@ def bootstrap_workspace(
             "disambiguation_delta": 0.08,
             "secondary_match_floor_offset": 0.15,
             "single_mode_min_confidence": 0.60,
-            "top_k_neighbors": 5,
+            "top_k_neighbors": 25,
             "max_candidates": 3,
         },
         "dataset": {
-            "corpus_csv": str(csv_path),
-            "intents_catalog": str(catalog_path),
-            "embeddings_jsonl": str(resolved_out / "symmetric_embeddings.json"),
+            "corpus_csv": _portable_rel(csv_path),
+            "intents_catalog": _portable_rel(catalog_path),
+            "embeddings_jsonl": _portable_rel(
+                resolved_out / "symmetric_embeddings.json"
+            ),
             "min_word_count": 2,
             "min_phrases_per_intent": 5,
             "entity_mask_patterns": [],

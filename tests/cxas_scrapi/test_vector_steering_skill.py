@@ -98,6 +98,18 @@ def test_security_validators_reject_injection_inputs() -> None:
         config_loader.validate_gcs_bucket("gs://../traversal-bucket")
     with pytest.raises(config_loader.ConfigValidationError):
         config_loader.validate_service_account("bad@cymbal.com")
+    # Default Compute Engine & App Engine SAs should be accepted
+    assert config_loader.validate_service_account(
+        "123456789-compute@developer.gserviceaccount.com"
+    ).endswith("@developer.gserviceaccount.com")
+    assert config_loader.validate_service_account(
+        "my-proj@appspot.gserviceaccount.com"
+    ).endswith("@appspot.gserviceaccount.com")
+    # Hyphenated / keyword Python identifiers must be rejected
+    with pytest.raises(config_loader.ConfigValidationError):
+        config_loader.validate_python_identifier("bad-tool-name", "tool")
+    with pytest.raises(config_loader.ConfigValidationError):
+        config_loader.validate_python_identifier("class", "intent_variable")
 
 
 def test_bootstrap_from_scrapi_harvests_pulled_cxas_app(
@@ -157,6 +169,12 @@ def test_bootstrap_from_scrapi_harvests_pulled_cxas_app(
     catalog = config_loader.load_intents_catalog(outputs["catalog"])
     assert cfg.environments["dev"].project_id == "cymbal-voice-uat"
     assert set(catalog.keys()) == {"billing_dispute", "prescription_refill"}
+    assert catalog["billing_dispute"].target_agent == "Billing_Dispute"
+    assert catalog["prescription_refill"].target_agent == "Prescription_Refill"
+    assert not Path(cfg.corpus_csv).is_absolute()
+    assert not Path(cfg.intents_catalog_path).is_absolute()
+    assert not Path(cfg.embeddings_jsonl).is_absolute()
+    assert cfg.top_k_neighbors == 25
 
     audit = analyze_dataset.analyze_corpus(
         outputs["corpus_csv"], catalog=catalog
@@ -182,6 +200,7 @@ def test_analyzer_catches_collisions_pii_and_entity_leaks(
     assert len(report["conflicts"]) == 1
     assert len(report["pii_leaks"]) == 1
     assert len(report["unmasked_entities"]) == 1
+    assert report["critical_count"] == 3
 
 
 def test_cloud_function_http_security_and_tie_gating() -> None:
@@ -211,6 +230,30 @@ def test_cloud_function_http_security_and_tie_gating() -> None:
     assert res["requires_disambiguation"] is True
     assert res["intent"] == "unknown"
     assert res["disambiguation_delta"] == pytest.approx(0.017, abs=1e-4)
+
+    # Sub-threshold OOD gray-zone must return NO_MATCH, never DISAMBIGUATION_REQUIRED
+    ood_neighbors = [
+        SimpleNamespace(id="check_credit_balance:::1", distance=0.36),
+        SimpleNamespace(id="check_gift_card_balance:::2", distance=0.38),
+    ]
+    ood_res = cf_main.evaluate_neighbors(
+        ood_neighbors,
+        similarity_threshold=0.75,
+        disambiguation_delta=0.08,
+    )
+    assert ood_res["is_match_found"] is False
+    assert ood_res["requires_disambiguation"] is False
+    assert ood_res["intent"] == "unknown"
+
+    # Missing distance must be skipped rather than treated as DOT_PRODUCT=1.0
+    missing_dist = [SimpleNamespace(id="order_status:::1")]
+    dot_res = cf_main.evaluate_neighbors(
+        missing_dist,
+        distance_measure_type="DOT_PRODUCT_DISTANCE",
+        similarity_threshold=0.75,
+    )
+    assert dot_res["is_match_found"] is False
+    assert dot_res["top_matches"] == []
 
 
 def test_proactive_vector_advisor_warns_on_small_tree_ah(
@@ -354,9 +397,22 @@ def test_scaffolded_cxas_app_executes_and_passes_cxas_lint(
     )
     blocked = upd_ns["update_intent"]("hallucinated_intent_name")
     assert blocked["status"] == "rejected"
+    tenant_blocked = upd_ns["update_intent"]("vip_concierge_support")
+    assert tenant_blocked["status"] == "rejected"
     accepted = upd_ns["update_intent"]("order_status")
     assert accepted["status"] == "success"
     assert mock_vars["Intent"] == "order_status"
+
+    # Validate generated tool tests parse into real ToolTestCase expectations
+    from cxas_scrapi.evals.tool_evals import ToolEvals  # noqa: PLC0415
+
+    te = ToolEvals.__new__(ToolEvals)
+    tool_cases = te.load_tool_test_cases_from_yaml(
+        Path(outputs["tool_tests"]).read_text(encoding="utf-8")
+    )
+    assert len(tool_cases) >= 2
+    assert all(len(tc.response_expectations) >= 1 for tc in tool_cases)
+    assert tool_cases[0].response_expectations[0].path == "$.result.status"
 
     adk_out = scaffold_tools.scaffold_bundle(
         cfg=cfg,
@@ -366,13 +422,13 @@ def test_scaffolded_cxas_app_executes_and_passes_cxas_lint(
     )
     assert Path(adk_out["adk_tools_module"]).is_file()
 
+    # Full cxas lint (NOT --validate-only!) catches T015, T016, C001-C019, etc.
     lint_proc = subprocess.run(
         [
             sys.executable,
             "-m",
             "cxas_scrapi.cli.main",
             "lint",
-            "--validate-only",
             "--app-dir",
             str(app_dir),
         ],
@@ -381,7 +437,7 @@ def test_scaffolded_cxas_app_executes_and_passes_cxas_lint(
         check=False,
     )
     assert lint_proc.returncode == 0, (
-        f"cxas lint failed:\nSTDOUT:\n{lint_proc.stdout}\nSTDERR:\n{lint_proc.stderr}"
+        f"Full cxas lint failed:\nSTDOUT:\n{lint_proc.stdout}\nSTDERR:\n{lint_proc.stderr}"
     )
 
 
@@ -488,7 +544,13 @@ def test_callback_inject_and_fast_route_modes_execute_and_pass_lint(
 
     class _MockConfig:
         def __init__(self, sys_text: str) -> None:
-            self.tools = [SimpleNamespace(function_declarations=[])]
+            self.tools = [
+                SimpleNamespace(
+                    function_declarations=[
+                        SimpleNamespace(name="transfer_to_agent")
+                    ]
+                )
+            ]
             self.excluded_tools: list[str] = []
             self.system_instruction = SimpleNamespace(
                 parts=[SimpleNamespace(text=sys_text)]
@@ -532,6 +594,7 @@ def test_callback_inject_and_fast_route_modes_execute_and_pass_lint(
     assert fast_resp.parts[0].agent == "Order_Status"
     assert state["Intent"] == "order_status"
     assert "intent_classifier" in hidden
+    assert "transfer_to_agent" in hidden
 
     # Test ambiguous tie falls through to 1-pass LLM injection
     state.clear()
@@ -575,7 +638,6 @@ def test_callback_inject_and_fast_route_modes_execute_and_pass_lint(
             "-m",
             "cxas_scrapi.cli.main",
             "lint",
-            "--validate-only",
             "--app-dir",
             str(app_dir),
         ],
@@ -584,7 +646,7 @@ def test_callback_inject_and_fast_route_modes_execute_and_pass_lint(
         check=False,
     )
     assert lint_proc.returncode == 0, (
-        f"cxas lint failed for callback_fast_route:\n"
+        f"Full cxas lint failed for callback_fast_route:\n"
         f"STDOUT:\n{lint_proc.stdout}\nSTDERR:\n{lint_proc.stderr}"
     )
 
@@ -726,3 +788,295 @@ def test_skill_markdown_links_resolve() -> None:
             assert resolved.exists(), (
                 f"Broken link '{raw_target}' in {md_file} -> {resolved}"
             )
+
+
+def test_callback_preserves_disambig_state_and_avoids_stale_intent_or_repeat_skip(
+    tmp_path: Path,
+) -> None:
+    cfg = config_loader.load_vector_steering_config(
+        str(
+            SKILL_DIR / "resources" / "config" / "vector_steering.example.yaml"
+        ),
+        base_dir=str(REPO_ROOT),
+    )
+    catalog = config_loader.load_intents_catalog(
+        str(
+            SKILL_DIR / "resources" / "config" / "intents_catalog.example.yaml"
+        ),
+        base_dir=str(REPO_ROOT),
+    )
+    catalog["order_status"].target_agent = "Order_Status"
+    catalog["check_gift_card_balance"].target_agent = "Gift_Card"
+
+    # Build real generated intent_classifier + before_model_callback wired together
+    cls_code = scaffold_tools.build_intent_classifier_code(cfg, catalog)
+    cb_code = scaffold_tools.build_before_model_callback_code(
+        cfg, catalog, fast_route=True
+    )
+
+    class _Part:
+        def __init__(
+            self,
+            text: str = "",
+            agent: str = "",
+            function_response: Any = None,
+        ) -> None:
+            self.text = text
+            self.agent = agent
+            self.function_response = function_response
+
+        def text_or_transcript(self) -> str:
+            return self.text
+
+        @classmethod
+        def from_agent_transfer(cls, agent: str) -> _Part:
+            return cls(agent=agent)
+
+    class _Resp:
+        def __init__(self, parts: list[Any]) -> None:
+            self.parts = parts
+
+        @classmethod
+        def from_parts(cls, parts: list[Any]) -> _Resp:
+            return cls(parts=parts)
+
+    class _Cfg:
+        def __init__(self) -> None:
+            self.tools = [SimpleNamespace(function_declarations=[])]
+            self.excluded_tools: list[str] = []
+            self.system_instruction = SimpleNamespace(
+                parts=[SimpleNamespace(text="<role>Steering</role>")]
+            )
+
+        def hide_tool(self, name: str) -> None:  # noqa: ARG002
+            return None
+
+    # Shared state starting with a stale Intent from a completed specialist flow
+    state: dict[str, Any] = {"Intent": "order_status", "tenant_id": "standard"}
+    sent_payloads: list[dict[str, Any]] = []
+
+    def _fake_router(payload: dict[str, Any]) -> dict[str, Any]:
+        sent_payloads.append(dict(payload))
+        if payload.get("mode") == "single":
+            return {
+                "intent": "check_gift_card_balance",
+                "confidence_score": 0.72,
+                "top_matches": [
+                    {"intent": "check_gift_card_balance", "confidence": 0.72}
+                ],
+            }
+        return {
+            "intent": "unknown",
+            "confidence_score": 0.78,
+            "is_match_found": True,
+            "requires_disambiguation": True,
+            "top_matches": [
+                {"intent": "check_credit_balance", "confidence": 0.78},
+                {"intent": "check_gift_card_balance", "confidence": 0.76},
+            ],
+        }
+
+    cls_ns: dict[str, Any] = {
+        "context": SimpleNamespace(
+            variables=state, agent_name="Steering_Agent", session_id="sess-42"
+        ),
+        "tools": SimpleNamespace(
+            vector_intent_router_classify_intent=_fake_router
+        ),
+    }
+    exec(cls_code, cls_ns)  # noqa: S102
+
+    cb_ns: dict[str, Any] = {
+        "CallbackContext": Any,
+        "LlmRequest": Any,
+        "LlmResponse": _Resp,
+        "Part": _Part,
+        "tools": SimpleNamespace(
+            intent_classifier=lambda p: cls_ns["intent_classifier"](p["query"])
+        ),
+    }
+    exec(cb_code, cb_ns)  # noqa: S102
+
+    # Turn 1: Ambiguous utterance should clear stale Intent AND preserve mode='single'
+    t1_ctx = SimpleNamespace(
+        state=state,
+        get_last_user_input=lambda: [_Part(text="Check my balance")],
+    )
+    t1_req = SimpleNamespace(
+        config=_Cfg(),
+        contents=[
+            SimpleNamespace(role="user", parts=[_Part(text="Check my balance")])
+        ],
+    )
+    t1_resp = cb_ns["before_model_callback"](t1_ctx, t1_req)
+    assert t1_resp is None
+    assert state["Intent"] == ""
+    assert state["_vector_steering_state"]["mode"] == "single"
+    assert state["_vector_steering_state"]["previous_top_intents"] == [
+        "check_credit_balance",
+        "check_gift_card_balance",
+    ]
+    assert sent_payloads[0].get("session_id") == "sess-42"
+
+    # Turn 2: User repeats the exact same text on a new turn (no function_response)
+    # Must NOT skip lookup via text-equality cache, and MUST send mode='single'!
+    t2_req = SimpleNamespace(
+        config=_Cfg(),
+        contents=[
+            SimpleNamespace(
+                role="user", parts=[_Part(text="Check my balance")]
+            ),
+            SimpleNamespace(
+                role="model", parts=[_Part(text="Credit or gift card?")]
+            ),
+            SimpleNamespace(
+                role="user", parts=[_Part(text="Check my balance")]
+            ),
+        ],
+    )
+    t2_resp = cb_ns["before_model_callback"](t1_ctx, t2_req)
+    assert len(sent_payloads) == 2
+    assert sent_payloads[1].get("mode") == "single"
+    assert t2_resp is not None
+    assert t2_resp.parts[0].agent == "Gift_Card"
+    # Transfer clears callback cache
+    assert state["_vector_steering_state"]["last_callback_query"] == ""
+
+    # Verify --wire-steering-agent never overwrites existing before_model_callbacks_01
+    app_dir = tmp_path / "Existing_CB_App"
+    existing_cb = (
+        app_dir
+        / "agents"
+        / "Steering_Agent"
+        / "before_model_callbacks"
+        / "before_model_callbacks_01"
+        / "python_code.py"
+    )
+    existing_cb.parent.mkdir(parents=True)
+    existing_cb.write_text("# user guardrail callback\n", encoding="utf-8")
+    (app_dir / "agents" / "Steering_Agent" / "Steering_Agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Steering_Agent",
+                "beforeModelCallbacks": [
+                    {
+                        "pythonCode": "agents/Steering_Agent/before_model_callbacks/before_model_callbacks_01/python_code.py"
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    scaffold_tools.scaffold_bundle(
+        cfg=cfg,
+        catalog=catalog,
+        output_dir=str(app_dir),
+        routing_mode="callback_fast_route",
+        wire_steering_agent="Steering_Agent",
+    )
+    assert (
+        existing_cb.read_text(encoding="utf-8") == "# user guardrail callback\n"
+    )
+
+
+def test_post_filter_regating_and_excluded_tenants_and_skip_upload(
+    tmp_path: Path,
+) -> None:
+    cfg = config_loader.load_vector_steering_config(
+        str(
+            SKILL_DIR / "resources" / "config" / "vector_steering.example.yaml"
+        ),
+        base_dir=str(REPO_ROOT),
+    )
+    catalog = config_loader.load_intents_catalog(
+        str(
+            SKILL_DIR / "resources" / "config" / "intents_catalog.example.yaml"
+        ),
+        base_dir=str(REPO_ROOT),
+    )
+    cls_code = scaffold_tools.build_intent_classifier_code(cfg, catalog)
+    mock_vars: dict[str, Any] = {"tenant_id": "standard"}
+    cls_ns: dict[str, Any] = {
+        "context": SimpleNamespace(
+            variables=mock_vars, agent_name="Steering_Agent"
+        ),
+        "tools": SimpleNamespace(
+            vector_intent_router_classify_intent=lambda payload: {  # noqa: ARG005
+                "intent": "unknown",
+                "confidence_score": 0.85,
+                "is_match_found": True,
+                "requires_disambiguation": True,
+                "top_matches": [
+                    {"intent": "vip_concierge_support", "confidence": 0.85},
+                    {"intent": "order_status", "confidence": 0.84},
+                    {"intent": "cancel_order", "confidence": 0.70},
+                ],
+            }
+        ),
+    }
+    exec(cls_code, cls_ns)  # noqa: S102
+    # Dropping vip_concierge_support leaves [order_status: 0.84, cancel_order: 0.70]
+    # Delta is 0.14 >= 0.08 -> must re-gate to clean INTENT_SET!
+    res = cls_ns["intent_classifier"]("Where is my shipment")
+    assert res["processed_action"] == "INTENT_SET"
+    assert res["intent"] == "order_status"
+
+    # build_vector_record emits deny for excluded_tenants
+    spec = config_loader.IntentSpec(
+        intent_id="promo_offer",
+        description="Promo offer",
+        excluded_tenants=["suspended_tier"],
+    )
+    rec = embed_and_sync.build_vector_record(
+        row_index=0,
+        intent="promo_offer",
+        phrase="apply promo code",
+        embedding_values=[1.0, 0.0],
+        catalog_spec=spec,
+    )
+    tenant_r = next(r for r in rec["restricts"] if r["namespace"] == "tenant")
+    assert tenant_r["allow"] == ["all"]
+    assert tenant_r["deny"] == ["suspended_tier"]
+
+    # embed_and_sync --config ... --skip-upload --dry-run must NOT crash on empty --project
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "embed_and_sync.py"),
+            "--config",
+            str(
+                SKILL_DIR
+                / "resources"
+                / "config"
+                / "vector_steering.example.yaml"
+            ),
+            "--skip-upload",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(REPO_ROOT),
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+
+    # analyze_dataset --catalog <missing> must fail instead of silently passing
+    bad_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "analyze_dataset.py"),
+            "--csv",
+            str(
+                SKILL_DIR
+                / "resources"
+                / "sample_data"
+                / "sample_training_phrases.csv"
+            ),
+            "--catalog",
+            str(tmp_path / "does_not_exist.yaml"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0

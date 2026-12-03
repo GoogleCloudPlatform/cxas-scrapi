@@ -29,7 +29,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from config_loader import resolve_safe_path  # noqa: E402
+from config_loader import (  # noqa: E402
+    load_vector_steering_config,
+    resolve_safe_path,
+)
 
 DEFAULT_THRESHOLDS: tuple[float, ...] = (
     0.66,
@@ -99,6 +102,7 @@ def compute_top_intent_pairs(
     query_intents: list[str] | None = None,
     query_matrix: np.ndarray | None = None,
     leave_one_out: bool = True,
+    top_k_neighbors: int = 25,
 ) -> list[dict[str, Any]]:
     """Computes Top-2 distinct intent cosine scores per query vector."""
     if query_matrix is None or query_intents is None:
@@ -111,7 +115,7 @@ def compute_top_intent_pairs(
         np.fill_diagonal(sims, -1.0)
 
     n_index = len(index_intents)
-    top_k = min(30, n_index)
+    top_k = min(max(1, int(top_k_neighbors)), n_index)
     results: list[dict[str, Any]] = []
 
     for row_idx in range(sims.shape[0]):
@@ -175,7 +179,8 @@ def evaluate_threshold_pair(
     disambig_contains_true = 0
     disambig_total = 0
     no_match_in_domain = 0
-    ood_rejected = 0
+    ood_no_match = 0
+    ood_not_fast_routed = 0
 
     second_floor = max(0.0, similarity_threshold - secondary_floor_offset)
 
@@ -183,10 +188,12 @@ def evaluate_threshold_pair(
         s1 = row["top1_score"]
         s2 = row["top2_score"]
         diff = row["delta"]
-        is_tie = bool(row["top2_intent"]) and (
-            diff < disambiguation_delta and s2 >= second_floor
-        )
         is_match = s1 >= similarity_threshold
+        is_tie = (
+            is_match
+            and bool(row["top2_intent"])
+            and (diff < disambiguation_delta and s2 >= second_floor)
+        )
 
         if is_match and not is_tie:
             if row["top1_intent"] == row["expected"]:
@@ -204,14 +211,27 @@ def evaluate_threshold_pair(
         s1 = row["top1_score"]
         s2 = row["top2_score"]
         diff = row["delta"]
-        is_tie = bool(row["top2_intent"]) and (
-            diff < disambiguation_delta and s2 >= second_floor
+        is_match = s1 >= similarity_threshold
+        is_tie = (
+            is_match
+            and bool(row["top2_intent"])
+            and (diff < disambiguation_delta and s2 >= second_floor)
         )
-        if s1 < similarity_threshold or is_tie:
-            ood_rejected += 1
+        if not is_match:
+            ood_no_match += 1
+        if (not is_match) or is_tie:
+            ood_not_fast_routed += 1
 
     total_in = max(1, len(in_domain))
     total_fast = fast_correct + fast_wrong
+    ood_no_match_pct = (
+        round(100.0 * ood_no_match / len(ood_rows), 1) if ood_rows else None
+    )
+    ood_not_fast_routed_pct = (
+        round(100.0 * ood_not_fast_routed / len(ood_rows), 1)
+        if ood_rows
+        else None
+    )
     return {
         "similarity_threshold": similarity_threshold,
         "disambiguation_delta": disambiguation_delta,
@@ -231,9 +251,9 @@ def evaluate_threshold_pair(
         "no_match_in_domain_pct": round(
             100.0 * no_match_in_domain / total_in, 1
         ),
-        "ood_rejection_pct": round(100.0 * ood_rejected / len(ood_rows), 1)
-        if ood_rows
-        else None,
+        "ood_rejection_pct": ood_no_match_pct,
+        "ood_no_match_pct": ood_no_match_pct,
+        "ood_not_fast_routed_pct": ood_not_fast_routed_pct,
     }
 
 
@@ -243,6 +263,7 @@ def calibrate_thresholds(
     eval_embeddings_jsonl: str | None = None,
     max_false_route_pct: float = 1.0,
     min_ood_rejection_pct: float = 95.0,
+    top_k_neighbors: int = 25,
     thresholds: tuple[float, ...] = DEFAULT_THRESHOLDS,
     deltas: tuple[float, ...] = DEFAULT_DELTAS,
 ) -> dict[str, Any]:
@@ -264,6 +285,7 @@ def calibrate_thresholds(
         query_intents=query_intents,
         query_matrix=query_matrix,
         leave_one_out=(mode == "leave_one_out"),
+        top_k_neighbors=top_k_neighbors,
     )
 
     grid: list[dict[str, Any]] = []
@@ -282,8 +304,8 @@ def calibrate_thresholds(
         for g in grid
         if g["false_route_pct"] <= max_false_route_pct
         and (
-            g["ood_rejection_pct"] is None
-            or g["ood_rejection_pct"] >= min_ood_rejection_pct
+            g["ood_no_match_pct"] is None
+            or g["ood_no_match_pct"] >= min_ood_rejection_pct
         )
     ]
     ranked = sorted(
@@ -292,6 +314,8 @@ def calibrate_thresholds(
             -g["fast_route_pct"],
             g["false_route_pct"],
             g["no_match_in_domain_pct"],
+            -g["similarity_threshold"],
+            -g["disambiguation_delta"],
         ),
     )
 
@@ -306,13 +330,24 @@ def calibrate_thresholds(
             pair = tuple(sorted((row["top1_intent"], row["top2_intent"])))
             pair_counter[(pair[0], pair[1])] += 1
 
+    has_ood = ranked[0]["ood_no_match_pct"] is not None
+    warnings: list[str] = []
+    if not has_ood:
+        warnings.append(
+            "No out-of-domain (OOD) queries supplied. Leave-One-Out scoring "
+            "can be optimistic; validate with held-out + OOD queries via "
+            "--eval-embeddings before lowering similarity_threshold below 0.72."
+        )
+
     return {
         "mode": mode,
+        "top_k_neighbors": top_k_neighbors,
         "indexed_vectors": len(index_intents),
         "distinct_intents": len(set(index_intents)),
         "evaluated_queries": len(scored),
         "recommended": ranked[0],
         "top_candidates": ranked[:5],
+        "warnings": warnings,
         "top_confusable_pairs": [
             {"pair": list(pair), "close_tie_count": count}
             for pair, count in pair_counter.most_common(10)
@@ -325,6 +360,11 @@ def main() -> int:
         description="Calibrate optimal Vector Steering similarity_threshold & disambiguation_delta."
     )
     parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional path to vector_steering.yaml (reads top_k_neighbors)",
+    )
+    parser.add_argument(
         "--embeddings",
         required=True,
         help="Path to indexed symmetric_embeddings.json JSONL file",
@@ -333,6 +373,12 @@ def main() -> int:
         "--eval-embeddings",
         default=None,
         help="Optional held-out + OOD embeddings JSONL (defaults to Leave-One-Out on index)",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Number of nearest neighbors retrieved (defaults to config top_k_neighbors or 25)",
     )
     parser.add_argument(
         "--max-false-route-pct",
@@ -353,11 +399,19 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    top_k = args.top_k
+    if top_k is None:
+        if args.config:
+            top_k = load_vector_steering_config(args.config).top_k_neighbors
+        else:
+            top_k = 25
+
     report = calibrate_thresholds(
         args.embeddings,
         eval_embeddings_jsonl=args.eval_embeddings,
         max_false_route_pct=args.max_false_route_pct,
         min_ood_rejection_pct=args.min_ood_rejection_pct,
+        top_k_neighbors=top_k,
     )
 
     if args.json:
@@ -368,7 +422,7 @@ def main() -> int:
     print(
         f"=== Vector Steering Threshold Calibration ({report['mode']}) ===\n"
         f"  Indexed Vectors   : {report['indexed_vectors']} "
-        f"({report['distinct_intents']} intents)\n"
+        f"({report['distinct_intents']} intents, top_k={report['top_k_neighbors']})\n"
         f"  Evaluated Queries : {report['evaluated_queries']}\n"
         f"  Recommended Config:\n"
         f"    thresholds:\n"
@@ -382,8 +436,13 @@ def main() -> int:
         f"(Top-3 recall: {rec['disambiguation_top3_recall_pct']}%)\n"
         f"    In-Domain NO_MATCH    : {rec['no_match_in_domain_pct']}%"
     )
-    if rec["ood_rejection_pct"] is not None:
-        print(f"    OOD Rejection Rate    : {rec['ood_rejection_pct']}%")
+    if rec["ood_no_match_pct"] is not None:
+        print(
+            f"    OOD NO_MATCH Rate     : {rec['ood_no_match_pct']}% "
+            f"(not fast-routed: {rec['ood_not_fast_routed_pct']}%)"
+        )
+    for warn in report.get("warnings") or []:
+        print(f"  [WARNING] {warn}")
     if report["top_confusable_pairs"]:
         print("\nTop Confusable Sibling Pairs (tight cosine delta < 0.08):")
         for item in report["top_confusable_pairs"][:5]:
