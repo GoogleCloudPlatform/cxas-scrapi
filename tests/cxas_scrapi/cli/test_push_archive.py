@@ -378,18 +378,18 @@ def test_ordinary_push_rejects_deployment_flag_without_archive(
     (app_dir / "app.json").write_text(
         json.dumps({"displayName": "Plain App"}), encoding="utf-8"
     )
-    client = RecordingAppsClient(imported_app_name=_APP_NAME)
 
     with pytest.raises(SystemExit) as exc_info:
-        app_mod._app_push(
-            app_dir=str(app_dir),
-            apps_client=client,
-            display_name="Plain App",
-            args=argparse.Namespace(
-                overwrite=False, create_version=False, deployment="prod-web"
-            ),
+        app_mod.app_push(
+            argparse.Namespace(
+                patch=False,
+                archive=None,
+                app_dir=str(app_dir),
+                overwrite=False,
+                create_version=False,
+                deployment="prod-web",
+            )
         )
 
     assert exc_info.value.code == 1
-    assert client.calls == []
     assert "--deployment requires --archive" in capsys.readouterr().out

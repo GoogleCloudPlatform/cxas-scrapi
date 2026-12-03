@@ -348,3 +348,18 @@ def test_build_manifest_python_lib_deep_frozen_and_round_trip() -> None:
     with pytest.raises(TypeError):
         manifest.python_lib["meta"]["count"] = 2  # type: ignore[index]
     assert BuildManifest.from_dict(manifest.to_dict()) == manifest
+
+
+def test_build_manifest_model_pins_and_lock_policy_deep_frozen() -> None:
+    manifest = BuildManifest(
+        member=MemberSpec("b", "WEB", "prod"),
+        model_pins={"agent": "gemini-3-flash"},
+        lock_policy={"locked": True},
+    )
+    assert manifest.model_pins is not None
+    assert manifest.lock_policy is not None
+    with pytest.raises(TypeError):
+        manifest.model_pins["agent"] = "other"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        manifest.lock_policy["locked"] = False  # type: ignore[index]
+    assert BuildManifest.from_dict(manifest.to_dict()) == manifest

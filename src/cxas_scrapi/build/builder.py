@@ -33,7 +33,7 @@ from cxas_scrapi.build.app_config import (
     validate_final_app_configs,
 )
 from cxas_scrapi.build.brand_variables import compute_brand_variables
-from cxas_scrapi.build.config_io import read_json_strict
+from cxas_scrapi.build.config_io import read_json_strict, write_config_data
 from cxas_scrapi.build.context import (
     RenderHooks,
     StagingContext,
@@ -44,6 +44,7 @@ from cxas_scrapi.build.manifest_writer import (
     write_deployment_manifest,
 )
 from cxas_scrapi.build.manifests import Manifests, load_manifests
+from cxas_scrapi.build.model_pins import apply_model_pins
 from cxas_scrapi.build.pruning_hooks import pruning_hooks
 from cxas_scrapi.build.staging import (
     BUILD_MARKER_FILE,
@@ -193,13 +194,7 @@ def _render_json_file(path: Path, ctx: StagingContext) -> None:
         ctx.hooks.finish_resource_config(rendered, rel_path, ctx)
     if rel_path == _APP_JSON_FILE and isinstance(rendered, dict):
         rendered, _ = finalize_app_config(rendered, rel_path.name, ctx)
-    try:
-        payload = json.dumps(
-            rendered, indent=2, allow_nan=False, ensure_ascii=False
-        )
-    except (TypeError, ValueError) as exc:
-        raise BuildError(f"{rel_path}: cannot serialize JSON: {exc}") from exc
-    path.write_text(payload + "\n", "utf-8")
+    write_config_data(path, rendered, is_yaml=False)
 
 
 def _read_utf8_text(path: Path) -> str:
@@ -271,9 +266,7 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> None:
         data, app_updated = finalize_app_config(data or {}, rel.name, ctx)
         modified = modified or app_updated
     if data_changed or modified:
-        path.write_text(
-            yaml.safe_dump(data, sort_keys=False, allow_unicode=True), "utf-8"
-        )
+        write_config_data(path, data, is_yaml=True)
 
 
 def _render_extensionless_openapi(path: Path, ctx: StagingContext) -> bool:
@@ -406,6 +399,7 @@ def _run_staging_build(
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
         warnings.extend(_render_single_file(fpath, ctx))
+    apply_model_pins(ctx.staging_dir, ctx.env_manifest.models)
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
     _run_package_hooks(

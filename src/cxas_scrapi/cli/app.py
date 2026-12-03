@@ -29,6 +29,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from cxas_scrapi.cli.app_lock import (
+    CES_CALL_ERRORS,
+    require_archive_lock_policy,
+    restore_push_lock,
+    unlock_live_app_for_import,
+)
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.core.contracts import (
@@ -407,13 +413,6 @@ def _app_pull(
 
 
 _BUILD_OUTPUT_MARKER = ".cxas-build-output"
-_ARCHIVE_PUSH_ERRORS = (
-    OSError,
-    ValueError,
-    RuntimeError,
-    TypeError,
-    KeyError,
-)
 
 
 def _validate_pinnable_app_version(app_version: str | None) -> str:
@@ -522,7 +521,17 @@ def _app_push_archive(
     display_name: str | None = None,
     args: argparse.Namespace | None = None,
 ) -> str | None:
-    """Upload a pre-packaged ``.zip`` archive verbatim and update its descriptor."""
+    """Upload a pre-packaged ``.zip`` archive verbatim and update its descriptor.
+
+    With ``--governed-lock`` the archive's build manifest ``lock_policy``
+    drives the CES ``App.locked`` flag: a locked target is unlocked for the
+    import and re-locked afterwards (or left unlocked when the archive
+    declares ``locked: false``). If the import fails, the previous lock is
+    restored. After a successful import, a failure in a later step still
+    applies the archive's lock policy (re-lock for ``locked: true``; stay
+    unlocked for ``locked: false``).
+    """
+    relock_target: str | None = None
     try:
         app_content, desc_path, descriptor = _load_verified_archive(archive)
         deployment = getattr(args, "deployment", None) if args else None
@@ -531,6 +540,13 @@ def _app_push_archive(
         )
         if deployment and not create_version:
             _validate_pinnable_app_version(descriptor.app_version)
+
+        desired_lock: bool | None = None
+        if args is not None and getattr(args, "governed_lock", False):
+            desired_lock = require_archive_lock_policy(app_content)
+            relock_target = unlock_live_app_for_import(
+                apps_client, target_app_name, desired_lock
+            )
 
         print("Uploading to CES...")
         if target_app_name:
@@ -551,6 +567,8 @@ def _app_push_archive(
         app_name = _handle_import_result(
             result, "pushed to" if identifier else "pushed"
         )
+        if app_name:
+            relock_target = app_name if desired_lock else None
 
         created_version: str | None = None
         if create_version and app_name and args is not None:
@@ -574,10 +592,17 @@ def _app_push_archive(
             )
             descriptor.save_json(desc_path)
 
+        relock_target = None
+        if desired_lock and app_name:
+            print(f"Locking app {app_name} (locked=true)...")
+            apps_client.update_app(app_name, locked=True)
+            print(f"App {app_name} is locked.")
         return app_name
-    except _ARCHIVE_PUSH_ERRORS as e:
+    except CES_CALL_ERRORS as e:
         print(f"Failed to push app: {e}")
         sys.exit(1)
+    finally:
+        restore_push_lock(apps_client, relock_target)
 
 
 def app_push(args: argparse.Namespace) -> str | None:
@@ -588,6 +613,13 @@ def app_push(args: argparse.Namespace) -> str | None:
         return run_hot_patch_cli(args)
 
     archive = getattr(args, "archive", None)
+    if not archive:
+        if getattr(args, "deployment", None):
+            print("Error: --deployment requires --archive.")
+            sys.exit(1)
+        if getattr(args, "governed_lock", False):
+            print("Error: --governed-lock requires --archive.")
+            sys.exit(1)
     app_dir = args.app_dir if args.app_dir else "."
     if archive:
         print(f"Pushing archive {archive}...")
@@ -641,9 +673,6 @@ def _app_push(
     args: argparse.Namespace | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
-    if args is not None and getattr(args, "deployment", None):
-        print("Error: --deployment requires --archive.")
-        sys.exit(1)
     marker_path = Path(app_dir) / _BUILD_OUTPUT_MARKER
     if not marker_path.is_symlink() and marker_path.is_file():
         print(
@@ -959,6 +988,29 @@ def apps_get(args: argparse.Namespace) -> None:
     except Exception as e:
         print(f"Failed to get app details: {e}")
         sys.exit(1)
+
+
+def _set_app_lock(args: argparse.Namespace, *, locked: bool) -> None:
+    """Set CES ``App.locked`` to ``locked`` via ``UpdateApp``."""
+    verb = "lock" if locked else "unlock"
+    past = "Locked" if locked else "Unlocked"
+    try:
+        apps_client, app_name, _ = _resolve_app_args(args.app, args)
+        apps_client.update_app(app_name=app_name, locked=locked)
+    except CES_CALL_ERRORS as exc:
+        print(f"Failed to {verb} app '{args.app}': {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"{past} app {app_name} (locked={str(locked).lower()}).")
+
+
+def apps_lock(args: argparse.Namespace) -> None:
+    """Handles the 'apps lock' command."""
+    _set_app_lock(args, locked=True)
+
+
+def apps_unlock(args: argparse.Namespace) -> None:
+    """Handles the 'apps unlock' command."""
+    _set_app_lock(args, locked=False)
 
 
 def _configure_lint_profile_context(
