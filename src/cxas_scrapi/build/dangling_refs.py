@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.build.app_config import KEY_ROOT_AGENT
 from cxas_scrapi.build.brand_variables import KEY_VAR_DECLS_CAMEL
-from cxas_scrapi.build.context import ENV_JSON_FILENAME
 from cxas_scrapi.build.resource_identity import DISPLAY_NAME_KEYS
 from cxas_scrapi.build.resource_pruning import (
     CHILD_AGENT_KEYS,
@@ -60,6 +59,24 @@ _AGENT_REF_FIELDS = frozenset(
 )
 _TOOL_REF_FIELDS = frozenset(
     {"tool", TOOLS_DIR, "sourceToolName", "source_tool_name"}
+)
+_ARBITRARY_PAYLOAD_KEYS = frozenset(
+    {
+        "args",
+        "response",
+        "payload",
+        "expectedArgsPattern",
+        "expected_args_pattern",
+        "mockResponse",
+        "mock_response",
+        "updatedVariables",
+        "updated_variables",
+        "defaultVariables",
+        "default_variables",
+        "uiConfig",
+        "ui_config",
+        "properties",
+    }
 )
 _REF_OBJ_ID_KEYS: tuple[str, ...] = ("name", *DISPLAY_NAME_KEYS)
 _SKIPPED_TOP_DIRS = frozenset({"deployments", ".github"})
@@ -228,6 +245,8 @@ def _walk_mapping_entry(
 ) -> None:
     if is_app_root and child_path == KEY_ROOT_AGENT:
         return
+    if raw_key in _ARBITRARY_PAYLOAD_KEYS:
+        return
     if is_app_root and raw_key in _VAR_DECL_KEYS and isinstance(val, list):
         _walk_var_decls(val, child_path, rel_path, renderer)
         return
@@ -285,17 +304,14 @@ def check_dangling_pruned_refs(
     """Fail closed if rendered JSON/YAML data still references pruned items."""
     if not (renderer.disabled_agents or renderer.disabled_tools):
         return
-    rel_posix = rel_path.as_posix()
     if (
-        rel_posix == ENV_JSON_FILENAME
-        or (rel_path.parts and rel_path.parts[0] in _SKIPPED_TOP_DIRS)
-        or is_openapi_schema_document(data)
-    ):
+        rel_path.parts and rel_path.parts[0] in _SKIPPED_TOP_DIRS
+    ) or is_openapi_schema_document(data):
         return
     _walk_node(
         data,
         "",
         rel_path,
         renderer,
-        is_app_root=rel_posix in APP_CONFIG_FILENAMES,
+        is_app_root=rel_path.as_posix() in APP_CONFIG_FILENAMES,
     )
