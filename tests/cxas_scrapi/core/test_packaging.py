@@ -1032,3 +1032,43 @@ def test_package_env_var_openapi_schema_staged_resolved_and_protected(
         "orders.openApiTool.openApiSchema",
         "orders.openApiTool.url",
     } <= set(resolved_tools)
+
+
+def test_package_rejects_descriptor_overwrite_targets(tmp_path: Path) -> None:
+    schema_body = "openapi: 3.0.0\npaths: {}\n"
+    app_dir, _ = _make_app(
+        tmp_path,
+        files={
+            "schema.artifact.json": schema_body,
+            "tools/t/t.json": _tool("t", openApiSchema="schema.artifact.json"),
+        },
+    )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    env_alias = out_dir / "pkg.artifact.json"
+    env_alias.write_text('{"app": {}}\n', encoding="utf-8")
+    dir_zip = out_dir / "dir_case.zip"
+    dir_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).mkdir()
+    hl_zip = out_dir / "hl.zip"
+    os.link(
+        app_dir / "app.json", hl_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    )
+
+    for zip_target, env_arg in (
+        (out_dir / "pkg.zip", env_alias),
+        (app_dir / "schema.zip", None),
+        (dir_zip, None),
+        (hl_zip, None),
+    ):
+        with pytest.raises(ValueError, match="artifact descriptor"):
+            package_app_archive(app_dir, zip_target, env_arg)
+        assert not zip_target.exists()
+    assert env_alias.read_text("utf-8") == '{"app": {}}\n'
+    assert (app_dir / "schema.artifact.json").read_text("utf-8") == schema_body
+
+    same_zip = out_dir / "same.zip"
+    same_zip.write_bytes(b"orig")
+    os.link(same_zip, same_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX))
+    with pytest.raises(ValueError, match="aliases artifact descriptor"):
+        package_app_archive(app_dir, same_zip)
+    assert same_zip.read_bytes() == b"orig"

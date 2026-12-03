@@ -362,14 +362,14 @@ def _stage_archive_dir(
     return staged
 
 
-def _validate_output_zip_within_app_dir(
-    output_zip: Path, app_dir: Path, schemas: list[Path]
+def _validate_output_path_within_app_dir(
+    target_path: Path, label: str, app_dir: Path, schemas: list[Path]
 ) -> None:
-    if not output_zip.is_relative_to(app_dir):
+    if not target_path.is_relative_to(app_dir):
         return
-    rel = output_zip.relative_to(app_dir)
+    rel = target_path.relative_to(app_dir)
     if not rel.parts:
-        raise ValueError(f"output_zip '{output_zip}' aliases app_dir.")
+        raise ValueError(f"{label} '{target_path}' aliases app_dir.")
     rel_l = rel.as_posix().lower()
     protected = set(_ROOTS_LOWER) | {
         candidate.relative_to(app_dir).as_posix().lower()
@@ -382,27 +382,42 @@ def _validate_output_zip_within_app_dir(
         for r in protected
     ):
         raise ValueError(
-            f"output_zip '{output_zip}' cannot be placed inside an "
+            f"{label} '{target_path}' cannot be placed inside an "
             f"archived input path ('{rel.as_posix()}')."
         )
+
+
+def _find_output_target_conflict(
+    target_path: Path, app_dir: Path, staged: _StagedInputs
+) -> str | None:
+    if target_path.is_dir():
+        return "is an existing directory"
+    if any(target_path.is_relative_to(d.resolve()) for d in staged.dirs):
+        return "cannot be placed inside an archived directory"
+    if target_path.exists():
+        for src in (app_dir, *staged.files, *staged.dirs, *staged.schemas):
+            if _is_same_path(target_path, src):
+                return f"aliases input path '{src}'"
 
 
 def _validate_output_zip_target(
     output_zip: Path, app_dir: Path, staged: _StagedInputs
 ) -> None:
-    _validate_output_zip_within_app_dir(output_zip, app_dir, staged.schemas)
-    for staged_dir in staged.dirs:
-        if output_zip.is_relative_to(staged_dir.resolve()):
-            raise ValueError(
-                f"output_zip '{output_zip}' cannot be placed inside an "
-                "archived directory."
-            )
-    if output_zip.exists():
-        for src in (app_dir, *staged.files, *staged.dirs, *staged.schemas):
-            if _is_same_path(output_zip, src):
-                raise ValueError(
-                    f"output_zip '{output_zip}' aliases input path '{src}'."
-                )
+    desc_path = output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    if output_zip == desc_path or _is_same_path(output_zip, desc_path):
+        raise ValueError(
+            f"output_zip '{output_zip}' aliases artifact descriptor "
+            f"'{desc_path}'."
+        )
+    for target_path, label in (
+        (output_zip, "output_zip"),
+        (desc_path, "artifact descriptor"),
+    ):
+        _validate_output_path_within_app_dir(
+            target_path, label, app_dir, staged.schemas
+        )
+        if reason := _find_output_target_conflict(target_path, app_dir, staged):
+            raise ValueError(f"{label} '{target_path}' {reason}.")
 
 
 def _validate_staged_env_file(temp_dir: Path) -> None:

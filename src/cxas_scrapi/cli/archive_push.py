@@ -50,12 +50,6 @@ DRAFT_VERSION_SUFFIX = "/versions/-"
 DRAFT_VERSION_LITERALS: tuple[str, ...] = ("-", "versions/-")
 ARCHIVE_PUSH_ERRORS = (OSError, ValueError, GoogleAPIError, GoogleAuthError)
 _CES_APP_SEGMENTS: tuple[str, str, str] = ("projects", "locations", "apps")
-_ARCHIVE_APP_CONFIG_PATHS: frozenset[str] = frozenset(
-    {
-        *APP_CONFIG_FILENAMES,
-        *(f"agent/{name}" for name in APP_CONFIG_FILENAMES),
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -68,6 +62,7 @@ class PreparedArchivePush:
     deployment: str | None
     create_version: bool
     app_version: str | None = None
+    zip_path: Path | None = None
 
     @property
     def effective_app_version(self) -> str | None:
@@ -78,14 +73,7 @@ class PreparedArchivePush:
 
 
 def handle_import_result(result: Any, success_verb: str) -> str | None:
-    """Wait for an import LRO and report the outcome.
-
-    The server excludes any resource that fails validation from the imported
-    app and records the reason in ``ImportAppResponse.warnings``. Those
-    messages are the only indication that part of the import did not land, so
-    they are reported on stderr and treated as a failure rather than being
-    discarded behind a success message.
-    """
+    """Wait for an import LRO and exit non-zero on validation warnings."""
     if hasattr(result, "result"):
         print("Waiting for import to complete...")
         app = result.result()
@@ -103,10 +91,7 @@ def handle_import_result(result: Any, success_verb: str) -> str | None:
         )
         for warning in warnings:
             print(f"  - {warning}", file=sys.stderr)
-        print(
-            "Fix the reported resources and push again.",
-            file=sys.stderr,
-        )
+        print("Fix the reported resources and push again.", file=sys.stderr)
         sys.exit(1)
 
     print(
@@ -221,11 +206,23 @@ def _resolve_archive_paths(archive: str) -> tuple[Path, Path]:
     return zip_path, desc_path
 
 
+def _has_wrapped_app_config(members: list[PurePosixPath]) -> bool:
+    if not members or any(p.is_absolute() or ".." in p.parts for p in members):
+        return False
+    config_prefixes = {
+        p.parts[:-1] for p in members if p.name in APP_CONFIG_FILENAMES
+    }
+    return any(
+        all(m.parts[: len(prefix)] == prefix for m in members)
+        for prefix in config_prefixes
+    )
+
+
 def _validate_archive_zip(zip_path: Path, app_content: bytes) -> None:
     """Verify ``app_content`` is a valid ZIP containing an app config."""
     try:
         with zipfile.ZipFile(io.BytesIO(app_content), "r") as zf:
-            members: set[str] = set()
+            members: list[PurePosixPath] = []
             for info in zf.infolist():
                 normalized = info.filename.replace("\\", "/")
                 if (
@@ -234,12 +231,12 @@ def _validate_archive_zip(zip_path: Path, app_content: bytes) -> None:
                     or stat.S_ISDIR(info.external_attr >> 16)
                 ):
                     continue
-                members.add(PurePosixPath(normalized).as_posix())
+                members.append(PurePosixPath(normalized))
     except zipfile.BadZipFile as exc:
         raise ValueError(
             f"Archive '{zip_path}' is not a valid ZIP file."
         ) from exc
-    if not (members & _ARCHIVE_APP_CONFIG_PATHS):
+    if not _has_wrapped_app_config(members):
         names = "/".join(APP_CONFIG_FILENAMES)
         raise ValueError(
             f"Archive '{zip_path}' does not contain an app config ({names})."
@@ -472,6 +469,7 @@ def prepare_archive_push(
         deployment=deployment,
         create_version=create_version,
         app_version=normalized_app_version,
+        zip_path=Path(archive),
     )
 
 
@@ -482,18 +480,14 @@ def create_pushed_version(
 ) -> str:
     """Create an AppVersion for ``app_name`` and record it on ``args``."""
     print(f"Creating version for {app_name}...")
-    versions_client = Versions(
-        app_name=app_name,
-        creds=apps_client.creds,
-    )
+    versions_client = Versions(app_name=app_name, creds=apps_client.creds)
     version_display_name = (
         getattr(args, "version_name", None)
         or f"import-{time.strftime('%Y%m%d%H%M%S')}"
     )
     description = getattr(args, "version_description", None)
     version = versions_client.create_version(
-        display_name=version_display_name,
-        description=description,
+        display_name=version_display_name, description=description
     )
     version_name = version.name
     print(
@@ -517,13 +511,9 @@ def _pin_deployment_version(
         if DEPLOYMENTS_SEGMENT in deployment
         else deployment
     )
-    deployments_client = Deployments(
-        app_name=app_name,
-        creds=apps_client.creds,
-    )
+    deployments_client = Deployments(app_name=app_name, creds=apps_client.creds)
     updated = deployments_client.update_deployment(
-        deployment_id=deployment_id,
-        app_version=concrete_version,
+        deployment_id=deployment_id, app_version=concrete_version
     )
     pinned_name = (
         getattr(updated, "name", None)
@@ -558,19 +548,44 @@ def _run_post_upload_steps(
                 "Cannot pin --deployment without a concrete app_version."
             )
         concrete_version, pinned_name = _pin_deployment_version(
-            apps_client,
-            app_name,
-            ready.deployment,
-            pin_version.strip(),
+            apps_client, app_name, ready.deployment, pin_version.strip()
         )
         descriptor = replace(
-            descriptor,
-            app_version=concrete_version,
-            deployment=pinned_name,
+            descriptor, app_version=concrete_version, deployment=pinned_name
         )
     except ARCHIVE_PUSH_ERRORS as exc:
         return descriptor, exc
     return descriptor, None
+
+
+def _is_descriptor_stale(ready: PreparedArchivePush) -> bool:
+    try:
+        expected = ready.descriptor.zip_sha256
+        current = ArtifactDescriptor.load_json(ready.desc_path)
+        return current.zip_sha256 != expected or (
+            ready.zip_path is not None
+            and hashlib.sha256(ready.zip_path.read_bytes()).hexdigest()
+            != expected
+        )
+    except (OSError, ValueError):
+        return True
+
+
+def _persist_descriptor_update(
+    ready: PreparedArchivePush, descriptor: ArtifactDescriptor
+) -> OSError | None:
+    if descriptor == ready.descriptor:
+        return None
+    if _is_descriptor_stale(ready):
+        print(
+            f"Warning: skipping update to {ready.desc_path} because the "
+            "archive was modified on disk during push."
+        )
+        return None
+    try:
+        descriptor.save_json(ready.desc_path)
+    except OSError as exc:
+        return exc
 
 
 def _finalize_archive_push(
@@ -588,13 +603,7 @@ def _finalize_archive_push(
     descriptor, post_error = _run_post_upload_steps(
         apps_client, app_name, ready, args
     )
-
-    save_error: OSError | None = None
-    try:
-        if descriptor != ready.descriptor:
-            descriptor.save_json(ready.desc_path)
-    except OSError as exc:
-        save_error = exc
+    save_error = _persist_descriptor_update(ready, descriptor)
 
     if post_error is not None:
         detail = (
@@ -624,35 +633,32 @@ def push_archive(
     args: argparse.Namespace | None = None,
 ) -> str | None:
     """Upload a verified ``.zip`` archive verbatim and update its descriptor."""
-    ready = prepared
-    if ready.deployment is not None:
-        normalized_deployment = validate_deployment_target(
-            ready.deployment,
+    if prepared.deployment is not None:
+        dep = validate_deployment_target(
+            prepared.deployment,
             target_app_name,
-            descriptor_app_version=ready.effective_app_version,
-            create_version=ready.create_version,
-            has_explicit_version=ready.app_version is not None,
+            descriptor_app_version=prepared.effective_app_version,
+            create_version=prepared.create_version,
+            has_explicit_version=prepared.app_version is not None,
         )
-        if normalized_deployment != ready.deployment:
-            ready = replace(ready, deployment=normalized_deployment)
-    member = ready.descriptor.member
-    target_label = target_app_name or display_name
+        prepared = replace(prepared, deployment=dep)
+    member = prepared.descriptor.member
     if member is not None:
         print(
             f"Archive member: profile={member.profile_id}, "
             f"channel={member.channel}, env={member.environment} "
-            f"(target: {target_label})"
+            f"(target: {target_app_name or display_name})"
         )
     app_name = upload_app_bytes(
         apps_client,
-        ready.app_content,
+        prepared.app_content,
         target_app_name=target_app_name,
         identifier=identifier,
         display_name=display_name,
         overwrite=bool(args and getattr(args, "overwrite", False)),
     )
-    if ready.create_version or ready.deployment is not None:
+    if prepared.create_version or prepared.deployment is not None:
         _finalize_archive_push(
-            apps_client, app_name or target_app_name, ready, args
+            apps_client, app_name or target_app_name, prepared, args
         )
     return app_name

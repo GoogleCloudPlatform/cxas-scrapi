@@ -37,6 +37,7 @@ from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     MemberSpec,
 )
+from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
 from tests.cxas_scrapi.cli.cli_helpers import (
     RecordingAppsClient,
@@ -1061,46 +1062,30 @@ def test_app_push_rejects_empty_archive_without_falling_back_to_dir_push(
 @pytest.mark.parametrize(
     ("to", "app_name", "deployment", "create_version", "app_version"),
     [
-        pytest.param(
-            None,
-            None,
-            f"{_APP_NAME}/deployments/prod-web",
-            True,
-            None,
-            id="new_app_full_deployment",
-        ),
-        pytest.param(
-            None,
-            None,
-            "prod-web",
-            False,
-            f"{_APP_NAME}/versions/v1",
-            id="new_app_without_create_version",
-        ),
-        pytest.param(
+        (None, None, f"{_APP_NAME}/deployments/prod-web", True, None),
+        (None, None, "prod-web", False, f"{_APP_NAME}/versions/v1"),
+        (
             _OTHER_APP_NAME,
             None,
             f"{_APP_NAME}/deployments/prod-web",
             True,
             None,
-            id="cross_app_deployment_with_full_to",
         ),
-        pytest.param(
-            _OTHER_APP_NAME,
-            None,
-            "prod-web",
-            False,
-            f"{_APP_NAME}/versions/v1",
-            id="cross_app_descriptor_version_with_full_to",
-        ),
-        pytest.param(
+        (_OTHER_APP_NAME, None, "prod-web", False, f"{_APP_NAME}/versions/v1"),
+        (
             None,
             _OTHER_APP_NAME,
             f"{_APP_NAME}/deployments/prod-web",
             True,
             None,
-            id="cross_app_deployment_with_full_app_name",
         ),
+    ],
+    ids=[
+        "new_app_full_deployment",
+        "new_app_without_create_version",
+        "cross_app_deployment_with_full_to",
+        "cross_app_descriptor_version_with_full_to",
+        "cross_app_deployment_with_full_app_name",
     ],
 )
 def test_app_push_archive_rejects_incompatible_deployment_before_apps_client(
@@ -1307,181 +1292,103 @@ def _make_zip_bytes(entries: dict[str, str | bytes]) -> bytes:
     return buf.getvalue()
 
 
-@pytest.mark.parametrize(
-    (
-        "use_archive",
-        "to_target",
-        "deployment",
-        "create_version",
-        "patch_flag",
-        "app_version",
-        "expected_fragment",
+class _AppVersionCase(NamedTuple):
+    case_id: str
+    expected: str
+    app_version: str = f"{_APP_NAME}/versions/v1"
+    use_archive: bool = True
+    to: str | None = _APP_NAME
+    deployment: str | None = "prod-web"
+    create_version: bool = False
+    patch: bool = False
+
+
+_INVALID_APP_VERSION_CASES = [
+    _AppVersionCase(
+        "app_version_and_deployment_without_archive",
+        "--deployment requires --archive",
+        use_archive=False,
     ),
-    [
-        pytest.param(
-            False,
-            _APP_NAME,
-            "prod-web",
-            False,
-            False,
-            f"{_APP_NAME}/versions/v1",
-            "--deployment requires --archive",
-            id="app_version_and_deployment_without_archive",
-        ),
-        pytest.param(
-            False,
-            _APP_NAME,
-            None,
-            False,
-            False,
-            f"{_APP_NAME}/versions/v1",
-            "--app-version requires --archive",
-            id="app_version_without_archive",
-        ),
-        pytest.param(
-            True,
-            _APP_NAME,
-            None,
-            False,
-            False,
-            f"{_APP_NAME}/versions/v1",
-            "--app-version requires --deployment",
-            id="app_version_without_deployment",
-        ),
-        pytest.param(
-            True,
-            _APP_NAME,
-            "prod-web",
-            True,
-            False,
-            f"{_APP_NAME}/versions/v1",
-            "--app-version cannot be combined with --create-version",
-            id="app_version_with_create_version",
-        ),
-        pytest.param(
-            True,
-            _APP_NAME,
-            "prod-web",
-            False,
-            True,
-            f"{_APP_NAME}/versions/v1",
-            "--patch cannot be combined",
-            id="app_version_with_patch",
-        ),
-        pytest.param(
-            True,
-            _APP_NAME,
-            "prod-web",
-            False,
-            False,
-            "",
-            "--app-version must be a non-empty",
-            id="app_version_blank",
-        ),
-        pytest.param(
-            True,
-            _APP_NAME,
-            "prod-web",
-            False,
-            False,
-            "   ",
-            "--app-version must be a non-empty",
-            id="app_version_whitespace",
-        ),
-        pytest.param(
-            True,
-            None,
-            "prod-web",
-            False,
-            False,
-            f"{_APP_NAME}/versions/v1",
-            "Cannot pin --deployment to an existing --app-version when "
-            "importing a new app",
-            id="app_version_on_new_app_deployment",
-        ),
-        pytest.param(
-            True,
-            _APP_NAME,
-            "prod-web",
-            False,
-            False,
-            "versions/-",
-            "versions/-",
-            id="app_version_draft_literal",
-        ),
-        pytest.param(
-            True,
-            _APP_NAME,
-            "prod-web",
-            False,
-            False,
-            f"{_APP_NAME}/versions/-",
-            "versions/-",
-            id="app_version_draft_resource",
-        ),
-        pytest.param(
-            True,
-            "my-app-display-name",
-            "prod-web",
-            False,
-            False,
-            "v9",
-            "must be a full '<app>/versions/<version_id>' resource name",
-            id="app_version_bare_id_rejected_before_api",
-        ),
-        pytest.param(
-            True,
-            _OTHER_APP_NAME,
-            "prod-web",
-            False,
-            False,
-            f"{_APP_NAME}/versions/v1",
-            "belongs to a different app",
-            id="app_version_cross_app_mismatch_before_api",
-        ),
-        pytest.param(
-            True,
-            "my-app-display-name",
-            "prod-web",
-            False,
-            False,
-            "foo/versions/v1",
-            "Invalid app_version",
-            id="app_version_non_ces_prefix_before_api",
-        ),
-        pytest.param(
-            True,
-            "my-app-display-name",
-            "prod-web",
-            False,
-            False,
-            "projects/test-proj/locations/us/versions/v1",
-            "Invalid app_version",
-            id="app_version_missing_apps_segment_before_api",
-        ),
-        pytest.param(
-            True,
-            "my-app-display-name",
-            "prod-web",
-            False,
-            False,
-            f"{_APP_NAME}/versions/v 1",
-            "Invalid app_version",
-            id="app_version_internal_whitespace_before_api",
-        ),
-    ],
+    _AppVersionCase(
+        "app_version_without_archive",
+        "--app-version requires --archive",
+        use_archive=False,
+        deployment=None,
+    ),
+    _AppVersionCase(
+        "app_version_without_deployment",
+        "--app-version requires --deployment",
+        deployment=None,
+    ),
+    _AppVersionCase(
+        "app_version_with_create_version",
+        "--app-version cannot be combined with --create-version",
+        create_version=True,
+    ),
+    _AppVersionCase(
+        "app_version_with_patch", "--patch cannot be combined", patch=True
+    ),
+    _AppVersionCase(
+        "app_version_blank", "--app-version must be a non-empty", app_version=""
+    ),
+    _AppVersionCase(
+        "app_version_whitespace",
+        "--app-version must be a non-empty",
+        app_version="   ",
+    ),
+    _AppVersionCase(
+        "app_version_on_new_app_deployment",
+        "Cannot pin --deployment to an existing --app-version when importing a new app",
+        to=None,
+    ),
+    _AppVersionCase(
+        "app_version_draft_literal", "versions/-", app_version="versions/-"
+    ),
+    _AppVersionCase(
+        "app_version_draft_resource",
+        "versions/-",
+        app_version=f"{_APP_NAME}/versions/-",
+    ),
+    _AppVersionCase(
+        "app_version_bare_id_rejected_before_api",
+        "must be a full '<app>/versions/<version_id>' resource name",
+        to="my-app-display-name",
+        app_version="v9",
+    ),
+    _AppVersionCase(
+        "app_version_cross_app_mismatch_before_api",
+        "belongs to a different app",
+        to=_OTHER_APP_NAME,
+    ),
+    _AppVersionCase(
+        "app_version_non_ces_prefix_before_api",
+        "Invalid app_version",
+        to="my-app-display-name",
+        app_version="foo/versions/v1",
+    ),
+    _AppVersionCase(
+        "app_version_missing_apps_segment_before_api",
+        "Invalid app_version",
+        to="my-app-display-name",
+        app_version="projects/test-proj/locations/us/versions/v1",
+    ),
+    _AppVersionCase(
+        "app_version_internal_whitespace_before_api",
+        "Invalid app_version",
+        to="my-app-display-name",
+        app_version=f"{_APP_NAME}/versions/v 1",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "case", _INVALID_APP_VERSION_CASES, ids=lambda c: c.case_id
 )
 def test_app_push_rejects_invalid_or_conflicting_app_version_before_api(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    use_archive: bool,
-    to_target: str | None,
-    deployment: str | None,
-    create_version: bool,
-    patch_flag: bool,
-    app_version: str,
-    expected_fragment: str,
+    case: _AppVersionCase,
 ) -> None:
     zip_path, _, _ = _make_archive_pair(tmp_path)
     monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
@@ -1489,18 +1396,18 @@ def test_app_push_rejects_invalid_or_conflicting_app_version_before_api(
     monkeypatch.setattr(hot_patch_cli, "run_hot_patch_cli", _forbid_api_call)
 
     args = _archive_ns(
-        zip_path if use_archive else None,
-        to=to_target,
-        deployment=deployment,
-        create_version=create_version,
-        patch=patch_flag,
-        app_version=app_version,
+        zip_path if case.use_archive else None,
+        to=case.to,
+        deployment=case.deployment,
+        create_version=case.create_version,
+        patch=case.patch,
+        app_version=case.app_version,
     )
     with pytest.raises(SystemExit) as exc_info:
         app_mod.app_push(args)
 
     assert exc_info.value.code == 1
-    assert expected_fragment in capsys.readouterr().out
+    assert case.expected in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1614,6 +1521,21 @@ def test_bare_descriptor_app_version_reports_full_resource_error_not_cross_app(
             _make_zip_bytes({"app.yaml\\": ""}),
             "does not contain an app config",
             id="zip_backslash_root_directory_named_app_yaml_rejected",
+        ),
+        pytest.param(
+            _make_zip_bytes(
+                {
+                    "README.txt": "outside\n",
+                    "nested/app.yaml": "displayName: X\n",
+                }
+            ),
+            "does not contain an app config",
+            id="zip_stray_nested_app_config_rejected",
+        ),
+        pytest.param(
+            _make_zip_bytes({"../app.yaml": "displayName: Escape\n"}),
+            "does not contain an app config",
+            id="zip_parent_traversal_app_config_rejected",
         ),
     ],
 )
@@ -1803,3 +1725,64 @@ def test_app_push_archive_persists_version_when_pin_hits_auth_refresh_error(
     persisted = ArtifactDescriptor.load_json(desc_path)
     assert persisted.app_version == f"{_APP_NAME}/versions/v1"
     assert persisted.deployment is None
+
+
+@pytest.mark.parametrize("wrapper_dir", ["custom_bundle", "a/b"])
+def test_package_and_push_archive_accepts_custom_wrapper_dir(
+    tmp_path: Path, wrapper_dir: str
+) -> None:
+    app_dir = tmp_path / "src_app"
+    (app_dir / "agents/root").mkdir(parents=True)
+    (app_dir / "app.yaml").write_text(
+        "displayName: Wrapped\n", encoding="utf-8"
+    )
+    (app_dir / "agents/root/root.json").write_text("{}", encoding="utf-8")
+    zip_path = package_app_archive(
+        app_dir, tmp_path / "wrapped.zip", wrapper_dir=wrapper_dir
+    )
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    args = _archive_ns(zip_path, to=_APP_NAME)
+    assert _prepare_and_push_archive(zip_path, client, args) == _APP_NAME
+    assert client.uploaded_zips == [zip_path.read_bytes()]
+
+
+def test_slow_push_skips_clobbering_replaced_descriptor_on_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "app.yaml").write_text("displayName: R1\n", encoding="utf-8")
+    zip_path = package_app_archive(app_dir, tmp_path / "release.zip")
+    desc_path = zip_path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    r1_sha = ArtifactDescriptor.load_json(desc_path).zip_sha256
+    r2_shas: list[str] = []
+
+    class _SlowClient(RecordingAppsClient):
+        def import_app(self, **kwargs: Any) -> Any:
+            (app_dir / "app.yaml").write_text(
+                "displayName: R2\n", encoding="utf-8"
+            )
+            package_app_archive(app_dir, zip_path)
+            r2_shas.append(ArtifactDescriptor.load_json(desc_path).zip_sha256)
+            return super().import_app(**kwargs)
+
+    args = _archive_ns(zip_path, to=_APP_NAME, create_version=True)
+    client1 = _SlowClient(imported_app_name=_APP_NAME)
+    monkeypatch.setattr(archive_push, "Versions", client1.make_versions_cls())
+    _prepare_and_push_archive(zip_path, client1, args)
+
+    assert r2_shas[0] != r1_sha
+    assert "Warning: skipping update" in capsys.readouterr().out
+    after_r1 = ArtifactDescriptor.load_json(desc_path)
+    assert after_r1.zip_sha256 == r2_shas[0]
+    assert after_r1.app_version is None
+
+    client2 = RecordingAppsClient(imported_app_name=_APP_NAME)
+    monkeypatch.setattr(archive_push, "Versions", client2.make_versions_cls())
+    assert _prepare_and_push_archive(zip_path, client2, args) == _APP_NAME
+    assert (
+        ArtifactDescriptor.load_json(desc_path).app_version
+        == f"{_APP_NAME}/versions/v1"
+    )
