@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.build.app_config import KEY_ROOT_AGENT
 from cxas_scrapi.build.brand_variables import KEY_VAR_DECLS_CAMEL
@@ -66,15 +67,10 @@ _VAR_DECL_KEYS = frozenset({KEY_VAR_DECLS_CAMEL, "variable_declarations"})
 _MCP_TOOLSET_KEYS = frozenset({"mcpToolset", "mcp_toolset"})
 _TOOL_OVERRIDES_KEYS = frozenset({"toolOverrides", "tool_overrides"})
 _BRAND_VAR_PREFIX = "brand."
-
-
-def _fail_dangling_ref(
-    rel_path: Path, field_path: str, col: str, ref: str
-) -> NoReturn:
-    loc = field_path or "<root>"
-    raise BuildError(
-        f"{rel_path}: field '{loc}' references disabled {col[:-1]} '{ref}'."
-    )
+_FULL_RESOURCE_RE = re.compile(
+    r"projects/[^/\s]+/locations/[^/\s]+/apps/[^/\s]+/"
+    rf"({AGENTS_DIR}|{TOOLS_DIR})/([^/\s]+)"
+)
 
 
 @dataclass(frozen=True)
@@ -84,37 +80,55 @@ class _RefChecker:
     collection: str
     app_resource_name: str | None
 
-    def _check_str(self, candidate: Any, field_path: str) -> None:
-        if isinstance(candidate, str) and matches_resource_ref(
+    def check_str(self, candidate: Any, field_path: str) -> None:
+        if not isinstance(candidate, str):
+            return
+        loc = field_path or "<root>"
+        col = self.collection
+        if matches_resource_ref(
             candidate,
             self.disabled,
-            self.collection,
+            col,
             app_resource_name=self.app_resource_name,
         ):
-            _fail_dangling_ref(
-                self.rel_path, field_path, self.collection, candidate
+            raise BuildError(
+                f"{self.rel_path}: field '{loc}' references disabled "
+                f"{col[:-1]} '{candidate}'."
+            )
+        if (
+            self.app_resource_name is None
+            and (m := _FULL_RESOURCE_RE.fullmatch(candidate)) is not None
+            and m.group(1) == col
+            and (tail := m.group(2)) in self.disabled
+        ):
+            raise BuildError(
+                f"{self.rel_path}: field '{loc}' uses full {col[:-1]} "
+                f"resource name '{candidate}' matching disabled {col[:-1]} "
+                f"'{tail}', but app config has no 'name' to distinguish "
+                f"same-app from cross-app references; set 'name' in app "
+                f"config or use '{col}/{tail}'."
             )
 
     def _check_obj(self, item: Mapping[Any, Any], field_path: str) -> None:
         for id_key in _REF_OBJ_ID_KEYS:
-            self._check_str(item.get(id_key), f"{field_path}.{id_key}")
+            self.check_str(item.get(id_key), f"{field_path}.{id_key}")
 
     def _check_list_item(self, item: Any, item_path: str) -> None:
         if isinstance(item, Mapping):
             self._check_obj(item, item_path)
         else:
-            self._check_str(item, item_path)
+            self.check_str(item, item_path)
 
     def check(self, val: Any, field_path: str) -> None:
         match val:
             case str():
-                self._check_str(val, field_path)
+                self.check_str(val, field_path)
             case list():
                 for idx, item in enumerate(val):
                     self._check_list_item(item, f"{field_path}[{idx}]")
             case Mapping():
                 for dk in val:
-                    self._check_str(dk, f"{field_path}.{dk}")
+                    self.check_str(dk, f"{field_path}.{dk}")
                 self._check_obj(val, field_path)
 
 
@@ -136,11 +150,10 @@ def _check_string_node(
         (AGENTS_DIR, renderer.disabled_agents),
         (TOOLS_DIR, renderer.disabled_tools),
     ):
-        is_qualified = value.startswith(f"{col}/") or f"/{col}/" in value
-        if is_qualified and matches_resource_ref(
-            value, disabled, col, app_resource_name=renderer.app_resource_name
-        ):
-            _fail_dangling_ref(rel_path, field_path, col, value)
+        if disabled and (value.startswith(f"{col}/") or f"/{col}/" in value):
+            _RefChecker(
+                rel_path, disabled, col, renderer.app_resource_name
+            ).check_str(value, field_path)
 
 
 def _walk_var_decls(
