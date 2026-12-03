@@ -17,12 +17,17 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
+import contextlib
 import json
 import operator
 import os
 import stat
+import subprocess
+import sys
+import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -37,8 +42,12 @@ from cxas_scrapi.core.contracts import (
     ProvenanceKind,
     PrunedResources,
     SourceInfo,
+    artifact_lock,
     atomic_write_target,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 
 def test_build_manifest_golden_fixture_round_trip(tmp_path: Path) -> None:
@@ -437,3 +446,113 @@ def test_atomic_write_target_handles_target_vanishing_before_stat(
 
     assert target.read_text(encoding="utf-8") == "replaced"
     assert sorted(target.parent.iterdir()) == [target]
+
+
+@contextlib.contextmanager
+def _spawn_lock_holder(
+    zip_path: Path, log_path: Path
+) -> Iterator[Callable[[], None]]:
+    assert contracts_mod.__file__ is not None
+    src_root = str(Path(contracts_mod.__file__).resolve().parents[2])
+    child_code = (
+        "import pathlib, sys\n"
+        "from cxas_scrapi.core.contracts import artifact_lock\n"
+        "z, log = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+        "def rec(msg):\n"
+        "    with log.open('a', encoding='utf-8') as f: f.write(msg)\n"
+        "with artifact_lock(z):\n"
+        "    rec('CHILD_ENTER\\n')\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.readline()\n"
+        "    rec('CHILD_EXIT\\n')\n"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{src_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(zip_path), str(log_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "LOCKED"
+
+        def _release() -> None:
+            assert proc.stdin is not None
+            proc.stdin.write("release\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            stderr = proc.stderr.read() if proc.stderr is not None else ""
+            assert proc.wait(timeout=10.0) == 0, stderr
+
+        yield _release
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def test_artifact_lock_serializes_across_processes_via_symlink_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+    log_path = tmp_path / "lock_events.log"
+    acquiring_os, entered = threading.Event(), threading.Event()
+    orig_acquire = contracts_mod._acquire_os_lock
+    monkeypatch.setattr(
+        contracts_mod,
+        "_acquire_os_lock",
+        lambda fd: (acquiring_os.set(), orig_acquire(fd)),
+    )
+
+    def _parent_worker() -> None:
+        with artifact_lock(link_dir / "app.zip"):
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write("PARENT_ENTER\n")
+            entered.set()
+
+    with (
+        _spawn_lock_holder(real_dir / "app.zip", log_path) as release_child,
+        concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        fut = pool.submit(_parent_worker)
+        assert acquiring_os.wait(timeout=5.0)
+        assert not entered.wait(timeout=0.05)
+        release_child()
+        fut.result(timeout=10.0)
+
+    assert entered.is_set()
+    assert log_path.read_text(encoding="utf-8").splitlines() == [
+        "CHILD_ENTER",
+        "CHILD_EXIT",
+        "PARENT_ENTER",
+    ]
+    assert list(real_dir.iterdir()) == []
+
+
+def test_artifact_lock_releases_on_exception(tmp_path: Path) -> None:
+    zip_path = tmp_path / "app.zip"
+
+    def _boom() -> None:
+        with artifact_lock(zip_path):
+            raise RuntimeError("boom inside lock")
+
+    with pytest.raises(RuntimeError, match="boom inside lock"):
+        _boom()
+
+    def _reacquire() -> bool:
+        with artifact_lock(zip_path):
+            return True
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(_reacquire).result(timeout=5.0)
+    assert list(tmp_path.iterdir()) == []

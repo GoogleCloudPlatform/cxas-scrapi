@@ -58,6 +58,33 @@ def _run_cli(
     )
 
 
+def _build_argv(
+    core: Path | str,
+    manifests: Path | str,
+    out: Path | str,
+    *extra: str,
+    env: str = "prod",
+    profile: str | None = None,
+    channel: str | None = None,
+    prog: bool = True,
+) -> list[str]:
+    argv = (["cxas", "build"] if prog else ["build"]) + [
+        "--core-dir",
+        str(core),
+        "--manifests-dir",
+        str(manifests),
+        "--env",
+        env,
+        "--out",
+        str(out),
+    ]
+    if profile is not None:
+        argv += ["--profile", profile]
+    if channel is not None:
+        argv += ["--channel", channel]
+    return [*argv, *extra]
+
+
 def _setup_cli_workspace(tmp_path: Path) -> tuple[Path, Path]:
     core_dir = tmp_path / "core"
     write_file(
@@ -89,20 +116,9 @@ def test_parser_registers_build_and_package(
     monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
     parser = get_parser()
     build_args = parser.parse_args(
-        [
-            "build",
-            "--core-dir",
-            "core",
-            "--manifests-dir",
-            "manifests",
-            "--env",
-            "prod",
-            "--out",
-            "dist",
-            "--all",
-            "--zip",
-            "--json",
-        ]
+        _build_argv(
+            "core", "manifests", "dist", "--all", "--zip", "--json", prog=False
+        )
     )
     assert build_args.func is app_build
     assert (build_args.all, build_args.zip, build_args.json) == (
@@ -123,30 +139,21 @@ def test_cli_build_all_single_and_package_in_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
-    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+    core, manifests = _setup_cli_workspace(tmp_path)
 
     out_single = tmp_path / "cli_out"
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            "cxas",
-            "build",
-            "--core-dir",
-            str(core_dir),
-            "--manifests-dir",
-            str(manifests_dir),
-            "--profile",
-            "profile_1",
-            "--channel",
-            "WEB",
-            "--env",
-            "prod",
-            "--out",
-            str(out_single),
+        _build_argv(
+            core,
+            manifests,
+            out_single,
             "--zip",
             "--json",
-        ],
+            profile="profile_1",
+            channel="WEB",
+        ),
     )
     main()
     payload = json.loads(capsys.readouterr().out)
@@ -155,22 +162,7 @@ def test_cli_build_all_single_and_package_in_process(
 
     out_all = tmp_path / "all_out"
     monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "cxas",
-            "build",
-            "--core-dir",
-            str(core_dir),
-            "--manifests-dir",
-            str(manifests_dir),
-            "--env",
-            "prod",
-            "--out",
-            str(out_all),
-            "--all",
-            "--json",
-        ],
+        sys, "argv", _build_argv(core, manifests, out_all, "--all", "--json")
     )
     main()
     reports = json.loads(capsys.readouterr().out)
@@ -202,64 +194,39 @@ def test_cli_build_and_package_error_exits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
-    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
-
+    core, manifests = _setup_cli_workspace(tmp_path)
     cases = [
         (
-            [
-                "build",
-                "--core-dir",
-                str(core_dir),
-                "--manifests-dir",
-                str(manifests_dir),
-                "--env",
-                "prod",
-                "--out",
-                str(tmp_path / "o1"),
-            ],
+            _build_argv(core, manifests, tmp_path / "o1", prog=False),
             "--profile and --channel are required",
         ),
         (
-            [
-                "build",
-                "--core-dir",
-                str(core_dir),
-                "--manifests-dir",
-                str(tmp_path / "missing_manifests"),
-                "--profile",
-                "profile_1",
-                "--channel",
-                "WEB",
-                "--env",
-                "prod",
-                "--out",
-                str(tmp_path / "o2"),
-            ],
+            _build_argv(
+                core,
+                tmp_path / "missing",
+                tmp_path / "o2",
+                profile="profile_1",
+                channel="WEB",
+                prog=False,
+            ),
             "Build Error:",
         ),
         (
-            [
-                "build",
-                "--core-dir",
-                str(core_dir),
-                "--manifests-dir",
-                str(manifests_dir),
-                "--profile",
-                "profile_1",
-                "--channel",
-                "API",
-                "--env",
-                "prod",
-                "--out",
-                str(tmp_path / "o3"),
-            ],
+            _build_argv(
+                core,
+                manifests,
+                tmp_path / "o3",
+                profile="profile_1",
+                channel="API",
+                prog=False,
+            ),
             "Build Error:",
         ),
         (
             [
                 "package",
                 "--app-dir",
-                str(tmp_path / "no_such_app"),
+                str(tmp_path / "no_app"),
                 "--zip",
                 str(tmp_path / "nope.zip"),
             ],
@@ -277,16 +244,8 @@ def test_cli_build_and_package_error_exits(
 @pytest.mark.parametrize(
     ("raw_value", "expected"),
     [
-        (None, False),
-        ("", False),
-        ("0", False),
-        ("false", False),
-        ("no", False),
-        ("1", True),
-        ("true", True),
-        ("TRUE", True),
-        ("yes", True),
-        (" 1 ", True),
+        *((v, False) for v in (None, "", "0", "false", "no")),
+        *((v, True) for v in ("1", "true", "TRUE", "yes", " 1 ")),
     ],
 )
 def test_feature_flag_is_profiles_enabled_values(
@@ -358,23 +317,16 @@ def test_cli_subprocess_e2e_flag_on(tmp_path: Path) -> None:
     core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
     out_dir = tmp_path / "e2e_out"
     res_build = _run_cli(
-        [
-            "build",
-            "--core-dir",
-            str(core_dir),
-            "--manifests-dir",
-            str(manifests_dir),
-            "--profile",
-            "profile_1",
-            "--channel",
-            "WEB",
-            "--env",
-            "prod",
-            "--out",
-            str(out_dir),
+        _build_argv(
+            core_dir,
+            manifests_dir,
+            out_dir,
             "--zip",
             "--json",
-        ],
+            profile="profile_1",
+            channel="WEB",
+            prog=False,
+        ),
         env_override="true",
     )
     assert res_build.returncode == 0, res_build.stderr
@@ -390,71 +342,63 @@ def test_cli_subprocess_e2e_flag_on(tmp_path: Path) -> None:
         assert "agent/app.json" in zf.namelist()
 
 
+def _pkg_argv(
+    app_dir: Path | str,
+    zip_path: Path | str | None = None,
+    *extra: str,
+    prog: bool = False,
+) -> list[str]:
+    argv = (["cxas", "package"] if prog else ["package"]) + [
+        "--app-dir",
+        str(app_dir),
+    ]
+    if zip_path is not None:
+        argv += ["--zip", str(zip_path)]
+    return [*argv, *extra]
+
+
+def _make_min_app(root: Path, name: str = "real_app") -> Path:
+    app_dir = root / name
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "app.json").write_text(
+        '{"displayName": "App"}\n', encoding="utf-8"
+    )
+    return app_dir
+
+
 def test_cli_package_accepts_symlinked_app_dir_and_env_file(
     tmp_path: Path,
 ) -> None:
-    app_dir = tmp_path / "real_app"
-    app_dir.mkdir()
-    (app_dir / "app.json").write_text("{}", encoding="utf-8")
-
+    app_dir = _make_min_app(tmp_path)
     outside = tmp_path / "outside_env.json"
     outside.write_text('{"secret": "ok"}', encoding="utf-8")
 
     link_app = tmp_path / "link_app"
     link_app.symlink_to(app_dir)
-    zip_from_link_app = tmp_path / "from_link_app.zip"
-    res_app = _run_cli(
-        [
-            "package",
-            "--app-dir",
-            str(link_app),
-            "--zip",
-            str(zip_from_link_app),
-        ]
-    )
+    zip_app = tmp_path / "from_link_app.zip"
+    res_app = _run_cli(_pkg_argv(link_app, zip_app))
     assert res_app.returncode == 0, res_app.stderr
-    assert zip_from_link_app.is_file()
+    assert zip_app.is_file()
 
     link_env = tmp_path / "link_env.json"
     link_env.symlink_to(outside)
-    zip_from_link_env = tmp_path / "from_link_env.zip"
-    res_env = _run_cli(
-        [
-            "package",
-            "--app-dir",
-            str(app_dir),
-            "--env-file",
-            str(link_env),
-            "--zip",
-            str(zip_from_link_env),
-        ]
-    )
+    zip_env = tmp_path / "from_link_env.zip"
+    res_env = _run_cli(_pkg_argv(app_dir, zip_env, "--env-file", str(link_env)))
     assert res_env.returncode == 0, res_env.stderr
-    assert zip_from_link_env.is_file()
+    assert zip_env.is_file()
 
 
 def test_cli_package_rejects_escaping_and_output_symlinks(
     tmp_path: Path,
 ) -> None:
-    app_dir = tmp_path / "real_app"
-    app_dir.mkdir()
-    (app_dir / "app.json").write_text("{}", encoding="utf-8")
+    app_dir = _make_min_app(tmp_path)
     outside = tmp_path / "outside_env.json"
     outside.write_text('{"secret": "ok"}', encoding="utf-8")
 
-    escaping_app = tmp_path / "escaping_app"
+    escaping_app = _make_min_app(tmp_path, "escaping_app")
     (escaping_app / "agents" / "a").mkdir(parents=True)
-    (escaping_app / "app.json").write_text("{}", encoding="utf-8")
     (escaping_app / "agents" / "a" / "leak.txt").symlink_to(outside)
-    res_escape = _run_cli(
-        [
-            "package",
-            "--app-dir",
-            str(escaping_app),
-            "--zip",
-            str(tmp_path / "from_escape.zip"),
-        ]
-    )
+    res_escape = _run_cli(_pkg_argv(escaping_app, tmp_path / "from_escape.zip"))
     assert res_escape.returncode != 0
     assert "escapes" in res_escape.stderr
     assert "Traceback" not in res_escape.stderr
@@ -463,15 +407,7 @@ def test_cli_package_rejects_escaping_and_output_symlinks(
     precious.write_text("keep intact", encoding="utf-8")
     link_zip = tmp_path / "link_out.zip"
     link_zip.symlink_to(precious)
-    res_zip = _run_cli(
-        [
-            "package",
-            "--app-dir",
-            str(app_dir),
-            "--zip",
-            str(link_zip),
-        ]
-    )
+    res_zip = _run_cli(_pkg_argv(app_dir, link_zip))
     assert res_zip.returncode != 0
     assert "Symlinks are not permitted" in res_zip.stderr
     assert "Traceback" not in res_zip.stderr
@@ -546,19 +482,7 @@ def test_cli_build_rejects_all_combined_with_profile_or_channel(
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            "cxas",
-            "build",
-            "--core-dir",
-            str(core_dir),
-            "--manifests-dir",
-            str(manifests_dir),
-            "--env",
-            "prod",
-            "--out",
-            str(out_dir),
-            *conflicting_args,
-        ],
+        _build_argv(core_dir, manifests_dir, out_dir, *conflicting_args),
     )
 
     with pytest.raises(SystemExit) as exc:
@@ -575,43 +499,20 @@ def test_cli_package_rejects_empty_zip_and_env_file_flags(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
-    app_dir = tmp_path / "sample_app"
-    app_dir.mkdir()
-    (app_dir / "app.json").write_text(
-        '{"displayName": "App"}\n', encoding="utf-8"
-    )
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["cxas", "package", "--app-dir", str(app_dir), "--zip", ""],
-    )
-    with pytest.raises(SystemExit) as exc_zip:
-        main()
-    assert exc_zip.value.code in (1, 2)
-    assert capsys.readouterr().err.strip()
-    assert not (tmp_path / "sample_app.zip").exists()
-
+    app_dir = _make_min_app(tmp_path, "sample_app")
     explicit_zip = tmp_path / "explicit.zip"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "cxas",
-            "package",
-            "--app-dir",
-            str(app_dir),
-            "--env-file",
-            "",
-            "--zip",
-            str(explicit_zip),
-        ],
-    )
-    with pytest.raises(SystemExit) as exc_env:
-        main()
-    assert exc_env.value.code in (1, 2)
-    assert capsys.readouterr().err.strip()
-    assert not explicit_zip.exists()
+    for extra, absent in (
+        (["--zip", ""], tmp_path / "sample_app.zip"),
+        (["--env-file", "", "--zip", str(explicit_zip)], explicit_zip),
+    ):
+        monkeypatch.setattr(
+            sys, "argv", ["cxas", "package", "--app-dir", str(app_dir), *extra]
+        )
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code in (1, 2)
+        assert capsys.readouterr().err.strip()
+        assert not absent.exists()
 
 
 @pytest.mark.skipif(
@@ -621,26 +522,19 @@ def test_cli_package_rejects_empty_zip_and_env_file_flags(
 def test_cli_build_reports_unreadable_core_file_without_traceback(
     tmp_path: Path,
 ) -> None:
-    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
-    secret = core_dir / "global_instruction.txt"
+    core, manifests = _setup_cli_workspace(tmp_path)
+    secret = core / "global_instruction.txt"
     os.chmod(secret, 0o000)
     try:
         res = _run_cli(
-            [
-                "build",
-                "--core-dir",
-                str(core_dir),
-                "--manifests-dir",
-                str(manifests_dir),
-                "--profile",
-                "profile_1",
-                "--channel",
-                "WEB",
-                "--env",
-                "prod",
-                "--out",
-                str(tmp_path / "unreadable_out"),
-            ]
+            _build_argv(
+                core,
+                manifests,
+                tmp_path / "out",
+                profile="profile_1",
+                channel="WEB",
+                prog=False,
+            )
         )
     finally:
         os.chmod(secret, 0o644)
@@ -651,50 +545,39 @@ def test_cli_build_reports_unreadable_core_file_without_traceback(
 
 
 @pytest.mark.parametrize(
-    "flag",
-    ["--core-dir", "--manifests-dir", "--env", "--out"],
+    "flag", ["--core-dir", "--manifests-dir", "--env", "--out"]
 )
-@pytest.mark.parametrize(
-    "blank_value", ["", "   "], ids=["empty", "whitespace"]
-)
+@pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "whitespace"])
 def test_cli_build_rejects_empty_or_whitespace_required_flags(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     flag: str,
-    blank_value: str,
+    blank: str,
 ) -> None:
     monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
-    core_dir, manifests_dir = _setup_cli_workspace(tmp_path)
+    core, manifests = _setup_cli_workspace(tmp_path)
     work_dir = tmp_path / "cwd_sandbox"
     work_dir.mkdir()
     monkeypatch.chdir(work_dir)
 
-    values = {
-        "--core-dir": str(core_dir),
-        "--manifests-dir": str(manifests_dir),
+    vals = {
+        "--core-dir": str(core),
+        "--manifests-dir": str(manifests),
         "--env": "prod",
         "--out": str(tmp_path / "out"),
     }
-    values[flag] = blank_value
-    argv = [
-        "cxas",
-        "build",
-        "--core-dir",
-        values["--core-dir"],
-        "--manifests-dir",
-        values["--manifests-dir"],
-        "--env",
-        values["--env"],
-        "--out",
-        values["--out"],
+    vals[flag] = blank
+    argv = _build_argv(
+        vals["--core-dir"],
+        vals["--manifests-dir"],
+        vals["--out"],
         "--all",
-    ]
+        env=vals["--env"],
+    )
     monkeypatch.setattr(sys, "argv", argv)
-
     with pytest.raises(SystemExit) as exc:
         main()
-
     assert exc.value.code == 1
     err = capsys.readouterr().err
     assert flag in err

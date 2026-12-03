@@ -39,6 +39,7 @@ from cxas_scrapi.core.contracts import (
     BuildManifest,
     MemberSpec,
     artifact_descriptor_path,
+    artifact_lock,
     atomic_write_target,
 )
 from cxas_scrapi.utils.env_vars import (
@@ -641,8 +642,11 @@ def package_app_archive(
             resolved_env_vars=resolved_env_vars,
             resolved_tool_env_vars=resolved_tool_env_vars,
         )
-        zip_sha256 = _write_deterministic_zip(output_zip, temp_dir, prefix)
-    _write_artifact_descriptor(
-        desc_path, zip_sha256, member, build_manifest_sha256
-    )
+        with artifact_lock(output_zip):
+            _reject_symlink(output_zip, "output_zip")
+            _reject_symlink(desc_path, "artifact descriptor")
+            zip_sha256 = _write_deterministic_zip(output_zip, temp_dir, prefix)
+            _write_artifact_descriptor(
+                desc_path, zip_sha256, member, build_manifest_sha256
+            )
     return output_zip

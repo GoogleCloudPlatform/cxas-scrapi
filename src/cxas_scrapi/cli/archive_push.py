@@ -32,6 +32,7 @@ from google.auth.exceptions import GoogleAuthError
 from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     artifact_descriptor_path,
+    artifact_lock,
 )
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.core.versions import Versions
@@ -190,20 +191,20 @@ def validate_pinnable_app_version(
     return normalized
 
 
-def _resolve_archive_paths(archive: str) -> tuple[Path, Path]:
-    """Validate ``archive`` and locate its sibling ``.artifact.json`` file."""
-    if not archive or not archive.strip():
-        raise ValueError("--archive must be a non-empty file path.")
-    zip_path = Path(archive)
-    if not zip_path.is_file():
-        raise FileNotFoundError(f"Archive file not found: {zip_path}")
-    desc_path = artifact_descriptor_path(zip_path)
-    if not desc_path.is_file():
-        raise FileNotFoundError(
-            f"Artifact descriptor not found: {desc_path} "
-            f"(expected sibling descriptor for '{zip_path.name}')"
-        )
-    return zip_path, desc_path
+def _read_locked_archive_pair(
+    zip_path: Path, desc_path: Path
+) -> tuple[ArtifactDescriptor, bytes]:
+    with artifact_lock(zip_path):
+        if not zip_path.is_file():
+            raise FileNotFoundError(f"Archive file not found: {zip_path}")
+        if not desc_path.is_file():
+            raise FileNotFoundError(
+                f"Artifact descriptor not found: {desc_path} "
+                f"(expected sibling descriptor for '{zip_path.name}')"
+            )
+        descriptor = ArtifactDescriptor.load_json(desc_path)
+        app_content = zip_path.read_bytes()
+    return descriptor, app_content
 
 
 def _has_wrapped_app_config(members: list[PurePosixPath]) -> bool:
@@ -247,9 +248,13 @@ def load_verified_archive(
     archive: str,
 ) -> tuple[bytes, Path, Path, ArtifactDescriptor]:
     """Load an archive ZIP and verify its SHA-256 against ``.artifact.json``."""
-    zip_path, desc_path = _resolve_archive_paths(archive)
-    descriptor = ArtifactDescriptor.load_json(desc_path)
-    app_content = zip_path.read_bytes()
+    if not archive or not archive.strip():
+        raise ValueError("--archive must be a non-empty file path.")
+    zip_path = Path(archive)
+    if not zip_path.is_file():
+        raise FileNotFoundError(f"Archive file not found: {zip_path}")
+    desc_path = artifact_descriptor_path(zip_path)
+    descriptor, app_content = _read_locked_archive_pair(zip_path, desc_path)
     actual_sha = hashlib.sha256(app_content).hexdigest()
     if actual_sha != descriptor.zip_sha256:
         raise ValueError(
@@ -560,33 +565,30 @@ def _run_post_upload_steps(
     return descriptor, None
 
 
-def _is_descriptor_stale(ready: PreparedArchivePush) -> bool:
-    try:
-        return (
-            ArtifactDescriptor.load_json(ready.desc_path) != ready.descriptor
-            or hashlib.sha256(ready.zip_path.read_bytes()).hexdigest()
-            != ready.descriptor.zip_sha256
-        )
-    except (OSError, ValueError):
+def _descriptor_changed_on_disk(ready: PreparedArchivePush) -> bool:
+    if ArtifactDescriptor.load_json(ready.desc_path) != ready.descriptor:
         return True
+    actual_sha = hashlib.sha256(ready.zip_path.read_bytes()).hexdigest()
+    return actual_sha != ready.descriptor.zip_sha256
 
 
 def _persist_descriptor_update(
     ready: PreparedArchivePush, descriptor: ArtifactDescriptor
-) -> OSError | None:
+) -> OSError | ValueError | None:
     if descriptor == ready.descriptor:
         return None
-    if _is_descriptor_stale(ready):
-        print(
-            f"Warning: {ready.desc_path} changed on disk during push; "
-            f"not recording app_version={descriptor.app_version} "
-            f"deployment={descriptor.deployment}.",
-            file=sys.stderr,
-        )
-        return None
     try:
-        descriptor.save_json(ready.desc_path)
-    except OSError as exc:
+        with artifact_lock(ready.zip_path):
+            if _descriptor_changed_on_disk(ready):
+                print(
+                    f"Warning: {ready.desc_path} changed on disk during push; "
+                    f"not recording app_version={descriptor.app_version} "
+                    f"deployment={descriptor.deployment}.",
+                    file=sys.stderr,
+                )
+                return None
+            descriptor.save_json(ready.desc_path)
+    except (OSError, ValueError) as exc:
         return exc
     return None
 

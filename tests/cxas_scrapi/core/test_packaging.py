@@ -16,24 +16,30 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
+import threading
 import zipfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from cxas_scrapi.core import packaging as packaging_mod
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
     MemberSpec,
+    artifact_descriptor_path,
 )
 from cxas_scrapi.core.packaging import package_app_archive
 from tests.cxas_scrapi.app_fixtures import make_app_dir as _make_app
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 _SCHEMA_WITH_ENV_URL = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
@@ -1072,3 +1078,85 @@ def test_package_rejects_descriptor_overwrite_targets(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="aliases artifact descriptor"):
         package_app_archive(app_dir, same_zip)
     assert same_zip.read_bytes() == b"orig"
+
+
+def _install_publish_serialization_hooks(
+    monkeypatch: pytest.MonkeyPatch, role: threading.local, events: list[str]
+) -> tuple[threading.Event, threading.Event, threading.Event, threading.Event]:
+    t1_wrote, allow_t1 = threading.Event(), threading.Event()
+    t2_wait, t2_in_zip = threading.Event(), threading.Event()
+    orig_lock = packaging_mod.artifact_lock
+    orig_zip = packaging_mod._write_deterministic_zip
+    orig_desc = packaging_mod._write_artifact_descriptor
+
+    @contextlib.contextmanager
+    def _wrapped_lock(zip_path: Path | str) -> Iterator[None]:
+        if getattr(role, "name", "") == "t2":
+            t2_wait.set()
+        with orig_lock(zip_path):
+            yield
+
+    def _wrapped_zip(target: Path, temp_dir: Path, prefix: Any) -> str:
+        tag = getattr(role, "name", "")
+        if tag == "t2":
+            t2_in_zip.set()
+        events.append(f"{tag}_zip")
+        sha = orig_zip(target, temp_dir, prefix)
+        if tag == "t1":
+            t1_wrote.set()
+            assert allow_t1.wait(timeout=5.0)
+        return sha
+
+    def _wrapped_desc(
+        d_path: Path, sha: str, member: MemberSpec | None, m_sha: str
+    ) -> Path:
+        events.append(f"{getattr(role, 'name', '')}_desc")
+        return orig_desc(d_path, sha, member, m_sha)
+
+    monkeypatch.setattr(packaging_mod, "artifact_lock", _wrapped_lock)
+    monkeypatch.setattr(packaging_mod, "_write_deterministic_zip", _wrapped_zip)
+    monkeypatch.setattr(
+        packaging_mod, "_write_artifact_descriptor", _wrapped_desc
+    )
+    return t1_wrote, allow_t1, t2_wait, t2_in_zip
+
+
+def test_package_concurrent_calls_serialize_publish_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app1, _ = _make_app(tmp_path, "app1", app_cfg={"displayName": "App 1"})
+    app2, _ = _make_app(tmp_path, "app2", app_cfg={"displayName": "App 2"})
+    out_zip = tmp_path / "dist/shared.zip"
+    desc_path = artifact_descriptor_path(out_zip)
+
+    role, events = threading.local(), []
+    t1_wrote, allow_t1, t2_wait, t2_in_zip = (
+        _install_publish_serialization_hooks(monkeypatch, role, events)
+    )
+
+    def _run(tag: str, src: Path) -> Path:
+        role.name = tag
+        return package_app_archive(src, out_zip)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_run, "t1", app1)
+        assert t1_wrote.wait(timeout=5.0)
+        f2 = pool.submit(_run, "t2", app2)
+        assert t2_wait.wait(timeout=5.0)
+        assert not t2_in_zip.wait(timeout=0.05)
+        allow_t1.set()
+        assert (f1.result(timeout=10.0), f2.result(timeout=10.0)) == (
+            out_zip.resolve(),
+            out_zip.resolve(),
+        )
+
+    assert events == ["t1_zip", "t1_desc", "t2_zip", "t2_desc"]
+    loaded = ArtifactDescriptor.load_json(desc_path)
+    assert loaded.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
+    assert json.loads(_zip_text(out_zip, "app.json")) == {
+        "displayName": "App 2"
+    }
+    assert sorted(p.name for p in out_zip.parent.iterdir()) == [
+        desc_path.name,
+        out_zip.name,
+    ]
