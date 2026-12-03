@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import zipfile
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
@@ -32,10 +33,10 @@ from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push, hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.core.contracts import (
-    ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MARKER_FILE,
     ArtifactDescriptor,
     MemberSpec,
+    artifact_descriptor_path,
 )
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
@@ -114,7 +115,7 @@ def _make_archive_pair(
 
     zip_path = tmp_path / "brand_web_prod.zip"
     zip_path.write_bytes(zip_bytes)
-    desc_path = zip_path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    desc_path = artifact_descriptor_path(zip_path)
     if write_descriptor:
         member = (
             MemberSpec(
@@ -241,6 +242,23 @@ def _expect_push_value_error(
     return exc_info.value
 
 
+def _prepare_and_push_archive(
+    zip_path: Path,
+    client: RecordingAppsClient,
+    args: argparse.Namespace,
+    *,
+    target_app_name: str = _APP_NAME,
+) -> str | None:
+    prepared = archive_push.prepare_archive_push(str(zip_path), args)
+    return archive_push.push_archive(
+        prepared,
+        client,
+        target_app_name=target_app_name,
+        identifier=target_app_name,
+        args=args,
+    )
+
+
 def _scenario_sha_mismatch(tmp_path: Path) -> argparse.Namespace:
     zip_path, _, _ = _make_archive_pair(tmp_path, override_sha="0" * 64)
     return _archive_ns(zip_path)
@@ -318,14 +336,7 @@ def test_push_archive_uploads_verbatim_bytes_without_yaml_parsing(
     monkeypatch.setattr(yaml, "load", _forbid_yaml)
 
     args = _archive_ns(zip_path, overwrite=True)
-    prepared = archive_push.prepare_archive_push(str(zip_path), args)
-    returned = archive_push.push_archive(
-        prepared,
-        client,
-        target_app_name=_APP_NAME,
-        identifier=_APP_NAME,
-        args=args,
-    )
+    returned = _prepare_and_push_archive(zip_path, client, args)
 
     assert returned == _APP_NAME
     assert client.uploaded_zips == [raw_bytes]
@@ -450,14 +461,7 @@ def test_push_archive_create_version_updates_descriptor(
         version_name="release-1",
         version_description="automated archive push",
     )
-    prepared = archive_push.prepare_archive_push(str(zip_path), args)
-    archive_push.push_archive(
-        prepared,
-        client,
-        target_app_name=_APP_NAME,
-        identifier=_APP_NAME,
-        args=args,
-    )
+    _prepare_and_push_archive(zip_path, client, args)
 
     assert client.uploaded_zips == [raw_bytes]
     assert args.created_version_name == f"{_APP_NAME}/versions/v1"
@@ -492,14 +496,7 @@ def test_push_archive_deployment_with_create_version_pins_and_persists_once(
         version_description=None,
         deployment=f"{_APP_NAME}/deployments/prod-web",
     )
-    prepared = archive_push.prepare_archive_push(str(zip_path), args)
-    archive_push.push_archive(
-        prepared,
-        client,
-        target_app_name=_APP_NAME,
-        identifier=_APP_NAME,
-        args=args,
-    )
+    _prepare_and_push_archive(zip_path, client, args)
 
     expected_ver = f"{_APP_NAME}/versions/v1"
     expected_dep = f"{_APP_NAME}/deployments/prod-web"
@@ -605,6 +602,7 @@ def test_push_archive_rejects_blank_or_malformed_deployment_before_import(
     )
     prepared = archive_push.PreparedArchivePush(
         app_content=zip_bytes,
+        zip_path=zip_path,
         desc_path=desc_path,
         descriptor=ArtifactDescriptor.load_json(desc_path),
         deployment=bad_deployment,
@@ -1114,23 +1112,6 @@ def test_app_push_archive_rejects_incompatible_deployment_before_apps_client(
     assert exc_info.value.code == 1
 
 
-def _prepare_and_push_archive(
-    zip_path: Path,
-    client: RecordingAppsClient,
-    args: argparse.Namespace,
-    *,
-    target_app_name: str = _APP_NAME,
-) -> str | None:
-    prepared = archive_push.prepare_archive_push(str(zip_path), args)
-    return archive_push.push_archive(
-        prepared,
-        client,
-        target_app_name=target_app_name,
-        identifier=target_app_name,
-        args=args,
-    )
-
-
 def test_push_archive_rejects_double_deployments_segment_before_import(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1269,14 +1250,8 @@ def test_push_archive_create_version_clears_stale_deployment_in_descriptor(
         create_version=True,
         deployment=None,
     )
-    prepared = archive_push.prepare_archive_push(str(zip_path), args)
-
-    archive_push.push_archive(
-        prepared,
-        client,
-        target_app_name=_OTHER_APP_NAME,
-        identifier=_OTHER_APP_NAME,
-        args=args,
+    _prepare_and_push_archive(
+        zip_path, client, args, target_app_name=_OTHER_APP_NAME
     )
 
     persisted = ArtifactDescriptor.load_json(desc_path)
@@ -1568,8 +1543,10 @@ def test_load_verified_archive_accepts_root_and_normalized_app_configs(
     payload = _make_zip_bytes({config_entry: "displayName: Valid\n"})
     zip_path, _, raw_bytes = _make_archive_pair(tmp_path, zip_bytes=payload)
 
-    loaded_bytes, _, _ = archive_push.load_verified_archive(str(zip_path))
-    assert loaded_bytes == raw_bytes
+    loaded_bytes, loaded_zip, _, _ = archive_push.load_verified_archive(
+        str(zip_path)
+    )
+    assert (loaded_bytes, loaded_zip) == (raw_bytes, zip_path)
 
 
 def test_push_archive_prints_descriptor_member_before_upload(
@@ -1578,15 +1555,8 @@ def test_push_archive_prints_descriptor_member_before_upload(
 ) -> None:
     zip_path, _, _ = _make_archive_pair(tmp_path, include_member=True)
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
-    args = _archive_ns(zip_path, to=_APP_NAME)
-    prepared = archive_push.prepare_archive_push(str(zip_path), args)
-
-    archive_push.push_archive(
-        prepared,
-        client,
-        target_app_name=_APP_NAME,
-        identifier=_APP_NAME,
-        args=args,
+    _prepare_and_push_archive(
+        zip_path, client, _archive_ns(zip_path, to=_APP_NAME)
     )
 
     out = capsys.readouterr().out
@@ -1600,15 +1570,8 @@ def test_push_archive_prints_descriptor_member_before_upload(
     no_member_dir = tmp_path / "no_member"
     no_member_dir.mkdir()
     plain_zip, _, _ = _make_archive_pair(no_member_dir, include_member=False)
-    plain_prepared = archive_push.prepare_archive_push(
-        str(plain_zip), _archive_ns(plain_zip, to=_APP_NAME)
-    )
-    archive_push.push_archive(
-        plain_prepared,
-        client,
-        target_app_name=_APP_NAME,
-        identifier=_APP_NAME,
-        args=_archive_ns(plain_zip, to=_APP_NAME),
+    _prepare_and_push_archive(
+        plain_zip, client, _archive_ns(plain_zip, to=_APP_NAME)
     )
     assert "Archive member:" not in capsys.readouterr().out
 
@@ -1746,26 +1709,33 @@ def test_package_and_push_archive_accepts_custom_wrapper_dir(
     assert client.uploaded_zips == [zip_path.read_bytes()]
 
 
-def test_slow_push_skips_clobbering_replaced_descriptor_on_disk(
+@pytest.mark.parametrize("concurrent_change", ["repackaged_zip", "metadata"])
+def test_slow_push_skips_clobbering_concurrent_disk_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    concurrent_change: str,
 ) -> None:
     app_dir = tmp_path / "app"
     app_dir.mkdir()
     (app_dir / "app.yaml").write_text("displayName: R1\n", encoding="utf-8")
     zip_path = package_app_archive(app_dir, tmp_path / "release.zip")
-    desc_path = zip_path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-    r1_sha = ArtifactDescriptor.load_json(desc_path).zip_sha256
-    r2_shas: list[str] = []
+    desc_path = artifact_descriptor_path(zip_path)
+    r1_desc = ArtifactDescriptor.load_json(desc_path)
+    expected: list[ArtifactDescriptor] = []
 
     class _SlowClient(RecordingAppsClient):
         def import_app(self, **kwargs: Any) -> Any:
-            (app_dir / "app.yaml").write_text(
-                "displayName: R2\n", encoding="utf-8"
-            )
-            package_app_archive(app_dir, zip_path)
-            r2_shas.append(ArtifactDescriptor.load_json(desc_path).zip_sha256)
+            if concurrent_change == "repackaged_zip":
+                (app_dir / "app.yaml").write_text(
+                    "displayName: R2\n", encoding="utf-8"
+                )
+                package_app_archive(app_dir, zip_path)
+            else:
+                replace(
+                    r1_desc, app_version=f"{_APP_NAME}/versions/v99"
+                ).save_json(desc_path)
+            expected.append(ArtifactDescriptor.load_json(desc_path))
             return super().import_app(**kwargs)
 
     args = _archive_ns(zip_path, to=_APP_NAME, create_version=True)
@@ -1773,11 +1743,15 @@ def test_slow_push_skips_clobbering_replaced_descriptor_on_disk(
     monkeypatch.setattr(archive_push, "Versions", client1.make_versions_cls())
     _prepare_and_push_archive(zip_path, client1, args)
 
-    assert r2_shas[0] != r1_sha
-    assert "Warning: skipping update" in capsys.readouterr().out
-    after_r1 = ArtifactDescriptor.load_json(desc_path)
-    assert after_r1.zip_sha256 == r2_shas[0]
-    assert after_r1.app_version is None
+    err = capsys.readouterr().err
+    assert "changed on disk during push" in err
+    assert f"app_version={_APP_NAME}/versions/v1" in err
+    assert "deployment=None" in err
+    assert expected[0] != r1_desc
+    assert (expected[0].zip_sha256 == r1_desc.zip_sha256) == (
+        concurrent_change == "metadata"
+    )
+    assert ArtifactDescriptor.load_json(desc_path) == expected[0]
 
     client2 = RecordingAppsClient(imported_app_name=_APP_NAME)
     monkeypatch.setattr(archive_push, "Versions", client2.make_versions_cls())

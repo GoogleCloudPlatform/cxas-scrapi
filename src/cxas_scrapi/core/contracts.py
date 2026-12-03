@@ -114,6 +114,12 @@ BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
 BUILD_MARKER_FILE = ".cxas-build-output"
 
 
+def artifact_descriptor_path(zip_path: Path | str) -> Path:
+    """Return the sibling ``.artifact.json`` path for ``zip_path``."""
+    path = Path(zip_path)
+    return path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+
+
 class ProvenanceKind(str, enum.Enum):
     """How an output file was derived from its source."""
 

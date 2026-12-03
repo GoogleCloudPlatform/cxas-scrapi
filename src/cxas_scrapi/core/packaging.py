@@ -34,11 +34,11 @@ from cxas_scrapi.core.app_tree import (
     resolve_confined_manifest_ref,
 )
 from cxas_scrapi.core.contracts import (
-    ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
     BuildManifest,
     MemberSpec,
+    artifact_descriptor_path,
     atomic_write_target,
 )
 from cxas_scrapi.utils.env_vars import (
@@ -398,13 +398,13 @@ def _find_output_target_conflict(
         for src in (app_dir, *staged.files, *staged.dirs, *staged.schemas):
             if _is_same_path(target_path, src):
                 return f"aliases input path '{src}'"
+    return None
 
 
 def _validate_output_zip_target(
-    output_zip: Path, app_dir: Path, staged: _StagedInputs
+    output_zip: Path, desc_path: Path, app_dir: Path, staged: _StagedInputs
 ) -> None:
-    desc_path = output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-    if output_zip == desc_path or _is_same_path(output_zip, desc_path):
+    if _is_same_path(output_zip, desc_path):
         raise ValueError(
             f"output_zip '{output_zip}' aliases artifact descriptor "
             f"'{desc_path}'."
@@ -505,7 +505,7 @@ def _load_build_manifest_metadata(
 
 
 def _write_artifact_descriptor(
-    output_zip: Path,
+    desc_path: Path,
     zip_sha256: str,
     member: MemberSpec | None,
     build_manifest_sha256: str,
@@ -515,7 +515,6 @@ def _write_artifact_descriptor(
         zip_sha256=zip_sha256,
         build_manifest_sha256=build_manifest_sha256,
     )
-    desc_path = output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
     descriptor.save_json(desc_path)
     return desc_path
 
@@ -523,6 +522,7 @@ def _write_artifact_descriptor(
 def _stage_and_resolve(
     resolved_app_dir: Path,
     output_zip: Path,
+    desc_path: Path,
     temp_dir: Path,
     resolved_env_file: Path | None,
     *,
@@ -532,7 +532,7 @@ def _stage_and_resolve(
 ) -> _StagedInputs:
     staged = _stage_archive_dir(resolved_app_dir, temp_dir, resolved_env_file)
     _stage_manifest_references(resolved_app_dir, temp_dir, staged)
-    _validate_output_zip_target(output_zip, resolved_app_dir, staged)
+    _validate_output_zip_target(output_zip, desc_path, resolved_app_dir, staged)
     _validate_staged_env_file(temp_dir)
     if resolve_env:
         _resolve_staged_env(
@@ -541,7 +541,9 @@ def _stage_and_resolve(
             resolved_tool_env_vars,
         )
         if _stage_manifest_references(resolved_app_dir, temp_dir, staged):
-            _validate_output_zip_target(output_zip, resolved_app_dir, staged)
+            _validate_output_zip_target(
+                output_zip, desc_path, resolved_app_dir, staged
+            )
             extra = resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
             if resolved_tool_env_vars is not None:
                 seen = set(resolved_tool_env_vars)
@@ -612,15 +614,13 @@ def package_app_archive(
     raw_output_zip = Path(output_zip)
     _reject_symlink(raw_output_zip, "output_zip")
     _reject_symlink(
-        raw_output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX),
+        artifact_descriptor_path(raw_output_zip),
         "artifact descriptor",
     )
     resolved_app_dir = _resolve_input_app_dir(app_dir)
     output_zip = raw_output_zip.resolve()
-    _reject_symlink(
-        output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX),
-        "artifact descriptor",
-    )
+    desc_path = artifact_descriptor_path(output_zip)
+    _reject_symlink(desc_path, "artifact descriptor")
     resolved_env_file = _resolve_input_env_file(env_file)
     member, build_manifest_sha256 = _load_build_manifest_metadata(
         resolved_app_dir
@@ -634,6 +634,7 @@ def package_app_archive(
         _stage_and_resolve(
             resolved_app_dir,
             output_zip,
+            desc_path,
             temp_dir,
             resolved_env_file,
             resolve_env=resolve_env,
@@ -642,6 +643,6 @@ def package_app_archive(
         )
         zip_sha256 = _write_deterministic_zip(output_zip, temp_dir, prefix)
     _write_artifact_descriptor(
-        output_zip, zip_sha256, member, build_manifest_sha256
+        desc_path, zip_sha256, member, build_manifest_sha256
     )
     return output_zip

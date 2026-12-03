@@ -30,7 +30,7 @@ from cxas_scrapi.build.builder import (
     build_app,
 )
 from cxas_scrapi.build.manifests import ManifestError
-from cxas_scrapi.core.contracts import ARTIFACT_DESCRIPTOR_SUFFIX
+from cxas_scrapi.core.contracts import artifact_descriptor_path
 from cxas_scrapi.core.packaging import package_app_archive
 
 if TYPE_CHECKING:
@@ -144,7 +144,7 @@ def app_package(args: argparse.Namespace) -> None:
         out = package_app_archive(
             raw_app_dir, zip_path, raw_env_file, wrapper_dir="agent"
         )
-        desc_path = out.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+        desc_path = artifact_descriptor_path(out)
         print(f"Packaged app to {out} (descriptor: {desc_path})")
     except (OSError, ValueError) as exc:
         print(f"Package Error: {exc}", file=sys.stderr)
