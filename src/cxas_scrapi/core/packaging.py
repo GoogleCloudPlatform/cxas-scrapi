@@ -22,22 +22,28 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import warnings
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from cxas_scrapi.core.app_tree import (
     extract_manifest_file_refs,
-    is_hidden_app_rel_path,
     iter_category_manifests,
     load_manifest_mapping,
     resolve_app_dir,
     resolve_app_root_entry,
     resolve_confined_app_entry,
-    resolve_confined_manifest_ref,
     resolve_strict_path,
+    resolve_visible_manifest_ref,
 )
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
@@ -55,6 +61,9 @@ from cxas_scrapi.utils.tracing.app_config import (
     resolve_env_booleans_in_dir,
 )
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
     {
@@ -79,6 +88,7 @@ _ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS) | {
     BUILD_MANIFEST_FILENAME.lower()
 }
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+_PUBLISH_LOCK_DIR = "cxas-scrapi-package-locks"
 
 
 @dataclass
@@ -174,15 +184,6 @@ def _copy_filtered_tree(
         _copy_tree_entry(entry, dst, app_dir, staged, active)
 
 
-def _reject_dot_segment(ref: str, kind: str, rel_label: str) -> None:
-    parts = PurePosixPath(ref.replace("\\", "/")).parts
-    if any(p.startswith(".") and p not in (".", "..") for p in parts):
-        raise ValueError(
-            f"Referenced {kind} '{ref}' in '{rel_label}' cannot reference "
-            "hidden dotfiles or dot-directories."
-        )
-
-
 def _copy_staged_ref(
     app_dir: Path, temp_dir: Path, resolved: Path, staged: _StagedInputs
 ) -> bool:
@@ -197,41 +198,6 @@ def _copy_staged_ref(
     return True
 
 
-def _stage_resolved_ref(
-    app_dir: Path,
-    temp_dir: Path,
-    manifest_rel: Path,
-    ref_spec: tuple[str, str, bool],
-    staged: _StagedInputs,
-) -> bool:
-    ref, kind, required = ref_spec
-    rel_label = manifest_rel.as_posix()
-    # Reject required dotfile refs upfront (before not-found); defer optional
-    # refs until resolved so inline prose like "plain text/.txt" passes.
-    if required:
-        _reject_dot_segment(ref, kind, rel_label)
-    resolved = resolve_confined_manifest_ref(
-        app_dir,
-        ref,
-        app_dir / manifest_rel.parent,
-        label=rel_label,
-        kind=kind,
-        required=required,
-        reject_escape=True,
-    )
-    if resolved is None:
-        return False
-    if not required:
-        _reject_dot_segment(ref, kind, rel_label)
-    rel_target = resolved.resolve().relative_to(app_dir)
-    if is_hidden_app_rel_path(rel_target):
-        raise ValueError(
-            f"Referenced {kind} '{ref}' in '{rel_label}' resolves to hidden "
-            f"dot path '{rel_target.as_posix()}'."
-        )
-    return _copy_staged_ref(app_dir, temp_dir, resolved, staged)
-
-
 def _stage_single_manifest_refs(
     app_dir: Path,
     temp_dir: Path,
@@ -244,9 +210,12 @@ def _stage_single_manifest_refs(
         return False
     manifest_rel = fpath.relative_to(temp_dir)
     added = False
-    for ref_spec in extract_manifest_file_refs(category, data):
-        if _stage_resolved_ref(
-            app_dir, temp_dir, manifest_rel, ref_spec, staged
+    for ref, kind, required in extract_manifest_file_refs(category, data):
+        resolved = resolve_visible_manifest_ref(
+            app_dir, manifest_rel, ref, kind, required=required
+        )
+        if resolved is not None and _copy_staged_ref(
+            app_dir, temp_dir, resolved, staged
         ):
             added = True
     return added
@@ -432,25 +401,58 @@ def _cleanup_paths(*paths: Path | None) -> None:
                 path.unlink()
 
 
-def _create_sibling_temp(
-    target: Path, suffix: str = ".tmp", *, mode: int | None = None
-) -> Path:
+def _create_sibling_temp(target: Path, suffix: str = ".tmp") -> Path:
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=suffix, dir=target.parent
     )
-    try:
-        if mode is not None:
-            init_mode = mode | stat.S_IRUSR | stat.S_IWUSR
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, init_mode)
-            else:
-                os.chmod(tmp_name, init_mode)
-    except BaseException:
-        os.close(fd)
-        _cleanup_paths(Path(tmp_name))
-        raise
     os.close(fd)
     return Path(tmp_name)
+
+
+def _flock_fd(fd: int, *, acquire: bool) -> None:
+    if sys.platform == "win32":
+        # Windows msvcrt.LK_LOCK retries for up to ~10s under contention.
+        os.lseek(fd, 0, os.SEEK_SET)
+        mode = msvcrt.LK_LOCK if acquire else msvcrt.LK_UNLCK
+        msvcrt.locking(fd, mode, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX if acquire else fcntl.LOCK_UN)
+
+
+def _ensure_user_lock_dir() -> Path:
+    suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+    lock_dir = Path(tempfile.gettempdir()) / f"{_PUBLISH_LOCK_DIR}{suffix}"
+    if lock_dir.is_symlink():
+        raise PermissionError(f"Lock directory cannot be a symlink: {lock_dir}")
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if lock_dir.is_symlink() or not lock_dir.is_dir():
+        raise PermissionError(f"Invalid lock directory: {lock_dir}")
+    if hasattr(os, "getuid"):
+        if lock_dir.lstat().st_uid != os.getuid():
+            raise PermissionError(
+                f"Lock directory is not owned by current user: {lock_dir}"
+            )
+        os.chmod(lock_dir, 0o700)
+    return lock_dir
+
+
+@contextlib.contextmanager
+def _artifact_publish_lock(output_zip: Path) -> Iterator[None]:
+    key = hashlib.sha256(
+        os.path.realpath(output_zip).encode("utf-8")
+    ).hexdigest()
+    lock_path = _ensure_user_lock_dir() / f"{key}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        _flock_fd(fd, acquire=True)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                _flock_fd(fd, acquire=False)
+    finally:
+        os.close(fd)
 
 
 def _backup_existing_zip(output_zip: Path) -> Path:
@@ -558,34 +560,38 @@ def _publish_zip_and_descriptor(
     prefix: PurePosixPath | None,
     staged: _StagedInputs,
 ) -> None:
-    zip_mode, desc_mode = _resolve_publish_modes(output_zip, desc_path)
-    tmp_zip = _create_sibling_temp(output_zip, mode=zip_mode)
-    tmp_desc: Path | None = None
-    backup_zip: Path | None = None
-    zip_replaced = False
-    try:
-        zip_sha256 = _stage_zip_file(tmp_zip, temp_dir, prefix)
-        descriptor = ArtifactDescriptor(
-            member=staged.member,
-            zip_sha256=zip_sha256,
-            build_manifest_sha256=staged.build_manifest_sha256,
-        )
-        tmp_desc = _create_sibling_temp(desc_path, mode=desc_mode)
-        tmp_desc.write_text(descriptor.to_json(), encoding="utf-8")
-        if output_zip.exists():
-            backup_zip = _backup_existing_zip(output_zip)
-        os.replace(tmp_zip, output_zip)
-        zip_replaced = True
-        os.replace(tmp_desc, desc_path)
-    except BaseException as exc:
-        if zip_replaced:
-            _rollback_after_publish_error(
-                exc, output_zip, tmp_zip, tmp_desc, backup_zip
+    with _artifact_publish_lock(output_zip):
+        zip_mode, desc_mode = _resolve_publish_modes(output_zip, desc_path)
+        tmp_zip = _create_sibling_temp(output_zip)
+        tmp_desc: Path | None = None
+        backup_zip: Path | None = None
+        zip_replaced = False
+        try:
+            zip_sha256 = _stage_zip_file(tmp_zip, temp_dir, prefix)
+            descriptor = ArtifactDescriptor(
+                member=staged.member,
+                zip_sha256=zip_sha256,
+                build_manifest_sha256=staged.build_manifest_sha256,
             )
-        else:
-            _cleanup_paths(tmp_zip, tmp_desc, backup_zip)
-        raise
-    _cleanup_paths(backup_zip)
+            tmp_desc = _create_sibling_temp(desc_path)
+            tmp_desc.write_text(descriptor.to_json(), encoding="utf-8")
+            # Apply target mode post-write; POSIX os.replace preserves 0o444.
+            os.chmod(tmp_zip, zip_mode)
+            os.chmod(tmp_desc, desc_mode)
+            if output_zip.exists():
+                backup_zip = _backup_existing_zip(output_zip)
+            os.replace(tmp_zip, output_zip)
+            zip_replaced = True
+            os.replace(tmp_desc, desc_path)
+        except BaseException as exc:
+            if zip_replaced:
+                _rollback_after_publish_error(
+                    exc, output_zip, tmp_zip, tmp_desc, backup_zip
+                )
+            else:
+                _cleanup_paths(tmp_zip, tmp_desc, backup_zip)
+            raise
+        _cleanup_paths(backup_zip)
 
 
 def _stage_and_resolve(

@@ -21,6 +21,7 @@ and tell OpenAPI schema documents apart from tool/toolset manifests.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import json
 import posixpath
@@ -148,18 +149,6 @@ _INLINE_PROSE_PATH_ANCHORS: tuple[str, ...] = (
     " \\",
     " .\\",
     " ..\\",
-)
-# Trade-off: callback paths with these chars are treated as inline code.
-_INLINE_CODE_CHARS: str = "#=;'\""
-_INLINE_CODE_PREFIXES: tuple[str, ...] = (
-    "import ",
-    "from ",
-    "pass ",
-    "return ",
-    "raise ",
-    "def ",
-    "class ",
-    "assert ",
 )
 
 
@@ -295,6 +284,46 @@ def extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _is_path_like_expr(expr: ast.expr) -> bool:
+    stack: list[ast.expr] = [expr]
+    while stack:
+        match stack.pop():
+            case ast.Name() | ast.Constant(value=int() | float() | None):
+                continue
+            case (
+                ast.Attribute(value=inner)
+                | ast.UnaryOp(op=ast.USub(), operand=inner)
+            ):
+                stack.append(inner)
+            case ast.BinOp(
+                left=left, op=ast.Div() | ast.Sub() | ast.Add(), right=right
+            ):
+                stack.extend((left, right))
+            case ast.Call(func=ast.Name(), args=[arg], keywords=[]):
+                stack.append(arg)
+            case _:
+                return False
+    return True
+
+
+def _is_inline_python_statement(code: str) -> bool:
+    if code.lstrip().startswith("#"):
+        return True
+    try:
+        tree = ast.parse(f"async def _():\n    {code}\n")
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    match tree.body:
+        case [ast.AsyncFunctionDef(body=[ast.Expr(value=expr)])]:
+            if "#" in code or (
+                " - " in code and "/" not in code and "\\" not in code
+            ):
+                return True
+            return not _is_path_like_expr(expr)
+        case _:
+            return True
+
+
 def _is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
     cleaned = parse_openapi_schema_file_ref(value)
     if cleaned is None or cleaned != value:
@@ -302,11 +331,9 @@ def _is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
     if any(anchor in cleaned for anchor in _INLINE_PROSE_PATH_ANCHORS):
         return False
     if is_code:
-        if any(
-            ch in _INLINE_CODE_CHARS for ch in cleaned
-        ) or cleaned.startswith(_INLINE_CODE_PREFIXES):
-            return False
-        return cleaned.lower().endswith(_PYTHON_REF_EXTENSIONS)
+        return cleaned.lower().endswith(
+            _PYTHON_REF_EXTENSIONS
+        ) and not _is_inline_python_statement(cleaned)
     return cleaned.lower().endswith(_FILE_REF_EXTENSIONS)
 
 
@@ -426,6 +453,51 @@ def is_hidden_app_rel_path(rel: Path) -> bool:
     if len(parts) >= 2 and parts[:2] == (".github", "workflows"):
         parts = parts[2:]
     return any(p.startswith(".") for p in parts)
+
+
+def _reject_dot_segment(ref: str, kind: str, rel_label: str) -> None:
+    parts = PurePosixPath(ref.replace("\\", "/")).parts
+    if any(p.startswith(".") and p not in (".", "..") for p in parts):
+        raise ValueError(
+            f"Referenced {kind} '{ref}' in '{rel_label}' cannot reference "
+            "hidden dotfiles or dot-directories."
+        )
+
+
+def resolve_visible_manifest_ref(
+    app_dir: Path,
+    manifest_rel: Path,
+    ref: str,
+    kind: str,
+    *,
+    required: bool,
+) -> Path | None:
+    """Resolve a confined, non-hidden manifest file reference."""
+    rel_label = manifest_rel.as_posix()
+    # Reject required dotfile refs upfront (before not-found); defer optional
+    # refs until resolved so inline prose like "plain text/.txt" passes.
+    if required:
+        _reject_dot_segment(ref, kind, rel_label)
+    resolved = resolve_confined_manifest_ref(
+        app_dir,
+        ref,
+        app_dir / manifest_rel.parent,
+        label=rel_label,
+        kind=kind,
+        required=required,
+        reject_escape=True,
+    )
+    if resolved is None:
+        return None
+    if not required:
+        _reject_dot_segment(ref, kind, rel_label)
+    rel_target = resolved.resolve().relative_to(app_dir)
+    if is_hidden_app_rel_path(rel_target):
+        raise ValueError(
+            f"Referenced {kind} '{ref}' in '{rel_label}' resolves to hidden "
+            f"dot path '{rel_target.as_posix()}'."
+        )
+    return resolved
 
 
 def resolve_confined_app_entry(path: Path, app_dir: Path, label: str) -> Path:

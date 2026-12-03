@@ -16,11 +16,15 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import hashlib
 import json
+import multiprocessing
 import os
 import shutil
 import stat
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -1730,4 +1734,323 @@ def test_package_allows_inline_dot_slash_prose_ending_in_extension(
     )
     out_zip = package_app_archive(app_dir, tmp_path / "dot_slash_prose.zip")
     assert "app.json" in _zip_names(out_zip)
+    assert "agents/root/root.json" in _zip_names(out_zip)
+
+
+def _make_member_manifest(profile_id: str, channel: str) -> str:
+    return json.dumps(
+        {
+            "schema_version": "1.0",
+            "member": {
+                "profile_id": profile_id,
+                "channel": channel,
+                "environment": "prod",
+            },
+            "inputs": {},
+            "outputs": {},
+        }
+    )
+
+
+def _package_worker(app_dir: Path, out_zip: Path, iterations: int) -> None:
+    for _ in range(iterations):
+        package_app_archive(app_dir, out_zip)
+
+
+def _assert_zip_and_descriptor_consistent(out_zip: Path) -> None:
+    desc_path = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    zip_bytes = out_zip.read_bytes()
+    desc = ArtifactDescriptor.load_json(desc_path)
+    assert desc.zip_sha256 == hashlib.sha256(zip_bytes).hexdigest()
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        manifest_bytes = zf.read(BUILD_MANIFEST_FILENAME)
+    assert (
+        desc.build_manifest_sha256 == hashlib.sha256(manifest_bytes).hexdigest()
+    )
+    manifest_data = json.loads(manifest_bytes.decode("utf-8"))
+    assert desc.member is not None
+    assert desc.member.to_dict() == manifest_data["member"]
+    assert sorted(p.name for p in out_zip.parent.iterdir()) == [
+        desc_path.name,
+        out_zip.name,
+    ]
+
+
+def test_package_concurrent_multiprocess_publish_keeps_pair_consistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_a, _ = _make_app(
+        tmp_path,
+        "mp_app_a",
+        files={
+            BUILD_MANIFEST_FILENAME: _make_member_manifest("brand_a", "WEB"),
+            "agents/a1/instruction.txt": "Brand A prompt\n" * 200,
+        },
+    )
+    app_b, _ = _make_app(
+        tmp_path,
+        "mp_app_b",
+        files={
+            BUILD_MANIFEST_FILENAME: _make_member_manifest("brand_b", "VOICE"),
+            "agents/a1/instruction.txt": "Brand B prompt\n" * 200,
+        },
+    )
+    out_zip = tmp_path / "shared/app.zip"
+    repo_root = Path(__file__).resolve().parents[3]
+    py_path = os.pathsep.join(
+        p
+        for p in (
+            str(repo_root / "src"),
+            str(repo_root),
+            os.environ.get("PYTHONPATH", ""),
+        )
+        if p
+    )
+    monkeypatch.setenv("PYTHONPATH", py_path)
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = [
+        ctx.Process(target=_package_worker, args=(app_a, out_zip, 8)),
+        ctx.Process(target=_package_worker, args=(app_b, out_zip, 8)),
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+
+    _assert_zip_and_descriptor_consistent(out_zip)
+
+
+def test_package_concurrent_multithread_publish_keeps_pair_consistent(
+    tmp_path: Path,
+) -> None:
+    app_a, _ = _make_app(
+        tmp_path,
+        "mt_app_a",
+        files={
+            BUILD_MANIFEST_FILENAME: _make_member_manifest("brand_a", "WEB"),
+            "agents/a1/instruction.txt": "Thread A\n" * 200,
+        },
+    )
+    app_b, _ = _make_app(
+        tmp_path,
+        "mt_app_b",
+        files={
+            BUILD_MANIFEST_FILENAME: _make_member_manifest("brand_b", "VOICE"),
+            "agents/a1/instruction.txt": "Thread B\n" * 200,
+        },
+    )
+    out_zip = tmp_path / "shared_mt/app.zip"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [
+            pool.submit(_package_worker, app_a, out_zip, 10),
+            pool.submit(_package_worker, app_b, out_zip, 10),
+        ]
+        for fut in futs:
+            fut.result()
+
+    _assert_zip_and_descriptor_consistent(out_zip)
+
+
+def test_package_repackaging_readonly_outputs_preserves_0444_mode(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "ro_output_app",
+        files={"agents/a1/instruction.txt": "Hello v1\n"},
+    )
+    out_zip = tmp_path / "dist/app.zip"
+    desc_path = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    package_app_archive(app_dir, out_zip)
+
+    (app_dir / "agents/a1/instruction.txt").write_text(
+        "Hello v2\n", encoding="utf-8"
+    )
+    out_zip.chmod(0o444)
+    desc_path.chmod(0o444)
+    try:
+        package_app_archive(app_dir, out_zip)
+        assert stat.S_IMODE(out_zip.stat().st_mode) == 0o444
+        assert stat.S_IMODE(desc_path.stat().st_mode) == 0o444
+        assert _zip_text(out_zip, "agents/a1/instruction.txt") == "Hello v2\n"
+        desc = ArtifactDescriptor.load_json(desc_path)
+        assert (
+            desc.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
+        )
+    finally:
+        out_zip.chmod(0o644)
+        desc_path.chmod(0o644)
+
+
+@pytest.mark.parametrize(
+    "inline_stmt",
+    [
+        "del state.py",
+        "return state.py",
+        "assert state.py",
+        "raise err.py",
+        "yield state.py",
+        "await state.py",
+    ],
+    ids=["del", "return", "assert", "raise", "yield", "await"],
+)
+def test_package_treats_valid_python_statements_as_inline_code(
+    tmp_path: Path, inline_stmt: str
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "ast_inline_app",
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": inline_stmt}],
+                }
+            )
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "ast_inline.zip")
+    assert "agents/root/root.json" in _zip_names(out_zip)
+
+
+def test_package_publish_lock_dir_resists_shared_tmp_collisions_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "lock_hygiene_app",
+        files={"agents/a1/instruction.txt": "Hello\n"},
+    )
+
+    # Pre-existing read-only global lock dir (simulating another user owning
+    # `/tmp/cxas-scrapi-package-locks` with default 0o755 permissions) must not
+    # block packaging for the current user.
+    fake_tmp = tmp_path / "shared_tmp"
+    fake_tmp.mkdir()
+    foreign_dir = fake_tmp / "cxas-scrapi-package-locks"
+    foreign_dir.mkdir()
+    foreign_dir.chmod(0o555)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fake_tmp))
+    out_zip = tmp_path / "dist/app.zip"
+    try:
+        package_app_archive(app_dir, out_zip)
+        assert out_zip.is_file()
+        assert list(out_zip.parent.glob("*.lock")) == []
+        user_lock_dirs = [
+            p for p in fake_tmp.iterdir() if p.name != foreign_dir.name
+        ]
+        if hasattr(os, "getuid") and user_lock_dirs:
+            assert stat.S_IMODE(user_lock_dirs[0].stat().st_mode) & 0o077 == 0
+    finally:
+        foreign_dir.chmod(0o755)
+
+    # A dangling symlink planted at a lock file path must never be followed to
+    # create an arbitrary file outside the lock directory.
+    clean_tmp = tmp_path / "symlink_tmp"
+    clean_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(clean_tmp))
+    out_zip2 = tmp_path / "dist2/app.zip"
+    package_app_archive(app_dir, out_zip2)
+    lock_files = list(clean_tmp.rglob("*.lock"))
+    assert len(lock_files) == 1
+    victim = tmp_path / "should_not_be_created.txt"
+    lock_files[0].unlink()
+    lock_files[0].symlink_to(victim)
+    with contextlib.suppress(OSError, ValueError):
+        package_app_archive(app_dir, out_zip2)
+    assert not victim.exists()
+
+
+def test_package_stages_special_char_and_versioned_callback_paths(
+    tmp_path: Path,
+) -> None:
+    callback_paths = (
+        "callbacks/team's_hook.py",
+        "callbacks/my-hook.py",
+        "callbacks/2/hook.py",
+        "callbacks/hook (1).py",
+        "callbacks/hook (v2).py",
+        "callbacks/1.0/hook.py",
+        "callbacks/a+b.py",
+        "callbacks/-hook.py",
+        "callbacks/True/hook.py",
+        "callbacks/None/hook.py",
+    )
+    app_dir, _ = _make_app(
+        tmp_path,
+        "special_versioned_cb_app",
+        files={
+            **{p: "def hook(ctx):\n    return None\n" for p in callback_paths},
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [
+                        {"pythonCode": p} for p in callback_paths
+                    ],
+                }
+            ),
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "special_ver_cb.zip")
+    names = set(_zip_names(out_zip))
+    for path_ref in callback_paths:
+        assert path_ref in names
+
+
+@pytest.mark.parametrize(
+    "missing_ref",
+    [
+        "callbacks/team's_missing.py",
+        "callbacks/missing.py",
+        "callbacks/my-missing.py",
+        "callbacks/hook (1).py",
+        "callbacks/a+b.py",
+        "callbacks/1.0/missing.py",
+    ],
+    ids=[
+        "apostrophe",
+        "plain",
+        "hyphen",
+        "parenthesized",
+        "plus",
+        "versioned_dir",
+    ],
+)
+def test_package_rejects_missing_callback_paths(
+    tmp_path: Path, missing_ref: str
+) -> None:
+    missing_app, _ = _make_app(
+        tmp_path,
+        "missing_cb_app",
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": missing_ref}],
+                }
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="not found"):
+        package_app_archive(missing_app, tmp_path / "missing_cb.zip")
+
+
+def test_package_treats_spaced_subtraction_expr_as_inline_python_code(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "spaced_sub_inline_app",
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": "x - y.py"}],
+                }
+            )
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "spaced_sub.zip")
     assert "agents/root/root.json" in _zip_names(out_zip)
