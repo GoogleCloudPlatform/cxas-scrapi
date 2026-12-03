@@ -184,11 +184,6 @@ def _prepare_staging_context(
     renderer = prelim.with_disabled(
         pruning.agents.disabled_ids, pruning.tools.disabled_ids
     )
-    final_app_name = extract_app_resource_name(staging_dir, renderer)
-    if final_app_name != renderer.app_resource_name:
-        renderer = replace(
-            prelim, app_resource_name=final_app_name
-        ).with_disabled(pruning.agents.disabled_ids, pruning.tools.disabled_ids)
     if caps.disabled_agents:
         validate_entry_agent(
             caps.entry_agent,

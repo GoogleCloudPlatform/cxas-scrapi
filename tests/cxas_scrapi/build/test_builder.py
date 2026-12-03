@@ -19,6 +19,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import shutil
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -1434,3 +1435,76 @@ def test_verbatim_manifest_entries_match_core_bytes_and_sha256(
             assert (
                 bm.outputs[rel_posix] == hashlib.sha256(core_bytes).hexdigest()
             )
+
+
+def test_channel_entry_agent_without_agents_dir_fails(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    shutil.rmtree(ws.core / "agents")
+    pol = _ry(ws.manifests / _POL1)
+    pol["channels"]["VOICE_TELEPHONY"]["entry_agent"] = "retired"
+    ws.m(_POL1, pol)
+    _fail(
+        ws,
+        r"does not match any staged agent",
+        "out_no_agents",
+        ch="VOICE_TELEPHONY",
+        zip_=False,
+    )
+
+
+def test_channel_entry_agent_dir_without_manifest_fails(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/ghost_agent/instruction.txt", "Hello\n")
+    pol = _ry(ws.manifests / _POL1)
+    pol["channels"]["VOICE_TELEPHONY"]["entry_agent"] = "ghost_agent"
+    ws.m(_POL1, pol)
+    _fail(
+        ws,
+        r"does not match any staged agent",
+        "out_no_manifest",
+        ch="VOICE_TELEPHONY",
+        zip_=False,
+    )
+
+
+def test_channel_entry_agent_accepts_single_file_manifests(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/x.json", '{"displayName": "Agent X"}')
+    ws.w("agents/y.yaml", "displayName: Agent Y\n")
+    pol = _ry(ws.manifests / _POL1)
+    pol["channels"]["VOICE_TELEPHONY"]["entry_agent"] = "x"
+    ws.m(_POL1, pol)
+    r1 = ws.build("out_single_x", ch="VOICE_TELEPHONY", zip_=False)
+    assert _rj(r1.out_dir / "app.json")["rootAgent"] == "x"
+    pol["channels"]["VOICE_TELEPHONY"]["entry_agent"] = "Agent Y"
+    ws.m(_POL1, pol)
+    r2 = ws.build("out_single_y", ch="VOICE_TELEPHONY", zip_=False)
+    assert _rj(r2.out_dir / "app.json")["rootAgent"] == "Agent Y"
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_token_free_json_with_non_standard_float_constant_fails_fast(
+    tmp_path: Path, constant: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "agents/default_agent/default_agent.json",
+        f'{{"displayName": "default_agent", "temp": {constant}}}',
+    )
+    _fail(ws, r"invalid JSON", f"out_{constant}", zip_=False)
+
+
+def test_token_free_crlf_text_file_preserves_bytes_and_verbatim_provenance(
+    tmp_path: Path,
+) -> None:
+    ws, out_dir = _ws(tmp_path), tmp_path / "out_crlf"
+    crlf_bytes = b"Line one\r\nLine two\r\n"
+    rel = "agents/default_agent/instruction.txt"
+    ws.w(rel, crlf_bytes)
+    report = ws.build(out_dir, zip_=False)
+    assert report.manifest_path is not None
+    bm = BuildManifest.load_json(report.manifest_path)
+    assert {e.kind for e in bm.provenance[rel]} == {ProvenanceKind.VERBATIM}
+    assert (out_dir / rel).read_bytes() == crlf_bytes

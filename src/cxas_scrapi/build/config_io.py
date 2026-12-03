@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import yaml
 
@@ -39,11 +39,16 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _reject_json_constant(val: str) -> NoReturn:
+    raise ValueError(f"Out of range float values are not JSON compliant: {val}")
+
+
 def read_json_strict(path: Path) -> Any:
     try:
         return json.loads(
             path.read_text("utf-8"),
             object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
         )
     except (OSError, ValueError) as exc:
         raise BuildError(f"{path}: invalid JSON: {exc}") from exc

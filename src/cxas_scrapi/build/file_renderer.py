@@ -16,8 +16,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,12 +32,14 @@ from cxas_scrapi.build.context import (
 )
 from cxas_scrapi.build.dangling_refs import check_dangling_pruned_refs
 from cxas_scrapi.build.resource_identity import (
+    NAME_KEYS,
     assert_rendered_resource_not_disabled,
     is_resource_config_file,
     read_config_with_conditionals,
     read_yaml_with_conditionals,
     record_expected_identity_if_dynamic,
     render_string_for_path,
+    resolve_identity_key,
 )
 from cxas_scrapi.build.resource_pruning import (
     prune_agent_config_refs,
@@ -73,31 +75,74 @@ _IDENTITY_BLOCK_TOKEN = "@@profile.identity_block@@"
 _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 
 
+def _extract_app_name_from_mapping(
+    data: Mapping[Any, Any], app_path: Path, renderer: BuildRenderer
+) -> str | None:
+    app_name = ""
+    for raw_k, raw_v in data.items():
+        val_str = raw_v if isinstance(raw_v, str) else ""
+        try:
+            if (
+                resolve_identity_key(
+                    raw_k, app_path, renderer, target_keys=NAME_KEYS
+                )
+                is not None
+            ):
+                app_name = render_string_for_path(renderer, val_str, app_path)
+        except ConditionalSyntaxError:
+            raise
+        except BuildError:
+            pass
+    return app_name.strip().rstrip("/") or None
+
+
 def _read_app_name(app_path: Path, renderer: BuildRenderer) -> str | None:
-    with contextlib.suppress(BuildError, yaml.YAMLError):
-        data = read_config_with_conditionals(app_path, renderer)
-        if not isinstance(data, dict):
-            return None
-        raw = data.get("name")
-        if isinstance(raw, str):
-            return renderer.render_string(raw).strip().rstrip("/") or None
-        rendered = renderer.render_data(data)
-        if isinstance(rendered, dict) and isinstance(
-            name := rendered.get("name"), str
-        ):
-            return name.strip().rstrip("/") or None
-    return None
+    try:
+        data = read_config_with_conditionals(app_path, renderer, name_only=True)
+    except ConditionalSyntaxError:
+        raise
+    except (BuildError, yaml.YAMLError):
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    return _extract_app_name_from_mapping(data, app_path, renderer)
 
 
 def extract_app_resource_name(
     staging_dir: Path, renderer: BuildRenderer
 ) -> str | None:
     """Return the rendered ``app.{json,yaml,yml}`` ``name``, if present."""
-    for fname in APP_CONFIG_FILENAMES:
-        app_path = staging_dir / fname
-        if app_path.is_file() and (name := _read_app_name(app_path, renderer)):
-            return name
-    return None
+    names = {
+        f: n
+        for f in APP_CONFIG_FILENAMES
+        if (p := staging_dir / f).is_file()
+        and (n := _read_app_name(p, renderer))
+    }
+    if len(set(names.values())) > 1:
+        raise BuildError(
+            f"App configs declare conflicting 'name' values: {names}"
+        )
+    return next(iter(names.values()), None)
+
+
+def _assert_app_name_invariant(
+    data: Any, rel_path: Path, ctx: StagingContext
+) -> None:
+    raw = data.get("name") if isinstance(data, dict) else None
+    rendered_name = (
+        raw.strip().rstrip("/") or None if isinstance(raw, str) else None
+    )
+    if rendered_name == ctx.renderer.app_resource_name:
+        return
+    if rendered_name is None and any(
+        f != rel_path.name and (ctx.staging_dir / f).is_file()
+        for f in APP_CONFIG_FILENAMES
+    ):
+        return
+    raise BuildError(
+        f"{rel_path}: rendered app name {rendered_name!r} differs from "
+        f"pre-pruning app name {ctx.renderer.app_resource_name!r}."
+    )
 
 
 def _prune_env_sections(
@@ -188,7 +233,7 @@ def _finish_resource_config(
 
 def _read_utf8_text(path: Path) -> str:
     try:
-        return path.read_text("utf-8")
+        return path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise BuildError(f"{path}: cannot read UTF-8 text: {exc}") from exc
 
@@ -212,6 +257,7 @@ def _finalize_json_payload(
     refs_pruned = _finish_resource_config(rendered, rel_path, ctx)
     app_modified = False
     if rel_posix in APP_CONFIG_FILENAMES and isinstance(rendered, dict):
+        _assert_app_name_invariant(rendered, rel_path, ctx)
         rendered, app_modified = finalize_app_config(
             rendered, rel_path.name, ctx
         )
@@ -300,7 +346,9 @@ def _render_text_file(path: Path, ctx: StagingContext) -> list[str]:
             f"manifests/profiles/{ctx.profile.profile_id}/identity.yaml",
             ProvenanceKind.MERGED,
         )
-    path.write_text(template, "utf-8")
+    elif template == raw_text:
+        return warnings
+    path.write_bytes(template.encode("utf-8"))
     return warnings
 
 
@@ -334,6 +382,7 @@ def _transform_yaml_data(
     modified = _finish_resource_config(data, rel, ctx)
     app_updated = False
     if is_app and isinstance(data, (dict, type(None))):
+        _assert_app_name_invariant(data, rel, ctx)
         data, app_updated = finalize_app_config(
             data if data is not None else {}, rel.name, ctx
         )

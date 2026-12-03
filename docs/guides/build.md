@@ -213,7 +213,7 @@ channel, profile, or active resource without runtime branching:
 - `{@startAgentEnabled_<AGENT>} ... {@endAgentEnabled_<AGENT>}`
 - `{@startToolEnabled_<TOOL>} ... {@endToolEnabled_<TOOL>}`
 
-`AgentEnabled` and `ToolEnabled` check whether the referenced resource was disabled for the channel: unknown resource names evaluate as enabled, whereas `disabled_agents` and `disabled_tools` fail closed on unmatched entries. `@@...@@` tokens are validated only inside kept branches, so an unknown token inside a removed branch only fails on channels or profiles that keep that branch.
+`AgentEnabled` and `ToolEnabled` check whether the referenced resource was disabled for the channel: unknown resource names evaluate as enabled, whereas `disabled_agents` and `disabled_tools` fail closed on unmatched entries. Neither may appear inside resource identity fields (`displayName`/`name`) or `app.{json,yaml,yml}`'s `name` (use `Channel` or `Profile` conditionals there). `@@...@@` tokens are validated only inside kept branches, so an unknown token inside a removed branch only fails on channels or profiles that keep that branch.
 
 ## Output Artifacts
 

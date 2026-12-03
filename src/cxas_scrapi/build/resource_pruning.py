@@ -43,6 +43,7 @@ from cxas_scrapi.core.app_tree import is_openapi_schema_file
 from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from cxas_scrapi.build.context import ConfigMap
@@ -51,6 +52,7 @@ __all__ = [
     "CHILD_AGENT_KEYS",
     "CHILD_AGENT_LIST_KEYS",
     "PruneResult",
+    "iter_resource_entries",
     "prune_agent_config_refs",
     "prune_env_section",
     "prune_resource_dir",
@@ -86,9 +88,8 @@ class _InspectedResource:
     expected_identity: ResourceIdentity | None
 
 
-def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
-    if entry.is_file():
-        return entry.stem, entry
+def _find_entry_config(entry: Path) -> Path | None:
+    """Return the manifest inside resource directory ``entry``, if any."""
     candidates = [
         (CONFIG_EXTENSIONS.index(ext), c.suffix != ext, c.name, c)
         for c in entry.iterdir()
@@ -96,7 +97,13 @@ def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
         and (ext := c.suffix.lower()) in CONFIG_EXTENSIONS
         and c.is_file()
     ]
-    return entry.name, min(candidates)[3] if candidates else None
+    return min(candidates)[3] if candidates else None
+
+
+def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
+    if entry.is_file():
+        return entry.stem, entry
+    return entry.name, _find_entry_config(entry)
 
 
 def _read_raw_identity_ids(cfg: Path, col: str) -> set[str]:
@@ -136,12 +143,13 @@ def _matched_disabled_entries(
 
 
 def _inspect_resource_entry(
-    entry: Path,
+    res_dir: Path,
+    entry_id: str,
+    cfg: Path | None,
     disabled_set: frozenset[str],
     col: str,
     renderer: BuildRenderer,
 ) -> _InspectedResource | None:
-    entry_id, cfg = _entry_id_and_config(entry)
     app_name = renderer.app_resource_name
     raw_ids: set[str] = {entry_id}
     if cfg is None:
@@ -149,8 +157,10 @@ def _inspect_resource_entry(
             frozenset(raw_ids), disabled_set, col, app_name
         )
         return _InspectedResource(
-            entry, entry_id, None, matched, raw_ids, set(), None
+            res_dir / entry_id, entry_id, None, matched, raw_ids, set(), None
         )
+    is_flat = cfg.parent == res_dir
+    entry = cfg if is_flat else res_dir / entry_id
     raw_ids.update(_read_raw_identity_ids(cfg, col))
     raw_matched = _matched_disabled_entries(
         frozenset(raw_ids), disabled_set, col, app_name
@@ -158,18 +168,19 @@ def _inspect_resource_entry(
     entry_ident = read_entry_identities(
         cfg, renderer, col, allow_token_error=bool(raw_matched)
     )
-    if entry_ident is None and entry.is_file():
+    if entry_ident is None and is_flat:
         return None
     r_ids, ident = entry_ident if entry_ident is not None else (set(), None)
     if ident is None:
-        all_ids, matched = raw_ids, raw_matched
+        all_ids, matched, surviving = raw_ids, raw_matched, set()
     else:
         all_ids = {entry_id} | r_ids
         matched = _matched_disabled_entries(
             frozenset(all_ids), disabled_set, col, app_name
         )
+        surviving = all_ids
     return _InspectedResource(
-        entry, entry_id, cfg, matched, all_ids, {entry_id} | r_ids, ident
+        entry, entry_id, cfg, matched, all_ids, surviving, ident
     )
 
 
@@ -183,6 +194,13 @@ def _is_resource_candidate(entry: Path) -> bool:
         # Flat OpenAPI schemas are referenced files, not resources.
         and not is_openapi_schema_file(entry, yaml12=True)
     )
+
+
+def iter_resource_entries(col_dir: Path) -> Iterator[tuple[str, Path | None]]:
+    """Yield ``(entry_id, config_path)`` for each candidate in ``col_dir``."""
+    for entry in sorted(col_dir.iterdir()):
+        if _is_resource_candidate(entry):
+            yield _entry_id_and_config(entry)
 
 
 def _record_owner_ids(
@@ -206,10 +224,7 @@ def _collect_toolset_ids(staging_dir: Path) -> frozenset[str]:
     if not toolsets_dir.is_dir():
         return frozenset()
     ids: set[str] = set()
-    for entry in sorted(toolsets_dir.iterdir()):
-        if not _is_resource_candidate(entry):
-            continue
-        entry_id, cfg = _entry_id_and_config(entry)
+    for entry_id, cfg in iter_resource_entries(toolsets_dir):
         ids.add(entry_id)
         if cfg is not None:
             ids.update(_read_raw_identity_ids(cfg, _TOOLSETS_DIRNAME))
@@ -261,9 +276,12 @@ def _inspect_collection(
     matched: set[str] = set()
     entries = [
         info
-        for entry in sorted(res_dir.iterdir())
-        if _is_resource_candidate(entry)
-        and (info := _inspect_resource_entry(entry, dis_set, col, renderer))
+        for entry_id, cfg in iter_resource_entries(res_dir)
+        if (
+            info := _inspect_resource_entry(
+                res_dir, entry_id, cfg, dis_set, col, renderer
+            )
+        )
         is not None
     ]
     for info in entries:
