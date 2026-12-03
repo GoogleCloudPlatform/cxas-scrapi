@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 from cxas_scrapi.build.brand_variables import (
     KEY_VAR_DECLS_CAMEL,
@@ -40,13 +41,15 @@ from cxas_scrapi.build.manifests import (
     ProfileIdentity,
     validate_app_overlay_mapping,
 )
+from cxas_scrapi.build.resource_identity import collect_raw_identity_ids
 from cxas_scrapi.build.resource_pruning import validate_entry_agent
+from cxas_scrapi.build.template_engine import AGENTS_DIR, matches_resource_ref
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import ProvenanceKind
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    CONFIG_EXTENSIONS,
+)
 
 __all__ = [
     "KEY_ROOT_AGENT",
@@ -132,6 +135,55 @@ def _validate_existing_root_agent(
             app_resource_name=ctx.renderer.app_resource_name,
             subject=f"{owner_label}: rootAgent",
         )
+    elif ctx.has_agents and not matches_resource_ref(
+        current_root,
+        _collect_staged_agent_names(ctx.staging_dir),
+        AGENTS_DIR,
+        app_resource_name=ctx.renderer.app_resource_name,
+    ):
+        raise BuildError(
+            f"{owner_label}: rootAgent '{current_root}' for channel "
+            f"'{ctx.channel}' does not match any staged agent under "
+            f"'{AGENTS_DIR}/'."
+        )
+
+
+def _collect_agent_manifest_paths(
+    agents_dir: Path,
+) -> tuple[set[str], list[Path]]:
+    names: set[str] = set()
+    manifests: list[Path] = []
+    for entry in sorted(agents_dir.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.is_dir():
+            names.add(entry.name)
+            manifests.extend(
+                filter(
+                    Path.is_file,
+                    (entry / f"{entry.name}{ext}" for ext in CONFIG_EXTENSIONS),
+                )
+            )
+        elif entry.is_file() and entry.suffix.lower() in CONFIG_EXTENSIONS:
+            names.add(entry.stem)
+            manifests.append(entry)
+    return names, manifests
+
+
+def _collect_staged_agent_names(staging_dir: Path) -> frozenset[str]:
+    agents_dir = staging_dir / AGENTS_DIR
+    if not agents_dir.is_dir():
+        return frozenset()
+    names, manifests = _collect_agent_manifest_paths(agents_dir)
+    for manifest in manifests:
+        data = read_config_data(manifest)
+        if isinstance(data, Mapping):
+            names.update(
+                i
+                for i in collect_raw_identity_ids(data, AGENTS_DIR)
+                if i.strip()
+            )
+    return frozenset(names)
 
 
 def _validate_final_root_agent(
@@ -141,24 +193,37 @@ def _validate_final_root_agent(
     root_agent_source: tuple[str, bool] | None,
 ) -> None:
     if ctx.channel_caps.entry_agent:
-        return
-    if root_agent_source is not None:
-        layer_source, was_nulled = root_agent_source
-        owner_label = f"{layer_source} (merged into {core_app_path.name})"
+        policy_path = (
+            ctx.manifests.root
+            / "profiles"
+            / ctx.profile.profile_id
+            / "channel_policy.yaml"
+        )
+        owner_label = f"{policy_path} (channel '{ctx.channel}' entry_agent)"
+        _validate_existing_root_agent(
+            data.get(KEY_ROOT_AGENT), owner_label, ctx
+        )
     else:
-        owner_label, was_nulled = str(core_app_path), False
-    if was_nulled:
-        raise BuildError(
-            f"{owner_label}: rootAgent cannot be null for channel "
-            f"'{ctx.channel}' when no replacement entry_agent is configured."
-        )
-    if KEY_ROOT_AGENT in data:
-        _validate_existing_root_agent(data[KEY_ROOT_AGENT], owner_label, ctx)
-    elif ctx.has_agents:
-        raise BuildError(
-            f"{owner_label}: App config is missing 'rootAgent' for "
-            f"channel '{ctx.channel}'."
-        )
+        if root_agent_source is not None:
+            layer_source, was_nulled = root_agent_source
+            owner_label = f"{layer_source} (merged into {core_app_path.name})"
+        else:
+            owner_label, was_nulled = str(core_app_path), False
+        if was_nulled:
+            raise BuildError(
+                f"{owner_label}: rootAgent cannot be null for channel "
+                f"'{ctx.channel}' when no replacement entry_agent is "
+                "configured."
+            )
+        if KEY_ROOT_AGENT in data:
+            _validate_existing_root_agent(
+                data[KEY_ROOT_AGENT], owner_label, ctx
+            )
+        elif ctx.has_agents:
+            raise BuildError(
+                f"{owner_label}: App config is missing 'rootAgent' for "
+                f"channel '{ctx.channel}'."
+            )
 
 
 def _apply_profile_sections(data: ConfigMap, profile: ProfileIdentity) -> bool:

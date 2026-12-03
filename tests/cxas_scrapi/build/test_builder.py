@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import os
 import zipfile
 from pathlib import Path
@@ -1381,3 +1382,55 @@ def test_duplicate_key_in_verbatim_yaml_tool_manifest_fails_fast(
         'openapi: "3.0.3"\ninfo:\n  title: "@@profile.display_name@@"\npaths: {}\n',
     )
     _fail(ws, r"Duplicate mapping key 'displayName'", "out_dup_tool", zip_=True)
+
+
+def test_channel_entry_agent_referencing_removed_agent_fails_before_swap(
+    tmp_path: Path,
+) -> None:
+    ws, out_dir = _ws(tmp_path), tmp_path / "out_retired"
+    ws.build(out_dir, ch="VOICE_TELEPHONY", zip_=False)
+    before = _snap_tree(out_dir)
+    pol = _ry(ws.manifests / _POL1)
+    pol["channels"]["VOICE_TELEPHONY"]["entry_agent"] = "retired"
+    ws.m(_POL1, pol)
+    _fail(
+        ws,
+        r"does not match any staged agent",
+        out_dir,
+        ch="VOICE_TELEPHONY",
+        zip_=False,
+    )
+    assert _snap_tree(out_dir) == before
+
+
+def test_duplicate_key_in_token_free_yaml_outside_manifests_fails_fast(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/default_agent/settings.yaml", "a: 1\na: 2\n")
+    _fail(ws, r"Duplicate mapping key 'a'", "out_dup_settings", zip_=True)
+
+
+def test_verbatim_manifest_entries_match_core_bytes_and_sha256(
+    tmp_path: Path,
+) -> None:
+    ws, out_dir = _ws(tmp_path), tmp_path / "out_verbatim"
+    ws.w(
+        "agents/default_agent/default_agent.json",
+        '{"displayName":"default_agent"}',
+    )
+    report = ws.build(out_dir, zip_=False)
+    assert report.manifest_path is not None
+    bm = BuildManifest.load_json(report.manifest_path)
+    agent_rel = "agents/default_agent/default_agent.json"
+    assert {e.kind for e in bm.provenance[agent_rel]} == {
+        ProvenanceKind.VERBATIM
+    }
+    for rel_posix, entries in bm.provenance.items():
+        if {e.kind for e in entries} == {ProvenanceKind.VERBATIM}:
+            out_bytes = (out_dir / rel_posix).read_bytes()
+            core_bytes = (ws.core / rel_posix).read_bytes()
+            assert out_bytes == core_bytes
+            assert (
+                bm.outputs[rel_posix] == hashlib.sha256(core_bytes).hexdigest()
+            )

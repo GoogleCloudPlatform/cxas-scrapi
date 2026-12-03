@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from cxas_scrapi.build.app_config import finalize_app_config, merge_app_config
-from cxas_scrapi.build.config_io import read_json_strict
+from cxas_scrapi.build.config_io import read_json_strict, read_yaml_text
 from cxas_scrapi.build.context import (
     ENV_JSON_FILENAME,
     StagingContext,
@@ -74,17 +74,18 @@ _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 
 
 def _read_app_name(app_path: Path, renderer: BuildRenderer) -> str | None:
-    # The app config is never pruned, so resource conditionals are not
-    # identity-checked here; read the base config with them all disabled.
-    base = renderer.with_predicates(lambda _: False, lambda _: False)
     with contextlib.suppress(BuildError, yaml.YAMLError):
-        data = read_config_with_conditionals(app_path, base)
-        raw = data.get("name") if isinstance(data, dict) else None
+        data = read_config_with_conditionals(app_path, renderer)
+        if not isinstance(data, dict):
+            return None
+        raw = data.get("name")
         if isinstance(raw, str):
-            rendered = raw
-            with contextlib.suppress(BuildError):
-                rendered = renderer.render_string(raw)
-            return rendered.strip().rstrip("/") or None
+            return renderer.render_string(raw).strip().rstrip("/") or None
+        rendered = renderer.render_data(data)
+        if isinstance(rendered, dict) and isinstance(
+            name := rendered.get("name"), str
+        ):
+            return name.strip().rstrip("/") or None
     return None
 
 
@@ -99,18 +100,9 @@ def extract_app_resource_name(
     return None
 
 
-def _prepare_env_json(data: Any, path: Path, ctx: StagingContext) -> ConfigMap:
-    if not isinstance(data, dict):
-        raise BuildError(
-            f"{path}: expected a JSON object at the top level, "
-            f"got {type(data).__name__}."
-        )
-    prepared: ConfigMap = (
-        merge_app_config(data, ctx.env_manifest.overrides, delete_none=False)
-        if ctx.env_manifest.overrides
-        else data
-    )
-    renderer = ctx.renderer
+def _prune_env_sections(
+    prepared: ConfigMap, path: Path, renderer: BuildRenderer
+) -> None:
     disabled_sections = {
         col
         for col, disabled in (
@@ -120,8 +112,8 @@ def _prepare_env_json(data: Any, path: Path, ctx: StagingContext) -> ConfigMap:
         if disabled
     }
     if not disabled_sections:
-        return prepared
-    for raw_k, raw_v in prepared.items():
+        return
+    for raw_k, raw_v in list(prepared.items()):
         rendered_k = (
             render_string_for_path(renderer, raw_k, path)
             if isinstance(raw_k, str)
@@ -131,7 +123,31 @@ def _prepare_env_json(data: Any, path: Path, ctx: StagingContext) -> ConfigMap:
             prepared[raw_k] = prune_env_section(
                 raw_v, rendered_k, path, renderer
             )
-    return prepared
+
+
+def _prepare_env_json(
+    data: Any, path: Path, rel_posix: str, ctx: StagingContext
+) -> tuple[ConfigMap, bool]:
+    if not isinstance(data, dict):
+        raise BuildError(
+            f"{path}: expected a JSON object at the top level, "
+            f"got {type(data).__name__}."
+        )
+    prepared: ConfigMap = (
+        merge_app_config(data, ctx.env_manifest.overrides, delete_none=False)
+        if ctx.env_manifest.overrides
+        else dict(data)
+    )
+    _prune_env_sections(prepared, path, ctx.renderer)
+    env_changed = bool(ctx.env_manifest.overrides) or prepared != data
+    if env_changed:
+        record_provenance(
+            ctx,
+            rel_posix,
+            f"manifests/envs/{ctx.environment}.yaml",
+            ProvenanceKind.ENV,
+        )
+    return prepared, env_changed
 
 
 def _record_config_provenance(
@@ -182,42 +198,43 @@ def _finalize_json_payload(
     rel_path: Path,
     ctx: StagingContext,
     *,
+    is_env: bool,
     has_tokens: bool,
     cond_kept: bool,
-) -> tuple[Any, list[str]]:
+) -> tuple[Any, list[str], bool]:
     rel_posix = rel_path.as_posix()
     _record_config_provenance(
-        ctx,
-        rel_posix,
-        has_tokens=has_tokens,
-        cond_kept=cond_kept,
+        ctx, rel_posix, has_tokens=has_tokens, cond_kept=cond_kept
     )
-    _finish_resource_config(rendered, rel_path, ctx)
+    if is_env:
+        check_dangling_pruned_refs(rendered, rel_path, ctx.renderer)
+        return rendered, [], False
+    refs_pruned = _finish_resource_config(rendered, rel_path, ctx)
+    app_modified = False
     if rel_posix in APP_CONFIG_FILENAMES and isinstance(rendered, dict):
-        rendered, _ = finalize_app_config(rendered, rel_path.name, ctx)
+        rendered, app_modified = finalize_app_config(
+            rendered, rel_path.name, ctx
+        )
     check_dangling_pruned_refs(rendered, rel_path, ctx.renderer)
     warnings = (
         []
         if is_openapi_schema_document(rendered)
         else collect_pruned_mentions(rendered, rel_path, ctx.renderer)
     )
-    return rendered, warnings
+    return rendered, warnings, refs_pruned or app_modified
 
 
 def _render_json_file(path: Path, ctx: StagingContext) -> list[str]:
     rel_path = path.relative_to(ctx.staging_dir)
     rel_posix = rel_path.as_posix()
     is_env = rel_posix == ENV_JSON_FILENAME
-    data = read_json_strict(path)
+    raw_data = read_json_strict(path)
     if is_env:
-        data = _prepare_env_json(data, path, ctx)
-        record_provenance(
-            ctx,
-            rel_posix,
-            f"manifests/envs/{ctx.environment}.yaml",
-            ProvenanceKind.ENV,
+        prepared, env_changed = _prepare_env_json(
+            raw_data, path, rel_posix, ctx
         )
     else:
+        prepared, env_changed = raw_data, False
         record_expected_identity_if_dynamic(
             path,
             rel_path,
@@ -225,21 +242,19 @@ def _render_json_file(path: Path, ctx: StagingContext) -> list[str]:
             ctx.renderer,
             ctx.expected_resource_ids,
         )
-    res = _render_config_data_with_status(path, data, ctx)
-    rendered = res.value
-    warnings: list[str] = []
-    if is_env:
-        _record_config_provenance(
-            ctx, rel_posix, has_tokens=False, cond_kept=res.cond_kept
-        )
-    else:
-        rendered, warnings = _finalize_json_payload(
-            rendered,
-            rel_path,
-            ctx,
-            has_tokens=res.tokens_substituted,
-            cond_kept=res.cond_kept,
-        )
+    res = _render_config_data_with_status(path, prepared, ctx)
+    rendered, warnings, post_modified = _finalize_json_payload(
+        res.value,
+        rel_path,
+        ctx,
+        is_env=is_env,
+        has_tokens=res.tokens_substituted,
+        cond_kept=res.cond_kept,
+    )
+    if not any(
+        (env_changed, post_modified, res.value != prepared, res.cond_kept)
+    ):
+        return warnings
     try:
         payload = json.dumps(
             rendered, indent=2, allow_nan=False, ensure_ascii=False
@@ -334,6 +349,7 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     )
     needs_render = has_conditional_markers(text) or "@@" in text
     if not any((needs_render, is_app, has_pruning)):
+        read_yaml_text(path, text)
         return []
     record_expected_identity_if_dynamic(
         path, rel, text, ctx.renderer, ctx.expected_resource_ids
