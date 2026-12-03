@@ -74,17 +74,18 @@ _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 
 
 def _read_app_name(app_path: Path, renderer: BuildRenderer) -> str | None:
-    # The app config is never pruned, so resource conditionals are not
-    # identity-checked here; read the base config with them all disabled.
-    base = renderer.with_predicates(lambda _: False, lambda _: False)
     with contextlib.suppress(BuildError, yaml.YAMLError):
-        data = read_config_with_conditionals(app_path, base)
-        raw = data.get("name") if isinstance(data, dict) else None
+        data = read_config_with_conditionals(app_path, renderer)
+        if not isinstance(data, dict):
+            return None
+        raw = data.get("name")
         if isinstance(raw, str):
-            rendered = raw
-            with contextlib.suppress(BuildError):
-                rendered = renderer.render_string(raw)
-            return rendered.strip().rstrip("/") or None
+            return renderer.render_string(raw).strip().rstrip("/") or None
+        rendered = renderer.render_data(data)
+        if isinstance(rendered, dict) and isinstance(
+            name := rendered.get("name"), str
+        ):
+            return name.strip().rstrip("/") or None
     return None
 
 
@@ -232,6 +233,7 @@ def _render_json_file(path: Path, ctx: StagingContext) -> list[str]:
         _record_config_provenance(
             ctx, rel_posix, has_tokens=False, cond_kept=res.cond_kept
         )
+        check_dangling_pruned_refs(rendered, rel_path, ctx.renderer)
     else:
         rendered, warnings = _finalize_json_payload(
             rendered,
