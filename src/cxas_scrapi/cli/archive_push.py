@@ -29,10 +29,10 @@ from typing import TYPE_CHECKING, Any
 from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import GoogleAuthError
 
+from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     artifact_descriptor_path,
-    artifact_lock,
 )
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.core.versions import Versions
@@ -251,6 +251,7 @@ def load_verified_archive(
     if not archive or not archive.strip():
         raise ValueError("--archive must be a non-empty file path.")
     zip_path = Path(archive)
+    # Reject missing/broken paths before resolving the lock key.
     if not zip_path.is_file():
         raise FileNotFoundError(f"Archive file not found: {zip_path}")
     desc_path = artifact_descriptor_path(zip_path)

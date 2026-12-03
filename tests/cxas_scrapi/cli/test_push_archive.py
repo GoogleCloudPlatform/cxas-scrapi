@@ -23,6 +23,7 @@ import hashlib
 import io
 import json
 import os
+import tempfile
 import threading
 import zipfile
 from dataclasses import replace
@@ -63,6 +64,16 @@ _BUILD_HINT = (
     "deterministic packaged uploads, use 'cxas package' + "
     "'cxas push --archive <zip>'."
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_lock_tmp(tmp_path: Path) -> Iterator[None]:
+    lock_tmp = tmp_path / "_locks"
+    lock_tmp.mkdir()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TMPDIR", str(lock_tmp))
+        mp.setattr(tempfile, "tempdir", str(lock_tmp))
+        yield
 
 
 _DEFAULT_NS: dict[str, Any] = {
@@ -243,6 +254,12 @@ def _prepare_and_push_archive(
     )
 
 
+def _import_call(
+    app_name: str = _APP_NAME, strategy: str | None = "OVERWRITE"
+) -> tuple[str, dict[str, Any]]:
+    return ("import_app", {"app_name": app_name, "conflict_strategy": strategy})
+
+
 def _scenario_corrupted_descriptor(tmp_path: Path) -> argparse.Namespace:
     zip_path, desc_path, _ = _make_archive_pair(tmp_path)
     desc_path.write_text("{corrupted-json", encoding="utf-8")
@@ -250,24 +267,22 @@ def _scenario_corrupted_descriptor(tmp_path: Path) -> argparse.Namespace:
 
 
 _INVALID_ARCHIVE_CASES = [
-    pytest.param(
+    (
         lambda p: _archive_ns(_make_archive_pair(p, override_sha="0" * 64)[0]),
         "SHA-256 mismatch",
-        id="sha256_mismatch",
     ),
-    pytest.param(
+    (
         lambda p: _archive_ns(_make_archive_pair(p, write_descriptor=False)[0]),
         "Artifact descriptor not found",
-        id="missing_descriptor",
     ),
-    pytest.param(
-        _scenario_corrupted_descriptor, "Expecting", id="corrupted_descriptor"
-    ),
-    pytest.param(
-        lambda p: _archive_ns(p / "does_not_exist.zip"),
-        "Archive file not found",
-        id="missing_archive",
-    ),
+    (_scenario_corrupted_descriptor, "Expecting"),
+    (lambda p: _archive_ns(p / "does_not_exist.zip"), "Archive file not found"),
+]
+_INVALID_ARCHIVE_IDS = [
+    "sha256_mismatch",
+    "missing_descriptor",
+    "corrupted_descriptor",
+    "missing_archive",
 ]
 
 
@@ -290,16 +305,13 @@ def test_push_archive_uploads_verbatim_bytes_without_yaml_parsing(
 
     assert returned == _APP_NAME
     assert client.uploaded_zips == [raw_bytes]
-    assert client.calls == [
-        (
-            "import_app",
-            {"app_name": _APP_NAME, "conflict_strategy": "OVERWRITE"},
-        )
-    ]
+    assert client.calls == [_import_call()]
 
 
 @pytest.mark.parametrize(
-    ("setup_args", "expected_fragment"), _INVALID_ARCHIVE_CASES
+    ("setup_args", "expected_fragment"),
+    _INVALID_ARCHIVE_CASES,
+    ids=_INVALID_ARCHIVE_IDS,
 )
 def test_prepare_and_app_push_reject_invalid_archive_before_api(
     tmp_path: Path,
@@ -326,25 +338,20 @@ def test_app_push_archive_dispatches_prepared_archive(
     _stub_resolve_app_args(monkeypatch, client)
     assert app_mod.app_push(_archive_ns(zip_path, overwrite=True)) == _APP_NAME
     assert client.uploaded_zips == [raw_bytes]
-    assert client.calls == [
-        (
-            "import_app",
-            {"app_name": _APP_NAME, "conflict_strategy": "OVERWRITE"},
-        )
-    ]
+    assert client.calls == [_import_call()]
 
 
 @pytest.mark.parametrize(
     ("seed_ver", "seed_dep", "target_app"),
     [
-        pytest.param(None, None, _APP_NAME, id="fresh_descriptor"),
-        pytest.param(
+        (None, None, _APP_NAME),
+        (
             f"{_APP_NAME}/versions/v1",
             f"{_APP_NAME}/deployments/prod-web",
             _OTHER_APP_NAME,
-            id="clears_stale_deployment",
         ),
     ],
+    ids=["fresh_descriptor", "clears_stale_deployment"],
 )
 def test_push_archive_create_version_updates_descriptor(
     tmp_path: Path,
@@ -452,12 +459,12 @@ def _pi(
     ver: str | None = None,
     cv: bool = False,
     target: str | None = _APP_NAME,
-    disp: str | None = None,
 ) -> Any:
-    return pytest.param(ver, dep, cv, target, disp, frags, id=cid)
+    return pytest.param(ver, dep, cv, target, frags, id=cid)
 
 
 _VER_RE = r"(?i)version"
+_VER_PFX = f"{_APP_NAME}/versions/"
 _PRE_IMPORT_CASES: list[Any] = [
     _pi(
         "cross_ver",
@@ -470,37 +477,18 @@ _PRE_IMPORT_CASES: list[Any] = [
     _pi(
         "cross_dep", _DEP_FULL, "different app", cv=True, target=_OTHER_APP_NAME
     ),
-    _pi(
-        "new_no_cv",
-        "prod-web",
-        "--create-version",
-        ver=_V1,
-        target=None,
-        disp="New App",
-    ),
-    _pi(
-        "new_full_dep",
-        _DEP_FULL,
-        "importing a new app",
-        cv=True,
-        target=None,
-        disp="New App",
-    ),
-    _pi(
-        "double_dep",
-        f"{_APP_NAME}/deployments/prod/deployments/canary",
-        "deployment",
-        cv=True,
-    ),
-    _pi("trailing_ver", "prod-web", _VER_RE, ver=f"{_APP_NAME}/versions/"),
-    _pi("ws_ver", "prod-web", _VER_RE, ver=f"{_APP_NAME}/versions/   "),
-    _pi("draft_slash", "prod-web", _VER_RE, ver=f"{_APP_NAME}/versions/-/"),
-    _pi("extra_seg", "prod-web", _VER_RE, ver=f"{_APP_NAME}/versions/v1/extra"),
+    _pi("new_no_cv", "prod-web", "--create-version", ver=_V1, target=None),
+    _pi("new_full_dep", _DEP_FULL, "importing a new app", cv=True, target=None),
+    _pi("double_dep", f"{_DEP_FULL}/deployments/canary", "deployment", cv=True),
+    _pi("trailing_ver", "prod-web", _VER_RE, ver=_VER_PFX),
+    _pi("ws_ver", "prod-web", _VER_RE, ver=f"{_VER_PFX}   "),
+    _pi("draft_slash", "prod-web", _VER_RE, ver=f"{_VER_PFX}-/"),
+    _pi("extra_seg", "prod-web", _VER_RE, ver=f"{_VER_PFX}v1/extra"),
 ]
 
 
 @pytest.mark.parametrize(
-    ("desc_ver", "dep", "cv", "target", "disp", "frags"), _PRE_IMPORT_CASES
+    ("desc_ver", "dep", "cv", "target", "frags"), _PRE_IMPORT_CASES
 )
 def test_push_archive_rejects_invalid_deployment_or_version_before_import(
     tmp_path: Path,
@@ -509,7 +497,6 @@ def test_push_archive_rejects_invalid_deployment_or_version_before_import(
     dep: str,
     cv: bool,
     target: str | None,
-    disp: str | None,
     frags: tuple[str, ...],
 ) -> None:
     zip_path, _, _ = _make_archive_pair(tmp_path, app_version=desc_ver)
@@ -519,6 +506,7 @@ def test_push_archive_rejects_invalid_deployment_or_version_before_import(
     monkeypatch.setattr(archive_push, "Deployments", dep_cls)
 
     args = _archive_ns(zip_path, to=target, deployment=dep, create_version=cv)
+    disp = "New App" if target is None else None
     with pytest.raises(ValueError, match=frags[0]) as exc_info:
         _prepare_and_push_archive(
             zip_path, client, args, target_app_name=target, display_name=disp
@@ -561,13 +549,10 @@ def test_push_archive_rejects_blank_or_malformed_deployment_before_import(
 @pytest.mark.parametrize(
     ("mode", "expected_msg"),
     [
-        pytest.param(
-            "import_api", "backend unavailable", id="google_api_import"
-        ),
-        pytest.param(
-            "auth_init", "ADC credentials missing", id="google_auth_client_init"
-        ),
+        ("import_api", "backend unavailable"),
+        ("auth_init", "ADC credentials missing"),
     ],
+    ids=["google_api_import", "google_auth_client_init"],
 )
 def test_app_push_archive_handles_client_and_import_errors(
     tmp_path: Path,
@@ -602,17 +587,13 @@ def test_app_push_archive_handles_client_and_import_errors(
 @pytest.mark.parametrize(
     ("pin_error", "expected_msg"),
     [
-        pytest.param(
-            GoogleAPIError("deployment not found"),
-            "deployment not found",
-            id="api",
-        ),
-        pytest.param(
+        (GoogleAPIError("deployment not found"), "deployment not found"),
+        (
             RefreshError("token expired during pin"),
             "token expired during pin",
-            id="auth",
         ),
     ],
+    ids=["api", "auth"],
 )
 def test_app_push_archive_persists_version_when_deployment_pin_fails(
     tmp_path: Path,
@@ -698,17 +679,8 @@ def test_push_cli_archive_and_deployment_flags_are_feature_gated(
         with pytest.raises(SystemExit):
             parser_off.parse_args(gated)
     monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
-    parsed = cli_main.get_parser().parse_args(
-        [
-            "push",
-            "--archive",
-            "a.zip",
-            "--deployment",
-            "dep-1",
-            "--app-version",
-            _V1,
-        ]
-    )
+    argv = ["push", "--archive", "a.zip", "--deployment", "dep-1"]
+    parsed = cli_main.get_parser().parse_args([*argv, "--app-version", _V1])
     assert (parsed.archive, parsed.deployment, parsed.app_version) == (
         "a.zip",
         "dep-1",
@@ -734,10 +706,7 @@ def test_app_push_archive_resolves_bare_app_name_before_deployment_validation(
     )
     assert app_mod.app_push(args) == _APP_NAME
     assert resolved == [_DISP]
-    assert client.calls[0] == (
-        "import_app",
-        {"app_name": _APP_NAME, "conflict_strategy": None},
-    )
+    assert client.calls[0] == _import_call(strategy=None)
     assert dep_calls == [(_APP_NAME, "prod-web", _V1, _DEP_FULL)]
 
 
@@ -880,21 +849,10 @@ def test_app_push_archive_rejects_invalid_args_before_api(
 @pytest.mark.parametrize(
     ("to", "app_name", "expected_resolved", "expected_target"),
     [
-        pytest.param(
-            "src-disp",
-            _OTHER_APP_NAME,
-            "src-disp",
-            _OTHER_APP_NAME,
-            id="app_name_overrides_to",
-        ),
-        pytest.param(
-            None,
-            "bare-app",
-            "bare-app",
-            "bare-app",
-            id="bare_app_name_preserved",
-        ),
+        ("src-disp", _OTHER_APP_NAME, "src-disp", _OTHER_APP_NAME),
+        (None, "bare-app", "bare-app", "bare-app"),
     ],
+    ids=["app_name_overrides_to", "bare_app_name_preserved"],
 )
 def test_ordinary_push_preserves_app_name_precedence_when_flag_off(
     tmp_path: Path,
@@ -913,32 +871,21 @@ def test_ordinary_push_preserves_app_name_precedence_when_flag_off(
     )
     assert app_mod.app_push(args) == expected_target
     assert resolved == [expected_resolved]
-    assert client.calls == [
-        (
-            "import_app",
-            {"app_name": expected_target, "conflict_strategy": "OVERWRITE"},
-        )
-    ]
+    assert client.calls == [_import_call(expected_target)]
 
 
 @pytest.mark.parametrize(
     ("pin_err", "save_msg", "cause_type", "parts"),
     [
-        pytest.param(
+        (
             GoogleAPIError("deployment not found"),
             "disk full",
             GoogleAPIError,
             ("deployment not found", "disk full"),
-            id="preserves_pin_error",
         ),
-        pytest.param(
-            None,
-            "read-only fs",
-            OSError,
-            ("failed to update", "read-only fs"),
-            id="save_error_only",
-        ),
+        (None, "read-only fs", OSError, ("failed to update", "read-only fs")),
     ],
+    ids=["preserves_pin_error", "save_error_only"],
 )
 def test_push_archive_descriptor_save_failure_preserves_error_context(
     tmp_path: Path,
@@ -1007,10 +954,8 @@ def test_push_archive_raises_when_import_omits_app_name_for_post_upload_steps(
 
 @pytest.mark.parametrize(
     "desc_ver",
-    [
-        pytest.param(None, id="descriptor_without_version"),
-        pytest.param(f"{_OTHER_APP_NAME}/versions/v99", id="stale_other_app"),
-    ],
+    [None, f"{_OTHER_APP_NAME}/versions/v99"],
+    ids=["descriptor_without_version", "stale_other_app"],
 )
 def test_app_push_archive_explicit_app_version_pins_and_persists_descriptor(
     tmp_path: Path,
@@ -1506,16 +1451,16 @@ def _make_mutating_versions_cls(
 @pytest.mark.parametrize(
     ("mutate", "deployment", "expected_extra", "check_seed"),
     [
-        pytest.param(_chmod_zero, None, "", True, id="zip_permission_error"),
-        pytest.param(_delete_zip, None, "", True, id="zip_deleted"),
-        pytest.param(_corrupt_desc, None, "", False, id="desc_corrupt_json"),
-        pytest.param(
-            _delete_zip,
-            "prod-web",
-            "deployment pin failed",
-            True,
-            id="pin_error_combined_with_zip_deleted",
-        ),
+        (_chmod_zero, None, "", True),
+        (_delete_zip, None, "", True),
+        (_corrupt_desc, None, "", False),
+        (_delete_zip, "prod-web", "deployment pin failed", True),
+    ],
+    ids=[
+        "zip_permission_error",
+        "zip_deleted",
+        "desc_corrupt_json",
+        "pin_error_combined_with_zip_deleted",
     ],
 )
 def test_app_push_fails_loudly_on_local_read_error_after_create_version(

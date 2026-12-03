@@ -21,6 +21,7 @@ import contextlib
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import zipfile
 from typing import TYPE_CHECKING, Any
@@ -45,6 +46,16 @@ if TYPE_CHECKING:
 _SCHEMA_WITH_ENV_URL = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
 _SYMLINK_ERR = r"(?i)symlink"
 _ERP_CONNECTION = "projects/demo/locations/us-central1/connections/erp-prod"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_lock_tmp(tmp_path: Path) -> Iterator[None]:
+    lock_tmp = tmp_path / "_locks"
+    lock_tmp.mkdir()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TMPDIR", str(lock_tmp))
+        mp.setattr(tempfile, "tempdir", str(lock_tmp))
+        yield
 
 
 def _tool(name: str, **open_api: str) -> str:

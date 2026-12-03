@@ -33,13 +33,13 @@ from cxas_scrapi.core.app_tree import (
     iter_category_manifests,
     resolve_confined_manifest_ref,
 )
+from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
     BuildManifest,
     MemberSpec,
     artifact_descriptor_path,
-    artifact_lock,
     atomic_write_target,
 )
 from cxas_scrapi.utils.env_vars import (
