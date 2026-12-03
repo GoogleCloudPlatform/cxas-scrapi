@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DISPLAY_NAME_KEYS",
+    "NAME_KEYS",
     "ResourceIdentity",
     "assert_rendered_resource_not_disabled",
     "collect_raw_identity_ids",
@@ -66,10 +67,10 @@ __all__ = [
 ]
 
 DISPLAY_NAME_KEYS = ("displayName", "display_name")
+NAME_KEYS = frozenset({"name"})
 _IDENTITY_KEYS = frozenset({*DISPLAY_NAME_KEYS, "name"})
 _CANONICAL_IDENTITY_KEYS = ("name", DISPLAY_NAME_KEYS[0])
 _TOOL_CONTAINER_KEYS = frozenset(TOOL_NAME_CONTAINERS)
-_NAME_KEYS = frozenset({"name"})
 _ROOT_WATCHED_KEYS = _IDENTITY_KEYS | _TOOL_CONTAINER_KEYS
 _MAX_DYNAMIC_KEY_TAGS = 6
 # ``systemTool.name`` names the built-in system tool being wrapped, so it is
@@ -151,6 +152,9 @@ def read_config_with_conditionals(
                 lambda _: False, lambda _: False
             ).eval_conditional_blocks(text)
             base_data = load_yaml_12(stripped, unique_keys=True)
+            _check_yaml_inline_dynamic_keys(
+                text, path, renderer, name_only=name_only
+            )
             _verify_yaml_dynamic_blocks(
                 text, base_data, stripped, renderer, name_only=name_only
             )
@@ -213,7 +217,7 @@ def _extract_resource_identity(
     name_only: bool = False,
 ) -> ResourceIdentity:
     fields: ConfigMap = {}
-    keys = _NAME_KEYS if name_only else _CANONICAL_IDENTITY_KEYS
+    keys = NAME_KEYS if name_only else _CANONICAL_IDENTITY_KEYS
     for raw_k, val in data.items():
         key = _canonical_identity_key(_try_resolve_key_tokens(raw_k, renderer))
         if isinstance(key, str) and key in keys:
@@ -234,7 +238,7 @@ def _extract_resource_identity(
 def _duplicate_identity_count(
     text: str, renderer: BuildRenderer | None, *, name_only: bool = False
 ) -> int:
-    watched = _NAME_KEYS if name_only else _IDENTITY_KEYS
+    watched = NAME_KEYS if name_only else _IDENTITY_KEYS
     with contextlib.suppress(yaml.YAMLError):
         root = yaml.compose(text, Loader=Yaml12SafeLoader)
         if isinstance(root, yaml.MappingNode):
@@ -280,6 +284,39 @@ def _verify_branch_identity(
         raise ConditionalSyntaxError(
             IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
         )
+
+
+def _check_yaml_inline_dynamic_keys(
+    text: str,
+    path: Path,
+    renderer: BuildRenderer,
+    *,
+    name_only: bool = False,
+) -> None:
+    root: yaml.Node | None = None
+    with contextlib.suppress(yaml.YAMLError):
+        root = yaml.compose(text, Loader=Yaml12SafeLoader)
+    if not isinstance(root, yaml.MappingNode):
+        return
+    root_keys = NAME_KEYS if name_only else _ROOT_WATCHED_KEYS
+    keys = [
+        (k.value, root_keys)
+        for k, _ in root.value
+        if isinstance(k, yaml.ScalarNode) and "{@" in k.value
+    ]
+    if not name_only:
+        keys.extend(
+            (sk.value, NAME_KEYS)
+            for k, v in root.value
+            if isinstance(k, yaml.ScalarNode)
+            and isinstance(v, yaml.MappingNode)
+            and _try_resolve_key_tokens(k.value, renderer)
+            in _TOOL_CONTAINER_KEYS
+            for sk, _ in v.value
+            if isinstance(sk, yaml.ScalarNode) and "{@" in sk.value
+        )
+    for raw_key, target_keys in keys:
+        _check_inline_dynamic_key(raw_key, path, renderer, target_keys)
 
 
 def _verify_yaml_dynamic_blocks(
@@ -343,6 +380,8 @@ def _check_inline_dynamic_key(
             if m.group(2) in DYNAMIC_COND_KINDS
         }
     )
+    if not dyn_tags:
+        return
     dyn = dyn_tags[0][0]
     if len(dyn_tags) > _MAX_DYNAMIC_KEY_TAGS:
         raise ConditionalSyntaxError(
@@ -443,7 +482,7 @@ def _extract_rendered_container_names(
 ) -> None:
     for sub_k, sub_v in sub.items():
         key = resolve_identity_key(
-            sub_k, cfg_path, renderer, target_keys=_NAME_KEYS
+            sub_k, cfg_path, renderer, target_keys=NAME_KEYS
         )
         if key is not None and sub_v is not None:
             rendered = renderer.render_data(sub_v)
@@ -587,7 +626,11 @@ def read_entry_identities(
     *,
     allow_token_error: bool,
 ) -> tuple[set[str], ResourceIdentity | None] | None:
-    """Read and render identity fields, or return ``None`` for OpenAPI docs."""
+    """Read rendered identity fields.
+
+    Returns ``None`` for OpenAPI schemas and ``(set(), None)`` for non-mapping
+    manifests or suppressed token errors.
+    """
     try:
         data = read_config_with_conditionals(cfg_path, renderer)
         if is_openapi_schema_document(data):
@@ -596,7 +639,7 @@ def read_entry_identities(
             return _extract_rendered_config_identities(
                 data, cfg_path, renderer, collection
             )
-        return set(), ResourceIdentity()
+        return set(), None
     except BuildError as exc:
         if isinstance(exc, ConditionalSyntaxError) or not allow_token_error:
             raise _prefix_error(cfg_path, exc) from exc
