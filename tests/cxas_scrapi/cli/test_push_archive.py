@@ -1374,7 +1374,7 @@ def _make_zip_bytes(entries: dict[str, str | bytes]) -> bytes:
             False,
             False,
             "",
-            "concrete app_version",
+            "--app-version must be a non-empty",
             id="app_version_blank",
         ),
         pytest.param(
@@ -1384,8 +1384,19 @@ def _make_zip_bytes(entries: dict[str, str | bytes]) -> bytes:
             False,
             False,
             "   ",
-            "concrete app_version",
+            "--app-version must be a non-empty",
             id="app_version_whitespace",
+        ),
+        pytest.param(
+            True,
+            None,
+            "prod-web",
+            False,
+            False,
+            f"{_APP_NAME}/versions/v1",
+            "Cannot pin --deployment to an existing --app-version when "
+            "importing a new app",
+            id="app_version_on_new_app_deployment",
         ),
         pytest.param(
             True,
@@ -1434,7 +1445,7 @@ def test_app_push_rejects_invalid_or_conflicting_app_version_before_api(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     use_archive: bool,
-    to_target: str,
+    to_target: str | None,
     deployment: str | None,
     create_version: bool,
     patch_flag: bool,

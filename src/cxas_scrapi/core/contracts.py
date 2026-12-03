@@ -24,6 +24,7 @@ import contextlib
 import enum
 import json
 import os
+import secrets
 import stat
 import tempfile
 from collections.abc import Mapping
@@ -36,28 +37,42 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
-_DEFAULT_FILE_MODE = 0o644
+
+
+def _create_umask_temp_file(target: Path) -> Path:
+    """Create an exclusive sibling temp file honoring the process umask."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    for _ in range(16):
+        candidate = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise FileExistsError(f"Could not create unique temp file for {target}")
 
 
 @contextlib.contextmanager
 def atomic_write_target(target: Path) -> Iterator[Path]:
     """Yield a sibling temp path and atomically replace ``target`` on exit."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=target.parent,
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+    existing_mode: int | None = None
+    if target.exists() and not target.is_symlink():
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=target.parent,
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+    else:
+        tmp_path = _create_umask_temp_file(target)
     try:
         yield tmp_path
-        mode = (
-            stat.S_IMODE(target.stat().st_mode)
-            if target.exists() and not target.is_symlink()
-            else _DEFAULT_FILE_MODE
-        )
-        os.chmod(tmp_path, mode)
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
         os.replace(tmp_path, target)
     except BaseException:
         with contextlib.suppress(OSError):

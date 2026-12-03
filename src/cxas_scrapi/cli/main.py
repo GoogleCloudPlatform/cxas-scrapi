@@ -52,22 +52,6 @@ from cxas_scrapi.utils.feature_flags import (
 DEFAULT_MODEL = "gemini-3.1-flash-live"
 _EXPERIMENTAL_PROFILE_COMMANDS: tuple[str, ...] = ("build", "package")
 
-
-class _CxasArgumentParser(argparse.ArgumentParser):
-    """Root CLI parser that emits a one-line hint for flag-gated commands."""
-
-    def error(self, message: str) -> NoReturn:
-        if not is_profiles_enabled():
-            for cmd in _EXPERIMENTAL_PROFILE_COMMANDS:
-                if f"argument command: invalid choice: '{cmd}'" in message:
-                    sys.stderr.write(
-                        f"cxas: '{cmd}' is an experimental command. "
-                        f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it.\n"
-                    )
-                    self.exit(2)
-        super().error(message)
-
-
 if TYPE_CHECKING:
     import pandas as pd
 
@@ -1634,6 +1618,21 @@ def cmd_help(args: argparse.Namespace) -> None:
             parser.parse_args([args.help_command, "--help"])
     else:
         parser.print_help()
+
+
+class _CxasArgumentParser(argparse.ArgumentParser):
+    """Root CLI parser that emits a one-line hint for flag-gated commands."""
+
+    def error(self, message: str) -> NoReturn:
+        if not is_profiles_enabled():
+            for cmd in _EXPERIMENTAL_PROFILE_COMMANDS:
+                if f"argument command: invalid choice: '{cmd}'" in message:
+                    sys.stderr.write(
+                        f"cxas: '{cmd}' is an experimental command. "
+                        f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it.\n"
+                    )
+                    self.exit(2)
+        super().error(message)
 
 
 def get_parser() -> argparse.ArgumentParser:

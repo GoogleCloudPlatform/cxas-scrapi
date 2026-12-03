@@ -371,6 +371,8 @@ def _app_pull(
 
 
 class _PushTarget(NamedTuple):
+    # target_app_name preserves legacy --app-name precedence for ordinary push;
+    # --archive push uses resolved_app_name.
     apps_client: Apps
     target_app_name: str | None
     identifier: str | None

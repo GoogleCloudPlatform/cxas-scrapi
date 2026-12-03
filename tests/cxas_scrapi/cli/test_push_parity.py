@@ -28,7 +28,7 @@ import io
 import json
 import sys
 import zipfile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
@@ -41,6 +41,7 @@ from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
 )
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
+from tests.cxas_scrapi.app_fixtures import write_file
 from tests.cxas_scrapi.cli.cli_helpers import (
     CallRecord,
     RecordingAppsClient,
@@ -57,24 +58,9 @@ _OTHER_APP_NAME = "projects/test-proj/locations/us/apps/app-other"
 _PACKAGING_MODULE = "cxas_scrapi.core.packaging"
 
 
-def _write_file(path: Path, content: str | bytes) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(content, bytes):
-        path.write_bytes(content)
-    else:
-        path.write_text(content, encoding="utf-8")
-    return path
-
-
-def _write_json(path: Path, data: Any) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
-
-
 def _make_minimal_app(tmp_path: Path, name: str = "app") -> Path:
     app_dir = tmp_path / name
-    _write_json(app_dir / "app.json", {"displayName": "CLI Dispatch App"})
+    write_file(app_dir / "app.json", {"displayName": "CLI Dispatch App"})
     return app_dir
 
 
@@ -362,8 +348,8 @@ def test_legacy_app_push_omits_python_env_files_and_app_yml_only(
 ) -> None:
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
     app_dir = tmp_path / "py_env_and_yml"
-    _write_file(app_dir / "app.yml", "displayName: Yml Only\n")
-    _write_file(
+    write_file(app_dir / "app.yml", "displayName: Yml Only\n")
+    write_file(
         app_dir / "pythonEnvFiles" / "requirements.txt", "requests==2.32.0\n"
     )
     client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
@@ -379,8 +365,8 @@ def test_legacy_app_push_omits_python_env_files_and_app_yml_only(
     assert "agent/pythonEnvFiles/requirements.txt" not in entries
 
     yaml_dir = tmp_path / "with_app_yaml"
-    _write_file(yaml_dir / "app.yaml", "displayName: Yaml Included\n")
-    _write_file(
+    write_file(yaml_dir / "app.yaml", "displayName: Yaml Included\n")
+    write_file(
         yaml_dir / "pythonEnvFiles" / "requirements.txt", "requests==2.32.0\n"
     )
     client_yaml = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
@@ -401,7 +387,7 @@ def test_legacy_app_push_yaml11_no_coercion_and_env_file_resolution(
 ) -> None:
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
     app_dir = tmp_path / "yaml11_env_app"
-    _write_file(
+    write_file(
         app_dir / "app.yaml",
         (
             "displayName: yaml11_app\n"
@@ -413,11 +399,11 @@ def test_legacy_app_push_yaml11_no_coercion_and_env_file_resolution(
             "      default: '$env_var'\n"
         ),
     )
-    _write_json(
+    write_file(
         app_dir / "tools" / "api" / "api.json",
         {"displayName": "api", "openApiTool": {"url": "$env_var"}},
     )
-    env_file = _write_json(
+    env_file = write_file(
         tmp_path / "custom_env.json",
         {
             "app": {
@@ -456,7 +442,7 @@ def test_legacy_app_push_fails_when_missing_env_file_leaves_placeholders(
 ) -> None:
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
     app_dir = tmp_path / "missing_env_app"
-    _write_json(
+    write_file(
         app_dir / "app.json",
         {
             "displayName": "missing_env_app",
@@ -487,14 +473,14 @@ def test_legacy_app_push_includes_dotfiles_and_pycache_verbatim(
 ) -> None:
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
     app_dir = tmp_path / "dotfiles_app"
-    _write_json(app_dir / "app.json", {"displayName": "dotfiles_app"})
-    _write_json(
+    write_file(app_dir / "app.json", {"displayName": "dotfiles_app"})
+    write_file(
         app_dir / "tools" / "t1" / "t1.json",
         {"displayName": "t1", "pythonFunction": {"name": "fn"}},
     )
-    _write_file(app_dir / "tools" / ".hidden.txt", "hidden\n")
-    _write_file(app_dir / "tools" / "t1" / ".dotfile", "dot\n")
-    _write_file(
+    write_file(app_dir / "tools" / ".hidden.txt", "hidden\n")
+    write_file(app_dir / "tools" / "t1" / ".dotfile", "dot\n")
+    write_file(
         app_dir / "tools" / "t1" / "__pycache__" / "mod.pyc", b"\x00\x01pyc"
     )
 

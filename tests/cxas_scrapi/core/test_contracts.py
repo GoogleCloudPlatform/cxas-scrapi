@@ -384,16 +384,34 @@ def test_atomic_write_target_replaces_atomically_and_cleans_up_on_error(
     assert sorted(target.parent.iterdir()) == [target]
 
 
-def test_atomic_write_target_sets_default_mode_and_preserves_existing_mode(
+@pytest.mark.parametrize(
+    ("mask", "expected_mode"),
+    [
+        pytest.param(0o022, 0o644, id="standard_umask_022"),
+        pytest.param(0o077, 0o600, id="restrictive_umask_077"),
+    ],
+)
+def test_atomic_write_target_respects_process_umask_for_new_files(
+    tmp_path: Path, mask: int, expected_mode: int
+) -> None:
+    target = tmp_path / "artifact.json"
+    previous_mask = os.umask(mask)
+    try:
+        with atomic_write_target(target) as tmp:
+            tmp.write_text("initial", encoding="utf-8")
+    finally:
+        os.umask(previous_mask)
+
+    assert stat.S_IMODE(target.stat().st_mode) == expected_mode
+
+
+def test_atomic_write_target_preserves_existing_file_mode(
     tmp_path: Path,
 ) -> None:
     target = tmp_path / "artifact.json"
-    with atomic_write_target(target) as tmp:
-        tmp.write_text("initial", encoding="utf-8")
-
-    assert stat.S_IMODE(target.stat().st_mode) == 0o644
-
+    target.write_text("initial", encoding="utf-8")
     os.chmod(target, 0o640)
+
     with atomic_write_target(target) as tmp:
         tmp.write_text("updated", encoding="utf-8")
 
