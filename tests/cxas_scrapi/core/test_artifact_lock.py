@@ -90,7 +90,7 @@ def _parent_acquire(
         entered.set()
 
 
-def test_artifact_lock_serializes_across_processes_via_symlink_alias(
+def test_artifact_lock_serializes_across_processes_distinct_tmpdirs_and_symlink_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     real_dir = tmp_path / "real"
@@ -103,12 +103,18 @@ def test_artifact_lock_serializes_across_processes_via_symlink_alias(
     parent_tmp = worker_b if os.name == "posix" else worker_a
     log_path = tmp_path / "lock_events.log"
     acquiring_os, entered = threading.Event(), threading.Event()
-    orig_acquire = artifact_lock_mod._acquire_os_lock
-    monkeypatch.setattr(
-        artifact_lock_mod,
-        "_acquire_os_lock",
-        lambda fd: (acquiring_os.set(), orig_acquire(fd)),
-    )
+    orig_lock = artifact_lock_mod._os_fd_lock
+
+    def _hook(
+        path: Path, flags: int, acq: Any, rel: Any, mode: int = 0o777
+    ) -> Any:
+        def _acq(fd: int) -> None:
+            acquiring_os.set()
+            acq(fd)
+
+        return orig_lock(path, flags, _acq, rel, mode)
+
+    monkeypatch.setattr(artifact_lock_mod, "_os_fd_lock", _hook)
 
     with (
         _spawned_lock_holder(
@@ -184,3 +190,68 @@ def test_artifact_lock_fails_closed_without_os_backend(
     ):
         pass
     assert not missing_dir.exists()
+
+
+def _try_nonblocking_dir_flock(directory: Path) -> bool:
+    fcntl_mod = artifact_lock_mod._fcntl
+    assert fcntl_mod is not None
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+        fcntl_mod.flock(fd, fcntl_mod.LOCK_UN)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock semantics test",
+)
+def test_artifact_lock_symlinked_archive_locks_link_parent(
+    tmp_path: Path,
+) -> None:
+    link_dir, other_dir = tmp_path / "dir_a", tmp_path / "other_dir"
+    link_dir.mkdir()
+    other_dir.mkdir()
+    target = other_dir / "release.zip"
+    target.write_bytes(b"zip")
+    symlink_zip = link_dir / "latest.zip"
+    symlink_zip.symlink_to(target)
+    started, acquired = threading.Event(), threading.Event()
+
+    def _lock_sibling() -> None:
+        started.set()
+        with artifact_lock(link_dir / "other.zip"):
+            acquired.set()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with artifact_lock(symlink_zip):
+            assert not _try_nonblocking_dir_flock(link_dir)
+            assert _try_nonblocking_dir_flock(other_dir)
+            fut = pool.submit(_lock_sibling)
+            assert started.wait(timeout=5.0)
+            assert not acquired.wait(timeout=0.05)
+        fut.result(timeout=5.0)
+    assert acquired.is_set()
+
+
+def test_artifact_lock_creates_missing_nested_parent(tmp_path: Path) -> None:
+    nested_zip = tmp_path / "nested" / "missing" / "app.zip"
+    assert not nested_zip.parent.exists()
+    with artifact_lock(nested_zip):
+        if os.name == "posix":
+            assert nested_zip.parent.is_dir()
+            assert list(nested_zip.parent.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX parent dir lock test")
+def test_artifact_lock_raises_when_parent_is_regular_file(
+    tmp_path: Path,
+) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(FileExistsError), artifact_lock(blocker / "app.zip"):
+        pass
