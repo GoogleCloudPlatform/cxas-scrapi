@@ -122,7 +122,6 @@ def _resolve_channel_caps(
 def _prune_staged_collections(
     staging_dir: Path,
     caps: ChannelCapabilities,
-    channel: str,
     prelim: BuildRenderer,
 ) -> _StagedPruning:
     exp: dict[Path, ResourceIdentity] = {}
@@ -136,13 +135,6 @@ def _prune_staged_collections(
     if caps.disabled_agents:
         agents_res = prune_resource_dir(
             staging_dir, set(caps.disabled_agents), AGENTS_DIR, prelim, exp
-        )
-        validate_entry_agent(
-            caps.entry_agent,
-            channel,
-            agents_res.disabled_ids,
-            agents_res.surviving_ids,
-            app_resource_name=prelim.app_resource_name,
         )
         return _StagedPruning(
             agents=agents_res,
@@ -188,10 +180,23 @@ def _prepare_staging_context(
     app_name = extract_app_resource_name(staging_dir, prelim)
     if app_name is not None:
         prelim = replace(prelim, app_resource_name=app_name)
-    pruning = _prune_staged_collections(staging_dir, caps, ch, prelim)
+    pruning = _prune_staged_collections(staging_dir, caps, prelim)
     renderer = prelim.with_disabled(
         pruning.agents.disabled_ids, pruning.tools.disabled_ids
     )
+    final_app_name = extract_app_resource_name(staging_dir, renderer)
+    if final_app_name != renderer.app_resource_name:
+        renderer = replace(
+            prelim, app_resource_name=final_app_name
+        ).with_disabled(pruning.agents.disabled_ids, pruning.tools.disabled_ids)
+    if caps.disabled_agents:
+        validate_entry_agent(
+            caps.entry_agent,
+            ch,
+            pruning.agents.disabled_ids,
+            pruning.agents.surviving_ids,
+            app_resource_name=renderer.app_resource_name,
+        )
     env_lbl = str(manifests.root / "envs" / f"{env}.yaml")
     layers = ((env_lbl, env_m.app),) if env_m.app is not None else ()
     return StagingContext(
