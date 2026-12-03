@@ -16,8 +16,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +38,7 @@ from cxas_scrapi.build.resource_identity import (
     read_yaml_with_conditionals,
     record_expected_identity_if_dynamic,
     render_string_for_path,
+    resolve_identity_key,
 )
 from cxas_scrapi.build.resource_pruning import (
     prune_agent_config_refs,
@@ -45,6 +46,7 @@ from cxas_scrapi.build.resource_pruning import (
 )
 from cxas_scrapi.build.template_engine import (
     AGENTS_DIR,
+    IDENTITY_COND_ERROR_TEMPLATE,
     TOOLS_DIR,
     BuildRenderer,
     ConditionalSyntaxError,
@@ -71,33 +73,84 @@ __all__ = ["extract_app_resource_name", "render_single_file"]
 _GLOBAL_INSTRUCTION_FILE = Path("global_instruction.txt")
 _IDENTITY_BLOCK_TOKEN = "@@profile.identity_block@@"
 _TEXT_EXTENSIONS = frozenset({".txt", ".md"})
+_APP_NAME_KEYS = frozenset({"name"})
+
+
+def _render_app_name_for_path(
+    raw_v: Any, app_path: Path, renderer: BuildRenderer
+) -> str | None:
+    try:
+        rendered = renderer.render_data(raw_v)
+    except ConditionalSyntaxError as exc:
+        msg = str(exc)
+        if not msg.startswith(f"{app_path}: "):
+            raise ConditionalSyntaxError(f"{app_path}: {msg}") from exc
+        raise
+    if not isinstance(rendered, str):
+        return None
+    return rendered.strip().rstrip("/") or None
+
+
+def _extract_app_name_from_mapping(
+    data: Mapping[Any, Any], app_path: Path, renderer: BuildRenderer
+) -> str | None:
+    app_name: str | None = None
+    for raw_k, raw_v in data.items():
+        try:
+            key = resolve_identity_key(
+                raw_k, app_path, renderer, target_keys=_APP_NAME_KEYS
+            )
+            if key is not None:
+                app_name = _render_app_name_for_path(raw_v, app_path, renderer)
+        except ConditionalSyntaxError:
+            raise
+        except BuildError:
+            continue
+    return app_name
 
 
 def _read_app_name(app_path: Path, renderer: BuildRenderer) -> str | None:
-    with contextlib.suppress(BuildError, yaml.YAMLError):
-        data = read_config_with_conditionals(app_path, renderer)
-        if not isinstance(data, dict):
-            return None
-        raw = data.get("name")
-        if isinstance(raw, str):
-            return renderer.render_string(raw).strip().rstrip("/") or None
-        rendered = renderer.render_data(data)
-        if isinstance(rendered, dict) and isinstance(
-            name := rendered.get("name"), str
-        ):
-            return name.strip().rstrip("/") or None
-    return None
+    try:
+        data = read_config_with_conditionals(app_path, renderer, name_only=True)
+    except ConditionalSyntaxError:
+        raise
+    except (BuildError, yaml.YAMLError):
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    return _extract_app_name_from_mapping(data, app_path, renderer)
 
 
 def extract_app_resource_name(
     staging_dir: Path, renderer: BuildRenderer
 ) -> str | None:
     """Return the rendered ``app.{json,yaml,yml}`` ``name``, if present."""
+    resolved: str | None = None
     for fname in APP_CONFIG_FILENAMES:
         app_path = staging_dir / fname
-        if app_path.is_file() and (name := _read_app_name(app_path, renderer)):
-            return name
-    return None
+        if app_path.is_file():
+            name = _read_app_name(app_path, renderer)
+            if resolved is None and name is not None:
+                resolved = name
+    return resolved
+
+
+def _assert_app_name_invariant(
+    data: Any, rel_path: Path, ctx: StagingContext
+) -> None:
+    raw = data.get("name") if isinstance(data, dict) else None
+    rendered_name = (
+        raw.strip().rstrip("/") or None if isinstance(raw, str) else None
+    )
+    if rendered_name == ctx.renderer.app_resource_name:
+        return
+    if rendered_name is None and any(
+        f != rel_path.name and (ctx.staging_dir / f).is_file()
+        for f in APP_CONFIG_FILENAMES
+    ):
+        return
+    err = IDENTITY_COND_ERROR_TEMPLATE.format("AgentEnabled/ToolEnabled")
+    raise ConditionalSyntaxError(f"{rel_path}: {err}")
 
 
 def _prune_env_sections(
@@ -212,6 +265,7 @@ def _finalize_json_payload(
     refs_pruned = _finish_resource_config(rendered, rel_path, ctx)
     app_modified = False
     if rel_posix in APP_CONFIG_FILENAMES and isinstance(rendered, dict):
+        _assert_app_name_invariant(rendered, rel_path, ctx)
         rendered, app_modified = finalize_app_config(
             rendered, rel_path.name, ctx
         )
@@ -336,6 +390,7 @@ def _transform_yaml_data(
     modified = _finish_resource_config(data, rel, ctx)
     app_updated = False
     if is_app and isinstance(data, (dict, type(None))):
+        _assert_app_name_invariant(data, rel, ctx)
         data, app_updated = finalize_app_config(
             data if data is not None else {}, rel.name, ctx
         )

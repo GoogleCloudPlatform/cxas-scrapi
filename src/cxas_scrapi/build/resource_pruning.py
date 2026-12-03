@@ -51,6 +51,7 @@ __all__ = [
     "CHILD_AGENT_KEYS",
     "CHILD_AGENT_LIST_KEYS",
     "PruneResult",
+    "find_entry_config",
     "prune_agent_config_refs",
     "prune_env_section",
     "prune_resource_dir",
@@ -86,9 +87,8 @@ class _InspectedResource:
     expected_identity: ResourceIdentity | None
 
 
-def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
-    if entry.is_file():
-        return entry.stem, entry
+def find_entry_config(entry: Path) -> Path | None:
+    """Return the manifest inside resource directory ``entry``, if any."""
     candidates = [
         (CONFIG_EXTENSIONS.index(ext), c.suffix != ext, c.name, c)
         for c in entry.iterdir()
@@ -96,7 +96,13 @@ def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
         and (ext := c.suffix.lower()) in CONFIG_EXTENSIONS
         and c.is_file()
     ]
-    return entry.name, min(candidates)[3] if candidates else None
+    return min(candidates)[3] if candidates else None
+
+
+def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
+    if entry.is_file():
+        return entry.stem, entry
+    return entry.name, find_entry_config(entry)
 
 
 def _read_raw_identity_ids(cfg: Path, col: str) -> set[str]:
