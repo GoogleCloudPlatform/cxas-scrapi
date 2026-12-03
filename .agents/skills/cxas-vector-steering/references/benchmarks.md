@@ -17,7 +17,7 @@ This reference documents live end-to-end benchmarks of `cxas-vector-steering` ac
   - `40` clean in-domain paraphrases (drawn from the core 50 intents so the exact same utterances test cross-catalog interference as `N` scales `50 → 200`)
   - `10` genuinely ambiguous sibling queries (e.g., *"I need to check my card balance"* across credit/gift/debit cards — expected behavior: ask 1 clarification question rather than blind-guessing)
   - `10` out-of-domain (OOD) queries (expected behavior: safe rejection / `unknown`)
-- **Reproducibility**: Run [scripts/benchmark_scaling.py](../scripts/benchmark_scaling.py) against your own GCP project and Cloud Function URL.
+- **Reproducibility**: Run [scripts/benchmark_scaling.py](../scripts/benchmark_scaling.py) against your own GCP project, Cloud Function URL, `--catalog <intents_catalog.yaml>`, and `--queries <eval_queries.json>` (each query object contains `id`, `query`, `category` in `{"clean", "ambiguous", "ood"}`, and `expected_intent` / `candidate_intents`; the synthetic 200-intent benchmark fixture is intentionally omitted from the skill package to keep the wheel lean). Raw LLM hallucination attempts are tracked symmetrically across all modes before allowlist enforcement.
 
 ---
 
@@ -65,8 +65,10 @@ To validate real-world CX Agent Studio runtime overhead (including CES orchestra
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`callback_fast_route`** (`--routing-mode callback_fast_route`) | **1,286.8 ms** | **1,495.6 ms** | **1,441.7 ms** | 297.8 ms | **1.00** *(0 steering + 1 specialist)* | **100.0%** |
 | **`monolithic_200`** *(200-intent prompt baseline)* | 2,896.0 ms | 3,112.8 ms | 3,015.9 ms | 0.0 ms | 3.00 *(2 steering + 1 specialist)* | 100.0% |
-| **`callback_inject`** (`--routing-mode callback_inject`) | 3,459.0 ms | 3,735.6 ms | 3,510.9 ms | 338.0 ms | 3.00 *(2 steering + 1 specialist)* | 100.0% |
+| **`callback_inject`** (`--routing-mode callback_inject`)\* | 3,459.0 ms | 3,735.6 ms | 3,510.9 ms | 338.0 ms | 3.00 *(2 steering + 1 specialist)* | 100.0% |
 | **`tool_call`** (`--routing-mode tool_call`) | 3,514.0 ms | 3,807.0 ms | 3,637.0 ms | 0.0 ms | 3.33 *(2.33 steering + 1 specialist)* | 91.7% |
+
+*\*Note: The live CES `callback_inject` measurement above was captured prior to adding deterministic post-`update_intent` `Part.from_agent_transfer` to `before_model_callback`, which eliminates the second steering LLM transfer pass (`3.00 → 2.00` LLM calls/turn). Live CES runs above measured clean single-turn routing transfers; multi-turn disambiguation and OOD rejection are validated in Section 2 and via unit/live integration tests.*
 
 ---
 

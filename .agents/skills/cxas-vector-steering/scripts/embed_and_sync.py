@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -156,10 +157,13 @@ def build_vector_record(
     elif catalog_spec and catalog_spec.allowed_tenants:
         allowed_tenants = list(catalog_spec.allowed_tenants)
 
-    if allowed_tenants:
-        restricts.append({"namespace": "tenant", "allow": allowed_tenants})
-    else:
-        restricts.append({"namespace": "tenant", "allow": ["all"]})
+    tenant_restrict: dict[str, Any] = {
+        "namespace": "tenant",
+        "allow": allowed_tenants if allowed_tenants else ["all"],
+    }
+    if catalog_spec and catalog_spec.excluded_tenants:
+        tenant_restrict["deny"] = list(catalog_spec.excluded_tenants)
+    restricts.append(tenant_restrict)
 
     return {
         "id": item_id,
@@ -390,14 +394,31 @@ class _RestOperationInfo:
 
 
 class _RestLroHandle:
-    """Lightweight Vertex AI LRO wrapper over REST polling."""
+    """Lightweight Vertex AI LRO wrapper over REST polling with token refresh."""
 
     def __init__(
-        self, operation_name: str, location: str, headers: dict[str, str]
+        self,
+        operation_name: str,
+        location: str,
+        headers: dict[str, str],
+        creds: Any = None,
     ) -> None:
         self.operation = _RestOperationInfo(operation_name)
         self._location = location
-        self._headers = headers
+        self._headers = dict(headers)
+        self._creds = creds
+
+    def _current_headers(
+        self, *, force_refresh: bool = False
+    ) -> dict[str, str]:
+        headers = dict(self._headers)
+        if self._creds is not None:
+            if force_refresh:
+                with contextlib.suppress(Exception):
+                    self._creds.refresh(GoogleAuthRequest())
+            token = get_access_token(self._creds)
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
 
     def result(
         self, poll_seconds: int = 30, timeout_seconds: int = 2400
@@ -405,7 +426,15 @@ class _RestLroHandle:
         deadline = time.time() + timeout_seconds
         poll_url = f"https://{self._location}-aiplatform.googleapis.com/v1/{self.operation.name}"
         while time.time() < deadline:
-            resp = requests.get(poll_url, headers=self._headers, timeout=30)
+            resp = requests.get(
+                poll_url, headers=self._current_headers(), timeout=30
+            )
+            if resp.status_code == 401 and self._creds is not None:
+                resp = requests.get(
+                    poll_url,
+                    headers=self._current_headers(force_refresh=True),
+                    timeout=30,
+                )
             resp.raise_for_status()
             body = resp.json()
             if body.get("done"):
@@ -427,10 +456,7 @@ def trigger_matching_engine_overwrite(
     creds: Any,
 ) -> _RestLroHandle:
     """Triggers an asynchronous overwrite update on Vertex AI Vector Search via REST."""
-    token = getattr(creds, "token", None)
-    if not token:
-        creds.refresh(GoogleAuthRequest())
-        token = creds.token
+    token = get_access_token(creds)
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -457,20 +483,23 @@ def trigger_matching_engine_overwrite(
         )
     op_name = resp.json().get("name", "")
     print(f"Triggered Vertex AI Index update LRO: {op_name}")
-    return _RestLroHandle(op_name, location, headers)
+    return _RestLroHandle(op_name, location, headers, creds=creds)
 
 
 def resolve_target_environments(
-    args: argparse.Namespace, cfg: Any
+    args: argparse.Namespace, cfg: Any, *, require_bucket: bool = True
 ) -> list[EnvironmentSpec]:
     if args.project or args.bucket or args.index_name:
-        if not args.project or not args.bucket:
+        if not args.project or (require_bucket and not args.bucket):
             raise ValueError(
-                "When using CLI overrides, both --project and --bucket are required."
+                "When using CLI overrides, --project (and --bucket unless "
+                "--skip-upload is set) are required."
             )
         project_id = validate_gcp_project_id(args.project, "--project")
         location = validate_gcp_location(args.location, "--location")
-        bucket = validate_gcs_bucket(args.bucket, "--bucket")
+        bucket = (
+            validate_gcs_bucket(args.bucket, "--bucket") if args.bucket else ""
+        )
         quota_proj = (
             validate_gcp_project_id(args.quota_project, "--quota-project")
             if args.quota_project
@@ -563,11 +592,14 @@ def main() -> int:
     )
     require_index = not (args.skip_upload or args.upload_only)
 
-    targets: list[EnvironmentSpec] = []
-    if not args.skip_upload:
-        targets = resolve_target_environments(args, cfg)
-        for t in targets:
-            t.validate_for_cloud_ops(require_index=require_index)
+    require_bucket = not args.skip_upload
+    targets = resolve_target_environments(
+        args, cfg, require_bucket=require_bucket
+    )
+    for t in targets:
+        t.validate_for_cloud_ops(
+            require_index=require_index, require_bucket=require_bucket
+        )
 
     if args.dry_run:
         print("[DRY-RUN] Vector Steering Execution Plan:")

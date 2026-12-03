@@ -33,8 +33,8 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - run: pip install cxas-scrapi
@@ -43,9 +43,10 @@ jobs:
           python .agents/skills/cxas-vector-steering/scripts/analyze_dataset.py \
             --config vector_steering/vector_steering.yaml \
             --strict
-      - name: Run CXAS Structural Linter
+      - name: Run CXAS Full Linter
         run: |
-          cxas lint --validate-only
+          # Replace <YourAgentDir> with your pulled CXAS app folder under cxas_app/
+          cxas lint --app-dir cxas_app/<YourAgentDir>
 
   sync-vector-index:
     needs: validate
@@ -54,16 +55,16 @@ jobs:
     env:
       TARGET_ENV: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - id: auth
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_CI_SERVICE_ACCOUNT }}
-      - run: pip install cxas-scrapi google-cloud-aiplatform
+      - run: pip install cxas-scrapi
       - run: |
           python .agents/skills/cxas-vector-steering/scripts/embed_and_sync.py \
             --config vector_steering/vector_steering.yaml \

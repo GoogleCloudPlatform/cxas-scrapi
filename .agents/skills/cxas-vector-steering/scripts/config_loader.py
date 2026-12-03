@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import keyword
 import os
 import re
 from dataclasses import dataclass, field
@@ -37,8 +38,9 @@ GCP_LOCATION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
 GCS_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
 RESOURCE_ID_RE = re.compile(r"^[a-zA-Z0-9_./:-]{1,256}$")
 SAFE_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]{0,127}$")
+PYTHON_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,127}$")
 SERVICE_ACCOUNT_RE = re.compile(
-    r"^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\.iam\.gserviceaccount\.com$"
+    r"^[a-zA-Z0-9._-]+@(?:[a-zA-Z0-9.-]+\.iam|developer|appspot)\.gserviceaccount\.com$"
 )
 
 
@@ -91,6 +93,18 @@ def validate_safe_identifier(
     return value
 
 
+def validate_python_identifier(
+    identifier: str, field_name: str = "identifier"
+) -> str:
+    value = (identifier or "").strip()
+    if not PYTHON_IDENTIFIER_RE.match(value) or keyword.iskeyword(value):
+        raise ConfigValidationError(
+            f"Invalid {field_name} '{value}'. Must be a valid non-keyword "
+            "Python identifier (letters, digits, underscores; no hyphens)."
+        )
+    return value
+
+
 def validate_service_account(
     sa_email: str, field_name: str = "service_account"
 ) -> str:
@@ -99,8 +113,9 @@ def validate_service_account(
         return ""
     if not SERVICE_ACCOUNT_RE.match(value):
         raise ConfigValidationError(
-            f"Invalid {field_name} '{value}'. Expected "
-            "'<name>@<project>.iam.gserviceaccount.com'."
+            f"Invalid {field_name} '{value}'. Expected a GCP service account "
+            "email ending in '.iam.gserviceaccount.com', "
+            "'@developer.gserviceaccount.com', or '@appspot.gserviceaccount.com'."
         )
     return value
 
@@ -189,11 +204,17 @@ class EnvironmentSpec:
     max_replicas: int = 1
     cloud_function_name: str = "vector-steering-classifier"
     cloud_function_url: str = "$env_var"
+    function_memory: str = "512Mi"
     ingress_settings: str = "all"
+    public_endpoint_enabled: bool = True
+    vpc_network: str = ""
+    enable_vector_namespace_filter: bool | None = None
     service_account: str = ""
     agent_invoker_service_account: str = ""
 
-    def validate_for_cloud_ops(self, require_index: bool = False) -> None:
+    def validate_for_cloud_ops(
+        self, require_index: bool = False, require_bucket: bool = True
+    ) -> None:
         validate_gcp_project_id(
             self.project_id, f"environments.{self.key}.project_id"
         )
@@ -205,9 +226,15 @@ class EnvironmentSpec:
         validate_gcp_location(
             self.location, f"environments.{self.key}.location"
         )
-        validate_gcs_bucket(
-            self.bucket_name, f"environments.{self.key}.bucket_name"
-        )
+        if require_bucket:
+            validate_gcs_bucket(
+                self.bucket_name, f"environments.{self.key}.bucket_name"
+            )
+        if not self.public_endpoint_enabled and not self.vpc_network:
+            raise ConfigValidationError(
+                f"Environment '{self.key}' sets public_endpoint_enabled=false "
+                "but does not specify 'vpc_network'."
+            )
         if self.index_algorithm not in ALLOWED_INDEX_ALGORITHMS:
             raise ConfigValidationError(
                 f"Invalid index_algorithm '{self.index_algorithm}'. "
@@ -330,6 +357,13 @@ def advise_vector_configuration(
                     f"[NUDGE - Scaling] Corpus has {corpus_size} phrases (>=50,000). "
                     "Switch index_algorithm to 'TREE_AH' for sub-linear latency."
                 )
+        if env.ingress_settings != "all" and env.public_endpoint_enabled:
+            nudges.append(
+                f"[NUDGE - Regulated Network] ingress_settings is "
+                f"'{env.ingress_settings}' while public_endpoint_enabled=true. "
+                "For private VPC isolation, set public_endpoint_enabled: false "
+                "and configure vpc_network."
+            )
     return nudges
 
 
@@ -456,9 +490,21 @@ def load_vector_steering_config(
             cloud_function_url=str(
                 env_dict.get("cloud_function_url", "$env_var")
             ).strip(),
+            function_memory=str(
+                env_dict.get("function_memory", "512Mi")
+            ).strip(),
             ingress_settings=str(
                 env_dict.get("ingress_settings", "all")
             ).strip(),
+            public_endpoint_enabled=bool(
+                env_dict.get("public_endpoint_enabled", True)
+            ),
+            vpc_network=str(env_dict.get("vpc_network", "")).strip(),
+            enable_vector_namespace_filter=(
+                None
+                if env_dict.get("enable_vector_namespace_filter") is None
+                else bool(env_dict.get("enable_vector_namespace_filter"))
+            ),
             service_account=str(env_dict.get("service_account", "")).strip(),
             agent_invoker_service_account=str(
                 env_dict.get("agent_invoker_service_account", "")
@@ -466,31 +512,43 @@ def load_vector_steering_config(
         )
 
     default_agent_integration = {
-        "intent_variable": str(agent_cfg.get("intent_variable", "Intent")),
-        "tenant_variable": str(agent_cfg.get("tenant_variable", "tenant_id")),
-        "toolset_name": validate_safe_identifier(
+        "intent_variable": validate_python_identifier(
+            str(agent_cfg.get("intent_variable", "Intent")),
+            "agent_integration.intent_variable",
+        ),
+        "tenant_variable": validate_python_identifier(
+            str(agent_cfg.get("tenant_variable", "tenant_id")),
+            "agent_integration.tenant_variable",
+        ),
+        "toolset_name": validate_python_identifier(
             str(agent_cfg.get("toolset_name", "vector_intent_router")),
             "agent_integration.toolset_name",
         ),
-        "operation_id": validate_safe_identifier(
+        "operation_id": validate_python_identifier(
             str(agent_cfg.get("operation_id", "classify_intent")),
             "agent_integration.operation_id",
         ),
-        "classifier_tool_name": validate_safe_identifier(
+        "classifier_tool_name": validate_python_identifier(
             str(agent_cfg.get("classifier_tool_name", "intent_classifier")),
             "agent_integration.classifier_tool_name",
         ),
-        "update_intent_tool_name": validate_safe_identifier(
+        "update_intent_tool_name": validate_python_identifier(
             str(agent_cfg.get("update_intent_tool_name", "update_intent")),
             "agent_integration.update_intent_tool_name",
         ),
-        "agent_transfer_flag_variable": str(
-            agent_cfg.get("agent_transfer_flag_variable", "isAgentTransfer")
+        "agent_transfer_flag_variable": validate_python_identifier(
+            str(
+                agent_cfg.get("agent_transfer_flag_variable", "isAgentTransfer")
+            ),
+            "agent_integration.agent_transfer_flag_variable",
         ),
-        "agent_transfer_reason_variable": str(
-            agent_cfg.get(
-                "agent_transfer_reason_variable", "agentTransferReason"
-            )
+        "agent_transfer_reason_variable": validate_python_identifier(
+            str(
+                agent_cfg.get(
+                    "agent_transfer_reason_variable", "agentTransferReason"
+                )
+            ),
+            "agent_integration.agent_transfer_reason_variable",
         ),
     }
 
@@ -509,7 +567,9 @@ def load_vector_steering_config(
         single_mode_min_confidence=float(
             thresh.get("single_mode_min_confidence", 0.60)
         ),
-        top_k_neighbors=max(1, min(50, int(thresh.get("top_k_neighbors", 5)))),
+        top_k_neighbors=max(
+            1, min(100, int(thresh.get("top_k_neighbors", 25)))
+        ),
         max_candidates=max(1, min(10, int(thresh.get("max_candidates", 3)))),
         corpus_csv=str(ds.get("corpus_csv", DEFAULT_SAMPLE_CSV)),
         intents_catalog_path=str(

@@ -20,8 +20,7 @@
     <step name="resolve_confident_or_clear_candidate">
       <trigger>`<vector_steering_candidates>` shows `processed_action: INTENT_SET`, OR one candidate's description clearly matches the customer's stated request or Turn-2 clarification choice.</trigger>
       <action>
-        1. If `processed_action` is `INTENT_SET` and a matching `target_agent` child sub-agent is listed, transfer immediately to that specialist sub-agent without asking redundant questions.
-        2. Otherwise, invoke {@TOOL: {{ update_intent_tool_name }}} passing that exact canonical intent name in `{{ intent_variable }}` to complete silent routing.
+        Invoke {@TOOL: {{ update_intent_tool_name }}} passing that exact canonical intent name in `{{ intent_variable }}` to complete deterministic routing without asking redundant questions.
       </action>
     </step>
 
@@ -35,7 +34,7 @@
     <step name="handle_no_match">
       <trigger>`<vector_steering_candidates>` shows `processed_action: NO_MATCH` or is unavailable.</trigger>
       <action>
-        Politely ask the customer to briefly rephrase what they need help with today so you can connect them to the right team.
+        Do NOT invent an intent or transfer to a specialist not listed in `<vector_steering_candidates>`. Politely explain that you cannot assist with that specific request (or ask the caller to briefly rephrase what they need help with today). Only end the session if the caller explicitly says goodbye.
       </action>
     </step>
   </subtask>

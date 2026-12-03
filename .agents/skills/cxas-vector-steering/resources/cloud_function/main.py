@@ -195,7 +195,10 @@ def evaluate_neighbors(
         intent_name = str(raw_id).split(":::")[0].strip()
         if not intent_name:
             continue
-        distance = float(getattr(neighbor, "distance", 1.0))
+        raw_distance = getattr(neighbor, "distance", None)
+        if raw_distance is None:
+            continue
+        distance = float(raw_distance)
         score = _distance_to_similarity(distance, distance_measure_type)
 
         if not any(m["intent"] == intent_name for m in top_matches):
@@ -227,6 +230,7 @@ def evaluate_neighbors(
             **telemetry,
         }
 
+    is_match_found = best_match["confidence"] >= similarity_threshold
     requires_disambiguation = False
     score_diff: float | None = None
     if len(top_matches) > 1:
@@ -235,14 +239,13 @@ def evaluate_neighbors(
         )
         second_floor = max(0.0, similarity_threshold - secondary_floor_offset)
         if (
-            score_diff < disambiguation_delta
+            is_match_found
+            and score_diff < disambiguation_delta
             and top_matches[1]["confidence"] >= second_floor
         ):
             requires_disambiguation = True
 
-    is_match_found = best_match["confidence"] >= similarity_threshold
-
-    if not is_match_found and not requires_disambiguation:
+    if not is_match_found:
         return {
             "intent": "unknown",
             "confidence_score": best_match["confidence"],
@@ -427,7 +430,7 @@ def classify_intent(request: Any) -> tuple[str, int, dict[str, str]]:
         if normalize_l2:
             query_vector = _normalize_l2(query_vector)
 
-        num_neighbors = max(1, min(50, int(os.getenv("NUM_NEIGHBORS", "5"))))
+        num_neighbors = max(1, min(100, int(os.getenv("NUM_NEIGHBORS", "25"))))
         max_top_matches = max(
             1, min(10, int(os.getenv("MAX_TOP_MATCHES", "3")))
         )
@@ -437,9 +440,10 @@ def classify_intent(request: Any) -> tuple[str, int, dict[str, str]]:
         )
 
         namespace_filters = []
-        if enable_ns_filter and tenant_id and Namespace is not None:
+        if enable_ns_filter and Namespace is not None:
+            allow_tokens = [tenant_id, "all"] if tenant_id else ["all"]
             namespace_filters.append(
-                Namespace(name="tenant", allow_tokens=[tenant_id, "all"])
+                Namespace(name="tenant", allow_tokens=allow_tokens)
             )
 
         vec_start = time.perf_counter()

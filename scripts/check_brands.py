@@ -112,8 +112,6 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "requests",
     "pandas",
     "PyYAML",
-    "Flask",
-    "Gunicorn",
     "Docker",
     "OpenAPI",
 )

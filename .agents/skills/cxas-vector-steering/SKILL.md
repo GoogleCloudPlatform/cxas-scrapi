@@ -54,7 +54,7 @@ ______________________________________________________________________
 ## Mandatory Safety & Approval Gates
 
 1. **No Unapproved Cloud Provisioning or Billing Spend**: Always run `provision_infra.py --dry-run` and `embed_and_sync.py --dry-run` first. Present the exact GCP project, region, machine type, and resources to the user and obtain **explicit written approval** before creating or updating cloud resources.
-1. **No Unapproved Remote Agent Push**: Before pushing to CX Agent Studio, snapshot the current live state with `uv run cxas versions create`, run `uv run cxas lint --validate-only`, suggest running `uv run cxas llm-lint` on the modified steering agent directory, and obtain **explicit written approval** before running `uv run cxas push`.
+1. **No Unapproved Remote Agent Push**: Before pushing to CX Agent Studio, snapshot the current live state with `uv run cxas versions create`, run `uv run cxas lint --app-dir cxas_app/<YourAgentDir>`, suggest running `uv run cxas llm-lint` on the modified steering agent directory, and obtain **explicit written approval** before running `uv run cxas push`.
 1. **Zero Customer Hardcoding & Zero PII/PHI in Corpora**: Keep all project IDs, buckets, index IDs, thresholds, tenant rules, and entity masks inside `vector_steering/vector_steering.yaml`, `vector_steering/intents_catalog.yaml`, and `environment.json`. Never include real customer PII/PHI/PCI (names, SSNs, MRNs, card/order numbers, emails, or phone numbers) in `training_phrases.csv`.
 
 ______________________________________________________________________
@@ -152,13 +152,13 @@ Read [references/gecx_agent_integration.md](references/gecx_agent_integration.md
    - Configure deterministic `transferRules` on child sub-agents keyed on `Intent == '<canonical_intent>'`.
 1. **Run Structural Linting, Semantic Linting & Tool Tests**:
    ```bash
-   uv run cxas lint --validate-only --app-dir cxas_app/<YourAgentDir>
+   uv run cxas lint --app-dir cxas_app/<YourAgentDir>
    uv run cxas llm-lint --agent-dir cxas_app/<YourAgentDir>/agents/<SteeringAgentName>
    ```
 1. **Snapshot & Push (With Explicit User Approval)**:
    ```bash
    uv run cxas versions create --app-name "<App Resource>" --display-name "pre-vector-steering"
-   uv run cxas push cxas_app/<YourAgentDir> --to "<App Resource>" --env-file cxas_app/<YourAgentDir>/environment.json
+   uv run cxas push --app-dir cxas_app/<YourAgentDir> --to "<App Resource>" --env-file cxas_app/<YourAgentDir>/environment.json
    ```
 
 ### Phase 5: Day-2 Maintenance, Threshold Calibration & GitOps CI/CD
