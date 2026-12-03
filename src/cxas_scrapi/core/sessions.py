@@ -1063,30 +1063,20 @@ class BidiSessionHandler:
             with self.lock:
                 self.is_sending_audio = False
 
+    def _build_session_config(self) -> types.SessionConfig:
+        if isinstance(self.config, types.SessionConfig):
+            return self.config
+        # Pass via mapping= so keys named "mapping" or "ignore_unknown_fields"
+        # are validated as SessionConfig fields instead of constructor kwargs.
+        return types.SessionConfig(mapping=self.config)
+
     def _send_inputs(self) -> None:
         assert self.ws_app is not None
         try:
             logging.debug("Config dict: %s", self.config)
-            if isinstance(self.config, types.SessionConfig):
-                config_message = types.BidiSessionClientMessage(
-                    config=self.config
-                )
-            else:
-                config_message = types.BidiSessionClientMessage(
-                    config=types.SessionConfig(
-                        session=self.config.get("session"),
-                        input_audio_config=self.config.get(
-                            "input_audio_config"
-                        ),
-                        output_audio_config=self.config.get(
-                            "output_audio_config"
-                        ),
-                        use_tool_fakes=self.config.get("use_tool_fakes", False),
-                        historical_contexts=self.config.get(
-                            "historical_contexts"
-                        ),
-                    )
-                )
+            config_message = types.BidiSessionClientMessage(
+                config=self._build_session_config()
+            )
             config_json = json_format.MessageToJson(
                 config_message._pb,
                 preserving_proto_field_name=False,
@@ -1632,6 +1622,7 @@ class BidiSessionHandler:
             )
 
     def run(self) -> typing.Any:
+        self._build_session_config()
         logging.debug("Connecting to WebSocket: %s", self.uri)
         self.ws_app = websocket.WebSocketApp(
             self.uri,
