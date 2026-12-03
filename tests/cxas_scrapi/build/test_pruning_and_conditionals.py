@@ -1871,3 +1871,47 @@ def test_environment_json_verbatim_and_pruning_without_overrides(
     bm_v = BuildManifest.load_json(rep_voice.out_dir / BUILD_MANIFEST_FILENAME)
     v_kinds = {e.kind for e in bm_v.provenance["environment.json"]}
     assert v_kinds == {ProvenanceKind.ENV}
+
+
+def test_multiple_app_configs_reject_conflicting_names_and_allow_identical(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("app.json", f'{{"name":"{_APP}","rootAgent":"default_agent"}}')
+    ws.w("app.yaml", f"name: {_APPS}/b\nrootAgent: default_agent\n")
+    with pytest.raises(BuildError, match=r"conflicting 'name' values") as ei:
+        ws.build("out_conflict", ch=_VOICE)
+    assert "Conditional tag" not in str(ei.value)
+
+    ws.w("app.yaml", f"name: {_APP}\nrootAgent: default_agent\n")
+    rep = ws.build("out_same", ch=_VOICE)
+    assert _rj(rep.out_dir / "app.json")["name"] == _APP
+    assert _ry(rep.out_dir / "app.yaml")["name"] == _APP
+
+
+@pytest.mark.parametrize(
+    ("ch", "match"),
+    [
+        (_DIGITAL, "does not match any staged agent"),
+        (_VOICE, "does not match any surviving agent"),
+    ],
+)
+def test_non_mapping_agent_manifest_rejected_as_root_agent(
+    tmp_path: Path, ch: str, match: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.edit_m(_POLICY, lambda d: d["channels"][_VOICE].pop("entry_agent", None))
+    ws.w("agents/listy/listy.yaml", "- a\n- b\n")
+    ws.w("app.json", '{"displayName":"App","rootAgent":"listy"}')
+    with pytest.raises(BuildError, match=match):
+        ws.build("out_listy", ch=ch)
+
+
+def test_non_mapping_agent_manifest_still_prunable_by_folder_name(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/listy/listy.yaml", "- a\n- b\n")
+    _disable(ws, "disabled_agents", "listy")
+    rep = ws.build("out_listy_pruned", ch=_VOICE)
+    assert not (rep.out_dir / "agents/listy").exists()
