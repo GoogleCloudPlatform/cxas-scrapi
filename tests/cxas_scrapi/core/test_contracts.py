@@ -417,3 +417,23 @@ def test_atomic_write_target_preserves_existing_file_mode(
 
     assert target.read_text(encoding="utf-8") == "updated"
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+def test_atomic_write_target_handles_target_vanishing_before_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "artifact.json"
+    target.write_text("initial", encoding="utf-8")
+    orig_is_symlink = Path.is_symlink
+
+    def _unlink_on_symlink_check(self: Path) -> bool:
+        if self == target and target.exists():
+            target.unlink()
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _unlink_on_symlink_check)
+    with atomic_write_target(target) as tmp:
+        tmp.write_text("replaced", encoding="utf-8")
+
+    assert target.read_text(encoding="utf-8") == "replaced"
+    assert sorted(target.parent.iterdir()) == [target]

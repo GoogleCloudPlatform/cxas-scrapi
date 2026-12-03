@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import pytest
 import yaml
 from google.api_core.exceptions import GoogleAPIError
+from google.auth.exceptions import DefaultCredentialsError, RefreshError
 
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push, hot_patch_cli
@@ -1438,6 +1439,36 @@ def _make_zip_bytes(entries: dict[str, str | bytes]) -> bytes:
             "belongs to a different app",
             id="app_version_cross_app_mismatch_before_api",
         ),
+        pytest.param(
+            True,
+            "my-app-display-name",
+            "prod-web",
+            False,
+            False,
+            "foo/versions/v1",
+            "Invalid app_version",
+            id="app_version_non_ces_prefix_before_api",
+        ),
+        pytest.param(
+            True,
+            "my-app-display-name",
+            "prod-web",
+            False,
+            False,
+            "projects/test-proj/locations/us/versions/v1",
+            "Invalid app_version",
+            id="app_version_missing_apps_segment_before_api",
+        ),
+        pytest.param(
+            True,
+            "my-app-display-name",
+            "prod-web",
+            False,
+            False,
+            f"{_APP_NAME}/versions/v 1",
+            "Invalid app_version",
+            id="app_version_internal_whitespace_before_api",
+        ),
     ],
 )
 def test_app_push_rejects_invalid_or_conflicting_app_version_before_api(
@@ -1574,6 +1605,16 @@ def test_bare_descriptor_app_version_reports_full_resource_error_not_cross_app(
             "does not contain an app config",
             id="zip_directory_named_app_json_rejected",
         ),
+        pytest.param(
+            _make_zip_bytes({"agent\\app.yaml\\": ""}),
+            "does not contain an app config",
+            id="zip_backslash_directory_named_app_yaml_rejected",
+        ),
+        pytest.param(
+            _make_zip_bytes({"app.yaml\\": ""}),
+            "does not contain an app config",
+            id="zip_backslash_root_directory_named_app_yaml_rejected",
+        ),
     ],
 )
 def test_app_push_archive_rejects_invalid_or_configless_zip_before_api(
@@ -1648,3 +1689,117 @@ def test_push_archive_prints_descriptor_member_before_upload(
         args=_archive_ns(plain_zip, to=_APP_NAME),
     )
     assert "Archive member:" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("to_target", "app_name_target"),
+    [
+        pytest.param("", None, id="empty_to"),
+        pytest.param("   ", None, id="whitespace_to"),
+        pytest.param(None, "", id="empty_app_name"),
+        pytest.param(None, "   ", id="whitespace_app_name"),
+    ],
+)
+def test_app_push_archive_rejects_blank_to_or_app_name_before_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    to_target: str | None,
+    app_name_target: str | None,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
+
+    args = _archive_ns(zip_path, to=to_target, app_name=app_name_target)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+
+    assert exc_info.value.code == 1
+    assert "non-empty" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "bad_deployment",
+    [
+        pytest.param("foo/deployments/prod-web", id="non_ces_prefix"),
+        pytest.param("prod web", id="bare_id_with_whitespace"),
+        pytest.param(
+            f"{_APP_NAME}/deployments/prod web", id="resource_with_whitespace"
+        ),
+    ],
+)
+def test_app_push_archive_rejects_malformed_deployment_before_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_deployment: str,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
+
+    args = _archive_ns(
+        zip_path,
+        to="my-app-display-name",
+        create_version=True,
+        deployment=bad_deployment,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+
+    assert exc_info.value.code == 1
+    assert "Invalid --deployment" in capsys.readouterr().out
+
+
+def test_app_push_archive_handles_google_auth_error_on_client_init(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+
+    def _fail_auth(*_args: Any, **_kwargs: Any) -> Any:
+        raise DefaultCredentialsError("ADC credentials missing")
+
+    monkeypatch.setattr(app_mod, "Apps", _fail_auth)
+
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(_archive_ns(zip_path, to=_APP_NAME))
+
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "Failed to push app:" in out
+    assert "ADC credentials missing" in out
+
+
+def test_app_push_archive_persists_version_when_pin_hits_auth_refresh_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, desc_path, _ = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    dep_cls, _ = _make_deployments_cls(
+        error=RefreshError("token expired during deployment pin")
+    )
+    _stub_resolve_app_args(monkeypatch, client, resolved_app_name=_APP_NAME)
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    monkeypatch.setattr(archive_push, "Deployments", dep_cls)
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        create_version=True,
+        deployment="prod-web",
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert f"Uploaded archive to {_APP_NAME}" in out
+    assert "token expired during deployment pin" in out
+    persisted = ArtifactDescriptor.load_json(desc_path)
+    assert persisted.app_version == f"{_APP_NAME}/versions/v1"
+    assert persisted.deployment is None
