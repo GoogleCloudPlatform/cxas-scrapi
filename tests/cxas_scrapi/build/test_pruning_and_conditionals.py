@@ -1960,6 +1960,8 @@ def test_arbitrary_payload_containers_allow_user_tool_and_agent_keys(
             "type": "OBJECT",
             "properties": {"tool": {"type": "STRING", "default": _DIS_T}},
         },
+        "sessionParameters": user_kv,
+        "injectVariables": user_kv,
     }
     ws.w("evaluations/payload_ok.json", payload)
     rep = ws.build("out_payload_ok", ch=_VOICE)
