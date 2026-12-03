@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -88,7 +89,7 @@ _ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS) | {
     BUILD_MANIFEST_FILENAME.lower()
 }
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
-_PUBLISH_LOCK_DIR = "cxas-scrapi-package-locks"
+_DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.ENOLCK, errno.EOPNOTSUPP)
 
 
 @dataclass
@@ -419,40 +420,44 @@ def _flock_fd(fd: int, *, acquire: bool) -> None:
         fcntl.flock(fd, fcntl.LOCK_EX if acquire else fcntl.LOCK_UN)
 
 
-def _ensure_user_lock_dir() -> Path:
-    suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
-    lock_dir = Path(tempfile.gettempdir()) / f"{_PUBLISH_LOCK_DIR}{suffix}"
-    if lock_dir.is_symlink():
-        raise PermissionError(f"Lock directory cannot be a symlink: {lock_dir}")
-    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if lock_dir.is_symlink() or not lock_dir.is_dir():
-        raise PermissionError(f"Invalid lock directory: {lock_dir}")
-    if hasattr(os, "getuid"):
-        if lock_dir.lstat().st_uid != os.getuid():
-            raise PermissionError(
-                f"Lock directory is not owned by current user: {lock_dir}"
-            )
-        os.chmod(lock_dir, 0o700)
-    return lock_dir
+def _open_sibling_lock_file(output_zip: Path) -> int:
+    lock_path = output_zip.with_name(f".{output_zip.name}.lock")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(lock_path, flags, 0o600)
+
+
+def _acquire_fd_lock(fd: int) -> int:
+    try:
+        _flock_fd(fd, acquire=True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 @contextlib.contextmanager
 def _artifact_publish_lock(output_zip: Path) -> Iterator[None]:
-    key = hashlib.sha256(
-        os.path.realpath(output_zip).encode("utf-8")
-    ).hexdigest()
-    lock_path = _ensure_user_lock_dir() / f"{key}.lock"
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, flags, 0o600)
-    try:
-        _flock_fd(fd, acquire=True)
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        fd = _acquire_fd_lock(_open_sibling_lock_file(output_zip))
+    else:
+        dir_fd = os.open(
+            output_zip.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        )
         try:
-            yield
-        finally:
+            fd = _acquire_fd_lock(dir_fd)
+        except OSError as exc:
+            if exc.errno not in _DIR_LOCK_FALLBACK_ERRNOS:
+                raise
+            fd = _acquire_fd_lock(_open_sibling_lock_file(output_zip))
+    try:
+        yield
+    finally:
+        try:
             with contextlib.suppress(OSError):
                 _flock_fd(fd, acquire=False)
-    finally:
-        os.close(fd)
+        finally:
+            os.close(fd)
 
 
 def _backup_existing_zip(output_zip: Path) -> Path:
@@ -540,15 +545,9 @@ def _resolve_publish_modes(
             raise ValueError(f"{label} target is not a regular file: {target}")
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     default_mode = _umask_file_mode(output_zip.parent)
-    zip_mode = (
-        stat.S_IMODE(output_zip.stat().st_mode)
-        if output_zip.exists()
-        else default_mode
-    )
-    desc_mode = (
-        stat.S_IMODE(desc_path.stat().st_mode)
-        if desc_path.exists()
-        else default_mode
+    zip_mode, desc_mode = (
+        stat.S_IMODE(p.stat().st_mode) if p.exists() else default_mode
+        for p in (output_zip, desc_path)
     )
     return zip_mode, desc_mode
 

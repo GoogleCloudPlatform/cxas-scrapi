@@ -17,20 +17,25 @@
 from __future__ import annotations
 
 import concurrent.futures
-import contextlib
+import errno
 import hashlib
 import json
 import multiprocessing
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
 
+if sys.platform != "win32":
+    import fcntl
+
 import pytest
 
+from cxas_scrapi.core import packaging
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
@@ -1915,52 +1920,79 @@ def test_package_treats_valid_python_statements_as_inline_code(
     assert "agents/root/root.json" in _zip_names(out_zip)
 
 
-def test_package_publish_lock_dir_resists_shared_tmp_collisions_and_symlinks(
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
+def test_package_publish_lock_fallback_and_symlink_safety(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app_dir, _ = _make_app(
         tmp_path,
-        "lock_hygiene_app",
+        "lock_fallback_app",
         files={"agents/a1/instruction.txt": "Hello\n"},
     )
-
-    # Pre-existing read-only global lock dir (simulating another user owning
-    # `/tmp/cxas-scrapi-package-locks` with default 0o755 permissions) must not
-    # block packaging for the current user.
-    fake_tmp = tmp_path / "shared_tmp"
-    fake_tmp.mkdir()
-    foreign_dir = fake_tmp / "cxas-scrapi-package-locks"
-    foreign_dir.mkdir()
-    foreign_dir.chmod(0o555)
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fake_tmp))
-    out_zip = tmp_path / "dist/app.zip"
-    try:
-        package_app_archive(app_dir, out_zip)
-        assert out_zip.is_file()
-        assert list(out_zip.parent.glob("*.lock")) == []
-        user_lock_dirs = [
-            p for p in fake_tmp.iterdir() if p.name != foreign_dir.name
-        ]
-        if hasattr(os, "getuid") and user_lock_dirs:
-            assert stat.S_IMODE(user_lock_dirs[0].stat().st_mode) & 0o077 == 0
-    finally:
-        foreign_dir.chmod(0o755)
-
-    # A dangling symlink planted at a lock file path must never be followed to
-    # create an arbitrary file outside the lock directory.
-    clean_tmp = tmp_path / "symlink_tmp"
+    clean_tmp = tmp_path / "clean_tmp"
     clean_tmp.mkdir()
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(clean_tmp))
+
+    # Normal POSIX publish locks output_zip.parent directly: no .lock files.
+    out_zip = tmp_path / "dist/app.zip"
+    package_app_archive(app_dir, out_zip)
+    assert out_zip.is_file()
+    assert list(out_zip.parent.glob("*.lock")) == []
+    assert list(clean_tmp.rglob("*.lock")) == []
+
+    # Simulated NFS/SMB EBADF on directory flock falls back to sibling lock.
+    real_flock = packaging._flock_fd
+    failed_once = False
+
+    def _ebadf_on_dir_flock(fd: int, *, acquire: bool) -> None:
+        nonlocal failed_once
+        if acquire and not failed_once:
+            failed_once = True
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        real_flock(fd, acquire=acquire)
+
+    monkeypatch.setattr(packaging, "_flock_fd", _ebadf_on_dir_flock)
     out_zip2 = tmp_path / "dist2/app.zip"
     package_app_archive(app_dir, out_zip2)
-    lock_files = list(clean_tmp.rglob("*.lock"))
-    assert len(lock_files) == 1
+    assert failed_once
+    assert out_zip2.is_file()
+    lock_file = out_zip2.with_name(f".{out_zip2.name}.lock")
+    assert lock_file.is_file()
+
+    # Fallback refuses to follow a dangling symlink planted at .app.zip.lock.
     victim = tmp_path / "should_not_be_created.txt"
-    lock_files[0].unlink()
-    lock_files[0].symlink_to(victim)
-    with contextlib.suppress(OSError, ValueError):
+    lock_file.unlink()
+    lock_file.symlink_to(victim)
+    failed_once = False
+    with pytest.raises(OSError, match=r"(?i)symbolic link|symlink|loop"):
         package_app_archive(app_dir, out_zip2)
     assert not victim.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
+def test_publish_lock_with_distinct_temp_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker_a = tmp_path / "worker-a"
+    worker_b = tmp_path / "worker-b"
+    worker_a.mkdir()
+    worker_b.mkdir()
+    target = tmp_path / "dist/app.zip"
+
+    def _nonblocking_flock(fd: int, *, acquire: bool) -> None:
+        fcntl.flock(
+            fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if acquire else fcntl.LOCK_UN
+        )
+
+    monkeypatch.setattr(tempfile, "tempdir", str(worker_a))
+    with packaging._artifact_publish_lock(target):
+        monkeypatch.setattr(tempfile, "tempdir", str(worker_b))
+        monkeypatch.setattr(packaging, "_flock_fd", _nonblocking_flock)
+        with (
+            pytest.raises(BlockingIOError),
+            packaging._artifact_publish_lock(target),
+        ):
+            pass
 
 
 def test_package_stages_special_char_and_versioned_callback_paths(
@@ -2054,3 +2086,22 @@ def test_package_treats_spaced_subtraction_expr_as_inline_python_code(
     )
     out_zip = package_app_archive(app_dir, tmp_path / "spaced_sub.zip")
     assert "agents/root/root.json" in _zip_names(out_zip)
+
+
+def test_package_stages_callback_with_hash(tmp_path: Path) -> None:
+    cb_path = "callbacks/notify#v2.py"
+    app_dir, _ = _make_app(
+        tmp_path,
+        "hash_cb_app",
+        files={
+            cb_path: "def hook(ctx):\n    return None\n",
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": cb_path}],
+                }
+            ),
+        },
+    )
+    archive = package_app_archive(app_dir, tmp_path / "hash_cb.zip")
+    assert cb_path in _zip_names(archive)

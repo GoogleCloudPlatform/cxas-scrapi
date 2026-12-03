@@ -331,17 +331,17 @@ def _is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
     if any(anchor in cleaned for anchor in _INLINE_PROSE_PATH_ANCHORS):
         return False
     if is_code:
-        return cleaned.lower().endswith(
-            _PYTHON_REF_EXTENSIONS
-        ) and not _is_inline_python_statement(cleaned)
+        return cleaned.lower().endswith(_PYTHON_REF_EXTENSIONS)
     return cleaned.lower().endswith(_FILE_REF_EXTENSIONS)
 
 
-def _callback_python_code(cb: Any) -> str | None:
+def _callback_python_code(cb: Any) -> tuple[str, str, bool] | None:
     if not isinstance(cb, dict):
         return None
     code = cb.get("pythonCode") or cb.get("python_code")
-    return code if _is_file_path_ref(code, is_code=True) else None
+    if not _is_file_path_ref(code, is_code=True):
+        return None
+    return (code, "pythonCode file", not _is_inline_python_statement(code))
 
 
 def _extract_app_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
@@ -359,9 +359,9 @@ def _extract_agent_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
         if not isinstance(cb_list, list):
             continue
         refs.extend(
-            (code, "pythonCode file", True)
+            ref
             for cb in cb_list
-            if (code := _callback_python_code(cb)) is not None
+            if (ref := _callback_python_code(cb)) is not None
         )
     return refs
 
@@ -373,9 +373,9 @@ def _extract_guardrail_refs(
     if not isinstance(cb_container, dict):
         return []
     return [
-        (code, "pythonCode file", True)
+        ref
         for cb_key in _GUARDRAIL_CALLBACK_KEYS
-        if (code := _callback_python_code(cb_container.get(cb_key))) is not None
+        if (ref := _callback_python_code(cb_container.get(cb_key))) is not None
     ]
 
 
@@ -385,9 +385,8 @@ def _extract_tool_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
     if openapi_ref is not None:
         refs.append((openapi_ref, "OpenAPI schema", True))
     py_fn = data.get("pythonFunction") or data.get("python_function")
-    code = _callback_python_code(py_fn)
-    if code is not None:
-        refs.append((code, "pythonCode file", True))
+    if (cb_ref := _callback_python_code(py_fn)) is not None:
+        refs.append(cb_ref)
     return refs
 
 
