@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
@@ -25,7 +24,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import yaml
 
@@ -40,6 +39,7 @@ from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     BuildManifest,
     MemberSpec,
+    atomic_write_target,
 )
 from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
@@ -54,9 +54,6 @@ from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     load_config_text,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
     {
@@ -442,26 +439,6 @@ def _resolve_staged_env(
         resolved_tool_env_vars.extend(resolved_tools)
 
 
-@contextlib.contextmanager
-def _atomic_write_target(target: Path) -> Iterator[Path]:
-    """Yield a sibling temp path and atomically replace ``target`` on exit."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=target.parent,
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        yield tmp_path
-        os.replace(tmp_path, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
-
-
 def _write_deterministic_zip(
     output_zip: Path, temp_dir: Path, prefix: PurePosixPath | None
 ) -> str:
@@ -474,7 +451,7 @@ def _write_deterministic_zip(
         if p.is_file()
         for rel in (PurePosixPath(p.relative_to(temp_dir).as_posix()),)
     )
-    with _atomic_write_target(output_zip) as tmp_zip:
+    with atomic_write_target(output_zip) as tmp_zip:
         with zipfile.ZipFile(
             tmp_zip, "w", compression=zipfile.ZIP_DEFLATED
         ) as zf:
@@ -524,8 +501,7 @@ def _write_artifact_descriptor(
         build_manifest_sha256=build_manifest_sha256,
     )
     desc_path = output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-    with _atomic_write_target(desc_path) as tmp_desc:
-        tmp_desc.write_text(descriptor.to_json(), encoding="utf-8")
+    descriptor.save_json(desc_path)
     return desc_path
 
 

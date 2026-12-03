@@ -1,8 +1,16 @@
-# Profile-Based Build
+# Profile-Based Build and Packaging
+
+> **Experimental feature:** `cxas build`, `cxas package`, and
+> `cxas push --archive` are gated behind the `CXAS_EXPERIMENTAL_PROFILES`
+> environment variable (`1`, `true`, or `yes`):
+>
+> ```bash
+> export CXAS_EXPERIMENTAL_PROFILES=1
+> ```
 
 ## Overview
 
-`cxas_scrapi.build` builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory and Pydantic-validated YAML manifests. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
+The `cxas build` command builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory and Pydantic-validated YAML manifests. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
 
 ## One App per environment
 
@@ -89,6 +97,81 @@ blocks:
         greeting: "Hello from Profile One!"
 ```
 
+## Commands
+
+Build every `(profile, channel)` pair declared in `manifests/`:
+
+```bash
+cxas build --core-dir core/ --manifests-dir manifests/ --env prod --out dist/ --all
+```
+
+Build a single `(profile, channel)` target and package it to a deterministic ZIP:
+
+```bash
+cxas build \
+  --core-dir core/ \
+  --manifests-dir manifests/ \
+  --profile profile_1 \
+  --channel WEB \
+  --env prod \
+  --out dist/profile_1/web \
+  --zip
+```
+
+Package any CES app directory into a deterministic ZIP archive (ZIPs emitted by
+`cxas build --zip` and `cxas package` place app contents under a top-level
+`agent/` wrapper directory, matching `cxas push` and CES import archives):
+
+```bash
+cxas package --app-dir dist/profile_1/web --zip dist/profile_1_web.zip
+```
+
+Inject a custom `environment.json` while packaging:
+
+```bash
+cxas package \
+  --app-dir dist/profile_1/web \
+  --env-file envs/prod_environment.json \
+  --zip dist/profile_1_web.zip
+```
+
+Upload a packaged archive verbatim (the sibling `.artifact.json` descriptor is
+required and its SHA-256 is checked before any API call), optionally creating a
+version and/or pinning a deployment to the created version (`--create-version`),
+an explicit `--app-version`, or the `app_version` recorded in `.artifact.json`:
+
+```bash
+cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --deployment <id>]
+cxas push --archive dist/profile_1_web.zip --to my-ces-app --deployment <id> --app-version <app>/versions/<version_id>
+```
+
+**YAML parsing and serialization**: `cxas build` parses manifests and rendered
+YAML files with `Yaml12SafeLoader`, which changes PyYAML 1.1 boolean rules only
+(only `true`/`false` are booleans; unquoted `NO`, `no`, `yes`, `on`, and `off`
+stay strings). Unmodified YAML files are copied verbatim; rewritten YAML files
+are serialized with `yaml.safe_dump` (comments and block-scalar styles are not
+preserved on rewritten files). `cxas package` (and `cxas build --zip` /
+`package_zip=True`) copies files without `$env_var` placeholders byte-verbatim
+and re-serializes `$env_var` placeholder YAML files via the existing
+`utils/env_vars` PyYAML 1.1 resolvers (matching `cxas push`), so an unquoted
+`NO` that stays `"NO"` in the output directory becomes `false` in the ZIP; quote
+such values. Symlinks
+confined inside `--app-dir` and symlinked `--env-file` paths are allowed by
+`cxas package`, while escaping/broken/looping/hidden symlinks and symlinked
+output paths are rejected. Unlike legacy `cxas push` (which copies archived root
+directories verbatim and omits `app.yml`, `pythonEnvFiles/`,
+`.cxas-build-manifest.json`, and root-staged manifest references), archives
+packaged for `cxas push --archive` via `cxas package` / `cxas build --zip`
+(`package_app_archive`) exclude hidden dotfiles/dot-directories (other than
+`.github/workflows` and `.cxas-build-manifest.json`), `__pycache__`, and
+`.pyc`/`.pyo` files, reject manifest references targeting hidden dot paths, and
+include `app.yml` (alongside `app.yaml`), `pythonEnvFiles/`,
+`.cxas-build-manifest.json`, and manifest-referenced files (such as OpenAPI
+schema files) staged at their relative path under `agent/`. When `CXAS_EXPERIMENTAL_PROFILES` is enabled and ordinary `cxas push`
+detects a `cxas build` output directory (`.cxas-build-output`), it prints a hint
+to use `cxas package` + `cxas push --archive <zip>` for deterministic packaged
+uploads.
+
 ## Python API
 
 `build_app` builds one `(profile, channel, environment)` target and `build_all`
@@ -103,8 +186,6 @@ reports = build_all("core", "manifests", "dist", "prod")
 ```
 
 Output is staged and swapped atomically so failed builds never leave half-written targets and non-build directories are never overwritten. After swapping all targets, `build_all` prunes stale `<profile>/<channel>` dirs matching a known `BuildChannel` slug with a `.cxas-build-output` marker—never touching custom dirs, user files, or symlinks—and logs any cleanup `OSError` as a warning. `package_zip=True` produces a deterministic ZIP under `agent/`.
-
-**YAML parsing and serialization**: manifests and rendered YAML files use `Yaml12SafeLoader` (only `true`/`false` are booleans; unquoted `NO`/`no`/`yes`/`on`/`off` stay strings). Unmodified YAML files stay byte-verbatim; rewritten YAML files use `yaml.safe_dump` (dropping comments/block-scalar styles). With `package_zip=True`, YAML files containing `$env_var` are re-serialized under PyYAML 1.1 rules (matching `cxas push`), so unquoted `NO` becomes `false` in the ZIP; quote such values.
 
 ## Placeholders and Conditional Blocks
 
@@ -148,4 +229,8 @@ Each built app directory includes:
 - Merged `environment.json`
 - Generated `deployments/<channel-slug>.yaml` **build metadata** (`profileId`, `channelProfile`, countries, languages, modalities, `entryAgent`; local metadata excluded from ZIPs, **not** a live CES Deployment)
 - `.cxas-build-manifest.json` (source, tokens, brand variables, pruned resource IDs, per-file provenance)
-- Optional `<profile_id>_<channel-slug>.zip` and sibling `<profile_id>_<channel-slug>.artifact.json` descriptor when `package_zip=True`
+- Optional `<profile_id>_<channel-slug>.zip` and sibling `<profile_id>_<channel-slug>.artifact.json` descriptor when `--zip` / `package_zip=True` is passed
+
+## Follow-ups
+
+- `$env_var` resolution inside `cxas package` currently uses the same YAML 1.1 parser as `cxas push`; YAML 1.2 for env resolution is tracked as a follow-up.

@@ -25,10 +25,20 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from cxas_scrapi.cli.archive_push import (
+    ARCHIVE_PUSH_ERRORS,
+    create_pushed_version,
+    prepare_archive_push,
+    push_archive,
+    upload_app_bytes,
+    validate_local_deployment_target,
+    validate_push_flags,
+)
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
+from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
 from cxas_scrapi.core.versions import Versions
 from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
@@ -39,6 +49,7 @@ from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
 )
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -107,45 +118,6 @@ def _resolve_app_args(
             sys.exit(1)
 
     return apps_client, app_name, display_name
-
-
-def _handle_import_result(result: Any, success_verb: str) -> str | None:
-    """Helper to wait for import LRO and report the outcome.
-
-    The server excludes any resource that fails validation from the imported
-    app and records the reason in ``ImportAppResponse.warnings``. Those
-    messages are the only indication that part of the import did not land, so
-    they are reported on stderr and treated as a failure rather than being
-    discarded behind a success message.
-    """
-    if hasattr(result, "result"):
-        print("Waiting for import to complete...")
-        app = result.result()
-    else:
-        app = result
-
-    app_name = getattr(app, "name", None)
-    warnings = list(getattr(app, "warnings", None) or [])
-
-    if warnings:
-        print(
-            f"ERROR: {len(warnings)} resource(s) were rejected by the server "
-            "and are not present in the imported app:",
-            file=sys.stderr,
-        )
-        for warning in warnings:
-            print(f"  - {warning}", file=sys.stderr)
-        print(
-            "Fix the reported resources and push again.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    if app_name:
-        print(f"Successfully {success_verb}: {app_name}")
-    else:
-        print(f"Successfully {success_verb}.")
-    return app_name
 
 
 def app_pull(args: argparse.Namespace) -> None:
@@ -398,21 +370,20 @@ def _app_pull(
         sys.exit(1)
 
 
-def app_push(args: argparse.Namespace) -> str | None:
-    """Handles the 'push' command."""
-    if getattr(args, "patch", False):
-        from cxas_scrapi.cli.hot_patch_cli import run_hot_patch_cli
+class _PushTarget(NamedTuple):
+    # target_app_name preserves legacy --app-name precedence for ordinary push;
+    # --archive push uses resolved_app_name.
+    apps_client: Apps
+    target_app_name: str | None
+    identifier: str | None
+    display_name: str
+    resolved_app_name: str | None
 
-        return run_hot_patch_cli(args)
 
-    # We will reuse the deploy_agent logic from main.py, slightly adjusted.
-    app_dir = args.app_dir if args.app_dir else "."
-    print(f"Pushing app from {app_dir}...")
-
-    target_app = getattr(args, "to", None)
+def _resolve_push_target(args: argparse.Namespace) -> _PushTarget:
+    """Resolve client, target app name, identifier, and display name."""
     app_name_arg = getattr(args, "app_name", None)
-    identifier = target_app or app_name_arg
-
+    identifier = getattr(args, "to", None) or app_name_arg
     if identifier:
         apps_client, app_name, display_name = _resolve_app_args(
             identifier, args
@@ -423,13 +394,56 @@ def app_push(args: argparse.Namespace) -> str | None:
         app_name = None
         print("No target specified, using existing name if needed.")
         display_name = getattr(args, "display_name", None) or "Pushed Agent"
+    return _PushTarget(
+        apps_client=apps_client,
+        target_app_name=app_name_arg or app_name,
+        identifier=identifier,
+        display_name=getattr(args, "display_name", None) or display_name,
+        resolved_app_name=app_name,
+    )
 
+
+def app_push(args: argparse.Namespace) -> str | None:
+    """Handles the 'push' command."""
+    try:
+        validate_push_flags(args)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+
+    if getattr(args, "patch", False):
+        from cxas_scrapi.cli.hot_patch_cli import run_hot_patch_cli
+
+        return run_hot_patch_cli(args)
+
+    archive = getattr(args, "archive", None)
+    if archive is not None:
+        try:
+            prepared = prepare_archive_push(archive, args)
+            validate_local_deployment_target(prepared, args)
+            print(f"Pushing archive {archive}...")
+            target = _resolve_push_target(args)
+            return push_archive(
+                prepared,
+                target.apps_client,
+                target_app_name=target.resolved_app_name,
+                identifier=target.identifier,
+                display_name=target.display_name,
+                args=args,
+            )
+        except ARCHIVE_PUSH_ERRORS as e:
+            print(f"Failed to push app: {e}")
+            sys.exit(1)
+
+    app_dir = getattr(args, "app_dir", None) or "."
+    print(f"Pushing app from {app_dir}...")
+    target = _resolve_push_target(args)
     return _app_push(
         app_dir=app_dir,
-        apps_client=apps_client,
-        target_app_name=getattr(args, "app_name", None) or app_name,
-        identifier=getattr(args, "to", None) or getattr(args, "app_name", None),
-        display_name=getattr(args, "display_name", None) or display_name,
+        apps_client=target.apps_client,
+        target_app_name=target.target_app_name,
+        identifier=target.identifier,
+        display_name=target.display_name,
         env_file=getattr(args, "env_file", None),
         args=args,
     )
@@ -445,6 +459,17 @@ def _app_push(
     args: argparse.Namespace | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
+    marker_path = Path(app_dir) / BUILD_MARKER_FILE
+    if (
+        is_profiles_enabled()
+        and not marker_path.is_symlink()
+        and marker_path.is_file()
+    ):
+        print(
+            f"Note: detected 'cxas build' output ({BUILD_MARKER_FILE}); for "
+            "deterministic packaged uploads, use 'cxas package' + "
+            "'cxas push --archive <zip>'."
+        )
     temp_dir = tempfile.mkdtemp()
     temp_zip = tempfile.mktemp(suffix=".zip")
     inner_dir = os.path.join(temp_dir, "agent")
@@ -549,48 +574,17 @@ def _app_push(
 
         # If no target is specified, the SDK creates a new app with the
         # provided display_name.
-        print("Uploading to CES...")
-
-        if target_app_name:
-            conflict_strategy = (
-                "OVERWRITE"
-                if args and getattr(args, "overwrite", False)
-                else None
-            )
-            result = apps_client.import_app(
-                app_name=target_app_name,
-                app_content=app_content,
-                conflict_strategy=conflict_strategy,
-            )
-        else:
-            result = apps_client.import_as_new_app(
-                display_name=display_name, app_content=app_content
-            )
-        app_name = _handle_import_result(
-            result, "pushed to" if identifier else "pushed"
+        app_name = upload_app_bytes(
+            apps_client,
+            app_content,
+            target_app_name=target_app_name,
+            identifier=identifier,
+            display_name=display_name,
+            overwrite=bool(args and getattr(args, "overwrite", False)),
         )
 
         if args and getattr(args, "create_version", False) and app_name:
-            print(f"Creating version for {app_name}...")
-            versions_client = Versions(
-                app_name=app_name,
-                creds=apps_client.creds,
-            )
-            version_display_name = (
-                getattr(args, "version_name", None)
-                or f"import-{time.strftime('%Y%m%d%H%M%S')}"
-            )
-            description = getattr(args, "version_description", None)
-            version = versions_client.create_version(
-                display_name=version_display_name,
-                description=description,
-            )
-            version_name = version.name
-            print(
-                f"Created app version: {version_name} "
-                f"with display name {version_display_name}"
-            )
-            args.created_version_name = version_name
+            create_pushed_version(apps_client, app_name, args)
 
         return app_name
 

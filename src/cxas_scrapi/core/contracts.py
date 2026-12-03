@@ -20,17 +20,68 @@ push paths stay decoupled from the build package.
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import json
+import os
+import secrets
+import stat
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
+
+
+def _create_umask_temp_file(target: Path) -> Path:
+    """Create an exclusive sibling temp file honoring the process umask."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    for _ in range(16):
+        candidate = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise FileExistsError(f"Could not create unique temp file for {target}")
+
+
+@contextlib.contextmanager
+def atomic_write_target(target: Path) -> Iterator[Path]:
+    """Yield a sibling temp path and atomically replace ``target`` on exit."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    try:
+        target_stat = target.lstat()
+    except FileNotFoundError:
+        target_stat = None
+    if target_stat is not None and not stat.S_ISLNK(target_stat.st_mode):
+        existing_mode = stat.S_IMODE(target_stat.st_mode)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=target.parent,
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+    else:
+        tmp_path = _create_umask_temp_file(target)
+    try:
+        yield tmp_path
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 class _JsonContract:
@@ -52,14 +103,15 @@ class _JsonContract:
         return cls.from_dict(raw)
 
     def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
+        with atomic_write_target(path) as tmp:
+            tmp.write_text(self.to_json(), encoding="utf-8")
 
 
 CONTRACT_SCHEMA_VERSION = "1.0"
 _CONTRACT_MAJOR_VERSION = CONTRACT_SCHEMA_VERSION.split(".", 1)[0]
 ARTIFACT_DESCRIPTOR_SUFFIX = ".artifact.json"
 BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
+BUILD_MARKER_FILE = ".cxas-build-output"
 
 
 class ProvenanceKind(str, enum.Enum):
@@ -390,6 +442,8 @@ class ArtifactDescriptor(_JsonContract):
     member: MemberSpec | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
     build_manifest_sha256: str = ""
+    app_version: str | None = None
+    deployment: str | None = None
 
     def __post_init__(self) -> None:
         _validate_schema_version(
@@ -408,6 +462,10 @@ class ArtifactDescriptor(_JsonContract):
         }
         if self.member is not None:
             payload["member"] = self.member.to_dict()
+        if self.app_version is not None:
+            payload["app_version"] = self.app_version
+        if self.deployment is not None:
+            payload["deployment"] = self.deployment
         return payload
 
     @classmethod
@@ -427,4 +485,6 @@ class ArtifactDescriptor(_JsonContract):
                 data, "zip_sha256", context="Artifact descriptor"
             ),
             build_manifest_sha256=_optional_str(data, "build_manifest_sha256"),
+            app_version=_nullable_str(data, "app_version"),
+            deployment=_nullable_str(data, "deployment"),
         )
