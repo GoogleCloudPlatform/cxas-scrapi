@@ -14,7 +14,7 @@
 
 """Read-only helpers for walking an exported CES app directory tree.
 
-Used by ``core/packaging.py`` and ``build/`` to enumerate category manifests,
+Used by ``core/packaging.py`` to enumerate category manifests,
 discover and resolve manifest-relative file references inside the app root,
 and tell OpenAPI schema documents apart from tool/toolset manifests.
 """
@@ -30,8 +30,10 @@ from typing import Any
 import yaml
 from google.cloud.ces_v1beta import types as ces_types
 
+from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
     load_config_text,
     resolve_confined_path,
@@ -137,6 +139,28 @@ _FILE_REF_EXTENSIONS: tuple[str, ...] = (
     ".yml",
     ".json",
 )
+_PYTHON_REF_EXTENSIONS: tuple[str, ...] = (".py",)
+_INLINE_PROSE_PATH_ANCHORS: tuple[str, ...] = (
+    " /",
+    " ./",
+    " ../",
+    " ~/",
+    " \\",
+    " .\\",
+    " ..\\",
+)
+# Trade-off: callback paths with these chars are treated as inline code.
+_INLINE_CODE_CHARS: str = "#=;'\""
+_INLINE_CODE_PREFIXES: tuple[str, ...] = (
+    "import ",
+    "from ",
+    "pass ",
+    "return ",
+    "raise ",
+    "def ",
+    "class ",
+    "assert ",
+)
 
 
 def _find_child_manifest(child: Path) -> tuple[str, Path] | None:
@@ -239,11 +263,11 @@ def resolve_confined_manifest_ref(
 def parse_openapi_schema_file_ref(val: Any) -> str | None:
     """Return a cleaned OpenAPI schema file path ref, or ``None`` for
     non-strings, inline specs, URLs, or ``$env_var`` placeholders."""
-    if not isinstance(val, str) or any(c in val for c in "\n\r\t"):
+    if not isinstance(val, str) or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val
+    ):
         return None
     stripped = val.strip()
-    # Spaces are legal in file names ("schemas/Order API.yaml"); inline
-    # specs are still rejected via newlines, ':' and leading '{' / '['.
     if not stripped or ENV_VAR_PLACEHOLDER in stripped:
         return None
     if ":" in stripped or stripped.startswith(("{", "[")):
@@ -271,22 +295,26 @@ def extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
     return None
 
 
-def _is_file_path_ref(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and bool(value.strip())
-        and "://" not in value
-        and "\n" not in value
-        and not any(ch.isspace() for ch in value)
-        and value.lower().endswith(_FILE_REF_EXTENSIONS)
-    )
+def _is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
+    cleaned = parse_openapi_schema_file_ref(value)
+    if cleaned is None or cleaned != value:
+        return False
+    if any(anchor in cleaned for anchor in _INLINE_PROSE_PATH_ANCHORS):
+        return False
+    if is_code:
+        if any(
+            ch in _INLINE_CODE_CHARS for ch in cleaned
+        ) or cleaned.startswith(_INLINE_CODE_PREFIXES):
+            return False
+        return cleaned.lower().endswith(_PYTHON_REF_EXTENSIONS)
+    return cleaned.lower().endswith(_FILE_REF_EXTENSIONS)
 
 
 def _callback_python_code(cb: Any) -> str | None:
     if not isinstance(cb, dict):
         return None
     code = cb.get("pythonCode") or cb.get("python_code")
-    return code if _is_file_path_ref(code) else None
+    return code if _is_file_path_ref(code, is_code=True) else None
 
 
 def _extract_app_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
@@ -388,3 +416,91 @@ def is_openapi_schema_file(path: Path, *, yaml12: bool = False) -> bool:
     except _CONFIG_IO_ERRORS:
         return False
     return is_openapi_schema_document(data)
+
+
+def is_hidden_app_rel_path(rel: Path) -> bool:
+    """Return True if ``rel`` hits a dot path outside allowlisted roots."""
+    if rel.as_posix() == BUILD_MANIFEST_FILENAME:
+        return False
+    parts = rel.parts
+    if len(parts) >= 2 and parts[:2] == (".github", "workflows"):
+        parts = parts[2:]
+    return any(p.startswith(".") for p in parts)
+
+
+def resolve_confined_app_entry(path: Path, app_dir: Path, label: str) -> Path:
+    """Resolve ``path`` and verify any symlink stays confined in ``app_dir``."""
+    if not path.is_symlink():
+        return path
+    try:
+        target = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Invalid symlink in {label} (broken or loop): {path}"
+        ) from exc
+    if not target.is_relative_to(app_dir):
+        raise ValueError(f"Symlink in {label} escapes app directory: {path}")
+    if is_hidden_app_rel_path(target.relative_to(app_dir)):
+        raise ValueError(f"Symlink in {label} targets hidden dot path: {path}")
+    return target
+
+
+def resolve_app_root_entry(
+    app_dir: Path, root_name: str
+) -> tuple[Path, Path] | None:
+    """Resolve a top-level archive root path and its confined target."""
+    cur = app_dir
+    for part in PurePosixPath(root_name).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            resolve_confined_app_entry(cur, app_dir, "archive source")
+        elif not cur.exists():
+            return None
+    target = resolve_confined_app_entry(cur, app_dir, "archive source")
+    return cur, target
+
+
+def load_manifest_mapping(path: Path) -> dict[str, Any] | None:
+    """Load a YAML 1.2 / JSON manifest file as a dict, or None if unreadable."""
+    if path.suffix.lower() not in CONFIG_EXTENSIONS:
+        return None
+    try:
+        # Read-only inspection uses YAML 1.2 boolean rules so unquoted values
+        # like `openApiSchema: NO` are discovered as strings, not `False`.
+        data = load_config_text(
+            path, path.read_text(encoding="utf-8"), yaml12=True
+        )
+    except _CONFIG_IO_ERRORS:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def resolve_strict_path(
+    path: Path, *, missing_label: str, invalid_label: str
+) -> Path:
+    """Resolve an existing filesystem path with normalized error types."""
+    try:
+        return Path(path).resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"{missing_label} not found: {path}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Invalid {invalid_label} path: {path}") from exc
+
+
+def resolve_app_dir(app_dir: Path) -> Path:
+    """Resolve ``app_dir`` and confirm it contains a recognized app manifest."""
+    resolved = resolve_strict_path(
+        app_dir, missing_label="App directory", invalid_label="app_dir"
+    )
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"App directory not found: {resolved}")
+    for name in APP_CONFIG_FILENAMES:
+        candidate = resolved / name
+        if candidate.is_symlink():
+            resolve_confined_app_entry(candidate, resolved, "archive source")
+    if not any((resolved / name).is_file() for name in APP_CONFIG_FILENAMES):
+        names = ", ".join(APP_CONFIG_FILENAMES)
+        raise ValueError(
+            f"No recognized app manifest ({names}) found in {resolved}."
+        )
+    return resolved
