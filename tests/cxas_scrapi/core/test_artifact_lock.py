@@ -19,6 +19,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import multiprocessing
+import os
 import tempfile
 import threading
 from pathlib import Path
@@ -34,8 +35,11 @@ if TYPE_CHECKING:
 
 
 def _hold_lock(
-    zip_path: Path, log_path: Path, locked: Any, release: Any
+    zip_path: Path, log_path: Path, tmpdir: Path, locked: Any, release: Any
 ) -> None:
+    os.environ["TMPDIR"] = str(tmpdir)
+    tempfile.tempdir = None
+    assert Path(tempfile.gettempdir()).resolve() == tmpdir.resolve()
     with artifact_lock(zip_path):
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write("CHILD_ENTER\n")
@@ -47,12 +51,12 @@ def _hold_lock(
 
 @contextlib.contextmanager
 def _spawned_lock_holder(
-    zip_path: Path, log_path: Path
+    zip_path: Path, log_path: Path, tmpdir: Path
 ) -> Iterator[Callable[[], None]]:
     ctx = multiprocessing.get_context("spawn")
     locked, release = ctx.Event(), ctx.Event()
     proc = ctx.Process(
-        target=_hold_lock, args=(zip_path, log_path, locked, release)
+        target=_hold_lock, args=(zip_path, log_path, tmpdir, locked, release)
     )
     proc.start()
     try:
@@ -73,6 +77,19 @@ def _spawned_lock_holder(
             proc.join(timeout=5.0)
 
 
+def _parent_acquire(
+    zip_path: Path,
+    log_path: Path,
+    expected_tmp: Path,
+    entered: threading.Event,
+) -> None:
+    assert Path(tempfile.gettempdir()).resolve() == expected_tmp.resolve()
+    with artifact_lock(zip_path):
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write("PARENT_ENTER\n")
+        entered.set()
+
+
 def test_artifact_lock_serializes_across_processes_via_symlink_alias(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -80,6 +97,10 @@ def test_artifact_lock_serializes_across_processes_via_symlink_alias(
     real_dir.mkdir()
     link_dir = tmp_path / "link"
     link_dir.symlink_to(real_dir)
+    worker_a, worker_b = tmp_path / "worker_a", tmp_path / "worker_b"
+    worker_a.mkdir()
+    worker_b.mkdir()
+    parent_tmp = worker_b if os.name == "posix" else worker_a
     log_path = tmp_path / "lock_events.log"
     acquiring_os, entered = threading.Event(), threading.Event()
     orig_acquire = artifact_lock_mod._acquire_os_lock
@@ -89,17 +110,17 @@ def test_artifact_lock_serializes_across_processes_via_symlink_alias(
         lambda fd: (acquiring_os.set(), orig_acquire(fd)),
     )
 
-    def _parent_worker() -> None:
-        with artifact_lock(link_dir / "app.zip"):
-            with log_path.open("a", encoding="utf-8") as fh:
-                fh.write("PARENT_ENTER\n")
-            entered.set()
-
     with (
-        _spawned_lock_holder(real_dir / "app.zip", log_path) as release_child,
+        _spawned_lock_holder(
+            real_dir / "app.zip", log_path, worker_a
+        ) as release_child,
         concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
     ):
-        fut = pool.submit(_parent_worker)
+        monkeypatch.setenv("TMPDIR", str(parent_tmp))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        fut = pool.submit(
+            _parent_acquire, link_dir / "app.zip", log_path, parent_tmp, entered
+        )
         assert acquiring_os.wait(timeout=5.0)
         assert not entered.wait(timeout=0.05)
         release_child()
@@ -111,21 +132,36 @@ def test_artifact_lock_serializes_across_processes_via_symlink_alias(
         "CHILD_EXIT",
         "PARENT_ENTER",
     ]
-    assert list(real_dir.iterdir()) == []
-    assert any(Path(tempfile.gettempdir()).iterdir())
+    if os.name == "posix":
+        assert list(real_dir.iterdir()) == []
+        assert list(worker_a.iterdir()) == []
+        assert list(worker_b.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX non-root read-only directory test",
+)
+def test_artifact_lock_succeeds_on_read_only_directory(tmp_path: Path) -> None:
+    ro_dir = tmp_path / "readonly"
+    ro_dir.mkdir()
+    ro_dir.chmod(0o555)
+    try:
+        with artifact_lock(ro_dir / "app.zip"):
+            assert list(ro_dir.iterdir()) == []
+    finally:
+        ro_dir.chmod(0o755)
 
 
 def test_artifact_lock_releases_on_exception(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir()
     zip_path = artifact_dir / "app.zip"
-
-    def _boom() -> None:
-        with artifact_lock(zip_path):
-            raise RuntimeError("boom inside lock")
-
-    with pytest.raises(RuntimeError, match="boom inside lock"):
-        _boom()
+    with (
+        pytest.raises(RuntimeError, match="boom inside lock"),
+        artifact_lock(zip_path),
+    ):
+        raise RuntimeError("boom inside lock")
 
     def _reacquire() -> bool:
         with artifact_lock(zip_path):
@@ -141,8 +177,10 @@ def test_artifact_lock_fails_closed_without_os_backend(
 ) -> None:
     monkeypatch.setattr(artifact_lock_mod, "_fcntl", None)
     monkeypatch.setattr(artifact_lock_mod, "_msvcrt", None)
+    missing_dir = tmp_path / "uncreated"
     with (
         pytest.raises(OSError, match="No supported OS file-locking backend"),
-        artifact_lock(tmp_path / "app.zip"),
+        artifact_lock(missing_dir / "app.zip"),
     ):
         pass
+    assert not missing_dir.exists()

@@ -42,15 +42,13 @@ except ImportError:
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-# Shared temp lock-dir prefix kept in sync across packaging and push.
+# Shared temp lock-dir prefix for non-POSIX (Windows) fallback locking.
 _LOCK_DIR_PREFIX = "cxas-scrapi-package-locks"
+_NO_LOCK_BACKEND_MSG = (
+    "No supported OS file-locking backend (fcntl or msvcrt) is available."
+)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
-
-
-def _artifact_lock_key(zip_path: Path | str) -> str:
-    resolved = Path(zip_path).resolve()
-    return os.path.normcase(str(resolved))
 
 
 def _artifact_lock_dir() -> Path:
@@ -73,20 +71,17 @@ def _artifact_lock_dir() -> Path:
         raise PermissionError(
             f"Artifact lock directory is not owned by uid {uid}: {lock_dir}"
         )
-    if stat.S_IMODE(st.st_mode) & 0o077:
+    elif stat.S_IMODE(st.st_mode) & 0o077:
         os.chmod(lock_dir, 0o700)
     return lock_dir
 
 
 def _acquire_os_lock(fd: int) -> None:
-    if _fcntl is not None:
+    if os.name == "posix" and _fcntl is not None:
         _fcntl.flock(fd, _fcntl.LOCK_EX)
         return
     if _msvcrt is None:
-        raise OSError(
-            "No supported OS file-locking backend (fcntl or msvcrt) is "
-            "available."
-        )
+        raise OSError(_NO_LOCK_BACKEND_MSG)
     while True:
         os.lseek(fd, 0, os.SEEK_SET)
         try:
@@ -98,7 +93,7 @@ def _acquire_os_lock(fd: int) -> None:
 
 
 def _release_os_lock(fd: int) -> None:
-    if _fcntl is not None:
+    if os.name == "posix" and _fcntl is not None:
         _fcntl.flock(fd, _fcntl.LOCK_UN)
     elif _msvcrt is not None:
         os.lseek(fd, 0, os.SEEK_SET)
@@ -109,7 +104,7 @@ def _release_os_lock(fd: int) -> None:
 def _thread_key_lock(key: str) -> Iterator[None]:
     with _THREAD_LOCKS_GUARD:
         entry = _THREAD_LOCKS.get(key)
-        lock, refs = (threading.Lock(), 0) if entry is None else entry
+        lock, refs = entry if entry is not None else (threading.Lock(), 0)
         _THREAD_LOCKS[key] = (lock, refs + 1)
     acquired = False
     try:
@@ -128,9 +123,12 @@ def _thread_key_lock(key: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _os_file_lock(lock_path: Path) -> Iterator[None]:
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, flags, 0o600)
+def _os_fd_lock(
+    path: Path, flags: int, mode: int | None = None
+) -> Iterator[None]:
+    fd = (
+        os.open(path, flags, mode) if mode is not None else os.open(path, flags)
+    )
     locked = False
     try:
         _acquire_os_lock(fd)
@@ -148,14 +146,29 @@ def _os_file_lock(lock_path: Path) -> Iterator[None]:
 def artifact_lock(zip_path: Path | str) -> Iterator[None]:
     """Serialize access to an artifact ZIP and its sibling descriptor.
 
-    Lock files live in a per-user temp directory and are never unlinked:
-    unlinking a lock file while another process waits on ``flock`` creates a
-    POSIX inode race, and keeping lock files outside ``zip_path.parent`` avoids
-    polluting artifact directories or failing on read-only parent directories.
+    On POSIX, acquires ``flock`` on a read-only descriptor of the canonical
+    destination directory (``O_RDONLY | O_DIRECTORY``), creating zero lock
+    files, working on read-only directories, and staying independent of
+    ``TMPDIR``. On Windows (non-POSIX), falls back to a non-unlinked ``0o600``
+    lock file under the per-user temp lock directory via ``msvcrt.locking``.
     """
-    key = _artifact_lock_key(zip_path)
+    use_posix = os.name == "posix" and _fcntl is not None
+    if not use_posix and _msvcrt is None:
+        raise OSError(_NO_LOCK_BACKEND_MSG)
+    resolved = Path(zip_path).resolve()
+    if use_posix:
+        parent = resolved.parent
+        key = os.path.normcase(str(parent))
+        with _thread_key_lock(key):
+            if not parent.is_dir():
+                parent.mkdir(parents=True, exist_ok=True)
+            with _os_fd_lock(parent, os.O_RDONLY | os.O_DIRECTORY):
+                yield
+        return
+    key = os.path.normcase(str(resolved))
     lock_name = f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     with _thread_key_lock(key):
         lock_path = _artifact_lock_dir() / lock_name
-        with _os_file_lock(lock_path):
+        with _os_fd_lock(lock_path, flags, 0o600):
             yield

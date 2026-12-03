@@ -65,20 +65,13 @@ _BUILD_HINT = (
 )
 
 
+_NONE_FIELDS = "app_dir app_name deployment app_version version_name version_description env_file"
 _DEFAULT_NS: dict[str, Any] = {
-    "app_dir": None,
+    **dict.fromkeys(_NONE_FIELDS.split()),
+    **dict.fromkeys(("overwrite", "create_version", "patch"), False),
     "to": "my-app-display-name",
-    "app_name": None,
     "project_id": "test-proj",
     "location": "us",
-    "overwrite": False,
-    "create_version": False,
-    "deployment": None,
-    "app_version": None,
-    "version_name": None,
-    "version_description": None,
-    "patch": False,
-    "env_file": None,
 }
 
 
@@ -139,14 +132,10 @@ def _make_built_app_dir(tmp_path: Path) -> Path:
         "  - name: ENV\n    schema: {type: STRING, default: '$env_var'}\n",
         encoding="utf-8",
     )
-    env = {
-        "app": {
-            "variableDeclarations": [
-                {"name": "ENV", "schema": {"default": "prod"}}
-            ]
-        }
-    }
-    (app_dir / "environment.json").write_text(json.dumps(env), encoding="utf-8")
+    (app_dir / "environment.json").write_text(
+        '{"app":{"variableDeclarations":[{"name":"ENV","schema":{"default":"prod"}}]}}',
+        encoding="utf-8",
+    )
     return app_dir
 
 
@@ -256,22 +245,24 @@ def _scenario_corrupted_descriptor(tmp_path: Path) -> argparse.Namespace:
 
 
 _INVALID_ARCHIVE_CASES = [
-    (
+    pytest.param(
         lambda p: _archive_ns(_make_archive_pair(p, override_sha="0" * 64)[0]),
         "SHA-256 mismatch",
+        id="sha256_mismatch",
     ),
-    (
+    pytest.param(
         lambda p: _archive_ns(_make_archive_pair(p, write_descriptor=False)[0]),
         "Artifact descriptor not found",
+        id="missing_descriptor",
     ),
-    (_scenario_corrupted_descriptor, "Expecting"),
-    (lambda p: _archive_ns(p / "does_not_exist.zip"), "Archive file not found"),
-]
-_INVALID_ARCHIVE_IDS = [
-    "sha256_mismatch",
-    "missing_descriptor",
-    "corrupted_descriptor",
-    "missing_archive",
+    pytest.param(
+        _scenario_corrupted_descriptor, "Expecting", id="corrupted_descriptor"
+    ),
+    pytest.param(
+        lambda p: _archive_ns(p / "does_not_exist.zip"),
+        "Archive file not found",
+        id="missing_archive",
+    ),
 ]
 
 
@@ -281,10 +272,8 @@ def test_push_archive_uploads_verbatim_bytes_without_yaml_parsing(
     zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
 
-    def _forbid_yaml(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError(
-            "YAML loader must not be called for --archive push"
-        )
+    def _forbid_yaml(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("YAML loader must not be called for --archive")
 
     monkeypatch.setattr(yaml, "safe_load", _forbid_yaml)
     monkeypatch.setattr(yaml, "load", _forbid_yaml)
@@ -298,9 +287,7 @@ def test_push_archive_uploads_verbatim_bytes_without_yaml_parsing(
 
 
 @pytest.mark.parametrize(
-    ("setup_args", "expected_fragment"),
-    _INVALID_ARCHIVE_CASES,
-    ids=_INVALID_ARCHIVE_IDS,
+    ("setup_args", "expected_fragment"), _INVALID_ARCHIVE_CASES
 )
 def test_prepare_and_app_push_reject_invalid_archive_before_api(
     tmp_path: Path,
@@ -608,14 +595,12 @@ def test_app_push_archive_persists_version_when_deployment_pin_fails(
         app_mod.app_push(args)
     assert exc_info.value.code == 1
     out = capsys.readouterr().out
-    assert all(
-        s in out
-        for s in (
-            "Failed to push app:",
-            f"Uploaded archive to {_APP_NAME}",
-            expected_msg,
-        )
-    )
+    for part in (
+        "Failed to push app:",
+        f"Uploaded archive to {_APP_NAME}",
+        expected_msg,
+    ):
+        assert part in out
     assert len(dep_calls) == 1
     persisted = ArtifactDescriptor.load_json(desc_path)
     assert (persisted.app_version, persisted.deployment) == (_V1, None)
@@ -704,21 +689,18 @@ def _rej(cid: str, expected: str, **opts: Any) -> Any:
 
 
 def _bad_dep(cid: str, dep: str, **opts: Any) -> Any:
-    base: dict[str, Any] = {
-        "to": _DISP,
-        "create_version": True,
-        "deployment": dep,
-    }
-    return pytest.param("Invalid --deployment", {**base, **opts}, id=cid)
+    opts = {"to": _DISP, "create_version": True, "deployment": dep, **opts}
+    return pytest.param("Invalid --deployment", opts, id=cid)
 
 
 def _bad_ver(cid: str, expected: str, ver: str, **opts: Any) -> Any:
-    base: dict[str, Any] = {
+    opts = {
         "to": _APP_NAME,
         "deployment": "prod-web",
         "app_version": ver,
+        **opts,
     }
-    return pytest.param(expected, {**base, **opts}, id=cid)
+    return pytest.param(expected, opts, id=cid)
 
 
 _DEP_ARCH = "--deployment requires --archive"
@@ -738,6 +720,12 @@ _BOTH_OPTS: dict[str, Any] = {
 _NO_ARCH: dict[str, Any] = {"use_archive": False, "with_plain_app": True}
 _CV_DEP: dict[str, Any] = {"create_version": True, "deployment": _DEP_FULL}
 _PW_V1: dict[str, Any] = {"deployment": "prod-web", "desc_ver": _V1}
+_NO_CV: dict[str, Any] = {"desc_ver": _V1, "create_version": False}
+_PATCH_NO_ARCH: dict[str, Any] = {
+    "use_archive": False,
+    "to": _APP_NAME,
+    "patch": True,
+}
 
 _PRE_API_REJECTION_CASES: list[Any] = [
     _rej(
@@ -745,13 +733,8 @@ _PRE_API_REJECTION_CASES: list[Any] = [
     ),
     _rej("dep_empty", "non-empty", deployment="", desc_ver=_V1),
     _rej("dep_ws", "non-empty", deployment="   ", desc_ver=_V1),
-    _bad_dep(
-        "dep_trail",
-        f"{_APP_NAME}/deployments/",
-        desc_ver=_V1,
-        create_version=False,
-    ),
-    _bad_dep("dep_slash", "/", desc_ver=_V1, create_version=False),
+    _bad_dep("dep_trail", f"{_APP_NAME}/deployments/", **_NO_CV),
+    _bad_dep("dep_slash", "/", **_NO_CV),
     _rej("dep_no_arch", _DEP_ARCH, deployment="prod-web", **_NO_ARCH),
     _rej("dep_empty_no_arch", _DEP_ARCH, deployment="", **_NO_ARCH),
     _rej(
@@ -783,14 +766,7 @@ _PRE_API_REJECTION_CASES: list[Any] = [
         "cross_dep_app", _DIFF_ERR, to=None, app_name=_OTHER_APP_NAME, **_CV_DEP
     ),
     _rej("patch_arch", _PATCH_ERR, to=_APP_NAME, patch=True),
-    _rej(
-        "patch_dep",
-        _PATCH_ERR,
-        use_archive=False,
-        to=_APP_NAME,
-        deployment="prod-web",
-        patch=True,
-    ),
+    _rej("patch_dep", _PATCH_ERR, deployment="prod-web", **_PATCH_NO_ARCH),
     _rej("arch_env_file", _ENV_ARCH_ERR, to=_APP_NAME, use_env_file=True),
     _bad_ver("ver_dep_no_arch", _DEP_ARCH, _V1, use_archive=False),
     _bad_ver("ver_no_arch", _VER_ARCH, _V1, use_archive=False, deployment=None),
@@ -1057,10 +1033,7 @@ def test_push_archive_prints_descriptor_member_before_upload(
         zip_path, client, _archive_ns(zip_path, to=_APP_NAME)
     )
     out = capsys.readouterr().out
-    expected_member_line = (
-        f"Archive member: profile=brand_a, channel=WEB, env=prod "
-        f"(target: {_APP_NAME})"
-    )
+    expected_member_line = f"Archive member: profile=brand_a, channel=WEB, env=prod (target: {_APP_NAME})"
     assert expected_member_line in out
     assert out.index(expected_member_line) < out.index("Uploading to CES...")
 
@@ -1133,14 +1106,12 @@ def test_slow_push_skips_clobbering_concurrent_disk_changes(
     _prepare_and_push_archive(zip_path, client1, args)
 
     err = capsys.readouterr().err
-    assert all(
-        s in err
-        for s in (
-            "changed on disk during push",
-            f"app_version={_V1}",
-            "deployment=None",
-        )
-    )
+    for part in (
+        "changed on disk during push",
+        f"app_version={_V1}",
+        "deployment=None",
+    ):
+        assert part in err
     assert expected[0] != r1_desc
     assert (expected[0].zip_sha256 == r1_desc.zip_sha256) == (
         concurrent_change == "metadata"
@@ -1228,26 +1199,25 @@ def _run_serialized_pair(
         return f1.result(timeout=10.0), f2.result(timeout=10.0)
 
 
-def _record_on_call(
-    monkeypatch: pytest.MonkeyPatch,
-    obj: Any,
-    attr: str,
-    role: threading.local,
-    tag: str,
-    label: str,
-    events: list[str],
-) -> threading.Event:
-    hit = threading.Event()
-    orig = getattr(obj, attr)
+def _make_recorder(
+    mp: pytest.MonkeyPatch, role: threading.local
+) -> Callable[[Any, str, str, str, list[str]], threading.Event]:
+    def _record(
+        obj: Any, attr: str, tag: str, label: str, events: list[str]
+    ) -> threading.Event:
+        hit = threading.Event()
+        orig = getattr(obj, attr)
 
-    def _wrapped(*args: Any, **kwargs: Any) -> Any:
-        if getattr(role, "name", "") == tag:
-            hit.set()
-            events.append(label)
-        return orig(*args, **kwargs)
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            if getattr(role, "name", "") == tag:
+                hit.set()
+                events.append(label)
+            return orig(*args, **kwargs)
 
-    monkeypatch.setattr(obj, attr, _wrapped)
-    return hit
+        mp.setattr(obj, attr, _wrapped)
+        return hit
+
+    return _record
 
 
 def _assert_r2_final_state(
@@ -1270,14 +1240,9 @@ def test_concurrent_push_and_packager_window_a_save_toctou(
     role, events = threading.local(), []
     in_save, allow_save = threading.Event(), threading.Event()
     pkg_wait = _signal_on_lock(monkeypatch, packaging_mod, role, "pkg")
-    pkg_in_zip = _record_on_call(
-        monkeypatch,
-        packaging_mod,
-        "_write_deterministic_zip",
-        role,
-        "pkg",
-        "pkg_zip",
-        events,
+    rec = _make_recorder(monkeypatch, role)
+    pkg_in_zip = rec(
+        packaging_mod, "_write_deterministic_zip", "pkg", "pkg_zip", events
     )
     orig_save = ArtifactDescriptor.save_json
 
@@ -1325,39 +1290,30 @@ def test_concurrent_push_and_packager_window_b_persist_blocks_on_publish(
         monkeypatch, role, events
     )
     push_wait = _signal_on_lock(monkeypatch, archive_push, role, "push")
-    push_checked = _record_on_call(
-        monkeypatch,
+    rec = _make_recorder(monkeypatch, role)
+    push_checked = rec(
         archive_push,
         "_descriptor_changed_on_disk",
-        role,
         "push",
         "push_check",
         events,
     )
-    _record_on_call(
-        monkeypatch,
-        ArtifactDescriptor,
-        "save_json",
-        role,
-        "push",
-        "save",
-        push_saves,
-    )
+    rec(ArtifactDescriptor, "save_json", "push", "save", push_saves)
     (app_dir / "app.yaml").write_text("displayName: R2\n", encoding="utf-8")
+
+    def _run_push() -> str | None:
+        return archive_push.push_archive(
+            prepared,
+            client,
+            target_app_name=_APP_NAME,
+            identifier=_APP_NAME,
+            args=args,
+        )
 
     r_pkg, r_push = _run_serialized_pair(
         role,
         ("pkg", lambda: package_app_archive(app_dir, zip_path)),
-        (
-            "push",
-            lambda: archive_push.push_archive(
-                prepared,
-                client,
-                target_app_name=_APP_NAME,
-                identifier=_APP_NAME,
-                args=args,
-            ),
-        ),
+        ("push", _run_push),
         first_paused=wrote_zip,
         release_first=allow_desc,
         second_waiting=push_wait,
@@ -1382,14 +1338,9 @@ def test_concurrent_load_verified_archive_window_c_blocks_on_publish(
         monkeypatch, role, events
     )
     loader_wait = _signal_on_lock(monkeypatch, archive_push, role, "loader")
-    loader_read = _record_on_call(
-        monkeypatch,
-        ArtifactDescriptor,
-        "load_json",
-        role,
-        "loader",
-        "loader_read",
-        events,
+    rec = _make_recorder(monkeypatch, role)
+    loader_read = rec(
+        ArtifactDescriptor, "load_json", "loader", "loader_read", events
     )
     (app_dir / "app.yaml").write_text("displayName: R2\n", encoding="utf-8")
 
@@ -1414,14 +1365,6 @@ def _chmod_zero(zip_path: Path, _desc_path: Path) -> None:
     os.chmod(zip_path, 0o000)
 
 
-def _delete_zip(zip_path: Path, _desc_path: Path) -> None:
-    zip_path.unlink()
-
-
-def _corrupt_desc(_zip_path: Path, desc_path: Path) -> None:
-    desc_path.write_text("{corrupt", encoding="utf-8")
-
-
 def _make_mutating_versions_cls(
     base_cls: type[Any], on_create: Callable[[], None]
 ) -> type[Any]:
@@ -1440,16 +1383,22 @@ def _make_mutating_versions_cls(
 @pytest.mark.parametrize(
     ("mutate", "deployment", "expected_extra", "check_seed"),
     [
-        (_chmod_zero, None, "", True),
-        (_delete_zip, None, "", True),
-        (_corrupt_desc, None, "", False),
-        (_delete_zip, "prod-web", "deployment pin failed", True),
-    ],
-    ids=[
-        "zip_permission_error",
-        "zip_deleted",
-        "desc_corrupt_json",
-        "pin_error_combined_with_zip_deleted",
+        pytest.param(_chmod_zero, None, "", True, id="zip_permission_error"),
+        pytest.param(lambda z, _: z.unlink(), None, "", True, id="zip_deleted"),
+        pytest.param(
+            lambda _, d: d.write_text("{corrupt", encoding="utf-8"),
+            None,
+            "",
+            False,
+            id="desc_corrupt_json",
+        ),
+        pytest.param(
+            lambda z, _: z.unlink(),
+            "prod-web",
+            "deployment pin failed",
+            True,
+            id="pin_error_combined_with_zip_deleted",
+        ),
     ],
 )
 def test_app_push_fails_loudly_on_local_read_error_after_create_version(
