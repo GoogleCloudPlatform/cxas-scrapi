@@ -168,9 +168,9 @@ def _inspect_resource_entry(
     entry_ident = read_entry_identities(
         cfg, renderer, col, allow_token_error=bool(raw_matched)
     )
-    if entry_ident is None and is_flat:
+    if entry_ident is None:
         return None
-    r_ids, ident = entry_ident if entry_ident is not None else (set(), None)
+    r_ids, ident = entry_ident
     if ident is None:
         all_ids, matched, surviving = raw_ids, raw_matched, set()
     else:
