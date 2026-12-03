@@ -2909,8 +2909,18 @@ def get_parser() -> argparse.ArgumentParser:
         parser_push.add_argument(
             "--deployment",
             help=(
-                "Deployment resource name or ID to pin to the concrete "
-                "app_version after uploading --archive."
+                "Deployment resource name or ID to pin after uploading "
+                "--archive to the created version (--create-version), an "
+                "explicit --app-version, or the app_version recorded in "
+                ".artifact.json."
+            ),
+        )
+        parser_push.add_argument(
+            "--app-version",
+            help=(
+                "Explicit concrete AppVersion resource name "
+                "('<app>/versions/<id>') to pin with --deployment when "
+                "pushing --archive (avoids relying on descriptor state)."
             ),
         )
     parser_push.set_defaults(func=app_push)

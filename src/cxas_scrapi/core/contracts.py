@@ -24,6 +24,7 @@ import contextlib
 import enum
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
+_DEFAULT_FILE_MODE = 0o644
 
 
 @contextlib.contextmanager
@@ -50,6 +52,12 @@ def atomic_write_target(target: Path) -> Iterator[Path]:
     tmp_path = Path(tmp_name)
     try:
         yield tmp_path
+        mode = (
+            stat.S_IMODE(target.stat().st_mode)
+            if target.exists() and not target.is_symlink()
+            else _DEFAULT_FILE_MODE
+        )
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, target)
     except BaseException:
         with contextlib.suppress(OSError):

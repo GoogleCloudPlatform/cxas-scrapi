@@ -20,6 +20,7 @@ import ast
 import json
 import operator
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -381,3 +382,20 @@ def test_atomic_write_target_replaces_atomically_and_cleans_up_on_error(
 
     assert target.read_text(encoding="utf-8") == "v1"
     assert sorted(target.parent.iterdir()) == [target]
+
+
+def test_atomic_write_target_sets_default_mode_and_preserves_existing_mode(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "artifact.json"
+    with atomic_write_target(target) as tmp:
+        tmp.write_text("initial", encoding="utf-8")
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    os.chmod(target, 0o640)
+    with atomic_write_target(target) as tmp:
+        tmp.write_text("updated", encoding="utf-8")
+
+    assert target.read_text(encoding="utf-8") == "updated"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640

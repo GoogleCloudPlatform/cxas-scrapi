@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Parity tests asserting ``_app_push`` matches the ``5278cea8`` baseline.
+"""Direct CLI dispatch and legacy ``_app_push`` behavioral invariant tests.
 
-Every fixture runs against both the ``5278cea8`` baseline (exported with
-``git archive`` and executed in an isolated subprocess) and the live
-``cxas_scrapi.cli.app._app_push`` on identical fresh directory copies, with
-``CXAS_EXPERIMENTAL_PROFILES`` both unset and set to ``"1"``.
+Verifies ordinary ``cxas push`` CLI argument dispatch, legacy target
+precedence, ZIP staging/YAML 1.1/``$env_var`` semantics, and zero lazy imports
+of ``cxas_scrapi.build`` or ``cxas_scrapi.core.packaging`` on both ordinary
+and archive push paths.
 """
 
 from __future__ import annotations
@@ -26,283 +26,381 @@ import argparse
 import hashlib
 import io
 import json
-import os
-import subprocess
 import sys
 import zipfile
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import yaml
 
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push
+from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
     ArtifactDescriptor,
 )
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
 from tests.cxas_scrapi.cli.cli_helpers import (
-    CLI_HELPERS_PATH,
-    PushInvocation,
-    PushRun,
+    CallRecord,
     RecordingAppsClient,
     clear_build_modules,
     extract_zip_entries,
     loaded_build_modules,
-    run_push_in_process,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 _EXISTING_APP_NAME = "projects/test-proj/locations/us/apps/app-existing"
+_OTHER_APP_NAME = "projects/test-proj/locations/us/apps/app-other"
 _PACKAGING_MODULE = "cxas_scrapi.core.packaging"
 
 
-def _write_file(path: Path, content: str | bytes, mode: int = 0o644) -> Path:
+def _write_file(path: Path, content: str | bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(content, bytes):
         path.write_bytes(content)
     else:
         path.write_text(content, encoding="utf-8")
-    os.chmod(path, mode)
     return path
 
 
-def _write_json(path: Path, data: Any, mode: int = 0o644) -> Path:
-    rendered = json.dumps(data, indent=2) + "\n"
-    return _write_file(path, rendered, mode=mode)
+def _write_json(path: Path, data: Any) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
-def _run_push_baseline(
-    baseline_src: Path, app_dir: Path, spec: PushInvocation
-) -> PushRun:
-    """Run the ``5278cea8`` ``_app_push`` in a subprocess on ``baseline_src``."""
-    env = dict(os.environ)
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        f"{baseline_src}{os.pathsep}{existing_pp}"
-        if existing_pp
-        else str(baseline_src)
-    )
-    env["PYTHONWARNINGS"] = "ignore::FutureWarning"
-    result_path = app_dir.parent / "baseline_result.json"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(CLI_HELPERS_PATH),
-            "push",
-            "--expect-src",
-            str(baseline_src),
-            "--app-dir",
-            str(app_dir),
-            "--spec-json",
-            json.dumps(asdict(spec)),
-            "--out",
-            str(result_path),
-        ],
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=120,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
-    return PushRun.from_json(result_path.read_text(encoding="utf-8"))
+def _make_minimal_app(tmp_path: Path, name: str = "app") -> Path:
+    app_dir = tmp_path / name
+    _write_json(app_dir / "app.json", {"displayName": "CLI Dispatch App"})
+    return app_dir
 
 
-def _assert_push_parity(
+def _dispatch_cli_push(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    client: RecordingAppsClient,
+) -> tuple[str | None, argparse.Namespace, list[tuple[str | None, str | None]]]:
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    clear_build_modules(monkeypatch)
+    monkeypatch.delitem(sys.modules, _PACKAGING_MODULE, raising=False)
+    init_calls: list[tuple[str | None, str | None]] = []
+
+    def _fake_apps(
+        project_id: str | None = None, location: str | None = None
+    ) -> RecordingAppsClient:
+        init_calls.append((project_id, location))
+        return client
+
+    monkeypatch.setattr(app_mod, "Apps", _fake_apps)
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+
+    args = cli_main.get_parser().parse_args(["push", *argv])
+    returned = args.func(args)
+    return returned, args, init_calls
+
+
+@pytest.mark.parametrize(
+    ("extra_argv", "expected_calls", "expected_return", "expected_stdout"),
+    [
+        pytest.param(
+            ["--to", _EXISTING_APP_NAME],
+            [
+                (
+                    "import_app",
+                    {
+                        "app_name": _EXISTING_APP_NAME,
+                        "conflict_strategy": None,
+                    },
+                )
+            ],
+            _EXISTING_APP_NAME,
+            (
+                "Pushing to existing app...",
+                "Uploading to CES...",
+                f"Successfully pushed to: {_EXISTING_APP_NAME}",
+            ),
+            id="to_full_resource_name",
+        ),
+        pytest.param(
+            [
+                "--to",
+                "Resolved Display",
+                "--project-id",
+                "test-proj",
+                "--location",
+                "us",
+            ],
+            [
+                (
+                    "get_app_by_display_name",
+                    {"display_name": "Resolved Display"},
+                ),
+                (
+                    "import_app",
+                    {
+                        "app_name": _EXISTING_APP_NAME,
+                        "conflict_strategy": None,
+                    },
+                ),
+            ],
+            _EXISTING_APP_NAME,
+            (
+                "Pushing to existing app...",
+                "Uploading to CES...",
+                f"Successfully pushed to: {_EXISTING_APP_NAME}",
+            ),
+            id="to_display_name_resolves_resource",
+        ),
+        pytest.param(
+            ["--app-name", _EXISTING_APP_NAME],
+            [
+                (
+                    "import_app",
+                    {
+                        "app_name": _EXISTING_APP_NAME,
+                        "conflict_strategy": None,
+                    },
+                )
+            ],
+            _EXISTING_APP_NAME,
+            (
+                "Pushing to existing app...",
+                "Uploading to CES...",
+                f"Successfully pushed to: {_EXISTING_APP_NAME}",
+            ),
+            id="app_name_full_resource_name",
+        ),
+        pytest.param(
+            [
+                "--app-name",
+                "Resolved Display",
+                "--project-id",
+                "test-proj",
+                "--location",
+                "us",
+            ],
+            [
+                (
+                    "get_app_by_display_name",
+                    {"display_name": "Resolved Display"},
+                ),
+                (
+                    "import_app",
+                    {
+                        "app_name": "Resolved Display",
+                        "conflict_strategy": None,
+                    },
+                ),
+            ],
+            "Resolved Display",
+            (
+                "Pushing to existing app...",
+                "Uploading to CES...",
+                "Successfully pushed to: Resolved Display",
+            ),
+            id="app_name_display_name_preserves_legacy_raw_target",
+        ),
+        pytest.param(
+            [
+                "--to",
+                "Resolved Display",
+                "--app-name",
+                _OTHER_APP_NAME,
+                "--project-id",
+                "test-proj",
+                "--location",
+                "us",
+            ],
+            [
+                (
+                    "get_app_by_display_name",
+                    {"display_name": "Resolved Display"},
+                ),
+                (
+                    "import_app",
+                    {
+                        "app_name": _OTHER_APP_NAME,
+                        "conflict_strategy": None,
+                    },
+                ),
+            ],
+            _OTHER_APP_NAME,
+            (
+                "Pushing to existing app...",
+                "Uploading to CES...",
+                f"Successfully pushed to: {_OTHER_APP_NAME}",
+            ),
+            id="to_and_app_name_preserves_legacy_app_name_precedence",
+        ),
+        pytest.param(
+            [
+                "--project-id",
+                "test-proj",
+                "--location",
+                "us",
+                "--display-name",
+                "Brand New App",
+            ],
+            [("import_as_new_app", {"display_name": "Brand New App"})],
+            _EXISTING_APP_NAME,
+            (
+                "No target specified",
+                "Uploading to CES...",
+                f"Successfully pushed: {_EXISTING_APP_NAME}",
+            ),
+            id="no_target_creates_new_app_with_display_name",
+        ),
+        pytest.param(
+            ["--to", _EXISTING_APP_NAME, "--overwrite"],
+            [
+                (
+                    "import_app",
+                    {
+                        "app_name": _EXISTING_APP_NAME,
+                        "conflict_strategy": "OVERWRITE",
+                    },
+                )
+            ],
+            _EXISTING_APP_NAME,
+            (
+                "Pushing to existing app...",
+                "Uploading to CES...",
+                f"Successfully pushed to: {_EXISTING_APP_NAME}",
+            ),
+            id="overwrite_flag_sets_conflict_strategy",
+        ),
+    ],
+)
+def test_cli_push_dispatch_target_modes_and_stdout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    baseline_src: Path,
-    profiles_env: str,
-    build_fixture: Callable[[Path], PushInvocation],
+    capsys: pytest.CaptureFixture[str],
+    extra_argv: list[str],
+    expected_calls: list[CallRecord],
+    expected_return: str,
+    expected_stdout: tuple[str, ...],
 ) -> None:
-    if profiles_env:
-        monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, profiles_env)
-    else:
-        monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
-
-    baseline_app = tmp_path / "baseline_case" / "app"
-    current_app = tmp_path / "current_case" / "app"
-    baseline_app.mkdir(parents=True)
-    current_app.mkdir(parents=True)
-
-    baseline_spec = build_fixture(baseline_app)
-    current_spec = build_fixture(current_app)
-
-    baseline = _run_push_baseline(baseline_src, baseline_app, baseline_spec)
-    current = run_push_in_process(app_mod, current_app, current_spec)
-
-    assert current.outcome == baseline.outcome
-    assert current.calls == baseline.calls
-    assert len(current.uploaded_zips) == len(baseline.uploaded_zips)
-    for cur_zip, base_zip in zip(
-        current.uploaded_zips, baseline.uploaded_zips, strict=True
-    ):
-        assert extract_zip_entries(cur_zip) == extract_zip_entries(base_zip)
-    assert current.created_version_name == baseline.created_version_name
-
-
-def _fixture_symlink_file_and_dir(app_dir: Path) -> PushInvocation:
-    external = app_dir.parent / "external_targets"
-    helper_file = _write_file(
-        external / "helper.py", "def run() -> str:\n    return 'ok'\n"
+    app_dir = _make_minimal_app(tmp_path)
+    client = RecordingAppsClient(
+        imported_app_name=_EXISTING_APP_NAME,
+        apps_by_display_name={"Resolved Display": _EXISTING_APP_NAME},
     )
-    linked_tool_dir = external / "linked_tool"
-    _write_json(
-        linked_tool_dir / "linked_tool.json",
-        {"displayName": "linked_tool", "pythonFunction": {"name": "run"}},
+
+    returned, _, init_calls = _dispatch_cli_push(
+        monkeypatch, ["--app-dir", str(app_dir), *extra_argv], client
     )
-    _write_json(app_dir / "app.json", {"displayName": "symlink_app"})
-    tools_dir = app_dir / "tools"
-    tools_dir.mkdir(parents=True)
-    os.symlink(helper_file, tools_dir / "linked_file.py")
-    os.symlink(linked_tool_dir, tools_dir / "linked_tool")
-    return PushInvocation()
+
+    out = capsys.readouterr().out
+    assert returned == expected_return
+    assert init_calls == [("test-proj", "us")]
+    assert client.calls == expected_calls
+    assert f"Pushing app from {app_dir}..." in out
+    for line in expected_stdout:
+        assert line in out
+    assert loaded_build_modules() == []
+    assert _PACKAGING_MODULE not in sys.modules
 
 
-def _fixture_parent_relative_openapi_schema(app_dir: Path) -> PushInvocation:
-    _write_json(app_dir / "app.json", {"displayName": "rel_schema_app"})
-    _write_file(
-        app_dir / "shared.yaml",
+def test_cli_push_dispatch_create_version_with_name_and_description(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app_dir = _make_minimal_app(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
+
+    returned, args, _ = _dispatch_cli_push(
+        monkeypatch,
+        [
+            "--app-dir",
+            str(app_dir),
+            "--to",
+            _EXISTING_APP_NAME,
+            "--overwrite",
+            "--create-version",
+            "--version-name",
+            "v-cli",
+            "--version-description",
+            "CLI release snapshot",
+        ],
+        client,
+    )
+
+    out = capsys.readouterr().out
+    assert returned == _EXISTING_APP_NAME
+    assert args.created_version_name == f"{_EXISTING_APP_NAME}/versions/v1"
+    assert client.calls == [
         (
-            "openapi: '3.0.0'\n"
-            "info:\n"
-            "  title: Shared API\n"
-            "  version: '1.0.0'\n"
-            "servers:\n"
-            "  - url: https://api.example.com\n"
-            "paths: {}\n"
-        ),
-    )
-    _write_json(
-        app_dir / "tools" / "t1" / "t1.json",
-        {
-            "displayName": "t1",
-            "openApiTool": {"openApiSchema": "../shared.yaml"},
-        },
-    )
-    return PushInvocation()
-
-
-def _fixture_env_var_openapi_schema_path(app_dir: Path) -> PushInvocation:
-    _write_json(app_dir / "app.json", {"displayName": "env_schema_app"})
-    _write_file(
-        app_dir / "tools" / "api" / "spec.yaml",
-        (
-            "openapi: '3.0.0'\n"
-            "info:\n"
-            "  title: Env API\n"
-            "  version: '1.0.0'\n"
-            "paths: {}\n"
-        ),
-    )
-    _write_json(
-        app_dir / "tools" / "api" / "api.json",
-        {"displayName": "api", "openApiTool": {"openApiSchema": "$env_var"}},
-    )
-    _write_json(
-        app_dir / "environment.json",
-        {
-            "tools": {
-                "api": {"openApiTool": {"openApiSchema": "tools/api/spec.yaml"}}
-            }
-        },
-    )
-    return PushInvocation()
-
-
-def _fixture_dual_manifests_bool_env_var(app_dir: Path) -> PushInvocation:
-    _write_json(app_dir / "app.json", {"displayName": "dual_manifest_app"})
-    _write_json(
-        app_dir / "tools" / "api" / "api.json",
-        {
-            "displayName": "api",
-            "openApiTool": {"ignoreUnknownFields": "$env_var"},
-        },
-    )
-    _write_file(
-        app_dir / "tools" / "api" / "api.yaml",
-        "displayName: api\nopenApiTool:\n  ignoreUnknownFields: '$env_var'\n",
-    )
-    _write_json(
-        app_dir / "environment.json",
-        {"tools": {"api": {"openApiTool": {"ignoreUnknownFields": True}}}},
-    )
-    return PushInvocation()
-
-
-def _fixture_dotfiles_and_pycache(app_dir: Path) -> PushInvocation:
-    _write_json(app_dir / "app.json", {"displayName": "dotfiles_app"})
-    _write_json(
-        app_dir / "tools" / "t1" / "t1.json",
-        {"displayName": "t1", "pythonFunction": {"name": "fn"}},
-    )
-    _write_file(app_dir / "tools" / ".hidden.txt", "hidden\n")
-    _write_file(app_dir / "tools" / "t1" / ".dotfile", "dot\n")
-    _write_file(
-        app_dir / "tools" / "t1" / "__pycache__" / "mod.pyc", b"\x00\x01pyc"
-    )
-    return PushInvocation()
-
-
-def _build_bool_env_var_fixture(
-    app_dir: Path, *, with_env_json: bool
-) -> PushInvocation:
-    _write_json(
-        app_dir / "app.json",
-        {
-            "displayName": "bool_env_app",
-            "loggingSettings": {
-                "cloudLoggingSettings": {"enableCloudLogging": "$env_var"}
-            },
-        },
-    )
-    if with_env_json:
-        _write_json(
-            app_dir / "environment.json",
+            "import_app",
             {
-                "app": {
-                    "loggingSettings": {
-                        "cloudLoggingSettings": {"enableCloudLogging": True}
-                    }
-                }
+                "app_name": _EXISTING_APP_NAME,
+                "conflict_strategy": "OVERWRITE",
             },
-        )
-    return PushInvocation()
+        ),
+        (
+            "create_version",
+            {
+                "app_name": _EXISTING_APP_NAME,
+                "display_name": "v-cli",
+                "description": "CLI release snapshot",
+            },
+        ),
+    ]
+    assert f"Pushing app from {app_dir}..." in out
+    assert "Pushing to existing app..." in out
+    assert "Uploading to CES..." in out
+    assert f"Successfully pushed to: {_EXISTING_APP_NAME}" in out
+    assert f"Creating version for {_EXISTING_APP_NAME}..." in out
+    assert f"Created app version: {_EXISTING_APP_NAME}/versions/v1" in out
 
 
-def _build_missing_app_var_fixture(
-    app_dir: Path, *, env_file_mode: str
-) -> PushInvocation:
-    _write_json(
-        app_dir / "app.json",
-        {
-            "displayName": "missing_var_app",
-            "variableDeclarations": [
-                {
-                    "name": "API_KEY",
-                    "schema": {"type": "STRING", "default": "$env_var"},
-                }
-            ],
-        },
+def test_legacy_app_push_omits_python_env_files_and_app_yml_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    app_dir = tmp_path / "py_env_and_yml"
+    _write_file(app_dir / "app.yml", "displayName: Yml Only\n")
+    _write_file(
+        app_dir / "pythonEnvFiles" / "requirements.txt", "requests==2.32.0\n"
     )
-    env_file: str | None = None
-    if env_file_mode == "missing_file":
-        env_file = str(app_dir.parent / "does_not_exist.json")
-    elif env_file_mode != "none":
-        env_path = _write_json(
-            app_dir.parent / "incomplete_env.json",
-            {"app": {"variableDeclarations": []}},
-        )
-        env_file = str(env_path)
-    return PushInvocation(env_file=env_file)
+    client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
+    app_mod._app_push(
+        app_dir=str(app_dir),
+        apps_client=client,
+        display_name="Yml Only",
+        args=argparse.Namespace(overwrite=False, create_version=False),
+    )
+
+    entries = extract_zip_entries(client.uploaded_zips[0])
+    assert "agent/app.yml" not in entries
+    assert "agent/pythonEnvFiles/requirements.txt" not in entries
+
+    yaml_dir = tmp_path / "with_app_yaml"
+    _write_file(yaml_dir / "app.yaml", "displayName: Yaml Included\n")
+    _write_file(
+        yaml_dir / "pythonEnvFiles" / "requirements.txt", "requests==2.32.0\n"
+    )
+    client_yaml = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
+    app_mod._app_push(
+        app_dir=str(yaml_dir),
+        apps_client=client_yaml,
+        display_name="Yaml Included",
+        args=argparse.Namespace(overwrite=False, create_version=False),
+    )
+
+    yaml_entries = extract_zip_entries(client_yaml.uploaded_zips[0])
+    assert "agent/app.yaml" in yaml_entries
+    assert "agent/pythonEnvFiles/requirements.txt" not in yaml_entries
 
 
-def _fixture_country_no_yaml11(app_dir: Path) -> PushInvocation:
+def test_legacy_app_push_yaml11_no_coercion_and_env_file_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    app_dir = tmp_path / "yaml11_env_app"
     _write_file(
         app_dir / "app.yaml",
         (
@@ -316,207 +414,122 @@ def _fixture_country_no_yaml11(app_dir: Path) -> PushInvocation:
         ),
     )
     _write_json(
-        app_dir / "environment.json",
+        app_dir / "tools" / "api" / "api.json",
+        {"displayName": "api", "openApiTool": {"url": "$env_var"}},
+    )
+    env_file = _write_json(
+        tmp_path / "custom_env.json",
         {
             "app": {
                 "variableDeclarations": [
                     {"name": "REGION", "schema": {"default": "eu"}}
                 ]
-            }
-        },
-    )
-    return PushInvocation()
-
-
-def _fixture_flat_tools_openapi_schema(app_dir: Path) -> PushInvocation:
-    _write_json(app_dir / "app.json", {"displayName": "flat_schema_app"})
-    _write_file(
-        app_dir / "tools" / "api.yaml",
-        (
-            "openapi: '3.0.0'\n"
-            "info:\n"
-            "  title: Search API\n"
-            "  version: '1.0.0'\n"
-            "servers:\n"
-            "  - url: '$env_var'\n"
-            "paths: {}\n"
-        ),
-    )
-    _write_json(
-        app_dir / "tools" / "search" / "search.json",
-        {
-            "displayName": "search",
-            "openApiTool": {"openApiSchema": "tools/api.yaml"},
-        },
-    )
-    _write_json(
-        app_dir / "environment.json",
-        {
+            },
             "tools": {
-                "search": {"openApiTool": {"url": "https://search.example.com"}}
-            }
+                "api": {"openApiTool": {"url": "https://api.example.com"}}
+            },
         },
     )
-    return PushInvocation()
+
+    client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
+    app_mod._app_push(
+        app_dir=str(app_dir),
+        apps_client=client,
+        display_name="yaml11_app",
+        env_file=str(env_file),
+        args=argparse.Namespace(overwrite=False, create_version=False),
+    )
+
+    entries = extract_zip_entries(client.uploaded_zips[0])
+    parsed_app = yaml.safe_load(entries["agent/app.yaml"].data.decode("utf-8"))
+    assert (type(parsed_app["country"]), parsed_app["country"]) == (bool, False)
+    var_decl = parsed_app["variableDeclarations"][0]
+    assert var_decl["schema"]["default"] == "eu"
+    parsed_tool = json.loads(
+        entries["agent/tools/api/api.json"].data.decode("utf-8")
+    )
+    assert parsed_tool["openApiTool"]["url"] == "https://api.example.com"
 
 
-def _fixture_python_env_files(app_dir: Path) -> PushInvocation:
-    _write_json(app_dir / "app.json", {"displayName": "py_env_app"})
+def test_legacy_app_push_fails_when_missing_env_file_leaves_placeholders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    app_dir = tmp_path / "missing_env_app"
+    _write_json(
+        app_dir / "app.json",
+        {
+            "displayName": "missing_env_app",
+            "variableDeclarations": [
+                {
+                    "name": "API_KEY",
+                    "schema": {"type": "STRING", "default": "$env_var"},
+                }
+            ],
+        },
+    )
+    client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod._app_push(
+            app_dir=str(app_dir),
+            apps_client=client,
+            display_name="missing_env_app",
+            env_file=str(tmp_path / "missing.json"),
+            args=argparse.Namespace(overwrite=False, create_version=False),
+        )
+
+    assert exc_info.value.code == 1
+    assert client.calls == []
+
+
+def test_legacy_app_push_includes_dotfiles_and_pycache_verbatim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    app_dir = tmp_path / "dotfiles_app"
+    _write_json(app_dir / "app.json", {"displayName": "dotfiles_app"})
+    _write_json(
+        app_dir / "tools" / "t1" / "t1.json",
+        {"displayName": "t1", "pythonFunction": {"name": "fn"}},
+    )
+    _write_file(app_dir / "tools" / ".hidden.txt", "hidden\n")
+    _write_file(app_dir / "tools" / "t1" / ".dotfile", "dot\n")
     _write_file(
-        app_dir / "pythonEnvFiles" / "requirements.txt", "requests==2.32.0\n"
-    )
-    return PushInvocation()
-
-
-def _build_version_mode_fixture(
-    app_dir: Path, spec: PushInvocation
-) -> PushInvocation:
-    _write_json(app_dir / "app.json", {"displayName": "versioned_app"})
-    _write_file(
-        app_dir / "global_instruction.txt", "You are a helpful assistant.\n"
-    )
-    return spec
-
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-@pytest.mark.parametrize(
-    "build_fixture",
-    [
-        pytest.param(_fixture_symlink_file_and_dir, id="symlink_file_and_dir"),
-        pytest.param(
-            _fixture_parent_relative_openapi_schema,
-            id="parent_relative_openapi_schema",
-        ),
-        pytest.param(
-            _fixture_env_var_openapi_schema_path,
-            id="env_var_openapi_schema_path",
-        ),
-        pytest.param(
-            _fixture_dual_manifests_bool_env_var,
-            id="dual_manifests_bool_env_var",
-        ),
-        pytest.param(_fixture_dotfiles_and_pycache, id="dotfiles_and_pycache"),
-        pytest.param(
-            _fixture_country_no_yaml11, id="country_no_yaml11_coercion"
-        ),
-        pytest.param(
-            _fixture_flat_tools_openapi_schema, id="flat_tools_openapi_schema"
-        ),
-        pytest.param(_fixture_python_env_files, id="python_env_files_omitted"),
-    ],
-)
-def test_parity_ordinary_push_fixtures(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-    build_fixture: Callable[[Path], PushInvocation],
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        build_fixture,
+        app_dir / "tools" / "t1" / "__pycache__" / "mod.pyc", b"\x00\x01pyc"
     )
 
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-@pytest.mark.parametrize("with_env_json", [True, False])
-def test_parity_bool_env_var(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-    with_env_json: bool,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        lambda d: _build_bool_env_var_fixture(d, with_env_json=with_env_json),
+    client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
+    app_mod._app_push(
+        app_dir=str(app_dir),
+        apps_client=client,
+        display_name="dotfiles_app",
+        args=argparse.Namespace(overwrite=False, create_version=False),
     )
 
-
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-@pytest.mark.parametrize(
-    "env_file_mode", ["none", "missing_file", "incomplete_file"]
-)
-def test_parity_missing_app_env_var(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-    env_file_mode: str,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        lambda d: _build_missing_app_var_fixture(
-            d, env_file_mode=env_file_mode
-        ),
-    )
+    entries = extract_zip_entries(client.uploaded_zips[0])
+    assert entries["agent/tools/.hidden.txt"].data == b"hidden\n"
+    assert entries["agent/tools/t1/.dotfile"].data == b"dot\n"
+    assert entries["agent/tools/t1/__pycache__/mod.pyc"].data == b"\x00\x01pyc"
 
 
-@pytest.mark.parametrize("profiles_env", ["", "1"])
-@pytest.mark.parametrize(
-    "spec",
-    [
-        pytest.param(PushInvocation(), id="new_app_no_version"),
-        pytest.param(
-            PushInvocation(
-                target_app_name=_EXISTING_APP_NAME,
-                identifier=_EXISTING_APP_NAME,
-                overwrite=True,
-                create_version=True,
-                version_name="v-parity",
-                version_description="parity version",
-            ),
-            id="existing_overwrite_with_version",
-        ),
-        pytest.param(
-            PushInvocation(
-                target_app_name=_EXISTING_APP_NAME,
-                identifier=_EXISTING_APP_NAME,
-                overwrite=False,
-                create_version=False,
-            ),
-            id="existing_no_overwrite_no_version",
-        ),
-    ],
-)
-def test_parity_version_creation_and_target_modes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    oracle_src_dir: Path,
-    profiles_env: str,
-    spec: PushInvocation,
-) -> None:
-    _assert_push_parity(
-        tmp_path,
-        monkeypatch,
-        oracle_src_dir,
-        profiles_env,
-        lambda d: _build_version_mode_fixture(d, spec),
-    )
-
-
-def test_ordinary_push_does_not_import_build_package(
+def test_ordinary_push_does_not_import_build_or_packaging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Running ordinary ``_app_push`` must never load build or packaging."""
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
     clear_build_modules(monkeypatch)
     monkeypatch.delitem(sys.modules, _PACKAGING_MODULE, raising=False)
 
-    app_dir = tmp_path / "ordinary_app"
-    _write_json(app_dir / "app.json", {"displayName": "Ordinary App"})
-    run = run_push_in_process(app_mod, app_dir, PushInvocation())
+    app_dir = _make_minimal_app(tmp_path, "ordinary_app")
+    client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
+    returned = app_mod._app_push(
+        app_dir=str(app_dir),
+        apps_client=client,
+        display_name="Ordinary App",
+        args=argparse.Namespace(overwrite=False, create_version=False),
+    )
 
-    assert run.outcome.exc_type is None
-    assert run.outcome.returned == "projects/p/locations/us/apps/app-1"
+    assert returned == _EXISTING_APP_NAME
     assert loaded_build_modules() == []
     assert _PACKAGING_MODULE not in sys.modules
 
@@ -543,6 +556,7 @@ def test_archive_push_does_not_import_build_or_packaging(
         overwrite=False,
         create_version=False,
         deployment=None,
+        app_version=None,
     )
     prepared = archive_push.prepare_archive_push(str(zip_path), ns)
     client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)

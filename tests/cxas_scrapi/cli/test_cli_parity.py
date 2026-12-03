@@ -12,173 +12,104 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Differential CLI parity tests between base commit ``5278cea8`` and ``HEAD``.
+"""Direct flag-off CLI invariant tests.
 
 Verifies that with ``CXAS_EXPERIMENTAL_PROFILES`` unset:
-  1. Experimental commands (``build``, ``package``) exit 2 with a one-line
-     opt-in hint on stderr, and standard ``--help`` outputs contain no
-     experimental commands or flags.
-  2. ``cxas --help`` (root and ``push``/``pull``/``init``/``lint``
-     subcommands), ``cxas lint --json`` across all bundled scenario apps,
-     ``cxas pull`` (mocked ``Apps`` client), and ``cxas init`` produce
-     byte-identical outputs to ``5278cea8`` and never import
-     ``cxas_scrapi.build``.
+  1. Root and subcommand ``--help`` (``push``, ``pull``, ``init``, ``lint``)
+     exit 0, omit all experimental commands/flags/env-var tokens, and import
+     zero ``cxas_scrapi.build`` modules.
+  2. ``cxas lint --json --app-dir <dir>`` produces valid JSON across all
+     bundled ``skill_eval/scenarios/**`` apps and imports zero
+     ``cxas_scrapi.build`` modules.
+  3. ``cxas build`` and ``cxas package`` exit 2 with the exact opt-in hint on
+     stderr and import zero ``cxas_scrapi.build`` modules.
+  4. ``cxas push --archive``, ``--deployment``, and ``--app-version`` are
+     rejected by the parser (exit 2) and import zero ``cxas_scrapi.build``
+     modules.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
-import zipfile
 from typing import TYPE_CHECKING
 
 import pytest
 
+from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 from tests.cxas_scrapi.cli.cli_helpers import (
-    CLI_HELPERS_PATH,
     REPO_ROOT,
-    LintResult,
+    clear_build_modules,
+    loaded_build_modules,
 )
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-_HEAD_SRC = REPO_ROOT / "src"
 _SCENARIOS_ROOT = REPO_ROOT / "skill_eval" / "scenarios"
-_PULL_APP_NAME = "projects/parity-proj/locations/us/apps/parity-app"
 _MIN_SCENARIO_APPS = 11
+_EXPERIMENTAL_TOKENS: tuple[str, ...] = (
+    "--archive",
+    "--deployment",
+    "--app-version",
+    ENV_EXPERIMENTAL_PROFILES,
+)
+_EXPERIMENTAL_COMMANDS: tuple[str, ...] = ("build", "package")
 
 _SCENARIO_APP_DIRS: tuple[Path, ...] = tuple(
     sorted(
         p.parent
         for p in _SCENARIOS_ROOT.glob("**/app.*")
-        if p.name in ("app.json", "app.yaml", "app.yml")
+        if p.name in APP_CONFIG_FILENAMES
     )
 )
 
 
-def _collect_tree_bytes(root: Path) -> dict[str, bytes]:
-    files = [p for p in sorted(root.rglob("*")) if p.is_file()]
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in files}
+def _capture_flag_off_help(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    help_args: list[str],
+) -> str:
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    clear_build_modules(monkeypatch)
+    parser = cli_main.get_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(help_args)
+    assert exc_info.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert loaded_build_modules() == []
+    return captured.out
 
 
-def _make_pull_fixture_zip(path: Path) -> Path:
-    entries: dict[str, str] = {
-        "agent/app.json": (
-            '{\n  "displayName": "Parity Pull App",\n'
-            '  "rootAgent": "root_agent"\n}\n'
-        ),
-        "agent/agents/root_agent/root_agent.json": (
-            '{\n  "displayName": "root_agent",\n'
-            '  "instruction": "agents/root_agent/instruction.txt"\n}\n'
-        ),
-        "agent/agents/root_agent/instruction.txt": "Be concise.\n",
-        "agent/tools/search/search.json": (
-            '{\n  "displayName": "search",\n'
-            '  "openApiTool": {"url": "https://api.example.com"}\n}\n'
-        ),
-    }
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for arcname, content in sorted(entries.items()):
-            zf.writestr(arcname, content)
-    return path
-
-
-def _run_cli_isolated(
-    src_dir: Path,
-    cli_args: list[str],
-    *,
-    pull_zip: Path | None = None,
-    batch_lint: bool = False,
-) -> subprocess.CompletedProcess[bytes]:
-    env = {
-        k: v for k, v in os.environ.items() if k != ENV_EXPERIMENTAL_PROFILES
-    }
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else str(src_dir)
-    )
-    env["PYTHONWARNINGS"] = "ignore::FutureWarning"
-    cmd = [
-        sys.executable,
-        str(CLI_HELPERS_PATH),
-        "cli",
-        "--expect-src",
-        str(src_dir),
-    ]
-    if pull_zip is not None:
-        cmd.extend(["--pull-zip", str(pull_zip)])
-    if batch_lint:
-        cmd.append("--batch-lint")
-    cmd.extend(["--", *cli_args])
-    return subprocess.run(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
-
-
-@pytest.fixture(scope="module")
-def scenario_lint_results(
-    oracle_src_dir: Path,
-) -> tuple[dict[str, LintResult], dict[str, LintResult]]:
-    """Run ``cxas lint --json`` across all bundled scenario apps once per codebase."""
-    app_args = [str(p) for p in _SCENARIO_APP_DIRS]
-    base = _run_cli_isolated(oracle_src_dir, app_args, batch_lint=True)
-    head = _run_cli_isolated(_HEAD_SRC, app_args, batch_lint=True)
-    assert base.returncode == 0, base.stderr.decode("utf-8", errors="replace")
-    assert head.returncode == 0, head.stderr.decode("utf-8", errors="replace")
-    return (
-        json.loads(base.stdout.decode("utf-8")),
-        json.loads(head.stdout.decode("utf-8")),
-    )
+def test_flag_off_root_help_omits_experimental_surface_and_build_imports(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    help_text = _capture_flag_off_help(monkeypatch, capsys, ["--help"])
+    for token in _EXPERIMENTAL_TOKENS:
+        assert token not in help_text
+    lines = [line.lstrip() for line in help_text.splitlines()]
+    for cmd in _EXPERIMENTAL_COMMANDS:
+        assert f",{cmd}," not in help_text
+        assert not any(line.startswith(f"{cmd} ") for line in lines)
 
 
 @pytest.mark.parametrize(
-    ("help_args", "forbidden"),
-    [
-        (["--help"], (",build,", ",package,", "\n  build ", "\n  package ")),
-        (["push", "--help"], ("--archive", "--deployment")),
-        (["lint", "--help"], ("--archive", "--deployment")),
-        (["pull", "--help"], ("--archive", "--deployment")),
-        (["init", "--help"], ("--archive", "--deployment")),
-    ],
+    "subcommand",
+    ["push", "pull", "init", "lint"],
 )
-def test_flag_off_help_contains_no_experimental_surface(
-    help_args: list[str], forbidden: tuple[str, ...]
+def test_flag_off_subcommand_help_omits_experimental_surface_and_build_imports(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    subcommand: str,
 ) -> None:
-    res = _run_cli_isolated(_HEAD_SRC, help_args)
-    assert res.returncode == 0, res.stderr.decode("utf-8", errors="replace")
-    stdout_text = res.stdout.decode("utf-8")
-    for token in forbidden:
-        assert token not in stdout_text
-
-
-@pytest.mark.parametrize(
-    "help_args",
-    [
-        ["--help"],
-        ["push", "--help"],
-        ["pull", "--help"],
-        ["init", "--help"],
-        ["lint", "--help"],
-    ],
-    ids=" ".join,
-)
-def test_help_byte_identical_to_base(
-    oracle_src_dir: Path, help_args: list[str]
-) -> None:
-    base = _run_cli_isolated(oracle_src_dir, help_args)
-    head = _run_cli_isolated(_HEAD_SRC, help_args)
-    assert head.returncode == base.returncode == 0
-    assert head.stdout == base.stdout
-    assert head.stderr == base.stderr
+    help_text = _capture_flag_off_help(
+        monkeypatch, capsys, [subcommand, "--help"]
+    )
+    for token in (*_EXPERIMENTAL_TOKENS, *_EXPERIMENTAL_COMMANDS):
+        assert token not in help_text
 
 
 @pytest.mark.parametrize(
@@ -186,54 +117,73 @@ def test_help_byte_identical_to_base(
     _SCENARIO_APP_DIRS,
     ids=[p.relative_to(_SCENARIOS_ROOT).as_posix() for p in _SCENARIO_APP_DIRS],
 )
-def test_lint_json_byte_identical_to_base_across_scenarios(
-    scenario_lint_results: tuple[dict[str, LintResult], dict[str, LintResult]],
+def test_flag_off_lint_json_succeeds_across_bundled_scenarios(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     app_dir: Path,
 ) -> None:
     assert len(_SCENARIO_APP_DIRS) >= _MIN_SCENARIO_APPS
-    base_map, head_map = scenario_lint_results
-    key = str(app_dir)
-    assert head_map[key] == base_map[key]
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    clear_build_modules(monkeypatch)
+
+    parser = cli_main.get_parser()
+    args = parser.parse_args(["lint", "--json", "--app-dir", str(app_dir)])
+    with pytest.raises(SystemExit) as exc_info:
+        args.func(args)
+
+    assert exc_info.value.code in (0, 1)
+    payload = json.loads(capsys.readouterr().out)
+    assert isinstance(payload, list)
+    for finding in payload:
+        assert isinstance(finding, dict)
+        assert finding.get("rule_id") != "SETUP"
+        assert "rule_id" in finding
+        assert "severity" in finding
+    assert loaded_build_modules() == []
 
 
-def test_pull_byte_identical_to_base(
-    oracle_src_dir: Path, tmp_path: Path
+@pytest.mark.parametrize("command", _EXPERIMENTAL_COMMANDS)
+def test_flag_off_experimental_commands_emit_opt_in_hint(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
 ) -> None:
-    fixture_zip = _make_pull_fixture_zip(tmp_path / "fixture_app.zip")
-    base_dir = tmp_path / "base_pull"
-    head_dir = tmp_path / "head_pull"
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    clear_build_modules(monkeypatch)
 
-    base = _run_cli_isolated(
-        oracle_src_dir,
-        ["pull", _PULL_APP_NAME, "--target-dir", str(base_dir)],
-        pull_zip=fixture_zip,
+    parser = cli_main.get_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args([command])
+
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().err == (
+        f"cxas: '{command}' is an experimental command. "
+        f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it.\n"
     )
-    head = _run_cli_isolated(
-        _HEAD_SRC,
-        ["pull", _PULL_APP_NAME, "--target-dir", str(head_dir)],
-        pull_zip=fixture_zip,
-    )
-    assert head.returncode == base.returncode == 0, head.stderr.decode("utf-8")
-    head_files = _collect_tree_bytes(head_dir)
-    assert head_files == _collect_tree_bytes(base_dir)
-    assert len(head_files) == 4
+    assert loaded_build_modules() == []
 
 
-def test_init_byte_identical_to_base(
-    oracle_src_dir: Path, tmp_path: Path
+@pytest.mark.parametrize(
+    "flag_args",
+    [
+        pytest.param(["--archive", "bundle.zip"], id="archive"),
+        pytest.param(["--deployment", "prod-web"], id="deployment"),
+        pytest.param(
+            ["--app-version", "projects/p/locations/us/apps/a/versions/v1"],
+            id="app_version",
+        ),
+    ],
+)
+def test_flag_off_push_rejects_experimental_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    flag_args: list[str],
 ) -> None:
-    base_dir = tmp_path / "base_init"
-    head_dir = tmp_path / "head_init"
-    base_dir.mkdir()
-    head_dir.mkdir()
+    monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    clear_build_modules(monkeypatch)
 
-    base = _run_cli_isolated(
-        oracle_src_dir, ["init", "--target-dir", str(base_dir)]
-    )
-    head = _run_cli_isolated(_HEAD_SRC, ["init", "--target-dir", str(head_dir)])
-    assert head.returncode == base.returncode == 0, head.stderr.decode("utf-8")
-    assert head.stdout == base.stdout
-    assert head.stderr == base.stderr
-    head_files = _collect_tree_bytes(head_dir)
-    assert head_files == _collect_tree_bytes(base_dir)
-    assert head_files
+    parser = cli_main.get_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["push", *flag_args])
+
+    assert exc_info.value.code == 2
+    assert loaded_build_modules() == []

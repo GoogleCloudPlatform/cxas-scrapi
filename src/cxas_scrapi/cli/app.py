@@ -421,15 +421,10 @@ def app_push(args: argparse.Namespace) -> str | None:
             validate_local_deployment_target(prepared, args)
             print(f"Pushing archive {archive}...")
             target = _resolve_push_target(args)
-            archive_target = (
-                target.resolved_app_name
-                if target.resolved_app_name and not getattr(args, "to", None)
-                else target.target_app_name
-            )
             return push_archive(
                 prepared,
                 target.apps_client,
-                target_app_name=archive_target,
+                target_app_name=target.resolved_app_name,
                 identifier=target.identifier,
                 display_name=target.display_name,
                 args=args,
