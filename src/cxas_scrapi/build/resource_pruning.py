@@ -25,7 +25,7 @@ import yaml
 
 from cxas_scrapi.build.config_io import read_config_data
 from cxas_scrapi.build.resource_identity import (
-    DISPLAY_NAME_KEYS,
+    RESOURCE_ID_KEYS,
     ResourceIdentity,
     collect_raw_identity_ids,
     read_entry_identities,
@@ -64,7 +64,6 @@ CHILD_AGENT_LIST_KEYS = ("childAgents", "child_agents")
 _TRANSFER_RULE_KEYS = tuple(
     zip(("transferRules", "transfer_rules"), CHILD_AGENT_KEYS, strict=True)
 )
-_RESOURCE_ID_KEYS = (*DISPLAY_NAME_KEYS, "name")
 _TOOLSETS_DIRNAME = "toolsets"
 
 
@@ -197,7 +196,12 @@ def _is_resource_candidate(entry: Path) -> bool:
 
 
 def iter_resource_entries(col_dir: Path) -> Iterator[tuple[str, Path | None]]:
-    """Yield ``(entry_id, config_path)`` for each candidate in ``col_dir``."""
+    """Yield ``(entry_id, config_path)`` for each candidate in ``col_dir``.
+
+    Matches config extensions case-insensitively (unlike
+    ``core.app_tree.iter_category_manifests``) and filters dotfiles and flat
+    OpenAPI schemas.
+    """
     for entry in sorted(col_dir.iterdir()):
         if _is_resource_candidate(entry):
             yield _entry_id_and_config(entry)
@@ -373,7 +377,7 @@ def _ref_is_disabled(
                 collection,
                 app_resource_name=app_resource_name,
             )
-            for key in _RESOURCE_ID_KEYS
+            for key in RESOURCE_ID_KEYS
         )
     return matches_resource_ref(
         item, disabled, collection, app_resource_name=app_resource_name
@@ -497,11 +501,11 @@ def _env_dict_disabled(
 ) -> bool:
     first_err: BuildError | None = None
     for k, val in sorted(
-        item.items(), key=lambda kv: kv[0] not in _RESOURCE_ID_KEYS
+        item.items(), key=lambda kv: kv[0] not in RESOURCE_ID_KEYS
     ):
         try:
             if (
-                k in _RESOURCE_ID_KEYS
+                k in RESOURCE_ID_KEYS
                 or resolve_identity_key(k, path, renderer) is not None
             ) and _env_key_disabled(val, disabled, col, path, renderer):
                 return True
