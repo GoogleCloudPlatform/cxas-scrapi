@@ -1654,35 +1654,23 @@ def test_pruned_channel_keeps_clean_yaml_verbatim_and_warns_inline_mentions(
     )
 
 
-@pytest.mark.parametrize(
-    "app_name",
-    ["projects/p/locations/l/apps/a", None],
-    ids=["with_app_name", "without_app_name"],
-)
-def test_cross_app_resource_refs_are_not_over_pruned(
-    tmp_path: Path, app_name: str | None
-) -> None:
+def test_cross_app_resource_refs_are_not_over_pruned(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
-    app_cfg: dict[str, str] = {
-        "displayName": "Sample App",
-        "rootAgent": "default_agent",
-    }
-    if app_name is not None:
-        app_cfg["name"] = app_name
-    ws.w("app.json", app_cfg)
-    other_tool = "projects/p/locations/l/apps/other_app/tools/secret_tool_dir"
-    other_agent = (
-        "projects/p/locations/l/apps/other_app/agents/pruned_agent_dir"
-    )
-    same_app_tools = (
-        [f"{app_name}/tools/secret_tool_dir"] if app_name is not None else []
+    app = "projects/p/locations/l/apps/a"
+    other = "projects/p/locations/l/apps/other_app"
+    other_tool = f"{other}/tools/secret_tool_dir"
+    other_agent = f"{other}/agents/pruned_agent_dir"
+    same_tool = f"{app}/tools/secret_tool_dir"
+    ws.w(
+        "app.json",
+        f'{{"name":"{app}","displayName":"App","rootAgent":"default_agent"}}',
     )
     ws.w(
         "agents/default_agent/default_agent.json",
         {
             "displayName": "default_agent",
             "childAgents": [other_agent, "custom_entry"],
-            "tools": [other_tool, *same_app_tools, "active_tool"],
+            "tools": [other_tool, same_tool, "active_tool"],
         },
     )
     ws.w(
@@ -1691,16 +1679,48 @@ def test_cross_app_resource_refs_are_not_over_pruned(
     )
     ws.w(
         "tools/ext_delegate/ext_delegate.json",
-        {
-            "displayName": "ext_delegate",
-            "agentTool": {"rootAgent": other_agent},
-        },
+        f'{{"displayName":"ext_delegate","agentTool":{{"rootAgent":"{other_agent}"}}}}',
     )
     rep = ws.build("out_cross_app", ch="VOICE_TELEPHONY")
     assert not rep.warnings
     ag = _rj(rep.out_dir / "agents/default_agent/default_agent.json")
     assert ag["childAgents"] == [other_agent, "custom_entry"]
     assert ag["tools"] == [other_tool, "active_tool"]
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "body"),
+    [
+        (
+            "agents/default_agent/default_agent.json",
+            '{"displayName":"default_agent","tools":["projects/p/locations/l/apps/myapp/tools/secret_tool_dir"]}',
+        ),
+        (
+            "tools/ext_delegate/ext_delegate.json",
+            '{"displayName":"ext_delegate","agentTool":{"rootAgent":"projects/p/locations/l/apps/myapp/agents/pruned_agent_dir"}}',
+        ),
+        (
+            "evaluations/eval_q.yaml",
+            "customRef: projects/p/locations/l/apps/myapp/tools/secret_tool_dir\n",
+        ),
+    ],
+)
+def test_full_resource_ref_without_app_name_fails_closed(
+    tmp_path: Path, rel_path: str, body: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(rel_path, body)
+    with pytest.raises(BuildError, match=r"app config has no 'name'"):
+        ws.build("out_no_app_name", ch="VOICE_TELEPHONY")
+
+
+def test_url_with_disabled_segment_not_flagged(tmp_path: Path) -> None:
+    ws, url = _ws(tmp_path), "https://api.example.com/tools/secret_tool_dir"
+    ws.w("evaluations/e.json", f'{{"url":"{url}"}}')
+    ws.w("evaluations/e.yaml", f"url: {url}\n")
+    rep = ws.build("out_url", ch="VOICE_TELEPHONY")
+    assert _rj(rep.out_dir / "evaluations/e.json")["url"] == url
+    assert _ry(rep.out_dir / "evaluations/e.yaml")["url"] == url
 
 
 def test_conditional_kept_provenance_tracks_only_kept_non_modality_branches(
@@ -1878,6 +1898,19 @@ def test_malformed_conditional_tags_fail_closed(
     ws.w(rel_path, content)
     with pytest.raises(BuildError):
         ws.build("out_malformed_cond", ch="DIGITAL_APP")
+
+
+@pytest.mark.parametrize("ch", ["DIGITAL_APP", "VOICE_TELEPHONY"])
+def test_lowercase_at_start_or_end_prose_ships_verbatim(
+    tmp_path: Path, ch: str
+) -> None:
+    ws, prose = _ws(tmp_path), "Call the {@endpoint} helper and {@starter}.\n"
+    for name in ("instruction.txt", "data.csv"):
+        ws.w(f"agents/default_agent/{name}", prose)
+    rep = ws.build("out_prose", ch=ch)
+    for name in ("instruction.txt", "data.csv"):
+        p = rep.out_dir / "agents/default_agent" / name
+        assert p.read_text("utf-8") == prose
 
 
 def test_flat_openapi_schema_with_conditionals_not_treated_as_tool(

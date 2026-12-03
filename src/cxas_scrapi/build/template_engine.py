@@ -57,7 +57,7 @@ AGENTS_DIR = "agents"
 TOOLS_DIR = "tools"
 _COND_START = "{@start"
 _COND_END = "{@end"
-_MALFORMED_COND_RE = re.compile(r"\{@(?:start|end)[^\r\n}]*\}?")
+_MALFORMED_COND_RE = re.compile(r"\{@(?:start|end)(?![a-z])[^\r\n}]*\}?")
 _MENTION_RE = re.compile(r"\{@(AGENT|TOOL):\s*([^}]+?)\s*\}")
 DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
 IDENTITY_COND_ERROR_TEMPLATE = (
@@ -119,8 +119,7 @@ def find_unrendered_conditionals(text: str) -> list[str]:
         m.group(0) for m in TAG_RE.finditer(text) if m.group(2) != MODALITY_KIND
     ]
     residual = TAG_RE.sub("", text)
-    if has_conditional_markers(residual):
-        found.extend(m.group(0) for m in _MALFORMED_COND_RE.finditer(residual))
+    found.extend(m.group(0) for m in _MALFORMED_COND_RE.finditer(residual))
     return found
 
 
@@ -286,7 +285,7 @@ class BuildRenderer(TokenRenderer):
             return None, self._apply_cond_tag(
                 match, err, stack, parent_active=outer_active
             )
-        if has_conditional_markers(TAG_RE.sub("", line)):
+        if _MALFORMED_COND_RE.search(TAG_RE.sub("", line)):
             raise ConditionalSyntaxError(
                 f"Line {idx}: Malformed conditional tag on line: {stripped!r}."
             )
