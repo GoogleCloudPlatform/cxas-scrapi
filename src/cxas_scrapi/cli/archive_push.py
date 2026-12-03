@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import stat
 import sys
 import time
 import zipfile
@@ -26,6 +27,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from google.api_core.exceptions import GoogleAPIError
+from google.auth.exceptions import GoogleAuthError
 
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
@@ -46,7 +48,8 @@ DEPLOYMENTS_SEGMENT = "/deployments/"
 VERSIONS_SEGMENT = "/versions/"
 DRAFT_VERSION_SUFFIX = "/versions/-"
 DRAFT_VERSION_LITERALS: tuple[str, ...] = ("-", "versions/-")
-ARCHIVE_PUSH_ERRORS = (OSError, ValueError, GoogleAPIError)
+ARCHIVE_PUSH_ERRORS = (OSError, ValueError, GoogleAPIError, GoogleAuthError)
+_CES_APP_SEGMENTS: tuple[str, str, str] = ("projects", "locations", "apps")
 _ARCHIVE_APP_CONFIG_PATHS: frozenset[str] = frozenset(
     {
         *APP_CONFIG_FILENAMES,
@@ -139,17 +142,26 @@ def upload_app_bytes(
     return handle_import_result(result, "pushed to" if identifier else "pushed")
 
 
+def _is_valid_ces_app_name(prefix: str) -> bool:
+    """Return ``True`` for ``projects/<p>/locations/<l>/apps/<a>``."""
+    parts = prefix.split("/")
+    return (
+        len(parts) == 6
+        and tuple(parts[::2]) == _CES_APP_SEGMENTS
+        and all(parts)
+        and prefix.split() == [prefix]
+    )
+
+
 def _is_valid_resource_or_id(value: str, segment: str) -> bool:
-    """Return ``True`` for a bare ID or ``<prefix><segment><leaf_id>``."""
+    """Return ``True`` for a bare ID or ``<app><segment><leaf_id>``."""
     if segment not in value:
-        return "/" not in value
+        return "/" not in value and value.split() == [value]
     prefix, leaf_id = value.rsplit(segment, 1)
-    return bool(
-        prefix
-        and segment not in prefix
-        and leaf_id
+    return (
+        _is_valid_ces_app_name(prefix)
         and "/" not in leaf_id
-        and leaf_id == leaf_id.strip()
+        and leaf_id.split() == [leaf_id]
     )
 
 
@@ -213,11 +225,16 @@ def _validate_archive_zip(zip_path: Path, app_content: bytes) -> None:
     """Verify ``app_content`` is a valid ZIP containing an app config."""
     try:
         with zipfile.ZipFile(io.BytesIO(app_content), "r") as zf:
-            members = {
-                PurePosixPath(info.filename.replace("\\", "/")).as_posix()
-                for info in zf.infolist()
-                if not info.is_dir()
-            }
+            members: set[str] = set()
+            for info in zf.infolist():
+                normalized = info.filename.replace("\\", "/")
+                if (
+                    info.is_dir()
+                    or normalized.endswith("/")
+                    or stat.S_ISDIR(info.external_attr >> 16)
+                ):
+                    continue
+                members.add(PurePosixPath(normalized).as_posix())
     except zipfile.BadZipFile as exc:
         raise ValueError(
             f"Archive '{zip_path}' is not a valid ZIP file."
@@ -348,6 +365,23 @@ def validate_deployment_target(
     )
 
 
+def _validate_archive_target_flags(args: argparse.Namespace) -> None:
+    targets = (
+        ("--to", getattr(args, "to", None)),
+        ("--app-name", getattr(args, "app_name", None)),
+    )
+    if all(value is not None for _, value in targets):
+        raise ValueError(
+            "--to and --app-name cannot be combined with --archive; "
+            "specify a single target."
+        )
+    for flag, value in targets:
+        if value is not None and not value.strip():
+            raise ValueError(
+                f"{flag} must be a non-empty app resource name or display name."
+            )
+
+
 def _validate_archive_flag_combinations(
     args: argparse.Namespace,
     *,
@@ -365,14 +399,7 @@ def _validate_archive_flag_combinations(
             "--env-file cannot be used with --archive; pass --env-file to "
             "'cxas package' instead so the packaged archive stays verifiable."
         )
-    if (
-        getattr(args, "to", None) is not None
-        and getattr(args, "app_name", None) is not None
-    ):
-        raise ValueError(
-            "--to and --app-name cannot be combined with --archive; "
-            "specify a single target."
-        )
+    _validate_archive_target_flags(args)
 
 
 def validate_push_flags(args: argparse.Namespace) -> None:

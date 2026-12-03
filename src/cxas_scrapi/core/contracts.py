@@ -58,8 +58,12 @@ def atomic_write_target(target: Path) -> Iterator[Path]:
     """Yield a sibling temp path and atomically replace ``target`` on exit."""
     target.parent.mkdir(parents=True, exist_ok=True)
     existing_mode: int | None = None
-    if target.exists() and not target.is_symlink():
-        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    try:
+        target_stat = target.lstat()
+    except FileNotFoundError:
+        target_stat = None
+    if target_stat is not None and not stat.S_ISLNK(target_stat.st_mode):
+        existing_mode = stat.S_IMODE(target_stat.st_mode)
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{target.name}.",
             suffix=".tmp",
