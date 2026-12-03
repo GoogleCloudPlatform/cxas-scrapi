@@ -80,9 +80,9 @@ dashboards:
 1. **Root Container Constraint** (`ValidateDashboardStructure`):
    - Every dashboard must have a `root_container`.
    - Direct widgets in `root_container` **must all be `Container` widgets** representing tabs/sections.
-2. **Widgets within Tabs**:
+1. **Widgets within Tabs**:
    - Each tab container contains child widgets (`container` for sub-grouping, `chart` for visualizations, or `chart_reference` for linked charts).
-3. **Chart Visualizations**:
+1. **Chart Visualizations**:
    - `chart_visualization_type`: `SCORE_CARD`, `BAR`, `LINE`, `AREA`, `PIE`, `SCATTER`, `TABLE`, `SANKEY`.
    - `data_source`: Contains `generative_insights` with `sql_query` and Vega-Lite `chart_spec`.
 
@@ -91,6 +91,7 @@ ______________________________________________________________________
 ## 2. Vega-Lite & SQL Recipes
 
 Refer to:
+
 - [Dashboard SQL Cookbook & Conversations Schema Reference](references/dashboard_sql_cookbook.md) for the complete BigQuery table schema column definitions, modes, descriptions, and SQL recipes.
 - [Vega-Lite Cookbook](references/vega_cookbook.md) for visualization marks, encodings, and chart templates.
 
@@ -125,33 +126,42 @@ ______________________________________________________________________
 ## 3. Step-by-Step Workflow
 
 ### Step 1: Ingest Requirements
+
 - Ask the user what operational metrics, KPIs, or tabs they need (e.g. Agent QA performance, Containment %, Top Contact Drivers, CSAT trends).
 - Identify the target GCP project ID and location.
 
 ### Step 2: Draft or Edit Declarative YAML
+
 - Create or update `dashboards.yaml` in the user's workspace.
 - Structure tabs inside `root_container.widgets`.
 - Add scorecards, bar charts, and line charts with matching Vega-Lite specs and SQL queries.
 
 ### Step 3: Compare with Active Remote Dashboards (`diff`)
+
 Run `diff` to preview additions, modifications, and deletions:
+
 ```bash
 uv run cxas insights diff-dashboards --file dashboards.yaml
 ```
 
 ### Step 4: Dry-Run Deploy
+
 Verify planned operations against GCP without mutating resources:
+
 ```bash
 uv run cxas insights push-dashboards --file dashboards.yaml --dry-run
 ```
 
 ### Step 5: Push to GCP
+
 Deploy new and updated dashboards to Contact Center AI Insights:
+
 ```bash
 uv run cxas insights push-dashboards --file dashboards.yaml
 ```
 
 If deleting obsolete remote dashboards:
+
 ```bash
 uv run cxas insights push-dashboards --file dashboards.yaml --force
 ```

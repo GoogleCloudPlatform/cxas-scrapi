@@ -25,6 +25,8 @@ jobs:
         run: uv run ruff check .
       - name: Run Ruff Formatter
         run: uv run ruff format --check .
+      - name: Run mdformat on SKILL.md files
+        run: git ls-files -z -- 'SKILL.md' '**/SKILL.md' | xargs -0 -r uv run mdformat --check
 
   build-check:
     name: Build Verification

@@ -15,15 +15,15 @@ dynamically monitored by a decoupled supervisor.
 Instead of attempting to list and process hundreds of files in a single
 conversation turn, tasks are executed asynchronously:
 
-1.  The **Ingestor Supervisor** scans the directory, partitions the files, and
-    outputs a structured batch directive.
-2.  You (or parallel subagents) consume this directive, process only the
-    assigned slice of files, and write the output files to the designated
-    folder.
-3.  The supervisor verifies and grades the outputs before queueing the next
-    slice.
+1. The **Ingestor Supervisor** scans the directory, partitions the files, and
+   outputs a structured batch directive.
+1. You (or parallel subagents) consume this directive, process only the
+   assigned slice of files, and write the output files to the designated
+   folder.
+1. The supervisor verifies and grades the outputs before queueing the next
+   slice.
 
---------------------------------------------------------------------------------
+______________________________________________________________________
 
 ## Execution Workflow
 
@@ -43,18 +43,17 @@ python3 protocols/task-coverage-protocol/scripts/ingestor_supervisor.py \
 
 The supervisor will scan the target folder, slice the files into batch lists of
 size 10, and print a structured directive to standard output:
-`SPAWN_BATCH_DIRECTIVE: {"spec_file": "/tmp/ingestor/batch_spec.json",
-"output_dir": "/tmp/ingestor/outputs/"}`
+`SPAWN_BATCH_DIRECTIVE: {"spec_file": "/tmp/ingestor/batch_spec.json", "output_dir": "/tmp/ingestor/outputs/"}`
 
 Upon seeing this token, you MUST:
 
-1.  Read the spec file `/tmp/ingestor/batch_spec.json` to retrieve the list of
-    files, prompts, and expected output paths.
-2.  Spawn fresh, parallel subagents (one per file or partition) using their
-    respective prompt files (e.g.,
-    `/tmp/ingestor/prompts/<file_name>_prompt.txt`).
-3.  Instruct the subagents to write their generated YAML transcripts directly to
-    `/tmp/ingestor/outputs/<file_name>_output.txt`.
+1. Read the spec file `/tmp/ingestor/batch_spec.json` to retrieve the list of
+   files, prompts, and expected output paths.
+1. Spawn fresh, parallel subagents (one per file or partition) using their
+   respective prompt files (e.g.,
+   `/tmp/ingestor/prompts/<file_name>_prompt.txt`).
+1. Instruct the subagents to write their generated YAML transcripts directly to
+   `/tmp/ingestor/outputs/<file_name>_output.txt`.
 
 ### 3. Yield Terminal & Polling Gate
 
@@ -74,14 +73,13 @@ python3 protocols/task-coverage-protocol/scripts/ingestor_supervisor.py \
   --target_skill="path/to/cxas-cuj-report-generator/"
 ```
 
-*   **Verification Pass**: If the supervisor grades all outputs as passing, it
-    automatically advances the file pointer and writes the next batch spec.
-    Consume the new directive and repeat the parallel spawning cycle!
-*   **Verification Fail**: If the supervisor detects any syntax, schema, or
-    linguistic violations, it automatically triggers recovery, rebasing, or load
-    bisection. Re-spawn the corrective subagents as directed.
+- **Verification Pass**: If the supervisor grades all outputs as passing, it
+  automatically advances the file pointer and writes the next batch spec.
+  Consume the new directive and repeat the parallel spawning cycle!
+- **Verification Fail**: If the supervisor detects any syntax, schema, or
+  linguistic violations, it automatically triggers recovery, rebasing, or load
+  bisection. Re-spawn the corrective subagents as directed.
 
 ### 5. Final Compilation & Completion
 
-When all batch slices are fully processed, the supervisor will declare `All
-files successfully ingested!` and compile the final interactive CUJ reports.
+When all batch slices are fully processed, the supervisor will declare `All files successfully ingested!` and compile the final interactive CUJ reports.
