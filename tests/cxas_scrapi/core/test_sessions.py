@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import queue
 import sys
 import threading
@@ -1525,3 +1526,87 @@ def test_bidi_session_handler_text_only_bidi_sleeps_without_silence(
     handler._send_silence.assert_not_called()
     assert mock_sleep.call_args_list[:3] == [((1,),)] * 3
     handler._save_and_increment_agent_audio.assert_called_once()
+
+
+@patch("cxas_scrapi.core.sessions.time.sleep")
+def test_bidi_session_handler_send_inputs_forwards_all_config_fields(
+    mock_sleep: typing.Any,
+) -> None:
+    """Dict configs should forward deployment, entry_agent, and other fields."""
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={
+            "session": "projects/p/locations/us/apps/a/sessions/s1",
+            "deployment": "projects/p/locations/us/apps/a/deployments/d1",
+            "entry_agent": "projects/p/locations/us/apps/a/agents/ag1",
+            "time_zone": "America/New_York",
+            "input_audio_config": types.InputAudioConfig(
+                audio_encoding=types.AudioEncoding.LINEAR16,
+                sample_rate_hertz=16000,
+            ),
+            "historical_contexts": None,
+        },
+        inputs=[],
+    )
+    handler.ws_app = MagicMock()
+    handler._send_inputs()
+
+    wire_cfg = json.loads(handler.ws_app.send.call_args.args[0])["config"]
+    assert wire_cfg["session"] == "projects/p/locations/us/apps/a/sessions/s1"
+    assert (
+        wire_cfg["deployment"]
+        == "projects/p/locations/us/apps/a/deployments/d1"
+    )
+    assert wire_cfg["entryAgent"] == "projects/p/locations/us/apps/a/agents/ag1"
+    assert wire_cfg["timeZone"] == "America/New_York"
+    assert wire_cfg["inputAudioConfig"]["sampleRateHertz"] == 16000
+    assert "historicalContexts" not in wire_cfg
+
+
+@pytest.mark.parametrize(
+    ("bad_config", "expected_key"),
+    [
+        ({"session": "s1", "unknown_key": "x"}, "unknown_key"),
+        ({"session": "s1", "unknown_key": None}, "unknown_key"),
+        (
+            {"session": "s1", "ignore_unknown_fields": True, "extra": "x"},
+            "ignore_unknown_fields",
+        ),
+        ({"mapping": {"session": "s1"}}, "mapping"),
+    ],
+    ids=[
+        "unknown_key",
+        "unknown_key_none",
+        "reserved_ignore_unknown_fields",
+        "reserved_mapping",
+    ],
+)
+@patch("cxas_scrapi.core.sessions.threading.Thread")
+def test_bidi_session_handler_run_rejects_invalid_config(
+    mock_thread: typing.Any,
+    bad_config: dict[str, typing.Any],
+    expected_key: str,
+) -> None:
+    """run() and start() raise ValueError before creating a socket."""
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config=bad_config,
+        inputs=[],
+    )
+    with pytest.raises(ValueError, match=expected_key):
+        handler.run()
+    assert handler.ws_app is None
+
+    mock_client = MagicMock(location="us", token="fake", rate_limiter=None)
+    session = BidiInteractiveSession(
+        sessions_client=mock_client,
+        session_id="s1",
+        config=bad_config,
+    )
+    with pytest.raises(ValueError, match=expected_key):
+        session.start()
+    assert session.handler.ws_app is None
+    assert session.wst is None
+    mock_thread.assert_not_called()
