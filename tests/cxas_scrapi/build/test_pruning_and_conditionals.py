@@ -1915,3 +1915,27 @@ def test_non_mapping_agent_manifest_still_prunable_by_folder_name(
     _disable(ws, "disabled_agents", "listy")
     rep = ws.build("out_listy_pruned", ch=_VOICE)
     assert not (rep.out_dir / "agents/listy").exists()
+
+
+def test_nested_openapi_schema_cannot_satisfy_root_agent(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/schema/schema.json", {"openapi": "3.0.3", "paths": {}})
+    ws.w("app.json", {"rootAgent": "schema"})
+    with pytest.raises(BuildError, match="does not match any staged agent"):
+        ws.build("out_schema", ch=_DIGITAL)
+
+
+def test_nested_openapi_schema_ignored_during_pruning(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    ws.w("tools/schema/schema.json", {"openapi": "3.0.3", "paths": {}})
+    ws.w("tools/real_tool/real_tool.json", {"displayName": "schema"})
+    _disable(ws, "disabled_tools", "schema")
+    rep = ws.build("out_openapi_prune", ch=_VOICE)
+    assert (rep.out_dir / "tools/schema/schema.json").is_file()
+    assert not (rep.out_dir / "tools/real_tool").exists()
+    ws.w("agents/schema/schema.json", {"openapi": "3.0.3", "paths": {}})
+    _disable(ws, "disabled_agents", "schema")
+    with pytest.raises(BuildError, match="unmatched entry"):
+        ws.build("out_openapi_unmatched", ch=_VOICE)
