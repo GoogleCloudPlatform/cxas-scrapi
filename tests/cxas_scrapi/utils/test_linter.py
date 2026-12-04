@@ -16,6 +16,7 @@
 """Tests for the linter framework, configuration, discovery, and runner."""
 
 import json
+import sys
 import typing
 
 import pytest
@@ -241,7 +242,7 @@ def test_reset_registry() -> None:
 
     registry_restored = build_registry()
     assert len(registry_restored.all_rules()) == initial_count
-    assert len(registry_restored.all_rules()) == 107  # noqa: PLR2004
+    assert len(registry_restored.all_rules()) == 120  # noqa: PLR2004
 
 
 # ── LintConfig ───────────────────────────────────────────────────────────
@@ -543,7 +544,59 @@ def test_discovery_filtering(tmp_path: typing.Any) -> None:
 def test_build_registry_all_rules() -> None:
     registry = build_registry()
     all_rules = registry.all_rules()
-    assert len(all_rules) == 107  # noqa: PLR2004
+    assert len(all_rules) == 120  # noqa: PLR2004
+
+
+def test_all_registered_rule_ids_are_unique() -> None:
+    """Every built-in (rule_id, category) is unique and each ID has one name."""
+    registry = build_registry()
+    all_rules = registry.all_rules()
+
+    # Inspect live module globals under lint_rules/ (avoids stale reloaded
+    # classes kept in Rule.__subclasses__() after test_reset_registry).
+    by_id_category: dict[tuple[str, str], set[type[Rule]]] = {}
+    for mod_name, mod in list(sys.modules.items()):
+        if not mod_name.startswith("cxas_scrapi.utils.lint_rules.") or not mod:
+            continue
+        for obj in vars(mod).values():
+            if (
+                isinstance(obj, type)
+                and issubclass(obj, Rule)
+                and obj is not Rule
+                and obj.__module__ == mod_name
+                and obj.id
+                and obj.category
+            ):
+                by_id_category.setdefault((obj.id, obj.category), set()).add(
+                    obj
+                )
+
+    duplicates = {
+        key: sorted(c.__name__ for c in classes)
+        for key, classes in by_id_category.items()
+        if len(classes) > 1
+    }
+    assert duplicates == {}, f"Duplicate (id, category) rules: {duplicates}"
+
+    # Every statically defined rule class must survive in the registry
+    # (catches silent overwrites on duplicate (id, category) registration).
+    registered_by_key = {(r.id, r.category): type(r) for r in all_rules}
+    assert len(registered_by_key) == len(all_rules)
+    for key, classes in by_id_category.items():
+        (expected_cls,) = classes
+        assert registered_by_key.get(key) is expected_cls, (
+            f"Rule {key} ({expected_cls.__name__}) missing or overwritten"
+        )
+
+    id_to_names: dict[str, set[str]] = {}
+    for r in all_rules:
+        id_to_names.setdefault(r.id, set()).add(r.name)
+    mismatched = {
+        rid: sorted(names)
+        for rid, names in id_to_names.items()
+        if len(names) > 1
+    }
+    assert mismatched == {}, f"Rule ID mapped to multiple names: {mismatched}"
 
 
 def test_build_context(tmp_path: typing.Any) -> None:
@@ -1157,3 +1210,149 @@ def test_lint_context_model_resolution(tmp_path: typing.Any) -> None:
     assert ctx.get_model_for_agent("agent_b") == "gemini-composite-v1"
     assert ctx.get_model_for_file(agent_a_file) == "gemini-2.5-flash"
     assert ctx.get_model_for_file(agent_b_file) == "gemini-composite-v1"
+
+
+# ── AppWorkspace & target="app" Dispatch Tests ───────────────────────────
+
+
+def test_lint_context_workspace_is_lazy_and_cached(
+    tmp_path: typing.Any,
+) -> None:
+    """AppWorkspace performs no eager I/O on construction and caches scans."""
+    from pathlib import Path  # noqa: PLC0415
+    from unittest.mock import patch  # noqa: PLC0415
+
+    # Dummy context with Path("/") must not touch disk on construction
+    dummy = LintContext(
+        project_root=Path("/"),
+        app_dir=Path("/"),
+        evals_dir=Path("/"),
+    )
+    assert dummy.app_root is None
+
+    _make_app(tmp_path, agents=["root_agent"], tools=["get_balance"])
+    (tmp_path / "guardrails" / "safety").mkdir(parents=True)
+    (tmp_path / "guardrails" / "safety" / "safety.json").write_text(
+        json.dumps({"displayName": "safety"})
+    )
+
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+        app_root=tmp_path,
+    )
+    ws = ctx.workspace
+    assert ws is not None
+    assert ctx.get_workspace(tmp_path / "app.json") is ws
+    assert ctx.workspace_for(tmp_path) is ws
+
+    with patch(
+        "cxas_scrapi.utils.app_workspace._discover_agent_entries",
+        wraps=__import__(
+            "cxas_scrapi.utils.app_workspace",
+            fromlist=["_discover_agent_entries"],
+        )._discover_agent_entries,
+    ) as spy_agents:
+        g1 = ws.agent_graph
+        g2 = ws.agent_graph
+        assert g1 is g2
+        assert spy_agents.call_count == 1
+
+    with patch(
+        "cxas_scrapi.utils.app_workspace.discover_local_resources",
+        wraps=__import__(
+            "cxas_scrapi.utils.app_workspace",
+            fromlist=["discover_local_resources"],
+        ).discover_local_resources,
+    ) as spy_res:
+        r1 = ws.local_resources("guardrails")
+        r2 = ws.local_resources("guardrails")
+        assert r1 is r2
+        assert spy_res.call_count == 1
+
+
+def test_app_target_dispatch_runs_once_with_app_root(
+    tmp_path: typing.Any,
+) -> None:
+    """target='app' invokes check(app_root, '', context) once and skips when missing."""
+    from cxas_scrapi.utils.linter import (  # noqa: PLC0415
+        _REGISTERED_IDS,
+        _RULE_REGISTRY,
+    )
+
+    seen_calls: list[tuple[typing.Any, str]] = []
+
+    @rule("structure")
+    class FakeAppRule(Rule):
+        id = "S998"
+        name = "fake-app-rule"
+        description = "Test whole-app target dispatch"
+        default_severity = Severity.WARNING
+        target = "app"
+
+        def check(
+            self, file_path: typing.Any, content: typing.Any, ctx: typing.Any
+        ) -> typing.Any:
+            seen_calls.append((file_path, content))
+            return [
+                self.make_result("tools/demo/demo.json", "S998 emitted finding")
+            ]
+
+    try:
+        registry = build_registry()
+
+        # No app.json -> discovery.app_root is None -> skipped
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        empty_disc = Discovery(empty, empty / "evals")
+        empty_ctx = build_context(empty, LintConfig(), empty_disc)
+        empty_rep = LintReport()
+        run_rules(
+            registry,
+            LintConfig(),
+            empty_ctx,
+            empty_disc,
+            empty_rep,
+            specific_rules={"S998"},
+        )
+        assert seen_calls == []
+        assert empty_rep.results == []
+
+        # Valid app -> invoked once with (app_root, "", context)
+        app_root = tmp_path / "my_app"
+        app_root.mkdir()
+        _make_app(app_root, agents=["root_agent"])
+        disc = Discovery(app_root, app_root / "evals")
+        ctx = build_context(app_root, LintConfig(), disc)
+
+        # Global OFF with no per_file -> skipped before check() is called
+        off_rep = LintReport()
+        run_rules(
+            registry,
+            LintConfig(rules={"S998": Severity.OFF}),
+            ctx,
+            disc,
+            off_rep,
+            specific_rules={"S998"},
+        )
+        assert seen_calls == []
+        assert off_rep.results == []
+
+        # ignore=["app.json"] does not prevent S998 from emitting tools/demo/demo.json
+        rep = LintReport()
+        run_rules(
+            registry,
+            LintConfig(ignore=["app.json"]),
+            ctx,
+            disc,
+            rep,
+            specific_rules={"S998"},
+        )
+        assert seen_calls == [(app_root, "")]
+        assert [r.file for r in rep.results] == ["tools/demo/demo.json"]
+    finally:
+        _RULE_REGISTRY["structure"] = [
+            r for r in _RULE_REGISTRY["structure"] if r.id != "S998"
+        ]
+        _REGISTERED_IDS.discard(("S998", "structure"))
