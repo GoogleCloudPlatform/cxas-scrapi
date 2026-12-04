@@ -192,6 +192,20 @@ def app_pull(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
+    # Default to the target's app_dir (like push / workspace up / llm-lint)
+    # so tracked base values for overridden keys are found and preserved.
+    target_dir = getattr(args, "target_dir", None)
+    app_dir_name = getattr(args, "app_dir_name", None)
+    if (
+        target_dir is None
+        and app_dir_name is None
+        and profile is not None
+        and profile.app_dir is not None
+    ):
+        target_dir = str(profile.app_dir.parent)
+        app_dir_name = profile.app_dir.name
+    target_dir = target_dir or "."
+
     print(f"Pulling app: {app_identifier}")
 
     apps_client, app_name, _ = _resolve_app_args(app_identifier, args)
@@ -209,10 +223,10 @@ def app_pull(args: argparse.Namespace) -> None:
     _app_pull(
         apps_client,
         app_name,
-        args.target_dir,
+        target_dir,
         getattr(args, "overwrite", False),
         app_version=app_version,
-        app_dir_name=getattr(args, "app_dir_name", None),
+        app_dir_name=app_dir_name,
         profile=profile,
         accept_target_overrides=getattr(args, "accept_target_overrides", False),
     )

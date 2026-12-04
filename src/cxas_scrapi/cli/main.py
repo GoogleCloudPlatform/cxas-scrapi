@@ -2977,7 +2977,12 @@ def get_parser() -> argparse.ArgumentParser:
         help="App Resource Name or Display Name (optional when using --target).",
     )
     parser_pull.add_argument(
-        "--target-dir", default=".", help="Directory to extract to."
+        "--target-dir",
+        default=None,
+        help=(
+            "Directory to extract to (defaults to the --target app_dir, "
+            "else '.')."
+        ),
     )
     parser_pull.add_argument(
         "--app-dir-name",
