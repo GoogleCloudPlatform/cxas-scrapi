@@ -192,7 +192,7 @@ def cmd_rollback(args: argparse.Namespace) -> None:
     if not deployment_id:
         print(
             "Error: --deployment is required (or set target.deployment_id in "
-            "your profile).",
+            "your target).",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -277,18 +277,18 @@ def _add_common_target_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--project-id",
         default=None,
-        help="The GCP Project ID (optional if inferred from resource name or profile).",
+        help="The GCP Project ID (optional if inferred from resource name or target).",
     )
     parser.add_argument(
         "--location",
         default=None,
-        help="The GCP Location (optional if inferred from resource name or profile).",
+        help="The GCP Location (optional if inferred from resource name or target).",
     )
     parser.add_argument(
         "--target",
         default=None,
         help=(
-            "Runtime profile name (.cxas/targets/<name>.yml) or file path. "
+            "Runtime target name (.cxas/targets/<name>.yml) or file path. "
             "Falls back to CXAS_TARGET env var."
         ),
     )
@@ -359,14 +359,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p_rollback.add_argument(
         "--app-name",
         default=None,
-        help="CXAS App resource name (defaults to profile target).",
+        help="CXAS App resource name (defaults to the --target app).",
     )
     p_rollback.add_argument(
         "--deployment",
         "--deployment-id",
         dest="deployment",
         default=None,
-        help="Deployment ID to roll back (defaults to profile target.deployment_id).",
+        help="Deployment ID to roll back (defaults to the --target target.deployment_id).",
     )
     p_rollback.add_argument(
         "--version",
@@ -380,7 +380,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--target",
         default=None,
         help=(
-            "Runtime profile name (.cxas/targets/<name>.yml) or file path. "
+            "Runtime target name (.cxas/targets/<name>.yml) or file path. "
             "Falls back to CXAS_TARGET env var."
         ),
     )
@@ -389,7 +389,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         default=False,
         help=(
-            "Allow rolling back a profile marked protected: true from a local "
+            "Allow rolling back a target marked protected: true from a local "
             "workstation (not needed when CI=true)."
         ),
     )

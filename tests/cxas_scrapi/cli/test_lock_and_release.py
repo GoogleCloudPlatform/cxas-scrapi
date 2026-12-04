@@ -516,7 +516,7 @@ def test_rollback_resolves_version_and_warns_other_deployments(
             )
         )
     assert excinfo.value.code == 1
-    assert "protected profile" in capsys.readouterr().err
+    assert "protected target" in capsys.readouterr().err
 
     # Allowed with --allow-protected
     fake_versions = mock.MagicMock()

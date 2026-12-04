@@ -5,9 +5,9 @@ Manage native CES edit locks (`App.locked`) backed by CAS-safe `cxas.lock` TTL m
 ## Usage
 
 ```bash
-cxas app-lock [APP] [--target PROFILE] [--ttl MINUTES] [--reason TEXT] [--force] [--no-native]
-cxas app-unlock [APP] [--target PROFILE] [--force]
-cxas app-lock-status [APP] [--target PROFILE] [--json]
+cxas app-lock [APP] [--target TARGET] [--ttl MINUTES] [--reason TEXT] [--force] [--no-native]
+cxas app-unlock [APP] [--target TARGET] [--force]
+cxas app-lock-status [APP] [--target TARGET] [--json]
 ```
 
 ## Options
@@ -16,8 +16,8 @@ cxas app-lock-status [APP] [--target PROFILE] [--json]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `app` / `--app-name` | Profile target | App resource name or display name. |
-| `--target PROFILE` | `$CXAS_TARGET` | Target environment profile. |
+| `app` / `--app-name` | `--target` app | App resource name or display name. |
+| `--target TARGET` | `$CXAS_TARGET` | Target environment name or file. |
 | `--ttl MINUTES` | `60` | Lock expiration window in minutes. |
 | `--reason TEXT` | — | Optional reason recorded in `cxas.lock`. |
 | `--force` | `false` | Steal an active lock held by another user. |
@@ -27,16 +27,16 @@ cxas app-lock-status [APP] [--target PROFILE] [--json]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `app` / `--app-name` | Profile target | App resource name or display name. |
-| `--target PROFILE` | `$CXAS_TARGET` | Target environment profile. |
+| `app` / `--app-name` | `--target` app | App resource name or display name. |
+| `--target TARGET` | `$CXAS_TARGET` | Target environment name or file. |
 | `--force` | `false` | Force-release a lock held by another user. |
 
 ### `cxas app-lock-status`
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `app` / `--app-name` | Profile target | App resource name or display name. |
-| `--target PROFILE` | `$CXAS_TARGET` | Target environment profile. |
+| `app` / `--app-name` | `--target` app | App resource name or display name. |
+| `--target TARGET` | `$CXAS_TARGET` | Target environment name or file. |
 | `--json` | `false` | Emit JSON lock status (`lock`, `native_locked`, `stale`). |
 
 ## Atomic Locked Releases
