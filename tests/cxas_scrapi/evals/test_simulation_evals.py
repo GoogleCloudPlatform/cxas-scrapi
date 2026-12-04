@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
+from cxas_scrapi.core.sessions import Modality
 from cxas_scrapi.evals.naturalness import (
     NaturalnessConfig,
     NaturalnessFactor,
@@ -39,6 +40,7 @@ from cxas_scrapi.evals.simulation_evals import (
     StepStatus,
     ToolCall,
     Turn,
+    _normalize_modality,
 )
 from cxas_scrapi.utils.eval_utils import (
     ExpectationResult,
@@ -3954,3 +3956,104 @@ def test_inconclusive_reason_ignores_skipped_tool_expectations_without_llm_expec
         )
     }
     assert SimulationEvals._inconclusive_reason(res, declared) is None
+
+
+def test_normalize_modality_handles_enums_and_case() -> None:
+    assert _normalize_modality(Modality.AUDIO) == "audio"
+    assert _normalize_modality("  AUDIO ") == "audio"
+    assert _normalize_modality(None) == "text"
+    assert _normalize_modality("  ", default="audio") == "audio"
+    assert _normalize_modality("", default=None) == ""
+    assert _normalize_modality("   ", default=None) == ""
+    assert _normalize_modality(None, default=None) == ""
+    assert SimulationEvals.requires_local_execution(
+        {"modality": Modality.AUDIO}
+    )[0]
+    assert SimulationEvals.requires_local_execution({"modality": "AUDIO"})[0]
+
+    evals = _naturalness_evals(expectations_only=False)
+    with pytest.raises(ValueError, match="needs a Cloud TTS voice"):
+        evals.run_simulations(
+            test_cases=[{"name": "enum_case", "steps": []}],
+            modality=Modality.AUDIO,
+            sim_user_tts_model="",
+        )
+
+    local_calls: list[dict[str, object]] = []
+    orig_run = SimulationEvals.run_simulations
+
+    def fake_run(
+        self: SimulationEvals, *args: object, **kwargs: object
+    ) -> list[dict[str, object]]:
+        if kwargs.get("run_on_platform") is False:
+            local_calls.append(dict(kwargs))
+            return []
+        return orig_run(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    with (
+        patch.object(evals, "run_simulations_on_platform") as mock_plat,
+        patch.object(SimulationEvals, "run_simulations", autospec=True) as spy,
+    ):
+        spy.side_effect = fake_run
+        evals.run_simulations(
+            test_cases=[
+                {"name": "null_mod", "modality": None, "steps": []},
+                {"name": "blank_mod", "modality": "  ", "steps": []},
+                {"name": "explicit_text", "modality": "text", "steps": []},
+            ],
+            modality="AUDIO",
+            run_on_platform=True,
+            sim_user_voices=["en-US-Standard-A"],
+        )
+    assert [tc["name"] for tc in mock_plat.call_args[0][0]] == ["explicit_text"]
+    assert len(local_calls) == 1
+    assert [tc["name"] for tc in local_calls[0]["test_cases"]] == [  # type: ignore[index]
+        "null_mod",
+        "blank_mod",
+    ]
+
+
+def test_llm_user_conversation_preserves_step_inject_variables() -> None:
+    tc = {
+        "session_parameters": {"channel": "voice"},
+        "steps": [
+            {
+                "goal": "greet",
+                "inject_variables": {"locale": "en-US"},
+            },
+            {
+                "goal": "static_step",
+                "static_utterance": "event:PING",
+                "inject_variables": None,
+            },
+        ],
+    }
+    mock_client = MagicMock()
+    mock_client.generate.return_value = LLMUserConversation.Output(
+        next_user_utterance="Hello",
+        step_progresses=[
+            StepProgress(step=Step(goal="greet"), status=StepStatus.COMPLETED),
+            StepProgress(
+                step=Step(goal="static_step", static_utterance="event:PING"),
+                status=StepStatus.NOT_STARTED,
+            ),
+        ],
+    )
+    conv = LLMUserConversation(mock_client, "model", tc)
+    assert conv.steps_progress[0].step.inject_variables == {"locale": "en-US"}
+    assert conv.steps_progress[1].step.inject_variables == {}
+
+    # _prepare_llm_prompt handles inject_variables=None without ValidationError.
+    assert "greet" in conv._prepare_llm_prompt()
+
+    # Post-LLM restore preserves non-empty dict and keeps {} for None.
+    conv.current_turn = 1
+    utterance, _ = conv._next_user_utterance()
+    assert utterance == "Hello"
+    assert conv.steps_progress[0].step.inject_variables == {"locale": "en-US"}
+    assert conv.steps_progress[1].step.inject_variables == {}
+
+    # Static utterance step with inject_variables=None merges cleanly.
+    static_utt, merged = conv._next_user_utterance()
+    assert static_utt == "event:PING"
+    assert merged == {"channel": "voice"}
