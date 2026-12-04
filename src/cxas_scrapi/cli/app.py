@@ -515,6 +515,20 @@ def app_push(args: argparse.Namespace) -> str | None:
             run_hot_patch_cli,  # noqa: PLC0415
         )
 
+        if getattr(args, "dry_run", False):
+            return run_hot_patch_cli(args)
+
+        # --patch mutates CES too: apply the same protected-target guard as
+        # a full push before hot-patching.
+        try:
+            guard_protected_mutation(
+                profile,
+                command="push",
+                allow_protected=getattr(args, "allow_protected", False),
+            )
+        except ProfileError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         return run_hot_patch_cli(args)
 
     target_app = getattr(args, "to", None)
