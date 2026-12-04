@@ -173,6 +173,7 @@ nav:
       - Pull & Push Workflow: guides/agent-development/pull-push-workflow.md
       - Branching Apps: guides/agent-development/branching.md
       - Team Collaboration: guides/agent-development/team-collaboration.md
+      - GitOps & Multi-Team Releases: guides/agent-development/gitops.md
     - Agent Migration & Optimization:
       - guides/migration/index.md
       - DFCX to CXAS Migration: guides/migration/dfcx-migration.md
@@ -216,6 +217,10 @@ nav:
     - cli/index.md
     - cxas pull: cli/pull.md
     - cxas push: cli/push.md
+    - cxas target: cli/target.md
+    - cxas app-lock: cli/app-lock.md
+    - cxas rollback: cli/rollback.md
+    - cxas workspace: cli/workspace.md
     - cxas create: cli/create.md
     - cxas migrate: cli/migrate.md
     - cxas delete: cli/delete.md
@@ -229,6 +234,7 @@ nav:
     - cxas test-single-callback: cli/test-single-callback.md
     - cxas ci-test: cli/ci-test.md
     - cxas local-test: cli/local-test.md
+    - cxas init-gitops: cli/init-gitops.md
     - cxas init-github-action: cli/init-github-action.md
     - cxas lint: cli/lint.md
     - cxas llm-lint: cli/llm-lint.md

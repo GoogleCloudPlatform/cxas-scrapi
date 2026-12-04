@@ -41,6 +41,10 @@ When you pass a display name (e.g., `"My Support Agent"`) instead of a resource 
 |---------|-------------|
 | [`cxas pull`](pull.md) | Export an app from CX Agent Studio to a local directory. |
 | [`cxas push`](push.md) | Upload a local agent directory back to CX Agent Studio. |
+| [`cxas target`](target.md) | List, inspect, and validate runtime environment profiles (`.cxas/targets/`). |
+| [`cxas app-lock`](app-lock.md) | Acquire, release, or inspect native CES edit locks (`app-lock`, `app-unlock`, `app-lock-status`). |
+| [`cxas rollback`](rollback.md) | Roll back a deployment to a previous app version. |
+| [`cxas workspace`](workspace.md) | Create, list, tear down, and sweep ephemeral GitOps workspaces (`up`, `list`, `down`, `cleanup`). |
 | [`cxas create`](create.md) | Create a brand-new app in CX Agent Studio. |
 | [`cxas delete`](delete.md) | Permanently delete an app. |
 | [`cxas branch`](branch.md) | Clone an existing app into a new one (pull → create → push). |
@@ -53,6 +57,7 @@ When you pass a display name (e.g., `"My Support Agent"`) instead of a resource 
 | [`cxas test-single-callback`](test-single-callback.md) | Run unit tests for a single, specific callback. |
 | [`cxas ci-test`](ci-test.md) | Run the full CI test lifecycle against a temporary app. |
 | [`cxas local-test`](local-test.md) | Run the CI test lifecycle inside a local Docker container. |
+| [`cxas init-gitops`](init-gitops.md) | Scaffold a GitOps repository with profiles, CODEOWNERS, and SHA-pinned GitHub Actions workflows. |
 | [`cxas init-github-action`](init-github-action.md) | Generate a GitHub Actions workflow file for your agent. |
 | [`cxas lint`](lint.md) | Fast, deterministic structural and configuration linter across 60+ rules. |
 | [`cxas llm-lint`](llm-lint.md) | AI-driven semantic natural language prompt linter for sub-agent instructions using Gemini. |
