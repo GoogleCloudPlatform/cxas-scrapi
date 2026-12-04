@@ -605,7 +605,7 @@ def workspace_up(
         eff_env_file = str(resolved_profile.env_file)
         print(
             f"Warning: Workspace '{display_name}' is inheriting shared "
-            f"env_file '{eff_env_file}' from profile "
+            f"env_file '{eff_env_file}' from target "
             f"'{resolved_profile.name}'. To avoid writing into shared dev "
             "resources (e.g. BQ/GCS), create 'envs/env-ws.local.json', "
             "pass --env-file <isolated.json>, or pass --no-env-file.",

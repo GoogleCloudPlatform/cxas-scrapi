@@ -16,18 +16,16 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from cxas_scrapi.collab import workspace as ws
 from cxas_scrapi.collab.metadata import current_user
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.utils.profiles import ProfileError, load_profile
-
-if TYPE_CHECKING:
-    import argparse
 
 
 def _add_project_location_profile_args(
@@ -47,7 +45,7 @@ def _add_project_location_profile_args(
         "--target",
         default=None,
         help=(
-            "Runtime profile name (.cxas/targets/<name>.yml) or file path. "
+            "Runtime target name (.cxas/targets/<name>.yml) or file path. "
             "Falls back to CXAS_TARGET env var."
         ),
     )
@@ -125,7 +123,7 @@ def workspace_up_cmd(args: argparse.Namespace) -> None:
             ttl_days=getattr(args, "ttl_days", ws.DEFAULT_TTL_DAYS),
             env_file=getattr(args, "env_file", None),
             use_profile_env_file=not getattr(args, "no_env_file", False),
-            write_profile=not getattr(args, "no_write_profile", False),
+            write_profile=not getattr(args, "no_write_target", False),
         )
     except Exception as e:
         print(f"Failed to bring up workspace: {e}", file=sys.stderr)
@@ -142,7 +140,7 @@ def workspace_up_cmd(args: argparse.Namespace) -> None:
         print(f"  team:    {result.team}")
     print(f"  expires: {result.expiry}")
     if result.profile_path:
-        print(f"  profile: {result.profile_path}")
+        print(f"  target:  {result.profile_path}")
         print(f"  export:  export CXAS_TARGET={result.profile_path.stem}")
 
 
@@ -351,13 +349,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "up",
         help=(
             "Create or update an ephemeral workspace app and write a "
-            "branch-scoped ws-<branch>.local.yml profile."
+            "branch-scoped ws-<branch>.local.yml target."
         ),
     )
     p_up.add_argument(
         "--app-dir",
         default=None,
-        help="Local app directory (defaults to profile app_dir or '.').",
+        help="Local app directory (defaults to target app_dir or '.').",
     )
     p_up.add_argument(
         "--name",
@@ -379,7 +377,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p_up.add_argument(
         "--env-file",
         default=None,
-        help="Optional environment JSON file (defaults to envs/env-ws.local.json or profile env_file).",
+        help=(
+            "Optional environment JSON file (defaults to "
+            "envs/env-ws.local.json or target env_file)."
+        ),
     )
     p_up.add_argument(
         "--no-env-file",
@@ -388,10 +389,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         help="Do not inherit env_file from --target (avoids shared dev backends).",
     )
     p_up.add_argument(
-        "--no-write-profile",
+        "--no-write-target",
+        dest="no_write_target",
         action="store_true",
         default=False,
         help="Do not write .cxas/targets/ws-<branch>.local.yml.",
+    )
+    # Deprecated alias kept so existing scripts keep working.
+    p_up.add_argument(
+        "--no-write-profile",
+        dest="no_write_target",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     _add_project_location_profile_args(p_up)
     p_up.set_defaults(func=workspace_up_cmd)
