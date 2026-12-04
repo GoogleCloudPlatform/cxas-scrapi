@@ -1,0 +1,193 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared YAML parsing (YAML 1.2 boolean rules) and confined-path helpers."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import yaml
+
+# Supported CES config file extensions and app filenames (in precedence order).
+CONFIG_EXTENSIONS: tuple[str, ...] = (".json", ".yaml", ".yml")
+YAML_EXTENSIONS: tuple[str, ...] = (".yaml", ".yml")
+APP_CONFIG_FILENAMES: tuple[str, ...] = tuple(
+    f"app{ext}" for ext in CONFIG_EXTENSIONS
+)
+
+_YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+
+
+def load_yaml_12(text: str, *, unique_keys: bool = False) -> Any:
+    """Parse YAML ``text`` using PyYAML SafeLoader with YAML 1.2 boolean rules.
+
+    Overrides only PyYAML's YAML 1.1 implicit boolean resolver (so only
+    ``true``/``false`` resolve to ``bool``, not ``yes``/``no``/``on``/``off``)
+    while retaining the rest of PyYAML's ``SafeLoader`` behavior; this is not
+    a full YAML 1.2 spec parser.
+    """
+    loader = UniqueKeyYaml12SafeLoader if unique_keys else Yaml12SafeLoader
+    return yaml.load(text, Loader=loader)
+
+
+def load_config_text(
+    path: Path | str, text: str, *, yaml12: bool = False
+) -> Any:
+    """Parse ``text`` as YAML for ``.yaml``/``.yml`` paths, else JSON."""
+    if Path(path).suffix.lower() in YAML_EXTENSIONS:
+        if yaml12:
+            return load_yaml_12(text)
+        return yaml.load(text, Loader=yaml.SafeLoader)
+    return json.loads(text)
+
+
+def _check_confined_symlink(
+    path: Path, resolved_root: Path, raw_rel: str, ctx: str
+) -> Path:
+    try:
+        target = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Invalid symlink in referenced path '{raw_rel}'{ctx} "
+            "(broken or loop)."
+        ) from exc
+    if not target.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Symlink in referenced path '{raw_rel}'{ctx} "
+            "escapes app directory."
+        )
+    return target
+
+
+def _parse_confined_rel_parts(raw_rel: str, ctx: str) -> tuple[str, ...]:
+    normalized = raw_rel.replace("\\", "/")
+    posix = PurePosixPath(normalized)
+    if (
+        not normalized
+        or Path(raw_rel).is_absolute()
+        or normalized.startswith("/")
+        or ".." in posix.parts
+    ):
+        raise ValueError(
+            f"Referenced path '{raw_rel}'{ctx} escapes app directory."
+        )
+    return tuple(part for part in posix.parts if part not in ("", "."))
+
+
+def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
+    """Resolve ``raw_rel`` within ``root``, rejecting traversal and bad links.
+
+    Allows symlinks whose fully resolved targets stay inside ``root`` and
+    rejects broken symlinks, symlink loops, and symlinks escaping ``root``.
+    """
+    ctx = f" in '{label}'" if label else ""
+    parts = _parse_confined_rel_parts(raw_rel, ctx)
+    resolved_root = root.resolve()
+    cur = resolved_root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            _check_confined_symlink(cur, resolved_root, raw_rel, ctx)
+    if not cur.resolve().is_relative_to(resolved_root):
+        raise ValueError(
+            f"Referenced path '{raw_rel}'{ctx} escapes app directory."
+        )
+    return cur
+
+
+class Yaml12SafeLoader(yaml.SafeLoader):
+    """PyYAML SafeLoader overriding implicit booleans to YAML 1.2 rules.
+
+    Replaces PyYAML 1.1's implicit boolean resolver so only ``true``/``false``
+    variants resolve to ``bool`` (preventing coercion of values such as country
+    code ``NO`` or ``ON`` / ``OFF`` / ``YES``), while keeping the rest of
+    PyYAML's ``SafeLoader`` behavior (not a full YAML 1.2 spec parser).
+    """
+
+
+Yaml12SafeLoader.yaml_implicit_resolvers = {
+    ch: [
+        (tag, pattern)
+        for tag, pattern in resolvers
+        if tag != "tag:yaml.org,2002:bool"
+    ]
+    for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+for _bool_lead in "tTfF":
+    Yaml12SafeLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool", _YAML12_BOOL_RE, [_bool_lead]
+    )
+
+
+class UniqueKeyYaml12SafeLoader(Yaml12SafeLoader):
+    """``Yaml12SafeLoader`` subclass rejecting duplicate explicit mapping keys.
+
+    Inherits the YAML 1.2 boolean override on top of PyYAML's ``SafeLoader``
+    (not a full YAML 1.2 spec parser). Allows standard ``<<: *anchor``
+    merge-key overrides and nested anchors while failing fast on explicit
+    duplicate keys (including inside inline merge targets).
+    """
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._checked_nodes: set[int] = set()
+
+    def _check_merge_target(self, val_node: yaml.Node, *, deep: bool) -> None:
+        if isinstance(val_node, yaml.MappingNode):
+            self._check_mapping_node(val_node, deep=deep)
+        elif isinstance(val_node, yaml.SequenceNode):
+            for sub_node in val_node.value:
+                if isinstance(sub_node, yaml.MappingNode):
+                    self._check_mapping_node(sub_node, deep=deep)
+
+    def _check_mapping_node(
+        self, node: yaml.MappingNode, *, deep: bool
+    ) -> None:
+        node_id = id(node)
+        if node_id in self._checked_nodes:
+            return
+        self._checked_nodes.add(node_id)
+        seen: set[Any] = set()
+        for key_node, val_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                self._check_merge_target(val_node, deep=deep)
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in seen
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                ) from exc
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    None,
+                    None,
+                    f"Duplicate mapping key '{key}'",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+
+    def construct_mapping(
+        self, node: yaml.MappingNode, deep: bool = False
+    ) -> dict[Any, Any]:
+        self._check_mapping_node(node, deep=deep)
+        return super().construct_mapping(node, deep=deep)
