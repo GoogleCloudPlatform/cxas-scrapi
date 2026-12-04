@@ -56,6 +56,7 @@ from cxas_scrapi.build.template_engine import (
     has_conditional_markers,
 )
 from cxas_scrapi.build.tokens import (
+    MODALITY_KIND,
     BuildError,
     build_identity_block,
     find_dangling_tokens,
@@ -411,7 +412,9 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     )
     needs_render = has_conditional_markers(text) or "@@" in text
     if not any((needs_render, is_app, has_pruning)):
-        _validate_data_modalities(read_yaml_text(path, text), rel)
+        parsed = read_yaml_text(path, text)
+        if MODALITY_KIND in text:
+            _validate_data_modalities(parsed, rel)
         return []
     record_expected_identity_if_dynamic(
         path, rel, text, ctx.renderer, ctx.expected_resource_ids

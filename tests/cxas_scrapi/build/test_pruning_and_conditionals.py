@@ -1557,30 +1557,25 @@ _SIBLING_APP_KEY = (
     f"{{@endAgentEnabled_custom_entry}}{{@startToolEnabled_{_DIS_T}}}X"
     f"{{@endToolEnabled_{_DIS_T}}}"
 )
+_AJ, _AY, _RA = "app.json", "app.yaml", '"rootAgent":"default_agent"'
 _DYN_APP_NAME_CASES = [
+    (_AJ, f'{{"name":"{_APPS}/{_TS}dyn{_TE}",{_RA}}}'),
+    (_AJ, f'{{"name":"{_APPS}/{_AS}dyn{_AE}",{_RA}}}'),
     (
-        "app.json",
-        f'{{"name":"{_APPS}/{_TS}dyn{_TE}","rootAgent":"default_agent"}}',
+        _AJ,
+        f'{{"name":"{_APPS}/{{@start{_FULL_TOOL_TAG}}}a{{@end{_FULL_TOOL_TAG}}}",{_RA}}}',
     ),
+    (_AJ, f'{{"{_TS}name{_TE}":"{_APP}",{_RA}}}'),
     (
-        "app.json",
-        f'{{"name":"{_APPS}/{_AS}dyn{_AE}","rootAgent":"default_agent"}}',
-    ),
-    (
-        "app.json",
-        f'{{"name":"{_APPS}/{{@start{_FULL_TOOL_TAG}}}a{{@end{_FULL_TOOL_TAG}}}","rootAgent":"default_agent"}}',
-    ),
-    ("app.json", f'{{"{_TS}name{_TE}":"{_APP}","rootAgent":"default_agent"}}'),
-    (
-        "app.yaml",
+        _AY,
         f"{{@startToolEnabled_{_DIS_T}}}\nname: {_APPS}/f\n{{@endToolEnabled_{_DIS_T}}}\n{_TS}\nname: {_APPS}/t\n{_TE}\nrootAgent: default_agent\n",
     ),
     (
-        "app.yaml",
+        _AY,
         f"{{@start{_FULL_TOOL_TAG}}}\nname: {_APP}\n{{@end{_FULL_TOOL_TAG}}}\nrootAgent: default_agent\n",
     ),
-    ("app.yaml", f'name: "{_APPS}/{_AS}dyn{_AE}"\nrootAgent: default_agent\n'),
-    ("app.yaml", f'"{_SIBLING_APP_KEY}": "{_APP}"\nrootAgent: default_agent\n'),
+    (_AY, f'name: "{_APPS}/{_AS}dyn{_AE}"\nrootAgent: default_agent\n'),
+    (_AY, f'"{_SIBLING_APP_KEY}": "{_APP}"\nrootAgent: default_agent\n'),
 ]
 
 
@@ -1589,15 +1584,13 @@ def test_dynamic_conditionals_in_app_name_rejected(
     tmp_path: Path, app_file: str, app_body: str
 ) -> None:
     ws = _ws(tmp_path)
-    if app_file != "app.json":
-        (ws.core / "app.json").unlink()
+    if app_file != _AJ:
+        (ws.core / _AJ).unlink()
     ws.w(app_file, app_body)
     _fail(ws, _CID_ERR, "out_dyn_app_name")
 
 
-def test_unpruned_root_rejects_docs_only_accepts_upper_ext(
-    tmp_path: Path,
-) -> None:
+def test_unpruned_root_docs_only_and_upper_ext(tmp_path: Path) -> None:
     ws = _ws(tmp_path / "mixed")
     _wf(
         ws,
@@ -1605,23 +1598,18 @@ def test_unpruned_root_rejects_docs_only_accepts_upper_ext(
             "agents/docs_only/README.md": "# Docs only\n",
             "agents/upper_agent/upper_agent.JSON": '{"displayName":"Upper Display"}',
             "agents/flat_upper.JSON": '{"displayName":"Flat Upper"}',
-            "app.json": '{"displayName":"App","rootAgent":"docs_only"}',
+            _AJ: '{"displayName":"App","rootAgent":"docs_only"}',
         },
     )
     _fail(ws, "does not match any staged agent", "out_docs", ch=_DIGITAL)
     for root in ("upper_agent", "Upper Display", "flat_upper"):
-        ws.w("app.json", f'{{"displayName":"App","rootAgent":"{root}"}}')
+        ws.w(_AJ, f'{{"displayName":"App","rootAgent":"{root}"}}')
         out = ws.build(f"out_{root.replace(' ', '_')}", ch=_DIGITAL).out_dir
-        assert _rj(out / "app.json")["rootAgent"] == root
+        assert _rj(out / _AJ)["rootAgent"] == root
     ws_only = _ws(tmp_path / "only_docs")
     shutil.rmtree(ws_only.core / "agents")
-    _wf(
-        ws_only,
-        {
-            "agents/docs_only/README.md": "# Docs only\n",
-            "app.json": '{"displayName":"App","rootAgent":"docs_only"}',
-        },
-    )
+    ws_only.w("agents/docs_only/README.md", "# Docs only\n")
+    ws_only.w(_AJ, '{"displayName":"App","rootAgent":"docs_only"}')
     _fail(ws_only, "does not match any staged agent", "out_only", ch=_DIGITAL)
 
 
@@ -1645,45 +1633,34 @@ def test_arbitrary_payload_containers_allow_user_keys(tmp_path: Path) -> None:
 
 
 def test_env_json_dangling_ref_and_app_name_scoping(tmp_path: Path) -> None:
-    ws, same_app, other_app = (
-        _ws(tmp_path),
-        f"{_APPS}/myapp",
-        f"{_APPS}/other_app",
-    )
-    same_tool = f"{same_app}/tools/secret_tool_dir"
-    cross_tool = f"{other_app}/tools/secret_tool_dir"
-    same_agent = f"{same_app}/agents/pruned_agent_dir"
+    ws, sa, oa = _ws(tmp_path), f"{_APPS}/myapp", f"{_APPS}/other_app"
+    st, ct = f"{sa}/tools/secret_tool_dir", f"{oa}/tools/secret_tool_dir"
+    sag = f"{sa}/agents/pruned_agent_dir"
     for env_body in (
-        f'{{"tools":{{"{same_tool}":{{"url":"https://same"}}}}}}',
-        f'{{"agents":{{"{same_agent}":{{"temp":0.1}}}}}}',
+        f'{{"tools":{{"{st}":{{"url":"https://same"}}}}}}',
+        f'{{"agents":{{"{sag}":{{"temp":0.1}}}}}}',
     ):
         ws.w("environment.json", env_body)
         _fail(ws, r"app config has no 'name'", "out_env_no_name")
-    _wf(
-        ws,
-        {
-            "app.json": f'{{"name":"{same_app}","displayName":"Scoped","rootAgent":"default_agent"}}',
-            "environment.json": f'{{"tools":{{"{same_tool}":{{"url":"https://same"}},"{cross_tool}":{{"url":"https://other"}},"active_tool":{{"url":"https://active"}}}}}}',
-        },
+    ws.w(_AJ, f'{{"name":"{sa}","displayName":"Scoped",{_RA}}}')
+    ws.w(
+        "environment.json",
+        f'{{"tools":{{"{st}":{{"url":"https://same"}},"{ct}":{{"url":"https://other"}},"active_tool":{{"url":"https://active"}}}}}}',
     )
     out = ws.build("out_env_scoped", ch=_VOICE).out_dir
     assert _rj(out / "environment.json")["tools"] == {
-        cross_tool: {"url": "https://other"},
+        ct: {"url": "https://other"},
         "active_tool": {"url": "https://active"},
     }
 
 
-def test_env_json_verbatim_and_pruning_without_overrides(
-    tmp_path: Path,
-) -> None:
+def test_env_json_verbatim_and_pruning_no_overrides(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ws.env_prod()
-    compact = (
-        '{"agents":{"pruned_agent_display":{"t":1},"default_agent":{"t":2}}}'
-    )
-    ws.w("environment.json", compact)
+    raw = '{"agents":{"pruned_agent_display":{"t":1},"default_agent":{"t":2}}}'
+    ws.w("environment.json", raw)
     out_d = ws.build("out_env_verbatim", ch=_DIGITAL).out_dir
-    assert (out_d / "environment.json").read_bytes() == compact.encode()
+    assert (out_d / "environment.json").read_bytes() == raw.encode()
     assert _prov(out_d, "environment.json") == {ProvenanceKind.VERBATIM}
     out_v = ws.build("out_env_pruned", ch=_VOICE).out_dir
     assert _rj(out_v / "environment.json") == {
@@ -1692,25 +1669,14 @@ def test_env_json_verbatim_and_pruning_without_overrides(
     assert _prov(out_v, "environment.json") == {ProvenanceKind.ENV}
 
 
-def test_multiple_app_configs_conflicting_and_identical_names(
-    tmp_path: Path,
-) -> None:
+def test_multiple_app_configs_conflicting_and_same(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
-    _wf(
-        ws,
-        {
-            "app.json": f'{{"name":"{_APP}","rootAgent":"default_agent"}}',
-            "app.yaml": f"name: {_APPS}/b\nrootAgent: default_agent\n",
-        },
-    )
-    msg = _fail(ws, r"conflicting 'name' values", "out_conflict")
-    assert "Conditional tag" not in msg
-    ws.w("app.yaml", f"name: {_APP}\nrootAgent: default_agent\n")
+    ws.w(_AJ, f'{{"name":"{_APP}",{_RA}}}')
+    ws.w(_AY, f"name: {_APPS}/b\nrootAgent: default_agent\n")
+    assert "Conditional tag" not in _fail(ws, r"conflicting 'name' values")
+    ws.w(_AY, f"name: {_APP}\nrootAgent: default_agent\n")
     out = ws.build("out_same", ch=_VOICE).out_dir
-    assert (_rj(out / "app.json")["name"], _ry(out / "app.yaml")["name"]) == (
-        _APP,
-        _APP,
-    )
+    assert (_rj(out / _AJ)["name"], _ry(out / _AY)["name"]) == (_APP, _APP)
 
 
 @pytest.mark.parametrize(
@@ -1725,29 +1691,19 @@ def test_non_mapping_agent_manifest_rejected_as_root_agent(
 ) -> None:
     ws = _ws(tmp_path)
     ws.edit_m(_POLICY, lambda d: d["channels"][_VOICE].pop("entry_agent", None))
-    _wf(
-        ws,
-        {
-            "agents/listy/listy.yaml": "- a\n- b\n",
-            "app.json": '{"displayName":"App","rootAgent":"listy"}',
-        },
-    )
+    ws.w("agents/listy/listy.yaml", "- a\n- b\n")
+    ws.w(_AJ, '{"displayName":"App","rootAgent":"listy"}')
     _fail(ws, match, "out_listy", ch=ch)
 
 
-def test_non_mapping_agent_manifest_still_prunable_by_folder_name(
-    tmp_path: Path,
-) -> None:
+def test_non_mapping_agent_manifest_prunable(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ws.w("agents/listy/listy.yaml", "- a\n- b\n")
     _disable(ws, "disabled_agents", "listy")
-    out = ws.build("out_listy_pruned", ch=_VOICE).out_dir
-    assert not (out / "agents/listy").exists()
+    assert not (ws.build("out_lp", ch=_VOICE).out_dir / "agents/listy").exists()
 
 
-def test_nested_openapi_schema_ignored_during_pruning_and_root(
-    tmp_path: Path,
-) -> None:
+def test_nested_openapi_ignored_in_pruning_and_root(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _wf(
         ws,
@@ -1761,11 +1717,19 @@ def test_nested_openapi_schema_ignored_during_pruning_and_root(
     out = ws.build("out_openapi_prune", ch=_VOICE).out_dir
     assert (out / "tools/schema/schema.json").is_file()
     assert not (out / "tools/real_tool").exists()
-    ws.w("app.json", '{"rootAgent":"schema"}')
+    ws.w(_AJ, '{"rootAgent":"schema"}')
     _fail(ws, "does not match any staged agent", "out_schema", ch=_DIGITAL)
-    ws.w("app.json", '{"rootAgent":"default_agent"}')
+    ws.w(_AJ, f"{{{_RA}}}")
     _disable(ws, "disabled_agents", "schema")
     _fail(ws, "unmatched entry", "out_openapi_unmatched")
+
+
+def test_duplicate_flat_agent_stems_fail_pruned(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/bar.json", '{"displayName":"RealBar"}')
+    ws.w("agents/bar.yaml", "displayName: ShadowBar\n")
+    _disable(ws, "disabled_agents", "bar")
+    _fail(ws, "Ambiguous agents identifier 'bar'", "out_flat_agent_dup")
 
 
 @pytest.mark.parametrize(

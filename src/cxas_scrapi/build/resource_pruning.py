@@ -87,16 +87,30 @@ class _InspectedResource:
     expected_identity: ResourceIdentity | None
 
 
+def _manifest_rank(cfg: Path, col_dir: Path) -> tuple[int, bool, bool, str]:
+    ext = cfg.suffix.lower()
+    return (
+        CONFIG_EXTENSIONS.index(ext),
+        cfg.suffix != ext,
+        cfg.parent == col_dir,
+        cfg.name,
+    )
+
+
 def _find_entry_config(entry: Path) -> Path | None:
     """Return the manifest inside resource directory ``entry``, if any."""
     candidates = [
-        (CONFIG_EXTENSIONS.index(ext), c.suffix != ext, c.name, c)
+        c
         for c in entry.iterdir()
         if c.stem == entry.name
-        and (ext := c.suffix.lower()) in CONFIG_EXTENSIONS
+        and c.suffix.lower() in CONFIG_EXTENSIONS
         and c.is_file()
     ]
-    return min(candidates)[3] if candidates else None
+    return (
+        min(candidates, key=lambda c: _manifest_rank(c, entry.parent))
+        if candidates
+        else None
+    )
 
 
 def _entry_id_and_config(entry: Path) -> tuple[str, Path | None]:
@@ -188,18 +202,40 @@ def _is_resource_candidate(entry: Path) -> bool:
     )
 
 
-def iter_resource_entries(col_dir: Path) -> Iterator[tuple[str, Path]]:
-    """Yield ``(entry_id, config_path)`` for each manifest in ``col_dir``.
-
-    Matches config extensions case-insensitively (unlike
-    ``core.app_tree.iter_category_manifests``) and filters dotfiles,
-    manifestless subdirectories, and flat OpenAPI schemas.
-    """
+def _raw_resource_entries(col_dir: Path) -> Iterator[tuple[str, Path]]:
     for entry in sorted(col_dir.iterdir()):
         if _is_resource_candidate(entry):
             entry_id, cfg = _entry_id_and_config(entry)
             if cfg is not None:
                 yield entry_id, cfg
+
+
+def iter_resource_entries(
+    col_dir: Path, *, unique_stems: bool = False
+) -> Iterator[tuple[str, Path]]:
+    """Yield ``(entry_id, config_path)`` for each manifest in ``col_dir``.
+
+    Matches config extensions case-insensitively (unlike
+    ``core.app_tree.iter_category_manifests``) and filters dotfiles,
+    manifestless subdirectories, and flat OpenAPI schemas.
+
+    When ``unique_stems=False`` (default, used by pruning), yields every
+    matching manifest so duplicate flat stems (for example ``bar.json`` and
+    ``bar.yaml``) fail closed with an ambiguity error instead of silently
+    leaving shadowed files orphaned on disk. When ``unique_stems=True``,
+    yields only the highest-precedence manifest per stem via
+    ``_manifest_rank``.
+    """
+    entries = _raw_resource_entries(col_dir)
+    if not unique_stems:
+        return entries
+    best: dict[str, tuple[tuple[int, bool, bool, str], Path]] = {}
+    for entry_id, cfg in entries:
+        rank = _manifest_rank(cfg, col_dir)
+        prev = best.get(entry_id)
+        if prev is None or rank < prev[0]:
+            best[entry_id] = (rank, cfg)
+    return ((entry_id, cfg) for entry_id, (_, cfg) in best.items())
 
 
 def _record_owner_ids(
