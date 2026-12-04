@@ -1198,7 +1198,9 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
     (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
     reps = build_all(ws.core, ws.manifests, out_root, "prod")
-    assert len(reps) == 1
+    assert [(r.profile_id, r.channel) for r in reps] == [
+        ("profile_1", "DIGITAL_APP")
+    ]
     assert not (out_root / "profile_1/voice_telephony").exists()
     assert not (out_root / "profile_2").exists()
     assert (out_root / "profile_1/digital_app").is_dir()
@@ -1508,3 +1510,16 @@ def test_token_free_crlf_text_file_preserves_bytes_and_verbatim_provenance(
     bm = BuildManifest.load_json(report.manifest_path)
     assert {e.kind for e in bm.provenance[rel]} == {ProvenanceKind.VERBATIM}
     assert (out_dir / rel).read_bytes() == crlf_bytes
+
+
+def test_core_root_without_agents_fails(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    shutil.rmtree(ws.core / "agents")
+    _fail(ws, "does not match any staged agent", "out")
+
+
+def test_shadowed_agent_manifest_cannot_supply_root(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/default_agent/default_agent.yaml", "displayName: shadow\n")
+    ws.env_prod(app={"rootAgent": "shadow"})
+    _fail(ws, "does not match any staged agent", "out")

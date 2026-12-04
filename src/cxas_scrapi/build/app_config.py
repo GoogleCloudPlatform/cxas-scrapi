@@ -47,6 +47,7 @@ from cxas_scrapi.build.resource_pruning import (
 )
 from cxas_scrapi.build.template_engine import AGENTS_DIR, matches_resource_ref
 from cxas_scrapi.build.tokens import BuildError
+from cxas_scrapi.core.app_tree import is_openapi_schema_document
 from cxas_scrapi.core.contracts import ProvenanceKind
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
@@ -137,9 +138,7 @@ def _validate_existing_root_agent(
             app_resource_name=ctx.renderer.app_resource_name,
             subject=f"{owner_label}: rootAgent",
         )
-    elif (
-        bool(ctx.channel_caps.entry_agent) or ctx.has_agents
-    ) and not matches_resource_ref(
+    elif not matches_resource_ref(
         current_root,
         _collect_staged_agent_names(ctx.staging_dir),
         AGENTS_DIR,
@@ -156,7 +155,7 @@ def _add_manifest_agent_names(
     manifest: Path, fallback_name: str, names: set[str]
 ) -> None:
     data = read_config_data(manifest)
-    if not isinstance(data, Mapping):
+    if not isinstance(data, Mapping) or is_openapi_schema_document(data):
         return
     names.add(fallback_name)
     names.update(
