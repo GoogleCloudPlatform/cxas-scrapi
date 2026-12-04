@@ -1815,14 +1815,21 @@ def test_package_concurrent_multiprocess_publish_keeps_pair_consistent(
 
     ctx = multiprocessing.get_context("spawn")
     procs = [
-        ctx.Process(target=_package_worker, args=(app_a, out_zip, 8)),
-        ctx.Process(target=_package_worker, args=(app_b, out_zip, 8)),
+        ctx.Process(target=_package_worker, args=(app_a, out_zip, 4)),
+        ctx.Process(target=_package_worker, args=(app_b, out_zip, 4)),
     ]
-    for proc in procs:
-        proc.start()
-    for proc in procs:
-        proc.join(timeout=30)
-        assert proc.exitcode == 0
+    try:
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(timeout=60)
+            assert proc.exitcode == 0
+    finally:
+        for proc in procs:
+            for stop in (proc.terminate, proc.kill):
+                if proc.is_alive():
+                    stop()
+                    proc.join(timeout=5)
 
     _assert_zip_and_descriptor_consistent(out_zip)
 

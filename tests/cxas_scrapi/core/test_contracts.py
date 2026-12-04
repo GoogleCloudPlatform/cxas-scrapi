@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import operator
+import pickle
 from pathlib import Path
 from typing import Any
 
@@ -269,6 +271,58 @@ def test_build_manifest_collections_are_immutable() -> None:
     assert isinstance(serialized["tokens"]["nested"]["items"], list)
     assert isinstance(serialized["brand_variables"]["region"]["codes"], list)
     assert BuildManifest.from_dict(json.loads(manifest.to_json())) == manifest
+
+
+def test_pruned_resources_normalizes_order_on_init() -> None:
+    unsorted = PrunedResources(agents=("b", "a"), tools=("y", "x"))
+    canonical = PrunedResources(agents=("a", "b"), tools=("x", "y"))
+    assert unsorted == canonical
+    assert unsorted.agents == ("a", "b")
+    assert unsorted.tools == ("x", "y")
+
+    manifest = BuildManifest(
+        member=MemberSpec(
+            profile_id="brand_a", channel="WEB", environment="prod"
+        ),
+        pruned=PrunedResources(agents=("b", "a"), tools=("y", "x")),
+    )
+    assert BuildManifest.from_dict(json.loads(manifest.to_json())) == manifest
+
+
+def test_build_manifest_supports_deepcopy_pickle_and_hash() -> None:
+    manifest = BuildManifest(
+        member=MemberSpec(
+            profile_id="brand_a", channel="WEB", environment="prod"
+        ),
+        source=SourceInfo(git_sha="a" * 40, dirty=False),
+        inputs={"core/app.json": "1" * 64},
+        outputs={"app.json": "2" * 64},
+        pruned=PrunedResources(agents=("b", "a"), tools=("y", "x")),
+        tokens={"nested": {"k": "v", "items": ["a", {"deep": 1}]}},
+        brand_variables={"region": {"codes": ["US", "NO"]}},
+        provenance={
+            "app.json": (
+                ProvenanceEntry(
+                    locator="*",
+                    source_path="core/app.json",
+                    kind=ProvenanceKind.VERBATIM,
+                ),
+            )
+        },
+    )
+
+    copied = copy.deepcopy(manifest)
+    assert copied == manifest
+    with pytest.raises(TypeError):
+        operator.setitem(copied.tokens["nested"], "x", 1)
+    assert hash(manifest) == hash(copied)
+    assert manifest in {manifest}
+    assert copied in {manifest}
+
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored = pickle.loads(pickle.dumps(manifest, protocol=proto))
+        assert restored == manifest
+        assert hash(restored) == hash(manifest)
 
 
 def test_provenance_entry_rejects_invalid_kind() -> None:

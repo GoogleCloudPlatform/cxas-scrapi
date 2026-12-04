@@ -175,6 +175,14 @@ def _unfreeze_value(value: Any) -> Any:
     return value
 
 
+def _hashable_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return tuple((k, _hashable_value(v)) for k, v in sorted(value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_hashable_value(item) for item in value)
+    return value
+
+
 @dataclass(frozen=True)
 class MemberSpec:
     """Identifies a built workspace member (profile, channel, environment)."""
@@ -231,13 +239,13 @@ class PrunedResources:
     tools: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "agents", tuple(self.agents))
-        object.__setattr__(self, "tools", tuple(self.tools))
+        object.__setattr__(self, "agents", tuple(sorted(self.agents)))
+        object.__setattr__(self, "tools", tuple(sorted(self.tools)))
 
     def to_dict(self) -> dict[str, list[str]]:
         return {
-            "agents": sorted(self.agents),
-            "tools": sorted(self.tools),
+            "agents": list(self.agents),
+            "tools": list(self.tools),
         }
 
     @classmethod
@@ -248,7 +256,7 @@ class PrunedResources:
             raise ValueError("Build manifest 'pruned' must be an object.")
         agents = _optional_str_tuple(data, "agents") or ()
         tools = _optional_str_tuple(data, "tools") or ()
-        return cls(agents=tuple(sorted(agents)), tools=tuple(sorted(tools)))
+        return cls(agents=agents, tools=tools)
 
 
 @dataclass(frozen=True)
@@ -346,6 +354,12 @@ class BuildManifest(_JsonContract):
                 }
             ),
         )
+
+    def __hash__(self) -> int:
+        return hash(_hashable_value(self.to_dict()))
+
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]:
+        return (type(self).from_dict, (self.to_dict(),))
 
     def to_dict(self) -> dict[str, Any]:
         return {
