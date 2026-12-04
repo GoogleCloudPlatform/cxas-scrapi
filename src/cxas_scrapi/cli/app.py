@@ -467,7 +467,7 @@ def _app_pull(
             if restored_keys:
                 print(
                     "Warning: Preserved tracked base value(s) for "
-                    f"profile-overridden key(s): {', '.join(restored_keys)}. "
+                    f"target-overridden key(s): {', '.join(restored_keys)}. "
                     "Pass --accept-target-overrides to overwrite them with "
                     "remote values.",
                     file=sys.stderr,
@@ -681,7 +681,7 @@ def _app_push(
             print_profile_warnings(overlay_warnings)
             if staged_cfg is not None:
                 print(
-                    f"Applied profile '{profile.name}' overrides to staged "
+                    f"Applied target '{profile.name}' overrides to staged "
                     f"{staged_cfg.name}"
                 )
 

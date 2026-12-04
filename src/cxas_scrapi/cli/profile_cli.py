@@ -57,7 +57,7 @@ def profile_list(args: argparse.Namespace) -> None:
         return
 
     if not summaries:
-        print("No profiles found in .cxas/targets/.")
+        print("No targets found in .cxas/targets/.")
         return
 
     for s in summaries:
@@ -81,7 +81,7 @@ def profile_show(args: argparse.Namespace) -> None:
 
     if profile is None:
         print(
-            f"Error: No profile specified and {ENV_PROFILE_VAR} is not set.",
+            f"Error: No target specified and {ENV_PROFILE_VAR} is not set.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -142,7 +142,7 @@ def profile_validate(args: argparse.Namespace) -> None:
             if as_json:
                 print(json.dumps({"valid": True, "profiles": []}, indent=2))
             else:
-                print("No profiles found to validate.")
+                print("No targets found to validate.")
             return
     elif name:
         targets = [name]
@@ -154,7 +154,7 @@ def profile_validate(args: argparse.Namespace) -> None:
             targets = [str(s.path) for s in list_profiles()]
             if not targets:
                 print(
-                    "Error: No profile specified and no profiles found in "
+                    "Error: No target specified and no targets found in "
                     ".cxas/targets/.",
                     file=sys.stderr,
                 )
@@ -198,7 +198,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     """Register `cxas target` subcommands on the root CLI parser."""
     parser_profile = subparsers.add_parser(
         "target",
-        help="Manage runtime environment profiles (.cxas/targets/).",
+        help="Manage runtime environment targets (.cxas/targets/).",
     )
     profile_subparsers = parser_profile.add_subparsers(
         title="Target Commands",
@@ -207,25 +207,25 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
 
     p_list = profile_subparsers.add_parser(
-        "list", help="List available profiles for the active project/repo."
+        "list", help="List available targets for the active project/repo."
     )
     p_list.add_argument(
-        "--json", action="store_true", help="Output profiles as JSON."
+        "--json", action="store_true", help="Output targets as JSON."
     )
     p_list.set_defaults(func=profile_list)
 
     p_show = profile_subparsers.add_parser(
         "show",
-        help="Show resolved target, paths, and overrides for a profile.",
+        help="Show resolved CES target, paths, and overrides for a target.",
     )
     p_show.add_argument(
         "name",
         nargs="?",
         default=None,
-        help=f"Profile name or file path (defaults to ${ENV_PROFILE_VAR}).",
+        help=f"Target name or file path (defaults to ${ENV_PROFILE_VAR}).",
     )
     p_show.add_argument(
-        "--json", action="store_true", help="Output resolved profile as JSON."
+        "--json", action="store_true", help="Output resolved target as JSON."
     )
     p_show.add_argument(
         "--diff",
@@ -236,18 +236,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
     p_val = profile_subparsers.add_parser(
         "validate",
-        help="Validate profile syntax, inheritance, whitelist, and overrides.",
+        help="Validate target syntax, inheritance, whitelist, and overrides.",
     )
     p_val.add_argument(
         "name",
         nargs="?",
         default=None,
-        help="Profile name or file path (defaults to $CXAS_TARGET or all).",
+        help="Target name or file path (defaults to $CXAS_TARGET or all).",
     )
     p_val.add_argument(
         "--all",
         action="store_true",
-        help="Validate all discovered profiles in .cxas/targets/.",
+        help="Validate all discovered targets in .cxas/targets/.",
     )
     p_val.add_argument(
         "--json", action="store_true", help="Output validation result as JSON."

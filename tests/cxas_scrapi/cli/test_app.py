@@ -2115,7 +2115,7 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
     cli_app.app_push(args)
 
     out = capsys.readouterr().out
-    assert "Profile: dev -> dev-proj/europe-west2/dev-app-1" in out
+    assert "Target: dev -> dev-proj/europe-west2/dev-app-1" in out
 
     zip_bytes = mock_apps_client.import_app.call_args[1]["app_content"]
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
@@ -2201,7 +2201,7 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
     with pytest.raises(SystemExit) as excinfo:
         cli_app.app_push(push_args)
     assert excinfo.value.code == 1
-    assert "protected profile" in capsys.readouterr().err
+    assert "protected target" in capsys.readouterr().err
     mock_apps_client.import_app.assert_not_called()
 
 
