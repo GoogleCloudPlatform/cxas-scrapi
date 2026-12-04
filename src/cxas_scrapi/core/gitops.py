@@ -1491,7 +1491,7 @@ def init_gitops(args: argparse.Namespace) -> None:
     )
     if provider.strip().lower() == "github":
         print(
-            "Fork PRs run title lint, profile validation and `cxas lint` only; "
+            "Fork PRs run title lint, target validation and `cxas lint` only; "
             "authenticated snapshot evals run for same-repo PRs."
         )
         if model.strip().lower() == "branches":
