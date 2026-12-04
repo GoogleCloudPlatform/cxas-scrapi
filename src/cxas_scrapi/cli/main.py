@@ -2139,7 +2139,7 @@ def get_parser() -> argparse.ArgumentParser:
             "--target",
             default=None,
             help=(
-                "Runtime profile name (.cxas/targets/<name>.yml) or file path. "
+                "Runtime target name (.cxas/targets/<name>.yml) or file path. "
                 "Falls back to CXAS_TARGET env var."
             ),
         )
@@ -2149,7 +2149,7 @@ def get_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 default=False,
                 help=(
-                    "Allow mutating a profile marked protected: true from a "
+                    "Allow mutating a target marked protected: true from a "
                     "local workstation (not needed when CI=true)."
                 ),
             )
@@ -2248,7 +2248,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     e2e_group.add_argument(
-        "--target",
+        "--profile",
         choices=["standard", "direct", "custom"],
         default="standard",
         help=(
@@ -3267,7 +3267,7 @@ def get_parser() -> argparse.ArgumentParser:
         "--app-dir",
         default=None,
         help=(
-            "Path to the app directory to test. Defaults to profile app_dir or "
+            "Path to the app directory to test. Defaults to target app_dir or "
             "current directory."
         ),
     )
@@ -3396,7 +3396,12 @@ def get_parser() -> argparse.ArgumentParser:
         help="App Resource Name or Display Name (optional when using --target).",
     )
     parser_pull.add_argument(
-        "--target-dir", default=".", help="Directory to extract to."
+        "--target-dir",
+        default=None,
+        help=(
+            "Directory to extract to (defaults to the --target app_dir, "
+            "else '.')."
+        ),
     )
     parser_pull.add_argument(
         "--app-dir-name",
@@ -3454,7 +3459,7 @@ def get_parser() -> argparse.ArgumentParser:
     parser_push.add_argument(
         "--app-dir",
         default=None,
-        help="Local app directory (defaults to profile app_dir or '.').",
+        help="Local app directory (defaults to target app_dir or '.').",
     )
     parser_push.add_argument(
         "--to", help="Target App Resource Name or Display Name."

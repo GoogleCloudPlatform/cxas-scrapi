@@ -1,6 +1,6 @@
 # cxas target
 
-`cxas target` manages runtime environment profiles (`.cxas/targets/*.yml`) so developers and CI pipelines can switch between personal sandboxes, `dev`, `qa`, and `prod` without modifying tracked files in Git.
+`cxas target` manages runtime environment targets (`.cxas/targets/*.yml`) so developers and CI pipelines can switch between personal sandboxes, `dev`, `qa`, and `prod` without modifying tracked files in Git.
 
 ## Usage
 
@@ -10,15 +10,15 @@ cxas target show [NAME] [--diff] [--json]
 cxas target validate [NAME] [--all] [--json]
 ```
 
-## Profile Discovery Order
+## Target Discovery Order
 
-Every profile-aware command (`push`, `pull`, `delete`, `ci-test`, `run`, `evals report`, `llm-lint`, `deployments promote`) and foundry eval script resolves profiles in this order:
+Every target-aware command (`push`, `pull`, `delete`, `ci-test`, `run`, `evals report`, `llm-lint`, `deployments promote`) and foundry eval script resolves targets in this order:
 
 1. **Explicit file path** passed to `--target` (ends in `.yml`/`.yaml`/`.json`, contains a path separator, or exists on disk).
-2. **Named profile** at `<project_or_repo_root>/.cxas/targets/<name>.{yml,yaml,json}` — respecting `GECX_PROJECT` and `.active-project` so sibling project profiles never leak into each other.
+2. **Named target** at `<project_or_repo_root>/.cxas/targets/<name>.{yml,yaml,json}` — respecting `GECX_PROJECT` and `.active-project` so sibling project targets never leak into each other.
 3. **`CXAS_TARGET` environment variable** when `--target` is omitted.
 
-## Profile Schema
+## Target Schema
 
 ```yaml
 # .cxas/targets/alice.local.yml (gitignored)
@@ -45,8 +45,8 @@ overrides:
 
 ## Guardrails
 
-- **Protected environments (`protected: true`):** Local mutating commands (`push`, `delete`, `deployments promote`) refuse to run against a `protected: true` profile unless `--allow-protected` is passed or `CI=true` is set. Every mutation prints a 1-line banner `Profile: <name> -> <project>/<location>/<app>` first.
-- **No silent env-var target hijacking:** Passing `--to` explicitly on the CLI while a profile is active only via `CXAS_TARGET` fails fast so personal `app.json` overrides and `env_file` are never silently injected onto another app.
+- **Protected environments (`protected: true`):** Local mutating commands (`push`, `delete`, `deployments promote`) refuse to run against a `protected: true` target unless `--allow-protected` is passed or `CI=true` is set. Every mutation prints a 1-line banner `Target: <name> -> <project>/<location>/<app>` first.
+- **No silent env-var target hijacking:** Passing `--to` explicitly on the CLI while a target is active only via `CXAS_TARGET` fails fast so personal `app.json` overrides and `env_file` are never silently injected onto another app.
 - **Canonical `target`:** `target.{project_id, location, app_id}` is projected into `gecx-config.json` as `{gcp_project_id, location, deployed_app_id}`. Duplicating those keys inside `overrides.gecx-config.json` is rejected.
 - **Strict override whitelist & secret warnings:** Only `app.json`, `app.yaml`, and `gecx-config.json` are permitted under `overrides`. Secret-like keys (`api_key`, `token`, `secret`, `password`) emit warnings recommending `env_file` or Secret Manager.
 - **Safe `cxas pull --target`:** Pull preserves tracked base values for keys overridden by `overrides.app.json`/`app.yaml` unless `--accept-target-overrides` is passed.
@@ -55,7 +55,7 @@ overrides:
 
 ### `cxas target list`
 
-Lists all profiles discovered in `.cxas/targets/`, marking the active `CXAS_TARGET` (if any) and showing `[protected]` and `extends` inheritance.
+Lists all targets discovered in `.cxas/targets/`, marking the active `CXAS_TARGET` (if any) and showing `[protected]` and `extends` inheritance.
 
 | Option | Description |
 |--------|-------------|
@@ -63,25 +63,25 @@ Lists all profiles discovered in `.cxas/targets/`, marking the active `CXAS_TARG
 
 ### `cxas target show [NAME]`
 
-Prints the fully resolved profile (after `extends` merging), source chain, target, paths, and override keys. Defaults to `$CXAS_TARGET` if `NAME` is omitted.
+Prints the fully resolved target (after `extends` merging), source chain, CES target, paths, and override keys. Defaults to `$CXAS_TARGET` if `NAME` is omitted.
 
 | Option | Description |
 |--------|-------------|
 | `--diff` | Display unified diffs against local `app.json`/`app.yaml` and `gecx-config.json`. |
-| `--json` | Emit resolved profile as JSON. |
+| `--json` | Emit resolved target as JSON. |
 
 ### `cxas target validate [NAME]`
 
-Validates profile syntax, `extends` inheritance cycles, override file whitelist, duplicate target keys, and post-merge required app config keys.
+Validates target syntax, `extends` inheritance cycles, override file whitelist, duplicate target keys, and post-merge required app config keys.
 
 | Option | Description |
 |--------|-------------|
-| `--all` | Validate every profile in `.cxas/targets/`. |
+| `--all` | Validate every target in `.cxas/targets/`. |
 | `--json` | Emit validation results as JSON. |
 
 ## Examples
 
-**Inspect all profiles and preview a diff before pushing:**
+**Inspect all targets and preview a diff before pushing:**
 
 ```bash
 cxas target list
@@ -97,7 +97,7 @@ cxas push
 cxas run --tags smoke --wait
 ```
 
-**Validate all profiles in CI:**
+**Validate all targets in CI:**
 
 ```bash
 cxas target validate --all

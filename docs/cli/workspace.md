@@ -1,11 +1,11 @@
 # cxas workspace
 
-`cxas workspace` manages ephemeral GitOps CES workspaces tied to your feature branches — spinning up an isolated sandbox app from local source, emitting a gitignored branch-scoped `.cxas/targets/ws-<branch-slug>.local.yml` profile (falling back to `ws.local.yml` when no branch is detected) so parallel branches/worktrees never collide, and sweeping expired sandboxes or orphaned `[CI] PR-*` apps automatically.
+`cxas workspace` manages ephemeral GitOps CES workspaces tied to your feature branches — spinning up an isolated sandbox app from local source, emitting a gitignored branch-scoped `.cxas/targets/ws-<branch-slug>.local.yml` target (falling back to `ws.local.yml` when no branch is detected) so parallel branches/worktrees never collide, and sweeping expired sandboxes or orphaned `[CI] PR-*` apps automatically.
 
 ## Usage
 
 ```bash
-cxas workspace up [--app-dir DIR] [--target PROFILE] [--name NAME] [--team TEAM] [--ttl-days DAYS] [--env-file FILE | --no-env-file] [--no-write-profile]
+cxas workspace up [--app-dir DIR] [--target TARGET] [--name NAME] [--team TEAM] [--ttl-days DAYS] [--env-file FILE | --no-env-file] [--no-write-target]
 cxas workspace list [--mine] [--team TEAM] [--include-ci] [--json]
 cxas workspace down [NAME] [--branch BRANCH] [--pr NUM] [--force] [--yes]
 cxas workspace cleanup [--team TEAM] [--all-users] [--include-ci] [--ci-ttl-hours HOURS] [--dry-run] [--yes]
@@ -23,15 +23,15 @@ Refuses shared branches (`main`, `master`, `dev`, `qa`, `uat`, `prod`) unless `-
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--app-dir DIR` | Profile `app_dir` or `.` | Local app directory to push. |
-| `--target PROFILE` | `$CXAS_TARGET` | Base profile to inherit target project/location, `env_file`, and overrides from. |
+| `--app-dir DIR` | Target `app_dir` or `.` | Local app directory to push. |
+| `--target TARGET` | `$CXAS_TARGET` | Base target to inherit target project/location, `env_file`, and overrides from. |
 | `--name NAME` | `ws/<user>/<branch>` | Explicit workspace display name. |
 | `--branch BRANCH` | Current Git branch | Override detected Git branch name. |
 | `--team TEAM` | — | Optional team tag recorded in `cxas.team`. |
 | `--ttl-days DAYS` | `14` | Expiration TTL in days (recorded in `cxas.expiry`). |
-| `--env-file FILE` | `envs/env-ws.local.json` or profile `env_file` | Environment JSON file to inject. |
+| `--env-file FILE` | `envs/env-ws.local.json` or target `env_file` | Environment JSON file to inject. |
 | `--no-env-file` | `false` | Do not inherit `env_file` from `--target`. |
-| `--no-write-profile` | `false` | Skip writing `.cxas/targets/ws-<branch-slug>.local.yml`. |
+| `--no-write-target` | `false` | Skip writing `.cxas/targets/ws-<branch-slug>.local.yml`. (`--no-write-profile` is a deprecated alias.) |
 
 ### `cxas workspace list`
 
@@ -75,7 +75,7 @@ Deletes expired workspaces (and optionally orphaned `[CI] PR-*` apps older than 
 # Spin up a personal sandbox for your current feature branch
 cxas workspace up --target dev --team payments
 
-# Iterate with zero stash tax using the generated branch-scoped profile
+# Iterate with zero stash tax using the generated branch-scoped target
 export CXAS_TARGET=ws-feat-payments.local
 cxas push
 cxas run --tags smoke --wait
@@ -89,5 +89,5 @@ cxas workspace cleanup --all-users --include-ci --yes --project-id my-proj --loc
 
 ## Related Commands
 
-- [`cxas target`](target.md) — Runtime profiles (`ws-<branch-slug>.local.yml`).
+- [`cxas target`](target.md) — Runtime targets (`ws-<branch-slug>.local.yml`).
 - [`cxas push`](push.md) — Push local edits to your workspace or environment.

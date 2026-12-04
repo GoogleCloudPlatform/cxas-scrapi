@@ -516,7 +516,7 @@ def test_rollback_resolves_version_and_warns_other_deployments(
             )
         )
     assert excinfo.value.code == 1
-    assert "protected profile" in capsys.readouterr().err
+    assert "protected target" in capsys.readouterr().err
 
     # Allowed with --allow-protected
     fake_versions = mock.MagicMock()
@@ -886,3 +886,172 @@ def test_strip_cxas_metadata_on_pull_json_and_yaml(tmp_path: Path) -> None:
         (yaml_dir / "app.yaml").read_text(encoding="utf-8")
     )
     assert "metadata" not in pulled_yaml
+
+
+def _push_args(app_dir: Path, **overrides: object) -> argparse.Namespace:
+    base = {
+        "app_dir": str(app_dir),
+        "to": APP_NAME,
+        "app_name": None,
+        "display_name": None,
+        "env_file": None,
+        "project_id": None,
+        "location": None,
+        "overwrite": False,
+        "with_lock": False,
+        "on_console_diff": "warn",
+        "fail_if_version_exists": False,
+        "create_version": False,
+        "target": None,
+        "allow_protected": False,
+        "dry_run": False,
+    }
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def _baselined_app_dir_and_apps(tmp_path: Path) -> tuple[Path, mock.MagicMock]:
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "My App", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.return_value = types.App(
+        name=APP_NAME,
+        locked=False,
+        metadata={"cxas.last_push": json.dumps({"seq": 5, "by": "a@x.com"})},
+        etag="e1",
+    )
+    lro = mock.MagicMock()
+    lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
+    fake_apps.import_app.return_value = lro
+    return app_dir, fake_apps
+
+
+def test_push_drift_check_error_fails_closed_with_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K3: a check_drift error must not let --on-console-diff=fail through."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir, fake_apps = _baselined_app_dir_and_apps(tmp_path)
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch(
+            "cxas_scrapi.cli.app.check_drift",
+            side_effect=RuntimeError("403 PERMISSION_DENIED changelogs"),
+        ),
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="fail"))
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "Console-diff check failed" in err
+    assert "PERMISSION_DENIED" in err
+    fake_apps.import_app.assert_not_called()
+
+
+def test_push_drift_check_error_warns_visibly_with_warn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K3: with warn, a check_drift error is surfaced, then the push runs."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir, fake_apps = _baselined_app_dir_and_apps(tmp_path)
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch(
+            "cxas_scrapi.cli.app.check_drift",
+            side_effect=RuntimeError("503 UNAVAILABLE"),
+        ),
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="warn"))
+    err = capsys.readouterr().err
+    assert "Console-diff check skipped: 503 UNAVAILABLE" in err
+    fake_apps.import_app.assert_called_once()
+
+
+def _unbaselined_apps() -> mock.MagicMock:
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.return_value = types.App(
+        name=APP_NAME, locked=False, metadata={}, etag="e1"
+    )
+    lro = mock.MagicMock()
+    lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
+    fake_apps.import_app.return_value = lro
+    return fake_apps
+
+
+def _changelog(seq: int, action: str, description: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        sequence_number=seq,
+        action=action,
+        resource_type="App",
+        resource=APP_NAME,
+        display_name="test-app",
+        author="console@example.com",
+        description=description,
+        create_time=None,
+    )
+
+
+def test_push_without_baseline_fail_blocks_console_edits_since_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K4: no cxas.last_push + Console edit + fail must not push silently."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir, _ = _baselined_app_dir_and_apps(tmp_path)
+    fake_apps = _unbaselined_apps()
+    cl_client = mock.MagicMock()
+    cl_client.list_changelogs.return_value = [
+        _changelog(2, "Update", "Update App fields: description"),
+        _changelog(1, "Create", "Create App"),
+    ]
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch(
+            "cxas_scrapi.collab.drift._get_changelogs_client",
+            return_value=cl_client,
+        ),
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="fail"))
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "since the app was created" in err
+    assert "Update App fields: description" in err
+    fake_apps.import_app.assert_not_called()
+
+
+def test_push_without_baseline_fail_allows_freshly_created_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """K4: the first push to an unedited new app still works under fail."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir, _ = _baselined_app_dir_and_apps(tmp_path)
+    fake_apps = _unbaselined_apps()
+    cl_client = mock.MagicMock()
+    cl_client.list_changelogs.return_value = [
+        _changelog(1, "Create", "Create App"),
+    ]
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch(
+            "cxas_scrapi.collab.drift._get_changelogs_client",
+            return_value=cl_client,
+        ),
+        mock.patch("cxas_scrapi.cli.app.record_last_push") as mock_rec,
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="fail"))
+    fake_apps.import_app.assert_called_once()
+    mock_rec.assert_called_once()

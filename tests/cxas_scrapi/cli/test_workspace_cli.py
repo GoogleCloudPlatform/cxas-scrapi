@@ -238,3 +238,28 @@ def test_workspace_up_cmd_prints_summary(
     assert "ws/alice/feat-1" in out
     assert "ws-feat-1.local.yml" in out
     assert "export CXAS_TARGET=ws-feat-1.local" in out
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], False),
+        (["--no-write-target"], True),
+        (["--no-write-profile"], True),  # deprecated alias
+    ],
+)
+def test_workspace_up_no_write_target_flag_and_alias(
+    flags: list[str], expected: bool
+) -> None:
+    args = get_parser().parse_args(["workspace", "up", *flags])
+    assert args.no_write_target is expected
+
+
+def test_workspace_up_help_hides_deprecated_no_write_profile(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        get_parser().parse_args(["workspace", "up", "--help"])
+    out = capsys.readouterr().out
+    assert "--no-write-target" in out
+    assert "--no-write-profile" not in out

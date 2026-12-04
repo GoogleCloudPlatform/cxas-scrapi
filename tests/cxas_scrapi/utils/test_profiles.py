@@ -285,22 +285,22 @@ class TestGuardrailsAndValidation:
         prof = load_profile("prod")
         assert prof is not None
 
-        with pytest.raises(ProtectedProfileError, match="protected profile"):
+        with pytest.raises(ProtectedProfileError, match="protected target"):
             guard_protected_mutation(prof, command="push")
         out = capsys.readouterr().out
-        assert "Profile: prod -> prod-proj/us/prod-app" in out
+        assert "Target: prod -> prod-proj/us/prod-app" in out
 
         # Allowed with --allow-protected
         guard_protected_mutation(prof, command="push", allow_protected=True)
         assert (
-            "Profile: prod -> prod-proj/us/prod-app" in capsys.readouterr().out
+            "Target: prod -> prod-proj/us/prod-app" in capsys.readouterr().out
         )
 
         # Allowed when CI=true
         monkeypatch.setenv("CI", "true")
         guard_protected_mutation(prof, command="push", allow_protected=False)
         assert (
-            "Profile: prod -> prod-proj/us/prod-app" in capsys.readouterr().out
+            "Target: prod -> prod-proj/us/prod-app" in capsys.readouterr().out
         )
 
     def test_env_profile_with_explicit_to_fails_fast(
