@@ -234,7 +234,7 @@ class ResolvedProfile:
 
     def format_banner(self) -> str:
         """Return mandatory 1-line banner printed before mutating CES."""
-        return f"Profile: {self.name} -> {self.target.target_label}"
+        return f"Target: {self.name} -> {self.target.target_label}"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize resolved profile for ``cxas target show --json``."""
@@ -398,7 +398,7 @@ def find_profile_file(
     """Locate a profile file by explicit path or logical name."""
     ref = profile_ref.strip()
     if not ref:
-        raise ProfileNotFoundError("Profile name cannot be empty.")
+        raise ProfileNotFoundError("Target name cannot be empty.")
 
     expanded = os.path.expanduser(os.path.expandvars(ref))
     direct = Path(expanded)
@@ -422,7 +422,7 @@ def find_profile_file(
             candidate = pdir / ref
             if candidate.is_file():
                 return candidate.resolve()
-        raise ProfileNotFoundError(f"Profile file not found: '{profile_ref}'.")
+        raise ProfileNotFoundError(f"Target file not found: '{profile_ref}'.")
 
     # 2. Named profile inside <root>/.cxas/targets/<name>.{yml,yaml,json}
     for pdir in search_dirs:
@@ -433,7 +433,7 @@ def find_profile_file(
 
     searched = ", ".join(str(d) for d in search_dirs)
     raise ProfileNotFoundError(
-        f"Profile '{profile_ref}' not found. Searched: {searched}"
+        f"Target '{profile_ref}' not found. Searched: {searched}"
     )
 
 
@@ -479,9 +479,9 @@ def _scan_secret_like_keys(
                 and value is not None
             ):
                 msg = (
-                    f"Potential secret key '{key_path}' found in profile "
+                    f"Potential secret key '{key_path}' found in target "
                     "overrides. Prefer 'env_file' or Secret Manager instead "
-                    "of committing secrets to profile files."
+                    "of committing secrets to target files."
                 )
                 warnings_out.append(msg)
                 logger.warning(msg)
@@ -549,7 +549,7 @@ def deep_merge(
                 and isinstance(result[key], list)
             ):
                 msg = (
-                    f"Profile override replaces list at '{key_path}' "
+                    f"Target override replaces list at '{key_path}' "
                     "(lists are replaced wholesale, not appended)."
                 )
                 logger.warning(msg)
@@ -567,14 +567,14 @@ def _validate_raw_profile(
     """Validate structure, whitelists, and secret hygiene of a raw profile."""
     if not isinstance(raw, dict):
         raise ProfileError(
-            f"Profile '{path}' must be a YAML/JSON mapping, got "
+            f"Target '{path}' must be a YAML/JSON mapping, got "
             f"{type(raw).__name__}."
         )
 
     unknown_top = sorted(set(raw.keys()) - ALLOWED_TOP_LEVEL_KEYS)
     if unknown_top:
         raise ProfileError(
-            f"Profile '{path}' contains unsupported top-level key(s): "
+            f"Target '{path}' contains unsupported top-level key(s): "
             f"{', '.join(unknown_top)}. Allowed keys: "
             f"{', '.join(sorted(ALLOWED_TOP_LEVEL_KEYS))}."
         )
@@ -585,28 +585,28 @@ def _validate_raw_profile(
         and (not isinstance(raw["extends"], str) or not raw["extends"].strip())
     ):
         raise ProfileError(
-            f"Profile '{path}': 'extends' must be a non-empty string."
+            f"Target '{path}': 'extends' must be a non-empty string."
         )
 
     if "protected" in raw and not isinstance(raw["protected"], bool):
         raise ProfileError(
-            f"Profile '{path}': 'protected' must be a boolean (true/false)."
+            f"Target '{path}': 'protected' must be a boolean (true/false)."
         )
 
     if "target" in raw and raw["target"] is not None:
         if not isinstance(raw["target"], dict):
-            raise ProfileError(f"Profile '{path}': 'target' must be a mapping.")
+            raise ProfileError(f"Target '{path}': 'target' must be a mapping.")
         unknown_target = sorted(set(raw["target"].keys()) - ALLOWED_TARGET_KEYS)
         if unknown_target:
             raise ProfileError(
-                f"Profile '{path}': unsupported key(s) in 'target': "
+                f"Target '{path}': unsupported key(s) in 'target': "
                 f"{', '.join(unknown_target)}. Allowed: "
                 f"{', '.join(sorted(ALLOWED_TARGET_KEYS))}."
             )
         for tk, tv in raw["target"].items():
             if tv is not None and not isinstance(tv, str):
                 raise ProfileError(
-                    f"Profile '{path}': 'target.{tk}' must be a string or null."
+                    f"Target '{path}': 'target.{tk}' must be a string or null."
                 )
 
     for path_field in ("app_dir", "env_file"):
@@ -619,25 +619,25 @@ def _validate_raw_profile(
             )
         ):
             raise ProfileError(
-                f"Profile '{path}': '{path_field}' must be a non-empty "
+                f"Target '{path}': '{path_field}' must be a non-empty "
                 "string or null."
             )
 
     if "overrides" in raw and raw["overrides"] is not None:
         if not isinstance(raw["overrides"], dict):
             raise ProfileError(
-                f"Profile '{path}': 'overrides' must be a mapping."
+                f"Target '{path}': 'overrides' must be a mapping."
             )
         for filename, file_overlay in raw["overrides"].items():
             if filename not in ALLOWED_OVERRIDE_FILES:
                 raise ProfileError(
-                    f"Profile '{path}': override file '{filename}' is not "
+                    f"Target '{path}': override file '{filename}' is not "
                     f"allowed. Permitted files: "
                     f"{', '.join(sorted(ALLOWED_OVERRIDE_FILES))}."
                 )
             if file_overlay is not None and not isinstance(file_overlay, dict):
                 raise ProfileError(
-                    f"Profile '{path}': overrides['{filename}'] must be a "
+                    f"Target '{path}': overrides['{filename}'] must be a "
                     "mapping."
                 )
             if filename == "gecx-config.json" and isinstance(
@@ -646,7 +646,7 @@ def _validate_raw_profile(
                 dup_keys = sorted(set(file_overlay.keys()) & GECX_TARGET_KEYS)
                 if dup_keys:
                     raise ProfileError(
-                        f"Profile '{path}': do not set target key(s) "
+                        f"Target '{path}': do not set target key(s) "
                         f"{', '.join(dup_keys)} inside "
                         "overrides['gecx-config.json']; declare them under "
                         "'target:' (project_id, location, app_id) instead."
@@ -689,7 +689,7 @@ def _load_profile_chain(
         cycle_paths = [*seen[seen.index(path) :], path]
         cycle_names = [_profile_name_from_path(p) for p in cycle_paths]
         raise ProfileCycleError(
-            f"Profile inheritance cycle detected: {' -> '.join(cycle_names)}"
+            f"Target inheritance cycle detected: {' -> '.join(cycle_names)}"
         )
 
     warnings_out: list[str] = []
@@ -869,7 +869,7 @@ def validate_profile(
         return None, [str(e)], []
 
     if profile is None:
-        return None, ["No profile specified."], []
+        return None, ["No target specified."], []
 
     warnings_out.extend(profile.warnings)
 
@@ -913,7 +913,7 @@ def guard_protected_mutation(
     print(profile.format_banner())
     if profile.protected and not allow_protected and not is_ci_environment():
         raise ProtectedProfileError(
-            f"Refusing to run '{command}' against protected profile "
+            f"Refusing to run '{command}' against protected target "
             f"'{profile.name}' ({profile.target.target_label}). "
             "Pass --allow-protected or run in CI (CI=true) to proceed."
         )
@@ -928,9 +928,9 @@ def guard_env_profile_target_conflict(
     if profile is not None and profile.source_kind == "env" and explicit_to:
         raise ProfileError(
             f"Refusing to run with explicit --to '{explicit_to}' while "
-            f"profile '{profile.name}' is active via {ENV_PROFILE_VAR}. "
+            f"target '{profile.name}' is active via {ENV_PROFILE_VAR}. "
             "Pass --target explicitly or unset "
-            f"{ENV_PROFILE_VAR} to avoid silently injecting profile overrides "
+            f"{ENV_PROFILE_VAR} to avoid silently injecting target overrides "
             "and env_file onto another app."
         )
 
@@ -958,7 +958,7 @@ def _validate_post_merge_app_config(
             and (req_key in base_inner or req_key not in merged_inner)
         ):
             raise ProfileError(
-                f"Profile override cannot delete required app config key "
+                f"Target override cannot delete required app config key "
                 f"'{req_key}' with null."
             )
 
@@ -1075,7 +1075,7 @@ def render_app_config_diff(
             before,
             after,
             fromfile=f"a/{app_cfg.name}",
-            tofile=f"b/{app_cfg.name} (profile: {profile.name})",
+            tofile=f"b/{app_cfg.name} (target: {profile.name})",
         )
     )
     return "".join(diff)
@@ -1100,7 +1100,7 @@ def render_gecx_config_diff(
             before,
             after,
             fromfile=f"a/{label}",
-            tofile=f"b/{label} (profile: {profile.name})",
+            tofile=f"b/{label} (target: {profile.name})",
         )
     )
     return "".join(diff)
