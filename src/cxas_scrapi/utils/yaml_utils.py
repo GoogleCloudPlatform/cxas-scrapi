@@ -56,6 +56,52 @@ def load_config_text(
     return json.loads(text)
 
 
+def _find_child_manifest(child: Path) -> tuple[str, Path] | None:
+    if child.name.startswith("."):
+        return None
+    if child.is_dir():
+        matches = [
+            entry
+            for entry in child.iterdir()
+            if entry.is_file()
+            and entry.stem == child.name
+            and entry.suffix.lower() in CONFIG_EXTENSIONS
+        ]
+        if not matches:
+            return None
+        best = min(
+            matches,
+            key=lambda p: (
+                CONFIG_EXTENSIONS.index(p.suffix.lower()),
+                p.suffix != p.suffix.lower(),
+                p.name,
+            ),
+        )
+        return (child.name, best)
+    if (
+        child.is_file()
+        and child.suffix.lower() in CONFIG_EXTENSIONS
+        and child.stem
+    ):
+        return (child.stem, child)
+    return None
+
+
+def iter_category_manifests(
+    app_dir: Path, category: str
+) -> list[tuple[str, Path]]:
+    """Return ``(entry_stem, manifest_path)`` under ``<app_dir>/<category>``."""
+    cat_dir = app_dir / category
+    if not cat_dir.is_dir():
+        return []
+    manifests: list[tuple[str, Path]] = []
+    for child in sorted(cat_dir.iterdir()):
+        found = _find_child_manifest(child)
+        if found is not None:
+            manifests.append(found)
+    return manifests
+
+
 def _check_confined_symlink(
     path: Path, resolved_root: Path, raw_rel: str, ctx: str
 ) -> Path:

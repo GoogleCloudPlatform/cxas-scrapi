@@ -37,9 +37,28 @@ from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
+    iter_category_manifests,
     load_config_text,
     resolve_confined_path,
 )
+
+__all__ = [
+    "TOOL_NAME_CONTAINERS",
+    "extract_manifest_file_refs",
+    "extract_openapi_schema_file_ref",
+    "is_hidden_app_rel_path",
+    "is_openapi_schema_document",
+    "is_openapi_schema_file",
+    "iter_category_manifests",
+    "load_manifest_mapping",
+    "parse_openapi_schema_file_ref",
+    "resolve_app_dir",
+    "resolve_app_root_entry",
+    "resolve_confined_app_entry",
+    "resolve_confined_manifest_ref",
+    "resolve_strict_path",
+    "resolve_visible_manifest_ref",
+]
 
 _CONFIG_IO_ERRORS = (
     OSError,
@@ -151,33 +170,6 @@ _INLINE_PROSE_PATH_ANCHORS: tuple[str, ...] = (
     " .\\",
     " ..\\",
 )
-
-
-def _find_child_manifest(child: Path) -> tuple[str, Path] | None:
-    if child.is_dir():
-        for ext in CONFIG_EXTENSIONS:
-            candidate = child / f"{child.name}{ext}"
-            if candidate.is_file():
-                return (child.name, candidate)
-        return None
-    if child.is_file() and child.suffix in CONFIG_EXTENSIONS and child.stem:
-        return (child.stem, child)
-    return None
-
-
-def iter_category_manifests(
-    app_dir: Path, category: str
-) -> list[tuple[str, Path]]:
-    """Return ``(entry_stem, manifest_path)`` under ``<app_dir>/<category>``."""
-    cat_dir = app_dir / category
-    if not cat_dir.is_dir():
-        return []
-    manifests: list[tuple[str, Path]] = []
-    for child in sorted(cat_dir.iterdir()):
-        found = _find_child_manifest(child)
-        if found is not None:
-            manifests.append(found)
-    return manifests
 
 
 def _is_direct_confined_rel(ref: str) -> bool:

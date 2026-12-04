@@ -34,8 +34,10 @@ if sys.platform != "win32":
     import fcntl
 
 import pytest
+import yaml
 
 from cxas_scrapi.core import packaging
+from cxas_scrapi.core.app_tree import iter_category_manifests
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
@@ -2194,3 +2196,145 @@ def test_package_handles_enametoolong_for_optional_and_required_refs(
     )
     with pytest.raises((OSError, ValueError)):
         package_app_archive(long_schema_app, tmp_path / "long_req_schema.zip")
+
+
+@pytest.mark.parametrize(
+    ("manifest_rel", "manifest_body", "ref_rel", "ref_body"),
+    [
+        (
+            "agents/root/root.JSON",
+            json.dumps(
+                {"displayName": "root", "instruction": "prompts/guide.txt"}
+            ),
+            "prompts/guide.txt",
+            "Follow guide.\n",
+        ),
+        (
+            "agents/root/root.YmL",
+            (
+                "displayName: root\n"
+                "beforeAgentCallbacks:\n"
+                "  - pythonCode: callbacks/hook.py\n"
+            ),
+            "callbacks/hook.py",
+            "def hook(ctx):\n    return None\n",
+        ),
+    ],
+    ids=["upper_json_agent", "mixed_yml_agent"],
+)
+def test_package_stages_refs_from_mixed_case_agent_manifests(
+    tmp_path: Path,
+    manifest_rel: str,
+    manifest_body: str,
+    ref_rel: str,
+    ref_body: str,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        files={manifest_rel: manifest_body, ref_rel: ref_body},
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "mixed_agent.zip")
+    assert _zip_text(out_zip, ref_rel) == ref_body
+
+
+def test_package_resolves_env_vars_and_stages_schema_for_mixed_case_yaml_tools(
+    tmp_path: Path,
+) -> None:
+    schema_body = "openapi: 3.0.0\ninfo:\n  title: API\n"
+    app_dir, env_file = _make_app(
+        tmp_path,
+        files={
+            "schemas/api.yaml": schema_body,
+            "tools/api/api.YaMl": (
+                "displayName: api\n"
+                "openApiTool:\n"
+                "  url: $env_var\n"
+                "  openApiSchema: schemas/api.yaml\n"
+            ),
+            "tools/flat_api.YaMl": (
+                "displayName: flat_api\nopenApiTool:\n  url: $env_var\n"
+            ),
+        },
+        env=_tools_env(
+            api="https://api.prod.example.com",
+            flat_api="https://flat.prod.example.com",
+        ),
+    )
+    resolved_tools: list[str] = []
+    out_zip = package_app_archive(
+        app_dir,
+        tmp_path / "mixed_tools.zip",
+        env_file,
+        resolved_tool_env_vars=resolved_tools,
+    )
+    assert resolved_tools == [
+        "api.openApiTool.url",
+        "flat_api.openApiTool.url",
+    ]
+    assert _zip_text(out_zip, "schemas/api.yaml") == schema_body
+
+    api_raw = _zip_text(out_zip, "tools/api/api.YaMl")
+    assert not api_raw.lstrip().startswith("{")
+    assert (
+        yaml.safe_load(api_raw)["openApiTool"]["url"]
+        == "https://api.prod.example.com"
+    )
+
+    flat_raw = _zip_text(out_zip, "tools/flat_api.YaMl")
+    assert not flat_raw.lstrip().startswith("{")
+    assert (
+        yaml.safe_load(flat_raw)["openApiTool"]["url"]
+        == "https://flat.prod.example.com"
+    )
+
+
+def test_iter_category_manifests_extension_and_case_precedence(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        files={
+            "tools/pref/pref.JSON": '{"displayName": "pref_json"}\n',
+            "tools/pref/pref.yaml": "displayName: pref_yaml\n",
+            "tools/pref2/pref2.json": '{"displayName": "pref2_lower"}\n',
+            "tools/pref2/pref2.JSON": '{"displayName": "pref2_upper"}\n',
+        },
+    )
+    manifests = dict(iter_category_manifests(app_dir, "tools"))
+    assert manifests["pref"] == app_dir / "tools/pref/pref.JSON"
+    assert manifests["pref2"] == app_dir / "tools/pref2/pref2.json"
+
+
+def test_iter_category_manifests_ignores_hidden_entries(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        files={
+            "tools/.hidden.JSON": '{"displayName": "hidden"}\n',
+            "tools/.hidden_dir/.hidden_dir.YaMl": "displayName: hidden_dir\n",
+            "tools/visible/visible.YaMl": "displayName: visible\n",
+        },
+    )
+    manifests = iter_category_manifests(app_dir, "tools")
+    assert manifests == [("visible", app_dir / "tools/visible/visible.YaMl")]
+
+
+def test_package_resolves_bool_env_var_in_mixed_case_tool_yaml(
+    tmp_path: Path,
+) -> None:
+    app_dir, env_file = _make_app(
+        tmp_path,
+        files={
+            "tools/x/x.YAML": (
+                "displayName: x\nopenApiTool:\n  ignoreUnknownFields: $env_var\n"
+            ),
+        },
+        env={"tools": {"x": {"openApiTool": {"ignoreUnknownFields": True}}}},
+    )
+    with pytest.raises(ValueError, match=r"Unresolved boolean '\$env_var'"):
+        package_app_archive(app_dir, tmp_path / "missing_bool_env.zip")
+
+    out_zip = package_app_archive(app_dir, tmp_path / "bool_ok.zip", env_file)
+    staged = yaml.safe_load(_zip_text(out_zip, "tools/x/x.YAML"))
+    assert staged["openApiTool"]["ignoreUnknownFields"] is True

@@ -868,3 +868,36 @@ def test_preserve_tool_and_toolset_env_vars_on_pull(tmp_path: Path) -> None:
         ][0]["url"]
         == exported_a2a
     )
+
+
+def test_collect_and_preserve_mixed_case_tool_manifests_on_pull(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "tools/a").mkdir(parents=True)
+    yaml_tool = app_dir / "tools/a/a.YAML"
+    json_tool = app_dir / "tools/b.JSON"
+    yaml_tool.write_text("displayName: a\nopenApiTool:\n  url: $env_var\n")
+    json_tool.write_text(
+        json.dumps({"displayName": "b", "openApiTool": {"url": "$env_var"}})
+    )
+
+    prev = collect_tool_and_toolset_env_var_placeholders(app_dir)
+    assert {(p.entry, p.manifest_path) for p in prev} == {
+        ("a", yaml_tool),
+        ("b", json_tool),
+    }
+
+    yaml_tool.write_text("displayName: a\nopenApiTool:\n  url: https://a.ex\n")
+    json_tool.write_text(
+        json.dumps({"displayName": "b", "openApiTool": {"url": "https://b.ex"}})
+    )
+    preserved = preserve_tool_and_toolset_env_vars_on_pull(app_dir, prev)
+    assert len(preserved) == 2
+    raw_yaml = yaml_tool.read_text()
+    assert not raw_yaml.lstrip().startswith("{")
+    assert yaml.safe_load(raw_yaml)["openApiTool"]["url"] == ENV_VAR_PLACEHOLDER
+    assert (
+        json.loads(json_tool.read_text())["openApiTool"]["url"]
+        == ENV_VAR_PLACEHOLDER
+    )
