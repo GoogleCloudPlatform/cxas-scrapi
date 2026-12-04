@@ -36,12 +36,15 @@ if TYPE_CHECKING:
         Manifests,
         ProfileIdentity,
     )
-    from cxas_scrapi.build.tokens import TokenRenderer
+    from cxas_scrapi.build.resource_identity import ResourceIdentity
+    from cxas_scrapi.build.template_engine import BuildRenderer
 
 ConfigMap: TypeAlias = dict[str, Any]
 AppLayer: TypeAlias = tuple[str, Mapping[str, Any]]
+ENV_JSON_FILENAME = "environment.json"
 
 __all__ = [
+    "ENV_JSON_FILENAME",
     "AppLayer",
     "ConfigMap",
     "StagingContext",
@@ -56,7 +59,7 @@ class StagingContext:
     core_dir: Path
     staging_dir: Path
     manifests: Manifests
-    renderer: TokenRenderer
+    renderer: BuildRenderer
     profile: ProfileIdentity
     policy: ChannelPolicy
     env_manifest: EnvManifest
@@ -65,13 +68,16 @@ class StagingContext:
     channel_caps: ChannelCapabilities
     env_source_label: str
     app_layers: tuple[AppLayer, ...] = ()
-    has_agents: bool = False
     pruned: PrunedResources = field(default_factory=PrunedResources)
     brand_variables: dict[str, Any] = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(
         default_factory=dict
     )
     provenance: dict[str, list[ProvenanceEntry]] = field(default_factory=dict)
+    expected_resource_ids: dict[Path, ResourceIdentity] = field(
+        default_factory=dict
+    )
+    surviving_agents: frozenset[str] = field(default_factory=frozenset)
 
 
 def record_provenance(

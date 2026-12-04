@@ -40,16 +40,16 @@ from cxas_scrapi.build.manifests import (
     ProfileIdentity,
     validate_app_overlay_mapping,
 )
+from cxas_scrapi.build.resource_identity import collect_raw_identity_ids
+from cxas_scrapi.build.resource_pruning import (
+    iter_resource_entries,
+    validate_entry_agent,
+)
+from cxas_scrapi.build.template_engine import AGENTS_DIR, matches_resource_ref
 from cxas_scrapi.build.tokens import BuildError
-from cxas_scrapi.core.app_tree import (
-    is_openapi_schema_document,
-    iter_category_manifests,
-)
+from cxas_scrapi.core.app_tree import is_openapi_schema_document
 from cxas_scrapi.core.contracts import ProvenanceKind
-from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
-    CONFIG_EXTENSIONS,
-)
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -66,8 +66,6 @@ _KEY_ROOT_AGENT_SNAKE = "root_agent"
 _KEY_AUDIO_PROCESSING_CONFIG = "audioProcessingConfig"
 _KEY_SYNTHESIZE_SPEECH_CONFIGS = "synthesizeSpeechConfigs"
 _KEY_LANGUAGE_SETTINGS = "languageSettings"
-_AGENTS_DIRNAME = "agents"
-_AGENT_NAME_KEYS = ("displayName", "display_name", "name")
 
 
 def _merge_into(
@@ -131,6 +129,26 @@ def _validate_existing_root_agent(
             f"{owner_label}: rootAgent cannot be empty or null for channel "
             f"'{ctx.channel}' when no replacement entry_agent is configured."
         )
+    if ctx.renderer.disabled_agents:
+        validate_entry_agent(
+            current_root,
+            ctx.channel,
+            ctx.renderer.disabled_agents,
+            ctx.surviving_agents,
+            app_resource_name=ctx.renderer.app_resource_name,
+            subject=f"{owner_label}: rootAgent",
+        )
+    elif not matches_resource_ref(
+        current_root,
+        _collect_staged_agent_names(ctx.staging_dir),
+        AGENTS_DIR,
+        app_resource_name=ctx.renderer.app_resource_name,
+    ):
+        raise BuildError(
+            f"{owner_label}: rootAgent '{current_root}' for channel "
+            f"'{ctx.channel}' does not match any staged agent under "
+            f"'{AGENTS_DIR}/'."
+        )
 
 
 def _add_manifest_agent_names(
@@ -140,30 +158,19 @@ def _add_manifest_agent_names(
     if not isinstance(data, Mapping) or is_openapi_schema_document(data):
         return
     names.add(fallback_name)
-    for key in _AGENT_NAME_KEYS:
-        val = data.get(key)
-        if isinstance(val, str) and val.strip():
-            names.add(val)
+    names.update(
+        i for i in collect_raw_identity_ids(data, AGENTS_DIR) if i.strip()
+    )
 
 
-def _collect_staged_agent_names(staging_dir: Path) -> set[str]:
-    best_by_stem: dict[str, tuple[int, Path]] = {}
-    for stem, manifest in iter_category_manifests(staging_dir, _AGENTS_DIRNAME):
-        if stem.startswith("."):
-            continue
-        ext = manifest.suffix.lower()
-        rank = (
-            CONFIG_EXTENSIONS.index(ext)
-            if ext in CONFIG_EXTENSIONS
-            else len(CONFIG_EXTENSIONS)
-        )
-        prev = best_by_stem.get(stem)
-        if prev is None or rank < prev[0]:
-            best_by_stem[stem] = (rank, manifest)
+def _collect_staged_agent_names(staging_dir: Path) -> frozenset[str]:
+    agents_dir = staging_dir / AGENTS_DIR
+    if not agents_dir.is_dir():
+        return frozenset()
     names: set[str] = set()
-    for stem, (_, manifest) in best_by_stem.items():
-        _add_manifest_agent_names(manifest, stem, names)
-    return names
+    for entry_id, cfg in iter_resource_entries(agents_dir, unique_stems=True):
+        _add_manifest_agent_names(cfg, entry_id, names)
+    return frozenset(names)
 
 
 def _validate_final_root_agent(
@@ -199,18 +206,14 @@ def _validate_final_root_agent(
             _validate_existing_root_agent(
                 data[KEY_ROOT_AGENT], owner_label, ctx
             )
-        elif ctx.has_agents:
+        elif (
+            bool(ctx.surviving_agents)
+            if ctx.renderer.disabled_agents
+            else bool(_collect_staged_agent_names(ctx.staging_dir))
+        ):
             raise BuildError(
                 f"{owner_label}: App config is missing 'rootAgent' for "
                 f"channel '{ctx.channel}'."
-            )
-    if isinstance(root_val := data.get(KEY_ROOT_AGENT), str):
-        staged_agents = _collect_staged_agent_names(ctx.staging_dir)
-        if root_val not in staged_agents:
-            raise BuildError(
-                f"{owner_label}: rootAgent '{root_val}' for channel "
-                f"'{ctx.channel}' does not match any staged agent under "
-                "'agents/'."
             )
 
 
