@@ -49,10 +49,7 @@ from cxas_scrapi.build.template_engine import AGENTS_DIR, matches_resource_ref
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import is_openapi_schema_document
 from cxas_scrapi.core.contracts import ProvenanceKind
-from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
-    CONFIG_EXTENSIONS,
-)
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -170,20 +167,8 @@ def _collect_staged_agent_names(staging_dir: Path) -> frozenset[str]:
     agents_dir = staging_dir / AGENTS_DIR
     if not agents_dir.is_dir():
         return frozenset()
-    best_by_stem: dict[str, tuple[tuple[int, bool, bool, str], Path]] = {}
-    for entry_id, cfg in iter_resource_entries(agents_dir):
-        ext = cfg.suffix.lower()
-        rank = (
-            CONFIG_EXTENSIONS.index(ext),
-            cfg.suffix != ext,
-            cfg.parent == agents_dir,
-            cfg.name,
-        )
-        prev = best_by_stem.get(entry_id)
-        if prev is None or rank < prev[0]:
-            best_by_stem[entry_id] = (rank, cfg)
     names: set[str] = set()
-    for entry_id, (_, cfg) in best_by_stem.items():
+    for entry_id, cfg in iter_resource_entries(agents_dir, unique_stems=True):
         _add_manifest_agent_names(cfg, entry_id, names)
     return frozenset(names)
 
@@ -222,7 +207,7 @@ def _validate_final_root_agent(
                 data[KEY_ROOT_AGENT], owner_label, ctx
             )
         elif (
-            ctx.has_agents
+            bool(ctx.surviving_agents)
             if ctx.renderer.disabled_agents
             else bool(_collect_staged_agent_names(ctx.staging_dir))
         ):

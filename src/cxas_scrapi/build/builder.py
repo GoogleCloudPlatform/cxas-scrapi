@@ -105,7 +105,6 @@ class _StagedPruning:
     agents: PruneResult
     tools: PruneResult
     expected_ids: dict[Path, ResourceIdentity]
-    has_agents: bool
 
 
 def _resolve_channel_caps(
@@ -143,7 +142,6 @@ def _prune_staged_collections(
         agents=agents_res,
         tools=tools_res,
         expected_ids=exp,
-        has_agents=bool(agents_res.surviving_ids),
     )
 
 
@@ -202,7 +200,6 @@ def _prepare_staging_context(
         channel_caps=caps,
         env_source_label=env_lbl,
         app_layers=layers,
-        has_agents=pruning.has_agents,
         pruned=PrunedResources(
             agents=tuple(sorted(pruning.agents.removed_ids)),
             tools=tuple(sorted(pruning.tools.removed_ids)),
