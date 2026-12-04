@@ -18,12 +18,15 @@ cxas pull <app> [--target-dir DIR] [--app-dir-name NAME] [--version-id VERSION] 
 
 | Option | Required | Default | Description |
 |--------|----------|---------|-------------|
-| `--target-dir DIR` | No | `.` (current directory) | The local directory to extract the app into. The directory is created if it does not exist. |
+| `--target-dir DIR` | No | Target `app_dir` parent, else `.` | The local directory to extract the app into. The directory is created if it does not exist. With `--target`, defaults to the target's `app_dir` (unless `--target-dir` or `--app-dir-name` is passed). |
 | `--app-dir-name NAME` | No | Exported app folder name | Override the top-level folder name created inside `--target-dir`. Useful when pulling multiple dev or staging apps into a single shared local directory. |
 | `--version-id VERSION` | No | — | Optional. Export a specific app version instead of the live app. Can be a version display name (e.g., `'v1.0'`), a bare version ID (e.g., `'001'`), or a full resource name (`projects/.../locations/.../apps/.../versions/001`). |
 | `--project-id PROJECT` | No* | — | GCP project ID. Required when `app` is a display name rather than a full resource name. |
 | `--location LOCATION` | No* | — | GCP location (e.g., `global`, `us-central1`). Required when `app` is a display name. |
 | `--overwrite` | No | `False` | Remove local resource files missing from the export after extraction. |
+| `--target TARGET` | No | `$CXAS_TARGET` | Runtime target; preserves local tracked values for keys overridden by `overrides.app.json`/`app.yaml` unless `--accept-target-overrides` is passed. |
+| `--accept-target-overrides` | No | `False` | Allow remote values to overwrite keys managed by target `overrides.app.json`/`app.yaml`. |
+| `--branch NAME` | No | — | Create and switch to a clean Git branch before pulling remote Console tweaks (fails if working tree is dirty). |
 
 *Required when `app` is specified as a display name.
 
