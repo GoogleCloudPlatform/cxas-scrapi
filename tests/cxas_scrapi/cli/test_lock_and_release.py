@@ -599,6 +599,65 @@ def test_deployments_promote_resolves_version_display_name() -> None:
     )
 
 
+def _promote_args(version: str) -> argparse.Namespace:
+    return argparse.Namespace(
+        app_name=APP_NAME,
+        app_resource_name=None,
+        deployment_id="live",
+        version=version,
+        traffic_split=None,
+        target=None,
+        allow_protected=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "3947e789-0000-4000-8000-000000000001",
+        "projects/my-project/locations/us/apps/a/versions/abc",
+    ],
+)
+def test_deployments_promote_passes_unresolved_id_through(version: str) -> None:
+    fake_versions = mock.MagicMock()
+    fake_versions.resolve_version_name.side_effect = ValueError("not found")
+    fake_deps = mock.MagicMock()
+
+    with (
+        mock.patch(
+            "cxas_scrapi.core.versions.Versions", return_value=fake_versions
+        ),
+        mock.patch(
+            "cxas_scrapi.core.deployments.Deployments", return_value=fake_deps
+        ),
+    ):
+        main_cli.deployments_promote(_promote_args(version))
+
+    fake_deps.update_deployment.assert_called_once_with(
+        deployment_id="live", app_version=version
+    )
+
+
+def test_deployments_promote_unknown_display_name_still_fails() -> None:
+    fake_versions = mock.MagicMock()
+    fake_versions.resolve_version_name.side_effect = ValueError("not found")
+    fake_deps = mock.MagicMock()
+
+    with (
+        mock.patch(
+            "cxas_scrapi.core.versions.Versions", return_value=fake_versions
+        ),
+        mock.patch(
+            "cxas_scrapi.core.deployments.Deployments", return_value=fake_deps
+        ),
+        pytest.raises(SystemExit) as exc,
+    ):
+        main_cli.deployments_promote(_promote_args("v9.9.9"))
+
+    assert exc.value.code == 1
+    fake_deps.update_deployment.assert_not_called()
+
+
 def test_pull_branch_creates_git_branch_and_rejects_dirty_tree(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
