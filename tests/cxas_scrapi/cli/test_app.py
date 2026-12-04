@@ -2338,3 +2338,96 @@ def test_app_pull_with_profile_preserves_overridden_keys(
     )
     assert pulled_accepted["displayName"] == "Sandbox Name"
     assert pulled_accepted["modelSettings"]["model"] == "gemini-2.5-pro"
+
+
+def test_app_pull_with_profile_defaults_to_target_app_dir(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    """`cxas pull --target dev` (no --target-dir) lands in the target app_dir.
+
+    Regression: pull defaulted to ``.`` and extracted the export into
+    ``./<remote display name>/`` so the tracked app_dir was never seen and
+    overridden base values were not preserved.
+    """
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "src" / "agent"
+    app_dir.mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Tracked Base", "description": "base"}),
+        encoding="utf-8",
+    )
+    profiles_dir = tmp_path / ".cxas" / "targets"
+    profiles_dir.mkdir(parents=True)
+    (profiles_dir / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "dev-proj",
+                    "location": "us",
+                    "app_id": "dev-app",
+                },
+                "app_dir": "src/agent",
+                "overrides": {"app.json": {"displayName": "Dev Name"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+
+    # The CES export's top-level folder is the remote display name, which
+    # differs from the local app_dir name.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "Dev Name/app.json",
+            json.dumps({"displayName": "Dev Name", "description": "console"}),
+        )
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+
+    args = main_cli_parser().parse_args(["pull", "--target", "dev"])
+    cli_app.app_pull(args)
+
+    pulled = json.loads((app_dir / "app.json").read_text(encoding="utf-8"))
+    assert pulled["displayName"] == "Tracked Base"
+    assert pulled["description"] == "console"
+    assert not (tmp_path / "Dev Name").exists()
+    assert "Preserved tracked base value(s)" in capsys.readouterr().err
+
+
+def test_app_pull_without_profile_defaults_to_cwd(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a target, pull still extracts into the current directory."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("My App/app.json", "{}")
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+
+    args = main_cli_parser().parse_args(
+        ["pull", "projects/p/locations/us/apps/a"]
+    )
+    cli_app.app_pull(args)
+
+    assert (tmp_path / "My App" / "app.json").is_file()
+
+
+def main_cli_parser() -> typing.Any:
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    return get_parser()
