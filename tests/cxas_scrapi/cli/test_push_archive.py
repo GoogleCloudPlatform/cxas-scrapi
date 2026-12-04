@@ -1132,10 +1132,10 @@ def _signal_on_lock(
     orig_lock = mod.artifact_lock
 
     @contextlib.contextmanager
-    def _wrapped(target: Path | str, *related: Path | str) -> Iterator[None]:
+    def _wrapped(*paths: Path | str) -> Iterator[None]:
         if getattr(role, "name", "") == role_name:
             waiting.set()
-        with orig_lock(target, *related):
+        with orig_lock(*paths):
             yield
 
     monkeypatch.setattr(mod, "artifact_lock", _wrapped)
@@ -1584,17 +1584,13 @@ def test_rebuild_during_descriptor_save(
         return backup
 
     @contextlib.contextmanager
-    def signal_before_lock(
-        path: Path | str, *others: Path | str
-    ) -> Iterator[None]:
+    def signal_before_lock(*paths: Path | str) -> Iterator[None]:
         at_publish.set()
-        with artifact_lock(path, *others):
+        with artifact_lock(*paths):
             yield
 
     monkeypatch.setattr(builder, "swap_staging_dir", signal_after_swap)
-    monkeypatch.setattr(
-        builder, "artifact_lock", signal_before_lock, raising=False
-    )
+    monkeypatch.setattr(builder, "artifact_lock", signal_before_lock)
     rebuilds: list[concurrent.futures.Future[Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
 

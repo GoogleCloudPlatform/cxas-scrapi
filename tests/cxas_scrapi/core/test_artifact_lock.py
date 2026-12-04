@@ -494,3 +494,8 @@ def test_windows_uses_packagers_destination_lock(
     monkeypatch.setattr(artifact_lock_mod, "_msvcrt_unlock", lambda _fd: None)
     with artifact_lock(archive):
         assert observed == [True]
+
+
+def test_artifact_lock_requires_at_least_one_path() -> None:
+    with pytest.raises(ValueError, match="at least one path"):
+        artifact_lock()

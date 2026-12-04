@@ -189,26 +189,24 @@ def _lock_artifacts(
 
 
 def artifact_lock(
-    zip_path: Path | str,
-    *related: Path | str,
+    *paths: Path | str,
 ) -> contextlib.AbstractContextManager[None]:
-    """Serialize access to an artifact ZIP and its sibling descriptor.
+    """Serialize access to one or more artifact paths (files or directories).
 
-    On POSIX, acquires a non-reentrant ``flock`` on the destination directory
-    (``O_RDONLY | O_DIRECTORY``), serializing all artifacts in that directory
-    without creating lock files or depending on ``TMPDIR``. If directory
-    locking fails with ``EBADF`` or ``EOPNOTSUPP`` (for example on network
-    filesystems such as NFS/SMB), falls back to locking sibling
-    ``.<name>.lock`` files opened with ``O_NOFOLLOW`` and mode ``0o600``.
-    Symlink targets for ``zip_path`` and any ``related`` paths are resolved
-    before acquiring locks so their target parent directories are also locked
-    in sorted canonical order. Must not be nested. On Windows (non-POSIX),
-    locks sibling ``.<name>.lock`` files via ``msvcrt.locking``. Both
-    file-based backends lock all resolved targets so callers sharing either an
-    archive or its descriptor serialize.
+    Each path is locked by name in its resolved parent directory, so locking a
+    directory serializes against callers that replace it wholesale (such as
+    build publish). On POSIX, acquires a non-reentrant ``fcntl.flock`` on each
+    parent directory (``O_RDONLY | O_DIRECTORY``) without creating lock files
+    or depending on ``TMPDIR``; if directory locking fails with ``EBADF`` or
+    ``EOPNOTSUPP`` (for example on NFS/SMB), falls back to locking sibling
+    ``.<name>.lock`` files opened with ``O_NOFOLLOW`` and mode ``0o600``. On
+    Windows (non-POSIX), locks sibling ``.<name>.lock`` files via
+    ``msvcrt.locking``. Symlink targets are resolved before lock acquisition,
+    and locks are acquired in sorted canonical order. Must not be nested.
     """
+    if not paths:
+        raise ValueError("artifact_lock requires at least one path.")
     use_posix = os.name == "posix" and _fcntl is not None
     if not use_posix and _msvcrt is None:
         raise OSError(_NO_LOCK_BACKEND_MSG)
-    paths = (Path(zip_path), *(Path(p) for p in related))
-    return _lock_artifacts(paths, use_posix=use_posix)
+    return _lock_artifacts(tuple(Path(p) for p in paths), use_posix=use_posix)

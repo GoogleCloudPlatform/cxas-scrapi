@@ -290,12 +290,11 @@ def _publish_staged_targets(
     # Lock the names in their stable parents across swaps and rollback.
     outputs = [report.out_dir for _, report in staged]
     swapped: list[tuple[Path, Path | None]] = []
-    with artifact_lock(outputs[0], *outputs[1:]):
+    with artifact_lock(*outputs):
         try:
-            for idx, (staging, report) in enumerate(staged):
+            for staging, report in staged:
                 backup = swap_staging_dir(staging, report.out_dir)
                 swapped.append((report.out_dir, backup))
-                staged[idx] = (report.out_dir, report)
         except BaseException:
             rollback_swapped_targets(swapped)
             raise
