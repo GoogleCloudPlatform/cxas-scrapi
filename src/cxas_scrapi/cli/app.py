@@ -644,15 +644,16 @@ def app_push(args: argparse.Namespace) -> str | None:
             args.location = profile.target.location
 
     if getattr(args, "patch", False):
-        from cxas_scrapi.cli.hot_patch_cli import (
-            run_hot_patch_cli,  # noqa: PLC0415
+        from cxas_scrapi.cli.hot_patch_cli import (  # noqa: PLC0415
+            resolve_patch_target,
+            run_hot_patch_cli,
         )
 
         if getattr(args, "dry_run", False):
             return run_hot_patch_cli(args)
 
-        # --patch mutates CES too: apply the same protected-target guard as
-        # a full push before hot-patching.
+        # --patch mutates CES too: apply the same protected, lock and
+        # console-diff gates as a full push before hot-patching.
         try:
             guard_protected_mutation(
                 profile,
@@ -662,7 +663,28 @@ def app_push(args: argparse.Namespace) -> str | None:
         except ProfileError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
-        return run_hot_patch_cli(args)
+        scoped_client, patch_app_name = resolve_patch_target(args)
+        parts = patch_app_name.split("/")
+        gate_apps = Apps(project_id=parts[1], location=parts[3])
+        caller = current_user()
+        existing_meta, is_natively_locked, active_lock = (
+            _safe_existing_app_state(gate_apps, patch_app_name)
+        )
+        _enforce_push_gates(
+            target_app_name=patch_app_name,
+            meta_store=AppMetadataStore(
+                patch_app_name, apps=gate_apps, user=caller
+            ),
+            existing_meta=existing_meta,
+            is_natively_locked=is_natively_locked,
+            active_lock=active_lock,
+            caller=caller,
+            with_lock=False,  # --patch has no unlock/re-lock lease.
+            on_console_diff=getattr(args, "on_console_diff", None) or "warn",
+        )
+        return run_hot_patch_cli(
+            args, apps_client=scoped_client, target_app_name=patch_app_name
+        )
 
     target_app = getattr(args, "to", None)
     app_name_arg = getattr(args, "app_name", None)
@@ -882,39 +904,18 @@ def _atomic_push_lock(
             meta_store._relock_best_effort()
 
 
-def _app_push(
-    app_dir: str,
-    apps_client: Apps = None,
-    target_app_name: str | None = None,
-    identifier: str | None = None,
-    display_name: str | None = None,
-    env_file: str | None = None,
-    args: argparse.Namespace | None = None,
-    profile: ResolvedProfile | None = None,
-) -> str | None:
-    """Helper to push an app to CXAS."""
-    with_lock = bool(args and getattr(args, "with_lock", False))
-    on_console_diff = (
-        getattr(args, "on_console_diff", None) if args else None
-    ) or "warn"
-    fail_if_version_exists = bool(
-        args and getattr(args, "fail_if_version_exists", False)
-    )
-    create_version = bool(args and getattr(args, "create_version", False))
-    requested_version_name = (
-        getattr(args, "version_name", None) if args else None
-    )
-
-    caller = current_user()
-    existing_meta, is_natively_locked, active_lock = _safe_existing_app_state(
-        apps_client, target_app_name
-    )
-    meta_store = (
-        AppMetadataStore(target_app_name, apps=apps_client, user=caller)
-        if target_app_name and apps_client is not None
-        else None
-    )
-
+def _enforce_push_gates(
+    *,
+    target_app_name: str | None,
+    meta_store: AppMetadataStore | None,
+    existing_meta: Mapping[str, str],
+    is_natively_locked: bool,
+    active_lock: dict[str, Any] | None,
+    caller: str,
+    with_lock: bool,
+    on_console_diff: str,
+) -> None:
+    """Lock and console-diff gates shared by full and ``--patch`` pushes."""
     # 1. Enforce foreign edit lock (never overridden even by --force).
     if active_lock and active_lock.get("by") != caller:
         err = LockHeldError(active_lock)
@@ -977,6 +978,51 @@ def _app_push(
                 )
                 sys.exit(1)
             print(f"Warning: {drift_report.format_summary()}", file=sys.stderr)
+
+
+def _app_push(
+    app_dir: str,
+    apps_client: Apps = None,
+    target_app_name: str | None = None,
+    identifier: str | None = None,
+    display_name: str | None = None,
+    env_file: str | None = None,
+    args: argparse.Namespace | None = None,
+    profile: ResolvedProfile | None = None,
+) -> str | None:
+    """Helper to push an app to CXAS."""
+    with_lock = bool(args and getattr(args, "with_lock", False))
+    on_console_diff = (
+        getattr(args, "on_console_diff", None) if args else None
+    ) or "warn"
+    fail_if_version_exists = bool(
+        args and getattr(args, "fail_if_version_exists", False)
+    )
+    create_version = bool(args and getattr(args, "create_version", False))
+    requested_version_name = (
+        getattr(args, "version_name", None) if args else None
+    )
+
+    caller = current_user()
+    existing_meta, is_natively_locked, active_lock = _safe_existing_app_state(
+        apps_client, target_app_name
+    )
+    meta_store = (
+        AppMetadataStore(target_app_name, apps=apps_client, user=caller)
+        if target_app_name and apps_client is not None
+        else None
+    )
+
+    _enforce_push_gates(
+        target_app_name=target_app_name,
+        meta_store=meta_store,
+        existing_meta=existing_meta,
+        is_natively_locked=is_natively_locked,
+        active_lock=active_lock,
+        caller=caller,
+        with_lock=with_lock,
+        on_console_diff=on_console_diff,
+    )
 
     # 3. Pre-check --fail-if-version-exists before mutating CES.
     if (
