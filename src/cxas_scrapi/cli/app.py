@@ -260,9 +260,23 @@ def app_pull(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
+    # Default to the target's app_dir (like push / workspace up / llm-lint)
+    # so tracked base values for overridden keys are found and preserved.
+    target_dir = getattr(args, "target_dir", None)
+    app_dir_name = getattr(args, "app_dir_name", None)
+    if (
+        target_dir is None
+        and app_dir_name is None
+        and profile is not None
+        and profile.app_dir is not None
+    ):
+        target_dir = str(profile.app_dir.parent)
+        app_dir_name = profile.app_dir.name
+    target_dir = target_dir or "."
+
     branch_name = getattr(args, "branch", None)
     if branch_name:
-        _prepare_pull_branch(branch_name, cwd=args.target_dir)
+        _prepare_pull_branch(branch_name, cwd=target_dir)
 
     print(f"Pulling app: {app_identifier}")
 
@@ -281,10 +295,10 @@ def app_pull(args: argparse.Namespace) -> None:
     _app_pull(
         apps_client,
         app_name,
-        args.target_dir,
+        target_dir,
         getattr(args, "overwrite", False),
         app_version=app_version,
-        app_dir_name=getattr(args, "app_dir_name", None),
+        app_dir_name=app_dir_name,
         profile=profile,
         accept_target_overrides=getattr(args, "accept_target_overrides", False),
     )
@@ -585,7 +599,7 @@ def _app_pull(
             if restored_keys:
                 print(
                     "Warning: Preserved tracked base value(s) for "
-                    f"profile-overridden key(s): {', '.join(restored_keys)}. "
+                    f"target-overridden key(s): {', '.join(restored_keys)}. "
                     "Pass --accept-target-overrides to overwrite them with "
                     "remote values.",
                     file=sys.stderr,
@@ -633,6 +647,20 @@ def app_push(args: argparse.Namespace) -> str | None:
             run_hot_patch_cli,  # noqa: PLC0415
         )
 
+        if getattr(args, "dry_run", False):
+            return run_hot_patch_cli(args)
+
+        # --patch mutates CES too: apply the same protected-target guard as
+        # a full push before hot-patching.
+        try:
+            guard_protected_mutation(
+                profile,
+                command="push",
+                allow_protected=getattr(args, "allow_protected", False),
+            )
+        except ProfileError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         return run_hot_patch_cli(args)
 
     target_app = getattr(args, "to", None)
@@ -1008,7 +1036,7 @@ def _app_push(
             print_profile_warnings(overlay_warnings)
             if staged_cfg is not None:
                 print(
-                    f"Applied profile '{profile.name}' overrides to staged "
+                    f"Applied target '{profile.name}' overrides to staged "
                     f"{staged_cfg.name}"
                 )
 
