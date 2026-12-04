@@ -89,7 +89,7 @@ _ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS) | {
     BUILD_MANIFEST_FILENAME.lower()
 }
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
-_DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.ENOLCK, errno.EOPNOTSUPP)
+_DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.EOPNOTSUPP)
 
 
 @dataclass

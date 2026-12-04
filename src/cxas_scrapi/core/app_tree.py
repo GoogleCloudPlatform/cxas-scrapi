@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import json
 import posixpath
 from pathlib import Path, PurePosixPath
@@ -210,9 +211,16 @@ def _resolve_manifest_rel_norm(
     return None
 
 
-def _try_resolve_existing(root: Path, rel: str, label: str) -> Path | None:
-    candidate = resolve_confined_path(root, rel, label=label)
-    return candidate if candidate.is_file() else None
+def _try_resolve_existing(
+    root: Path, rel: str, label: str, *, ignore_name_too_long: bool = False
+) -> Path | None:
+    try:
+        candidate = resolve_confined_path(root, rel, label=label)
+        return candidate if candidate.is_file() else None
+    except OSError as exc:
+        if ignore_name_too_long and exc.errno == errno.ENAMETOOLONG:
+            return None
+        raise
 
 
 def resolve_confined_manifest_ref(
@@ -232,11 +240,17 @@ def resolve_confined_manifest_ref(
     resolved targets remain inside ``root``).
     """
     is_direct = _is_direct_confined_rel(ref)
-    if is_direct and (found := _try_resolve_existing(root, ref, label)):
+    if is_direct and (
+        found := _try_resolve_existing(
+            root, ref, label, ignore_name_too_long=not required
+        )
+    ):
         return found
     manifest_norm = _resolve_manifest_rel_norm(root, manifest_dir, ref)
     if manifest_norm is not None:
-        if found := _try_resolve_existing(root, manifest_norm, label):
+        if found := _try_resolve_existing(
+            root, manifest_norm, label, ignore_name_too_long=not required
+        ):
             return found
     elif reject_escape and not is_direct:
         ctx = f" in '{label}'" if label else ""

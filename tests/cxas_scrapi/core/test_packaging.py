@@ -2112,3 +2112,85 @@ def test_package_stages_callback_with_hash(tmp_path: Path) -> None:
     )
     archive = package_app_archive(app_dir, tmp_path / "hash_cb.zip")
     assert cb_path in _zip_names(archive)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
+def test_publish_lock_does_not_fall_back_on_enolck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "dist/app.zip"
+    real_flock = packaging._flock_fd
+
+    def _raise_enolck_on_acquire(fd: int, *, acquire: bool) -> None:
+        if acquire:
+            raise OSError(errno.ENOLCK, "No locks available")
+        real_flock(fd, acquire=acquire)
+
+    with packaging._artifact_publish_lock(target):
+        monkeypatch.setattr(packaging, "_flock_fd", _raise_enolck_on_acquire)
+        with (
+            pytest.raises(OSError, match="No locks available") as exc_info,
+            packaging._artifact_publish_lock(target),
+        ):
+            pass
+        assert exc_info.value.errno == errno.ENOLCK
+        assert list(target.parent.glob("*.lock")) == []
+        assert not target.with_name(f".{target.name}.lock").exists()
+
+
+def test_package_handles_enametoolong_for_optional_and_required_refs(
+    tmp_path: Path,
+) -> None:
+    long_inline_py = f"pass  # {'x' * 300} helper.py"
+    long_inline_inst = f"Follow {'x' * 300} guide.txt"
+    app_dir, _ = _make_app(
+        tmp_path,
+        "long_inline_app",
+        app_cfg={
+            "displayName": "long_inline",
+            "globalInstruction": long_inline_inst,
+        },
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "instruction": long_inline_inst,
+                    "beforeAgentCallbacks": [{"pythonCode": long_inline_py}],
+                }
+            )
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "long_inline.zip")
+    names = _zip_names(out_zip)
+    assert "app.json" in names
+    assert "agents/root/root.json" in names
+
+    # Required refs exceeding NAME_MAX still fail fast (OSError/ValueError).
+    long_cb_app, _ = _make_app(
+        tmp_path,
+        "long_req_cb_app",
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [
+                        {"pythonCode": f"callbacks/{'a' * 300}.py"}
+                    ],
+                }
+            )
+        },
+    )
+    with pytest.raises((OSError, ValueError)):
+        package_app_archive(long_cb_app, tmp_path / "long_req_cb.zip")
+
+    long_schema_app, _ = _make_app(
+        tmp_path,
+        "long_req_schema_app",
+        files={
+            "tools/api/api.json": _tool(
+                "api", openApiSchema=f"schemas/{'a' * 300}.yaml"
+            )
+        },
+    )
+    with pytest.raises((OSError, ValueError)):
+        package_app_archive(long_schema_app, tmp_path / "long_req_schema.zip")
