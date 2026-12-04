@@ -386,7 +386,7 @@ def llm_lint(args: argparse.Namespace) -> None:
     if not agent_dir_arg:
         print(
             "Error: --agent-dir is required (could not infer a single agent "
-            "directory from profile).",
+            "directory from target).",
             file=sys.stderr,
         )
         sys.exit(1)
