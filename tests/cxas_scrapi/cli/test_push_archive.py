@@ -23,6 +23,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import threading
 import zipfile
 from dataclasses import replace
@@ -514,6 +515,7 @@ def test_push_archive_rejects_blank_or_malformed_deployment_before_import(
         descriptor=ArtifactDescriptor.load_json(desc_path),
         deployment=bad_deployment,
         create_version=True,
+        resolved_desc_path=desc_path.resolve(),
     )
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
     with pytest.raises(ValueError, match="--deployment"):
@@ -1129,10 +1131,10 @@ def _signal_on_lock(
     orig_lock = mod.artifact_lock
 
     @contextlib.contextmanager
-    def _wrapped(target: Path | str) -> Iterator[None]:
+    def _wrapped(target: Path | str, *related: Path | str) -> Iterator[None]:
         if getattr(role, "name", "") == role_name:
             waiting.set()
-        with orig_lock(target):
+        with orig_lock(target, *related):
             yield
 
     monkeypatch.setattr(mod, "artifact_lock", _wrapped)
@@ -1542,7 +1544,7 @@ def test_app_push_rejects_cross_app_mismatch_before_api_for_display_name(
 def test_load_verified_archive_rejects_traversal_dir_and_windows_drive_entries(
     tmp_path: Path, extra_name: str, extra_bytes: bytes, root_config: str
 ) -> None:
-    zip_path = tmp_path / "unsafe.zip"
+    zip_path = tmp_path / "pkg.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
         zf.writestr(extra_name, extra_bytes)
         zf.writestr(root_config, "displayName: Test\n")
@@ -1551,6 +1553,6 @@ def test_load_verified_archive_rejects_traversal_dir_and_windows_drive_entries(
         artifact_descriptor_path(zip_path)
     )
     with pytest.raises(
-        ValueError, match=r"app config|unsafe|invalid|traversal|archive"
+        ValueError, match=re.escape(f"contains unsafe path '{extra_name}'")
     ):
         archive_push.load_verified_archive(str(zip_path))

@@ -155,22 +155,22 @@ preserved on rewritten files). `cxas package` (and `cxas build --zip` /
 and re-serializes `$env_var` placeholder YAML files via the existing
 `utils/env_vars` PyYAML 1.1 resolvers (matching `cxas push`), so an unquoted
 `NO` that stays `"NO"` in the output directory becomes `false` in the ZIP; quote
-such values. Symlinks
-confined inside `--app-dir` and symlinked `--env-file` paths are allowed by
-`cxas package`, while escaping/broken/looping/hidden symlinks and symlinked
-output paths are rejected. Unlike legacy `cxas push` (which copies archived root
-directories verbatim and omits `app.yml`, `pythonEnvFiles/`,
-`.cxas-build-manifest.json`, and root-staged manifest references), archives
-packaged for `cxas push --archive` via `cxas package` / `cxas build --zip`
-(`package_app_archive`) exclude hidden dotfiles/dot-directories (other than
-`.github/workflows` and `.cxas-build-manifest.json`), `__pycache__`, and
-`.pyc`/`.pyo` files, reject manifest references targeting hidden dot paths, and
-include `app.yml` (alongside `app.yaml`), `pythonEnvFiles/`,
-`.cxas-build-manifest.json`, and manifest-referenced files (such as OpenAPI
-schema files) staged at their relative path under `agent/`. When `CXAS_EXPERIMENTAL_PROFILES` is enabled and ordinary `cxas push`
-detects a `cxas build` output directory (`.cxas-build-output`), it prints a hint
-to use `cxas package` + `cxas push --archive <zip>` for deterministic packaged
-uploads.
+such values. Symlinks confined inside `--app-dir` and symlinked `--env-file`
+paths are allowed by `cxas package`, while escaping/broken/looping/hidden
+symlinks and symlinked output paths are rejected. Unlike legacy `cxas push`
+(which copies archived root directories verbatim and omits `app.yml`,
+`pythonEnvFiles/`, `.cxas-build-manifest.json`, and root-staged manifest
+references), archives packaged for `cxas push --archive` via `cxas package` /
+`cxas build --zip` (`package_app_archive`) exclude hidden
+dotfiles/dot-directories (other than `.github/workflows` and
+`.cxas-build-manifest.json`), `__pycache__`, and `.pyc`/`.pyo` files, reject
+manifest references targeting hidden dot paths, and include `app.yml` (alongside
+`app.yaml`), `pythonEnvFiles/`, `.cxas-build-manifest.json`, and
+manifest-referenced files (such as OpenAPI schema files) staged at their
+relative path under `agent/`. When `CXAS_EXPERIMENTAL_PROFILES` is enabled and
+ordinary `cxas push` detects a `cxas build` output directory
+(`.cxas-build-output`), it prints a hint to use `cxas package` +
+`cxas push --archive <zip>` for deterministic packaged uploads.
 
 ## Python API
 

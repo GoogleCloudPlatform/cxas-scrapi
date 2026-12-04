@@ -239,6 +239,30 @@ def test_artifact_lock_symlinked_archive_locks_both_parents(
     assert _try_nonblocking_dir_flock(other_dir)
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock semantics test",
+)
+def test_artifact_lock_symlinked_related_descriptor_locks_both_parents(
+    tmp_path: Path,
+) -> None:
+    link_dir, other_dir = tmp_path / "dir_a", tmp_path / "other_dir"
+    link_dir.mkdir()
+    other_dir.mkdir()
+    zip_path = link_dir / "release.zip"
+    zip_path.write_bytes(b"zip")
+    target_desc = other_dir / "release.artifact.json"
+    target_desc.write_text("{}", encoding="utf-8")
+    symlink_desc = link_dir / "release.artifact.json"
+    symlink_desc.symlink_to(target_desc)
+
+    with artifact_lock(zip_path, symlink_desc):
+        assert not _try_nonblocking_dir_flock(link_dir)
+        assert not _try_nonblocking_dir_flock(other_dir)
+    assert _try_nonblocking_dir_flock(link_dir)
+    assert _try_nonblocking_dir_flock(other_dir)
+
+
 def test_artifact_lock_creates_missing_nested_parent(tmp_path: Path) -> None:
     nested_zip = tmp_path / "nested" / "missing" / "app.zip"
     assert not nested_zip.parent.exists()

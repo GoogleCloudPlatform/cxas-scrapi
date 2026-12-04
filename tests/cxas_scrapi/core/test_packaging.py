@@ -1090,10 +1090,12 @@ def _install_publish_serialization_hooks(
     orig_desc = packaging_mod._write_artifact_descriptor
 
     @contextlib.contextmanager
-    def _wrapped_lock(zip_path: Path | str) -> Iterator[None]:
+    def _wrapped_lock(
+        zip_path: Path | str, *related: Path | str
+    ) -> Iterator[None]:
         if getattr(role, "name", "") == "t2":
             t2_wait.set()
-        with orig_lock(zip_path):
+        with orig_lock(zip_path, *related):
             yield
 
     def _wrapped_zip(target: Path, temp_dir: Path, prefix: Any) -> str:

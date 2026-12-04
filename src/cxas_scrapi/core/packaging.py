@@ -642,7 +642,7 @@ def package_app_archive(
             resolved_env_vars=resolved_env_vars,
             resolved_tool_env_vars=resolved_tool_env_vars,
         )
-        with artifact_lock(output_zip):
+        with artifact_lock(output_zip, desc_path):
             _reject_symlink(output_zip, "output_zip")
             _reject_symlink(desc_path, "artifact descriptor")
             zip_sha256 = _write_deterministic_zip(output_zip, temp_dir, prefix)
