@@ -50,6 +50,22 @@ def test_resolve_gcp_credentials_from_env(monkeypatch: typing.Any) -> None:
     assert loc == "env-loc"
 
 
+def test_resolve_gcp_credentials_ignores_ces_only_env_location(
+    monkeypatch: typing.Any, tmp_path: typing.Any
+) -> None:
+    """A CES multi-region in LOCATION/REGION must not reach Vertex AI."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PROJECT_ID", "env-proj")
+    for env_value in ("us", "EU"):
+        monkeypatch.setenv("LOCATION", env_value)
+        _, loc = resolve_gcp_credentials(tmp_path / "agent")
+        assert loc == "us-central1"
+    monkeypatch.delenv("LOCATION")
+    monkeypatch.setenv("REGION", "us")
+    _, loc = resolve_gcp_credentials(tmp_path / "agent")
+    assert loc == "us-central1"
+
+
 def test_resolve_gcp_credentials_from_config(tmp_path: typing.Any) -> None:
     """Test resolving credentials from walking up to gecx-config.json."""
     agent_dir = tmp_path / "agents" / "my-agent"
