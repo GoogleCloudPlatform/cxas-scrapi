@@ -23,7 +23,7 @@ import sys
 import time
 import zipfile
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from google.api_core.exceptions import GoogleAPIError
@@ -64,6 +64,7 @@ class PreparedArchivePush:
     deployment: str | None
     create_version: bool
     app_version: str | None = None
+    resolved_desc_path: Path | None = None
 
     @property
     def effective_app_version(self) -> str | None:
@@ -95,11 +96,8 @@ def handle_import_result(result: Any, success_verb: str) -> str | None:
         print("Fix the reported resources and push again.", file=sys.stderr)
         sys.exit(1)
 
-    print(
-        f"Successfully {success_verb}: {app_name}"
-        if app_name
-        else f"Successfully {success_verb}."
-    )
+    suffix = f": {app_name}" if app_name else "."
+    print(f"Successfully {success_verb}{suffix}")
     return app_name
 
 
@@ -207,41 +205,47 @@ def _read_locked_archive_pair(
     return descriptor, app_content
 
 
-def _has_wrapped_app_config(members: list[PurePosixPath]) -> bool:
-    if not members or any(p.is_absolute() or ".." in p.parts for p in members):
-        return False
-    config_prefixes = {
-        p.parts[:-1] for p in members if p.name in APP_CONFIG_FILENAMES
-    }
-    return any(
-        all(m.parts[: len(prefix)] == prefix for m in members)
-        for prefix in config_prefixes
-    )
+def _extract_archive_members(
+    infos: list[zipfile.ZipInfo],
+) -> tuple[list[PurePosixPath], list[str]]:
+    members: list[PurePosixPath] = []
+    unsafe: list[str] = []
+    for info in infos:
+        norm = info.filename.replace("\\", "/")
+        member = PurePosixPath(norm)
+        if (
+            member.is_absolute()
+            or ".." in member.parts
+            or PureWindowsPath(norm).drive
+        ):
+            unsafe.append(info.filename)
+        elif not (norm.endswith("/") or stat.S_ISDIR(info.external_attr >> 16)):
+            members.append(member)
+    return members, unsafe
 
 
 def _validate_archive_zip(zip_path: Path, app_content: bytes) -> None:
     """Verify ``app_content`` is a valid ZIP containing an app config."""
     try:
         with zipfile.ZipFile(io.BytesIO(app_content), "r") as zf:
-            members: list[PurePosixPath] = []
-            for info in zf.infolist():
-                normalized = info.filename.replace("\\", "/")
-                if (
-                    info.is_dir()
-                    or normalized.endswith("/")
-                    or stat.S_ISDIR(info.external_attr >> 16)
-                ):
-                    continue
-                members.append(PurePosixPath(normalized))
+            infos = zf.infolist()
     except zipfile.BadZipFile as exc:
         raise ValueError(
             f"Archive '{zip_path}' is not a valid ZIP file."
         ) from exc
-    if not _has_wrapped_app_config(members):
+    members, unsafe = _extract_archive_members(infos)
+    prefixes = {p.parts[:-1] for p in members if p.name in APP_CONFIG_FILENAMES}
+    has_config = any(
+        all(m.parts[: len(p)] == p for m in members) for p in prefixes
+    )
+    if not has_config:
         names = "/".join(APP_CONFIG_FILENAMES)
-        raise ValueError(
-            f"Archive '{zip_path}' does not contain an app config ({names})."
-        )
+        err = f"does not contain an app config ({names})"
+    elif unsafe:
+        err = f"contains unsafe path '{unsafe[0]}'"
+    else:
+        return
+    raise ValueError(f"Archive '{zip_path}' {err}.")
 
 
 def load_verified_archive(
@@ -430,22 +434,23 @@ def validate_local_deployment_target(
     prepared: PreparedArchivePush, args: argparse.Namespace
 ) -> None:
     """Reject locally-detectable deployment/app mismatches before client setup."""
-    if prepared.deployment is None:
+    dep = prepared.deployment
+    if dep is None:
         return
     identifier = getattr(args, "to", None) or getattr(args, "app_name", None)
     if not identifier:
         local_target: str | None = None
     elif PROJECTS_PREFIX in identifier:
         local_target = identifier
+    elif DEPLOYMENTS_SEGMENT in dep:
+        local_target = dep.rsplit(DEPLOYMENTS_SEGMENT, 1)[0]
     else:
         return
-    effective_version = prepared.effective_app_version
+    ver = prepared.effective_app_version
     _check_target_ownership(
-        prepared.deployment,
+        dep,
         local_target,
-        concrete_version=(
-            effective_version.strip() if effective_version is not None else None
-        ),
+        concrete_version=ver.strip() if ver is not None else None,
         create_version=prepared.create_version,
         has_explicit_version=prepared.app_version is not None,
     )
@@ -455,9 +460,7 @@ def prepare_archive_push(
     archive: str, args: argparse.Namespace
 ) -> PreparedArchivePush:
     """Validate local archive, descriptor, SHA-256, and pin preconditions."""
-    app_content, zip_path, desc_path, descriptor = load_verified_archive(
-        archive
-    )
+    content, zip_path, desc_path, descriptor = load_verified_archive(archive)
     deployment = getattr(args, "deployment", None)
     explicit_app_version = getattr(args, "app_version", None)
     create_version = bool(getattr(args, "create_version", False))
@@ -471,13 +474,14 @@ def prepare_archive_push(
         if not create_version and normalized_app_version is None:
             validate_pinnable_app_version(descriptor.app_version)
     return PreparedArchivePush(
-        app_content=app_content,
+        app_content=content,
         zip_path=zip_path,
         desc_path=desc_path,
         descriptor=descriptor,
         deployment=deployment,
         create_version=create_version,
         app_version=normalized_app_version,
+        resolved_desc_path=desc_path.resolve(strict=True),
     )
 
 
@@ -566,8 +570,13 @@ def _run_post_upload_steps(
     return descriptor, None
 
 
-def _descriptor_changed_on_disk(ready: PreparedArchivePush) -> bool:
-    if ArtifactDescriptor.load_json(ready.desc_path) != ready.descriptor:
+def _descriptor_changed_on_disk(
+    ready: PreparedArchivePush, target: Path
+) -> bool:
+    if (
+        ready.resolved_desc_path not in (None, target)
+        or ArtifactDescriptor.load_json(target) != ready.descriptor
+    ):
         return True
     actual_sha = hashlib.sha256(ready.zip_path.read_bytes()).hexdigest()
     return actual_sha != ready.descriptor.zip_sha256
@@ -580,7 +589,8 @@ def _persist_descriptor_update(
         return None
     try:
         with artifact_lock(ready.zip_path):
-            if _descriptor_changed_on_disk(ready):
+            save_target = ready.desc_path.resolve(strict=True)
+            if _descriptor_changed_on_disk(ready, save_target):
                 print(
                     f"Warning: {ready.desc_path} changed on disk during push; "
                     f"not recording app_version={descriptor.app_version} "
@@ -588,7 +598,7 @@ def _persist_descriptor_update(
                     file=sys.stderr,
                 )
                 return None
-            descriptor.save_json(ready.desc_path)
+            descriptor.save_json(save_target)
     except (OSError, ValueError) as exc:
         return exc
     return None

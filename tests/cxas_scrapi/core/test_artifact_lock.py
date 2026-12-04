@@ -210,7 +210,7 @@ def _try_nonblocking_dir_flock(directory: Path) -> bool:
     os.name != "posix" or artifact_lock_mod._fcntl is None,
     reason="POSIX directory flock semantics test",
 )
-def test_artifact_lock_symlinked_archive_locks_link_parent(
+def test_artifact_lock_symlinked_archive_locks_both_parents(
     tmp_path: Path,
 ) -> None:
     link_dir, other_dir = tmp_path / "dir_a", tmp_path / "other_dir"
@@ -230,12 +230,13 @@ def test_artifact_lock_symlinked_archive_locks_link_parent(
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         with artifact_lock(symlink_zip):
             assert not _try_nonblocking_dir_flock(link_dir)
-            assert _try_nonblocking_dir_flock(other_dir)
+            assert not _try_nonblocking_dir_flock(other_dir)
             fut = pool.submit(_lock_sibling)
             assert started.wait(timeout=5.0)
             assert not acquired.wait(timeout=0.05)
         fut.result(timeout=5.0)
     assert acquired.is_set()
+    assert _try_nonblocking_dir_flock(other_dir)
 
 
 def test_artifact_lock_creates_missing_nested_parent(tmp_path: Path) -> None:

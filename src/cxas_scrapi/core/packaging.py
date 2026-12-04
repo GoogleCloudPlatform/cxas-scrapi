@@ -146,7 +146,7 @@ def _stage_tree_file(
     if target != entry:
         staged.files.append(target)
     dst_f.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(target, dst_f)
+    shutil.copyfile(target, dst_f)
 
 
 def _copy_tree_entry(
@@ -358,7 +358,7 @@ def _stage_archive_dir(
 
     _stage_optional_build_manifest(app_dir, temp_dir, staged)
     if env_file is not None:
-        shutil.copy2(env_file, temp_dir / "environment.json")
+        shutil.copyfile(env_file, temp_dir / "environment.json")
         staged.files.append(env_file)
     return staged
 

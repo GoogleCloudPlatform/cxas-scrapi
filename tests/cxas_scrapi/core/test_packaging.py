@@ -1160,3 +1160,61 @@ def test_package_concurrent_calls_serialize_publish_atomically(
         desc_path.name,
         out_zip.name,
     ]
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX non-root read-only file test",
+)
+def test_package_app_archive_handles_read_only_source_files(
+    tmp_path: Path,
+) -> None:
+    app_dir, env_file = _make_app(
+        tmp_path,
+        app_cfg={
+            "displayName": "ReadOnly App",
+            "variableDeclarations": [
+                {
+                    "name": "api_host",
+                    "schema": {"type": "STRING", "default": "$env_var"},
+                }
+            ],
+        },
+        files={
+            "environment.json": "{}\n",
+            "tools/api/api.json": _tool("api", url="$env_var"),
+        },
+        env={
+            "app": {
+                "variableDeclarations": [
+                    {
+                        "name": "api_host",
+                        "schema": {"default": "api.prod.example.com"},
+                    }
+                ]
+            },
+            **_tools_env(api="https://api.prod.example.com"),
+        },
+    )
+    read_only_files = (
+        app_dir / "app.json",
+        app_dir / "environment.json",
+        app_dir / "tools/api/api.json",
+    )
+    for fpath in read_only_files:
+        fpath.chmod(0o444)
+    try:
+        out_zip = package_app_archive(
+            app_dir, tmp_path / "ro_out.zip", env_file, wrapper_dir="agent"
+        )
+    finally:
+        for fpath in read_only_files:
+            fpath.chmod(0o644)
+
+    app_data = json.loads(_zip_text(out_zip, "agent/app.json"))
+    tool_data = json.loads(_zip_text(out_zip, "agent/tools/api/api.json"))
+    assert (
+        app_data["variableDeclarations"][0]["schema"]["default"]
+        == "api.prod.example.com"
+    )
+    assert tool_data["openApiTool"]["url"] == "https://api.prod.example.com"

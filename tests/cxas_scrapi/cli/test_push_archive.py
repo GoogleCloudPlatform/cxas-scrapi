@@ -1435,3 +1435,122 @@ def test_app_push_fails_loudly_on_local_read_error_after_create_version(
         assert (
             ArtifactDescriptor.load_json(desc_path).app_version == seed_version
         )
+
+
+def test_concurrent_load_via_cross_dir_symlink_blocks_on_packager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_dir, real_zip, real_desc, r1 = _make_r1_release(tmp_path)
+    links_dir = tmp_path / "links"
+    links_dir.mkdir()
+    link_zip = links_dir / "latest.zip"
+    link_desc = links_dir / "latest.artifact.json"
+    link_zip.symlink_to(real_zip)
+    link_desc.symlink_to(real_desc)
+
+    role, events = threading.local(), []
+    wrote_zip, allow_desc = _pause_packager_between_zip_and_desc(
+        monkeypatch, role, events
+    )
+    loader_wait = _signal_on_lock(monkeypatch, archive_push, role, "loader")
+    rec = _make_recorder(monkeypatch, role, "loader")
+    loader_read = rec(ArtifactDescriptor, "load_json", "loader_read", events)
+    (app_dir / "app.yaml").write_text("displayName: R2\n", encoding="utf-8")
+
+    r_pkg, loaded = _run_serialized_pair(
+        role,
+        ("pkg", lambda: package_app_archive(app_dir, real_zip)),
+        ("loader", lambda: archive_push.load_verified_archive(str(link_zip))),
+        first_paused=wrote_zip,
+        release_first=allow_desc,
+        second_waiting=loader_wait,
+        second_entered=loader_read,
+    )
+    loaded_bytes, _, _, loaded_desc = loaded
+    assert (r_pkg, events) == (real_zip.resolve(), ["pkg_desc", "loader_read"])
+    assert hashlib.sha256(loaded_bytes).hexdigest() == loaded_desc.zip_sha256
+    assert loaded_desc.zip_sha256 != r1.zip_sha256
+
+
+@pytest.mark.parametrize(
+    "same_dir", [False, True], ids=["cross_dir", "same_dir"]
+)
+def test_push_archive_create_version_preserves_symlinked_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_dir: bool
+) -> None:
+    app_dir, real_zip, real_desc, _ = _make_r1_release(tmp_path)
+    link_dir = real_zip.parent if same_dir else (tmp_path / "links")
+    link_dir.mkdir(exist_ok=True)
+    link_zip = link_dir / "latest.zip"
+    link_desc = link_dir / "latest.artifact.json"
+    link_zip.symlink_to(real_zip)
+    link_desc.symlink_to(real_desc)
+
+    client = _stub_versions_client(monkeypatch)
+    args = _archive_ns(link_zip, to=_APP_NAME, create_version=True)
+    assert _prepare_and_push_archive(link_zip, client, args) == _APP_NAME
+
+    assert link_desc.is_symlink()
+    assert ArtifactDescriptor.load_json(real_desc).app_version == _V1
+    (app_dir / "app.yaml").write_text("displayName: R2\n", encoding="utf-8")
+    package_app_archive(app_dir, real_zip)
+    _, _, _, reloaded = archive_push.load_verified_archive(str(link_zip))
+    assert (
+        reloaded.zip_sha256 == hashlib.sha256(real_zip.read_bytes()).hexdigest()
+    )
+
+
+@pytest.mark.parametrize(
+    ("seed_ver", "explicit_ver"),
+    [
+        pytest.param(
+            None, f"{_OTHER_APP_NAME}/versions/v1", id="explicit_version"
+        ),
+        pytest.param(
+            f"{_OTHER_APP_NAME}/versions/v1", None, id="descriptor_version"
+        ),
+    ],
+)
+def test_app_push_rejects_cross_app_mismatch_before_api_for_display_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    seed_ver: str | None,
+    explicit_ver: str | None,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path, app_version=seed_ver)
+    args = _archive_ns(
+        zip_path,
+        to="my-app-display-name",
+        deployment=_DEP_FULL,
+        app_version=explicit_ver,
+    )
+    _assert_app_push_rejected_before_api(
+        monkeypatch, capsys, args, "different app"
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_name", "extra_bytes", "root_config"),
+    [
+        pytest.param(
+            "../evil/", b"", "agent/app.yaml", id="traversal_dir_entry"
+        ),
+        pytest.param("C:/evil.txt", b"x", "app.yaml", id="windows_drive_entry"),
+    ],
+)
+def test_load_verified_archive_rejects_traversal_dir_and_windows_drive_entries(
+    tmp_path: Path, extra_name: str, extra_bytes: bytes, root_config: str
+) -> None:
+    zip_path = tmp_path / "unsafe.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr(extra_name, extra_bytes)
+        zf.writestr(root_config, "displayName: Test\n")
+    sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    ArtifactDescriptor(zip_sha256=sha).save_json(
+        artifact_descriptor_path(zip_path)
+    )
+    with pytest.raises(
+        ValueError, match=r"app config|unsafe|invalid|traversal|archive"
+    ):
+        archive_push.load_verified_archive(str(zip_path))

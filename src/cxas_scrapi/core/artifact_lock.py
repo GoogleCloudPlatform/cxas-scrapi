@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 # Shared temp lock-dir prefix for non-POSIX (Windows) fallback locking.
 _LOCK_DIR_PREFIX = "cxas-scrapi-package-locks"
+_DESCRIPTOR_SUFFIX = ".artifact.json"
 _NO_LOCK_BACKEND_MSG = (
     "No supported OS file-locking backend (fcntl or msvcrt) is available."
 )
@@ -132,6 +133,23 @@ def _posix_dir_lock(parent: Path) -> Iterator[None]:
             yield
 
 
+def _posix_lock_dirs(zip_path: Path) -> list[Path]:
+    dirs = {zip_path.parent.resolve()}
+    for candidate in (zip_path, zip_path.with_suffix(_DESCRIPTOR_SUFFIX)):
+        if candidate.is_symlink():
+            with contextlib.suppress(OSError, RuntimeError):
+                dirs.add(candidate.resolve(strict=True).parent)
+    return sorted(dirs, key=str)
+
+
+@contextlib.contextmanager
+def _posix_dirs_lock(dirs: list[Path]) -> Iterator[None]:
+    with contextlib.ExitStack() as stack:
+        for parent in dirs:
+            stack.enter_context(_posix_dir_lock(parent))
+        yield
+
+
 @contextlib.contextmanager
 def _windows_file_lock(zip_path: Path) -> Iterator[None]:
     canonical = os.path.realpath(zip_path)
@@ -152,13 +170,14 @@ def artifact_lock(
 
     On POSIX, acquires a non-reentrant ``flock`` on the destination directory
     (``O_RDONLY | O_DIRECTORY``), serializing all artifacts in that directory
-    without creating lock files or depending on ``TMPDIR``. Must not be nested,
-    and assumes local POSIX ``flock`` semantics rather than NFS ``EBADF`` edge
-    cases. On Windows (non-POSIX), falls back to a per-user temp lock file via
-    ``msvcrt.locking``.
+    without creating lock files or depending on ``TMPDIR``. When the archive or
+    sibling descriptor is a symlink, the symlink target's parent directory is
+    also locked in sorted canonical order. Must not be nested, and assumes local
+    POSIX ``flock`` semantics rather than NFS ``EBADF`` edge cases. On Windows
+    (non-POSIX), falls back to a per-user temp lock file via ``msvcrt.locking``.
     """
     if os.name == "posix" and _fcntl is not None:
-        return _posix_dir_lock(Path(zip_path).parent.resolve())
+        return _posix_dirs_lock(_posix_lock_dirs(Path(zip_path)))
     if _msvcrt is not None:
         return _windows_file_lock(Path(zip_path))
     raise OSError(_NO_LOCK_BACKEND_MSG)
