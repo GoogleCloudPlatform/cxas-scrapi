@@ -132,23 +132,18 @@ def _prune_staged_collections(
         if caps.disabled_tools
         else PruneResult()
     )
-    if caps.disabled_agents:
-        agents_res = prune_resource_dir(
+    agents_res = (
+        prune_resource_dir(
             staging_dir, set(caps.disabled_agents), AGENTS_DIR, prelim, exp
         )
-        return _StagedPruning(
-            agents=agents_res,
-            tools=tools_res,
-            expected_ids=exp,
-            has_agents=bool(agents_res.surviving_ids),
-        )
-    agents_dir = staging_dir / AGENTS_DIR
-    has_agents = agents_dir.is_dir() and any(agents_dir.iterdir())
+        if caps.disabled_agents
+        else PruneResult()
+    )
     return _StagedPruning(
-        agents=PruneResult(),
+        agents=agents_res,
         tools=tools_res,
         expected_ids=exp,
-        has_agents=has_agents,
+        has_agents=bool(agents_res.surviving_ids),
     )
 
 

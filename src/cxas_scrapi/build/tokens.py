@@ -50,7 +50,7 @@ _ALLOWED_ENV_TEMPLATE_VARS = frozenset(
 _SERVICE_PLACEHOLDER = "{service}"
 _ENV_TOKEN_PREFIX = "env."
 # ``{@start<Kind>_<arg>}`` / ``{@end<Kind>_<arg>}`` block tags.
-TAG_RE = re.compile(r"\{@(start|end)([A-Za-z][A-Za-z0-9]*)_([^}\r\n]+)\}")
+TAG_RE = re.compile(r"\{@(start|end)([A-Z][A-Za-z0-9]*)_([^}\r\n]+)\}")
 _TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
 _TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
 MODALITY_KIND = "Modality"

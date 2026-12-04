@@ -80,7 +80,7 @@ class PruneResult:
 class _InspectedResource:
     entry: Path
     entry_id: str
-    cfg_path: Path | None
+    cfg_path: Path
     matched_disabled: frozenset[str]
     all_ids: set[str]
     surviving_ids: set[str]
@@ -144,20 +144,13 @@ def _matched_disabled_entries(
 def _inspect_resource_entry(
     res_dir: Path,
     entry_id: str,
-    cfg: Path | None,
+    cfg: Path,
     disabled_set: frozenset[str],
     col: str,
     renderer: BuildRenderer,
 ) -> _InspectedResource | None:
     app_name = renderer.app_resource_name
     raw_ids: set[str] = {entry_id}
-    if cfg is None:
-        matched = _matched_disabled_entries(
-            frozenset(raw_ids), disabled_set, col, app_name
-        )
-        return _InspectedResource(
-            res_dir / entry_id, entry_id, None, matched, raw_ids, set(), None
-        )
     is_flat = cfg.parent == res_dir
     entry = cfg if is_flat else res_dir / entry_id
     raw_ids.update(_read_raw_identity_ids(cfg, col))
@@ -195,16 +188,18 @@ def _is_resource_candidate(entry: Path) -> bool:
     )
 
 
-def iter_resource_entries(col_dir: Path) -> Iterator[tuple[str, Path | None]]:
-    """Yield ``(entry_id, config_path)`` for each candidate in ``col_dir``.
+def iter_resource_entries(col_dir: Path) -> Iterator[tuple[str, Path]]:
+    """Yield ``(entry_id, config_path)`` for each manifest in ``col_dir``.
 
     Matches config extensions case-insensitively (unlike
-    ``core.app_tree.iter_category_manifests``) and filters dotfiles and flat
-    OpenAPI schemas.
+    ``core.app_tree.iter_category_manifests``) and filters dotfiles,
+    manifestless subdirectories, and flat OpenAPI schemas.
     """
     for entry in sorted(col_dir.iterdir()):
         if _is_resource_candidate(entry):
-            yield _entry_id_and_config(entry)
+            entry_id, cfg = _entry_id_and_config(entry)
+            if cfg is not None:
+                yield entry_id, cfg
 
 
 def _record_owner_ids(
@@ -230,8 +225,7 @@ def _collect_toolset_ids(staging_dir: Path) -> frozenset[str]:
     ids: set[str] = set()
     for entry_id, cfg in iter_resource_entries(toolsets_dir):
         ids.add(entry_id)
-        if cfg is not None:
-            ids.update(_read_raw_identity_ids(cfg, _TOOLSETS_DIRNAME))
+        ids.update(_read_raw_identity_ids(cfg, _TOOLSETS_DIRNAME))
     return frozenset(ids)
 
 
@@ -293,7 +287,7 @@ def _inspect_collection(
         matched.update(info.matched_disabled)
         if info.matched_disabled:
             removed.append(info)
-        elif info.cfg_path is not None:
+        else:
             kept.append((info.cfg_path, info))
     if unmatched := sorted(disabled - matched):
         raise _unmatched_disabled_error(
