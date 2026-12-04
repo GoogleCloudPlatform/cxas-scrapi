@@ -409,15 +409,25 @@ def llm_lint(args: argparse.Namespace) -> None:
                     f"Discovered {len(subdirs)} sub-agent(s) under "
                     f"{candidate_dir / 'agents'}."
                 )
+                # In --app-dir mode, --output names a directory: each
+                # sub-agent's report goes to <output>/<agent>/llm_lint_report.md
+                # (callback reports sit beside it). Without --output, reports
+                # stay next to each agent's instruction.txt.
+                output_root = getattr(args, "output", None)
                 for sub_dir in subdirs:
+                    sub_output = None
+                    if output_root:
+                        sub_output_dir = Path(output_root) / sub_dir.name
+                        sub_output_dir.mkdir(parents=True, exist_ok=True)
+                        sub_output = str(sub_output_dir / "llm_lint_report.md")
                     sub_args = argparse.Namespace(
                         agent_dir=str(sub_dir),
                         app_dir=None,
                         project_id=getattr(args, "project_id", None),
                         location=getattr(args, "location", None),
                         model=getattr(args, "model", "gemini-2.5-flash"),
-                        output=None,
-                        profile=None,
+                        output=sub_output,
+                        target=getattr(args, "target", None),
                     )
                     llm_lint(sub_args)
                 return

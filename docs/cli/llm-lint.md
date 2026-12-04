@@ -40,7 +40,7 @@ cxas llm-lint --agent-dir DIR
 | `--project-id ID` | No | Auto-detected | GCP Project ID for Vertex AI Gemini queries. If omitted, checks environment variables or `gecx-config.json`. |
 | `--location REGION` | No | `us-central1` | GCP region for Vertex AI endpoints. |
 | `--model MODEL_NAME` | No | `gemini-2.5-flash` | Gemini model name to use for semantic analysis. |
-| `--output FILE_PATH`| No | `<agent_dir>/llm_lint_report.md` | Optional path to save the generated Markdown lint report. |
+| `--output FILE_PATH`| No | `<agent_dir>/llm_lint_report.md` | Optional path to save the generated Markdown lint report. With `--app-dir` and more than one sub-agent, it is a directory: each report goes to `<output>/<agent_name>/llm_lint_report.md`, with callback reports beside it. |
 
 ---
 

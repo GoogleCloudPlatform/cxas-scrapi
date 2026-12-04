@@ -673,3 +673,34 @@ def test_llm_lint_app_dir_iterates_all_sub_agents(
     assert mock_gemini_cls.return_value.generate.call_count == 2
     assert (tmp_path / "agents" / "agent_a" / "llm_lint_report.md").is_file()
     assert (tmp_path / "agents" / "agent_b" / "llm_lint_report.md").is_file()
+
+
+@mock.patch("cxas_scrapi.cli.llm_lint.GeminiGenerate", autospec=True)
+def test_llm_lint_app_dir_honors_output_dir(
+    mock_gemini_cls: typing.Any, tmp_path: typing.Any
+) -> None:
+    """`--app-dir` with `--output` writes reports under the output directory."""
+    app_dir = tmp_path / "app"
+    for name in ("agent_a", "agent_b"):
+        sub = app_dir / "agents" / name
+        sub.mkdir(parents=True)
+        (sub / "instruction.txt").write_text(
+            f"Instructions for {name}.", encoding="utf-8"
+        )
+    mock_gemini_cls.return_value.generate.return_value = "## OK"
+    out_dir = tmp_path / "reports"
+
+    args = argparse.Namespace(
+        agent_dir=None,
+        app_dir=str(app_dir),
+        project_id="test-proj",
+        location="us-central1",
+        model="gemini-2.5-flash",
+        output=str(out_dir),
+        target=None,
+    )
+    llm_lint(args)
+
+    assert (out_dir / "agent_a" / "llm_lint_report.md").is_file()
+    assert (out_dir / "agent_b" / "llm_lint_report.md").is_file()
+    assert not list(app_dir.rglob("llm_lint_report*.md"))
