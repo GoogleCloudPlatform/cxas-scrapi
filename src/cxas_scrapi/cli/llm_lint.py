@@ -273,7 +273,11 @@ def resolve_gcp_credentials(
             "GOOGLE_CLOUD_PROJECT"
         )
     if not location:
-        location = os.environ.get("LOCATION") or os.environ.get("REGION")
+        env_loc = os.environ.get("LOCATION") or os.environ.get("REGION")
+        # CES multi-regions (us/eu) are not valid Vertex AI regions; ignore
+        # them here so a CES-oriented LOCATION=us doesn't break llm-lint.
+        if env_loc and env_loc.lower() not in _CES_ONLY_LOCATIONS:
+            location = env_loc
 
     # 3. Search for gecx-config.json by walking up from the agent directory
     current_dir = agent_dir.resolve()
