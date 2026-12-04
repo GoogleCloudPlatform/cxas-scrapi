@@ -68,7 +68,6 @@ class StagingContext:
     channel_caps: ChannelCapabilities
     env_source_label: str
     app_layers: tuple[AppLayer, ...] = ()
-    has_agents: bool = False
     pruned: PrunedResources = field(default_factory=PrunedResources)
     brand_variables: dict[str, Any] = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(

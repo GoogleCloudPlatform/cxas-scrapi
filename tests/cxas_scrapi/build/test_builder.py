@@ -1523,3 +1523,23 @@ def test_shadowed_agent_manifest_cannot_supply_root(tmp_path: Path) -> None:
     ws.w("agents/default_agent/default_agent.yaml", "displayName: shadow\n")
     ws.env_prod(app={"rootAgent": "shadow"})
     _fail(ws, "does not match any staged agent", "out")
+
+
+def test_shadowed_single_file_agent_manifest_cannot_supply_root(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/bar.json", '{"displayName": "RealBar"}')
+    ws.w("agents/bar.yaml", "displayName: ShadowBar\n")
+    ws.env_prod(app={"rootAgent": "ShadowBar"})
+    _fail(ws, "does not match any staged agent", "out")
+
+
+def test_openapi_schema_under_agents_cannot_supply_root(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    shutil.rmtree(ws.core / "agents")
+    ws.w("agents/schema/schema.json", '{"openapi": "3.0.0", "paths": {}}')
+    ws.env_prod(app={"rootAgent": "schema"})
+    _fail(ws, "does not match any staged agent", "out")

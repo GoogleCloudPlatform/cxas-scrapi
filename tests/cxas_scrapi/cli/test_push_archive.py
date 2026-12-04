@@ -27,6 +27,7 @@ import re
 import threading
 import zipfile
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -55,7 +56,6 @@ from tests.cxas_scrapi.cli.cli_helpers import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from pathlib import Path
 
 _APP_NAME = "projects/test-proj/locations/us/apps/app-123"
 _OTHER_APP_NAME = "projects/test-proj/locations/us/apps/app-other"
@@ -1140,30 +1140,30 @@ def _signal_on_lock(
 
 
 def _pause_packager_between_zip_and_desc(
-    monkeypatch: pytest.MonkeyPatch, role: threading.local, events: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    role: threading.local,
+    events: list[str],
+    zip_path: Path,
+    desc_path: Path,
 ) -> tuple[threading.Event, threading.Event]:
     wrote_zip, allow_desc = threading.Event(), threading.Event()
-    orig_zip = packaging_mod._write_deterministic_zip
-    orig_desc = packaging_mod._write_artifact_descriptor
+    zip_resolved = zip_path.resolve()
+    desc_resolved = desc_path.resolve()
+    real_replace = os.replace
 
-    def _wrapped_zip(target: Path, temp_dir: Path, prefix: Any) -> str:
-        sha = orig_zip(target, temp_dir, prefix)
-        if getattr(role, "name", "") == "pkg":
+    def _wrapped_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        dst_path = Path(dst)
+        is_pkg = getattr(role, "name", "") == "pkg"
+        if is_pkg and dst_path == desc_resolved:
+            events.append("pkg_desc")
+        real_replace(src, dst)
+        if is_pkg and dst_path == zip_resolved:
             wrote_zip.set()
             assert allow_desc.wait(timeout=5.0)
-        return sha
 
-    def _wrapped_desc(
-        d_path: Path, sha: str, member: MemberSpec | None, manifest_sha: str
-    ) -> Path:
-        if getattr(role, "name", "") == "pkg":
-            events.append("pkg_desc")
-        return orig_desc(d_path, sha, member, manifest_sha)
-
-    monkeypatch.setattr(packaging_mod, "_write_deterministic_zip", _wrapped_zip)
-    monkeypatch.setattr(
-        packaging_mod, "_write_artifact_descriptor", _wrapped_desc
-    )
+    monkeypatch.setattr(os, "replace", _wrapped_replace)
     return wrote_zip, allow_desc
 
 
@@ -1235,9 +1235,7 @@ def test_concurrent_push_and_packager_window_a_save_toctou(
     in_save, allow_save = threading.Event(), threading.Event()
     pkg_wait = _signal_on_lock(monkeypatch, packaging_mod, role, "pkg")
     rec = _make_recorder(monkeypatch, role, "pkg")
-    pkg_in_zip = rec(
-        packaging_mod, "_write_deterministic_zip", "pkg_zip", events
-    )
+    pkg_in_zip = rec(packaging_mod, "_stage_zip_file", "pkg_zip", events)
     orig_save = ArtifactDescriptor.save_json
 
     def _wrapped_save(self: ArtifactDescriptor, path: Path) -> None:
@@ -1280,7 +1278,7 @@ def test_concurrent_push_and_packager_window_b_persist_blocks_on_publish(
 
     role, events, push_saves = threading.local(), [], []
     wrote_zip, allow_desc = _pause_packager_between_zip_and_desc(
-        monkeypatch, role, events
+        monkeypatch, role, events, zip_path, desc_path
     )
     push_wait = _signal_on_lock(monkeypatch, archive_push, role, "push")
     rec = _make_recorder(monkeypatch, role, "push")
@@ -1321,10 +1319,10 @@ def test_concurrent_push_and_packager_window_b_persist_blocks_on_publish(
 def test_concurrent_load_verified_archive_window_c_blocks_on_publish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app_dir, zip_path, _, r1 = _make_r1_release(tmp_path)
+    app_dir, zip_path, desc_path, r1 = _make_r1_release(tmp_path)
     role, events = threading.local(), []
     wrote_zip, allow_desc = _pause_packager_between_zip_and_desc(
-        monkeypatch, role, events
+        monkeypatch, role, events, zip_path, desc_path
     )
     loader_wait = _signal_on_lock(monkeypatch, archive_verify, role, "loader")
     rec = _make_recorder(monkeypatch, role, "loader")
@@ -1452,7 +1450,7 @@ def test_concurrent_load_via_cross_dir_symlink_blocks_on_packager(
 
     role, events = threading.local(), []
     wrote_zip, allow_desc = _pause_packager_between_zip_and_desc(
-        monkeypatch, role, events
+        monkeypatch, role, events, real_zip, real_desc
     )
     loader_wait = _signal_on_lock(monkeypatch, archive_verify, role, "loader")
     rec = _make_recorder(monkeypatch, role, "loader")

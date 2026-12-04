@@ -56,6 +56,7 @@ from cxas_scrapi.build.template_engine import (
     has_conditional_markers,
 )
 from cxas_scrapi.build.tokens import (
+    MODALITY_KIND,
     BuildError,
     build_identity_block,
     find_dangling_tokens,
@@ -239,6 +240,18 @@ def _read_utf8_text(path: Path) -> str:
         raise BuildError(f"{path}: cannot read UTF-8 text: {exc}") from exc
 
 
+def _validate_data_modalities(node: Any, rel_path: Path) -> None:
+    match node:
+        case str():
+            validate_modalities(node, rel_path)
+        case Mapping():
+            for val in node.values():
+                _validate_data_modalities(val, rel_path)
+        case list():
+            for item in node:
+                _validate_data_modalities(item, rel_path)
+
+
 def _finalize_json_payload(
     rendered: Any,
     rel_path: Path,
@@ -252,20 +265,20 @@ def _finalize_json_payload(
     _record_config_provenance(
         ctx, rel_posix, has_tokens=has_tokens, cond_kept=cond_kept
     )
-    if is_env:
-        check_dangling_pruned_refs(rendered, rel_path, ctx.renderer)
-        return rendered, [], False
-    refs_pruned = _finish_resource_config(rendered, rel_path, ctx)
+    refs_pruned = False
     app_modified = False
-    if rel_posix in APP_CONFIG_FILENAMES and isinstance(rendered, dict):
-        _assert_app_name_invariant(rendered, rel_path, ctx)
-        rendered, app_modified = finalize_app_config(
-            rendered, rel_path.name, ctx
-        )
+    if not is_env:
+        refs_pruned = _finish_resource_config(rendered, rel_path, ctx)
+        if rel_posix in APP_CONFIG_FILENAMES and isinstance(rendered, dict):
+            _assert_app_name_invariant(rendered, rel_path, ctx)
+            rendered, app_modified = finalize_app_config(
+                rendered, rel_path.name, ctx
+            )
+    _validate_data_modalities(rendered, rel_path)
     check_dangling_pruned_refs(rendered, rel_path, ctx.renderer)
     warnings = (
         []
-        if is_openapi_schema_document(rendered)
+        if not is_env and is_openapi_schema_document(rendered)
         else collect_pruned_mentions(rendered, rel_path, ctx.renderer)
     )
     return rendered, warnings, refs_pruned or app_modified
@@ -399,7 +412,9 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     )
     needs_render = has_conditional_markers(text) or "@@" in text
     if not any((needs_render, is_app, has_pruning)):
-        read_yaml_text(path, text)
+        parsed = read_yaml_text(path, text)
+        if MODALITY_KIND in text:
+            _validate_data_modalities(parsed, rel)
         return []
     record_expected_identity_if_dynamic(
         path, rel, text, ctx.renderer, ctx.expected_resource_ids
@@ -417,6 +432,7 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
         yaml_cond_kept=yaml_cond_kept,
         is_app=is_app,
     )
+    _validate_data_modalities(data, rel)
     check_dangling_pruned_refs(data, rel, ctx.renderer)
     warnings = (
         []
@@ -455,6 +471,12 @@ def _check_unrendered_tokens(path: Path) -> None:
         text = path.read_text("utf-8")
     except (OSError, UnicodeDecodeError):
         return
+    hint = (
+        " (if this is an extensionless OpenAPI schema, verify YAML/JSON "
+        "syntax and quote @@...@@ scalars)"
+        if not path.suffix
+        else ""
+    )
     for label, found in (
         ("Unresolved token(s)", find_dangling_tokens(text)),
         ("Unrendered conditional tag(s)", find_unrendered_conditionals(text)),
@@ -463,6 +485,7 @@ def _check_unrendered_tokens(path: Path) -> None:
             raise BuildError(
                 f"{path}: {label} in unrendered file: "
                 + ", ".join(sorted(set(found)))
+                + hint
             )
 
 

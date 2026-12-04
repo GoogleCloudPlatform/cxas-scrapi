@@ -168,9 +168,8 @@ def _collect_staged_agent_names(staging_dir: Path) -> frozenset[str]:
     if not agents_dir.is_dir():
         return frozenset()
     names: set[str] = set()
-    for entry_id, cfg in iter_resource_entries(agents_dir):
-        if cfg is not None:
-            _add_manifest_agent_names(cfg, entry_id, names)
+    for entry_id, cfg in iter_resource_entries(agents_dir, unique_stems=True):
+        _add_manifest_agent_names(cfg, entry_id, names)
     return frozenset(names)
 
 
@@ -207,7 +206,11 @@ def _validate_final_root_agent(
             _validate_existing_root_agent(
                 data[KEY_ROOT_AGENT], owner_label, ctx
             )
-        elif ctx.has_agents:
+        elif (
+            bool(ctx.surviving_agents)
+            if ctx.renderer.disabled_agents
+            else bool(_collect_staged_agent_names(ctx.staging_dir))
+        ):
             raise BuildError(
                 f"{owner_label}: App config is missing 'rootAgent' for "
                 f"channel '{ctx.channel}'."

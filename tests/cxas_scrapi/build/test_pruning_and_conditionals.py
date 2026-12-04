@@ -73,110 +73,99 @@ def _wf(ws: _WS, files: dict[str, Any]) -> None:
 
 def _ws(tmp_path: Path) -> _bf.BuildWorkspace:
     ws = _bf.make_build_workspace(tmp_path)
-    _patch_ch(
-        ws,
-        disabled_agents=["pruned_agent_display"],
-        disabled_tools=["secret_tool_disabled"],
-    )
+    _patch_ch(ws, disabled_agents=[_DIS_A], disabled_tools=[_DIS_T])
     return ws
 
 
-def _assert_ambiguous_build(
-    ws: _WS, collection: str, ident: str, out: str, ch: str
-) -> None:
-    with pytest.raises(
-        BuildError, match=f"Ambiguous {collection} identifier '{ident}'"
-    ):
+def _fail(ws: _WS, match: str, out: str = "out", ch: str = _VOICE) -> str:
+    with pytest.raises(BuildError, match=match) as ei:
         ws.build(out, ch=ch)
+    return str(ei.value)
 
 
-def test_build_all_prunes_disabled_resources(tmp_path: Path) -> None:
-    ws = _ws(tmp_path)
-    out = tmp_path / "out"
-    reports = build_all(ws.core, ws.manifests, out, "prod")
-    assert len(reports) == 3
-
-    p1v = out / "profile_1/voice_telephony"
-    p1d = out / "profile_1/digital_app"
-    assert not (p1v / "agents/pruned_agent_dir").exists()
-    assert not (p1v / "tools/secret_tool_dir").exists()
-    assert (p1v / "tools/active_tool").exists()
-    assert (p1d / "agents/pruned_agent_dir").is_dir()
-    assert (p1d / "tools/secret_tool_dir").is_dir()
+def _prov(out_dir: Path, rel: str) -> set[ProvenanceKind]:
+    bm = BuildManifest.load_json(out_dir / BUILD_MANIFEST_FILENAME)
+    return {e.kind for e in bm.provenance[rel]}
 
 
-def test_build_all_updates_agent_refs_and_warns_mentions(
+def test_build_all_prunes_updates_refs_and_warns_mentions(
     tmp_path: Path,
 ) -> None:
-    ws = _ws(tmp_path)
-    out = tmp_path / "out"
+    ws, out = _ws(tmp_path), tmp_path / "out"
     reports = build_all(ws.core, ws.manifests, out, "prod")
-
-    p1v = out / "profile_1/voice_telephony"
-    assert _rj(p1v / "app.json")["rootAgent"] == "custom_entry"
-    assert _rj(out / "profile_1/digital_app/app.json")["rootAgent"] == (
-        "default_agent"
-    )
-    default_agent = _rj(p1v / "agents/default_agent/default_agent.json")
-    assert default_agent["childAgents"] == []
-    assert default_agent["tools"] == ["active_tool"]
-
-    rv = next(r for r in reports if r.channel == "VOICE_TELEPHONY")
-    assert any(
-        "mentions pruned tool secret_tool_disabled" in w for w in rv.warnings
-    )
+    p1v, p1d = out / "profile_1/voice_telephony", out / "profile_1/digital_app"
+    assert (
+        len(reports),
+        (p1v / "agents/pruned_agent_dir").exists(),
+        (p1v / "tools/secret_tool_dir").exists(),
+        (p1v / "tools/active_tool").exists(),
+        (p1d / "agents/pruned_agent_dir").is_dir(),
+        (p1d / "tools/secret_tool_dir").is_dir(),
+    ) == (3, False, False, True, True, True)
+    da = _rj(p1v / _DEF_AGENT)
+    assert (
+        _rj(p1v / "app.json")["rootAgent"],
+        _rj(p1d / "app.json")["rootAgent"],
+        da["childAgents"],
+        da["tools"],
+    ) == ("custom_entry", "default_agent", [], ["active_tool"])
+    rv = next(r for r in reports if r.channel == _VOICE)
+    assert any(f"mentions pruned tool {_DIS_T}" in w for w in rv.warnings)
 
 
 _COND_INSTRUCTION = (
-    "{@startChannel_VOICE_TELEPHONY}\nVoice mode for @@profile.display_name@@.\n"
-    "{@startAgentEnabled_pruned_agent_display}\nRoute to {@AGENT: pruned_agent_display}.\n"
-    "{@endAgentEnabled_pruned_agent_display}\n{@startProfile_profile_1}\n"
-    "Profile One voice fallback.\n{@endProfile_profile_1}\n{@endChannel_VOICE_TELEPHONY}\n"
-    "{@startChannel_DIGITAL_APP}\nDigital mode for @@profile.display_name@@.\n"
-    "{@startToolEnabled_secret_tool_disabled}\nCall {@TOOL: secret_tool_disabled}.\n"
-    "{@endToolEnabled_secret_tool_disabled}\n{@endChannel_DIGITAL_APP}\n"
+    f"{_CH_V}\nVoice mode for @@profile.display_name@@.\n"
+    f"{{@startAgentEnabled_{_DIS_A}}}\nRoute to {{@AGENT: {_DIS_A}}}.\n"
+    f"{{@endAgentEnabled_{_DIS_A}}}\n{{@startProfile_profile_1}}\n"
+    f"Profile One voice fallback.\n{{@endProfile_profile_1}}\n{_CH_VE}\n"
+    f"{_CH_DIG}\nDigital mode for @@profile.display_name@@.\n"
+    f"{{@startToolEnabled_{_DIS_T}}}\nCall {{@TOOL: {_DIS_T}}}.\n"
+    f"{{@endToolEnabled_{_DIS_T}}}\n{_CH_DIG_E}\n"
     "Inline: {@startProfile_profile_1}P1{@endProfile_profile_1}"
     "{@startProfile_profile_2}P2{@endProfile_profile_2}\n"
 )
 
 
-def test_conditional_blocks_voice_channel_keeps_matching_blocks(
+@pytest.mark.parametrize(
+    ("kwargs", "present", "absent"),
+    [
+        (
+            {"ch": _VOICE},
+            (
+                "Voice mode for Profile One.",
+                "Profile One voice fallback.",
+                "Inline: P1",
+            ),
+            ("Digital mode", _DIS_A, "{@start"),
+        ),
+        (
+            {"profile": "profile_2"},
+            (
+                "Digital mode for Profile Two.",
+                f"Call {{@TOOL: {_DIS_T}}}.",
+                "Inline: P2",
+            ),
+            ("Voice mode",),
+        ),
+    ],
+    ids=["voice_p1", "digital_p2"],
+)
+def test_conditional_blocks_keep_matching_blocks(
     tmp_path: Path,
+    kwargs: dict[str, str],
+    present: tuple[str, ...],
+    absent: tuple[str, ...],
 ) -> None:
     ws = _ws(tmp_path)
     ws.w(_DEF_INSTR, _COND_INSTRUCTION)
-    rep_v = ws.build("out_v", ch=_VOICE)
-    assert not rep_v.warnings
-    bv = (rep_v.out_dir / _DEF_INSTR).read_text("utf-8")
-    exp = (
-        "Voice mode for Profile One.",
-        "Profile One voice fallback.",
-        "Inline: P1",
-    )
-    assert all(s in bv for s in exp)
-    assert all(s not in bv for s in ("Digital mode", _DIS_A, "{@start"))
+    rep = ws.build("out", **kwargs)
+    assert not rep.warnings
+    body = (rep.out_dir / _DEF_INSTR).read_text("utf-8")
+    assert all(s in body for s in present)
+    assert all(s not in body for s in absent)
 
 
-def test_conditional_blocks_digital_channel_keeps_matching_blocks(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    ws.w(_DEF_INSTR, _COND_INSTRUCTION)
-    rep_d = ws.build("out_d", profile="profile_2")
-    assert not rep_d.warnings
-    bd = (rep_d.out_dir / _DEF_INSTR).read_text("utf-8")
-    exp = (
-        "Digital mode for Profile Two.",
-        f"Call {{@TOOL: {_DIS_T}}}.",
-        "Inline: P2",
-    )
-    assert all(s in bd for s in exp)
-    assert "Voice mode" not in bd
-
-
-def test_root_agent_fallback_when_pruned_and_explicit_identity_block(
-    tmp_path: Path,
-) -> None:
+def test_root_agent_fallback_and_identity_block(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _wf(
         ws,
@@ -185,9 +174,9 @@ def test_root_agent_fallback_when_pruned_and_explicit_identity_block(
             "global_instruction.txt": "HEADER\n@@profile.identity_block@@\nFOOTER\n",
         },
     )
-    ws.build("out", ch=_VOICE)
-    assert _rj(tmp_path / "out/app.json")["rootAgent"] == "custom_entry"
-    gi = (tmp_path / "out/global_instruction.txt").read_text("utf-8")
+    out = ws.build("out", ch=_VOICE).out_dir
+    assert _rj(out / "app.json")["rootAgent"] == "custom_entry"
+    gi = (out / "global_instruction.txt").read_text("utf-8")
     assert gi.startswith("HEADER\n# Profile: Profile One")
     assert gi.endswith("FOOTER\n")
 
@@ -200,11 +189,10 @@ _UNK_ERR = r"(?i)unknown conditional"
     ("content", "err"),
     [
         ("{@startProfile_profile_1}\nUnclosed.\n", "Unbalanced conditional"),
-        ("{@endChannel_DIGITAL_APP}\n", _UNBAL_ERR),
-        ("{@startChannel_DIGITAL_APP}\n{@endProfile_profile_1}\n", _UNBAL_ERR),
+        (f"{_CH_DIG_E}\n", _UNBAL_ERR),
+        (f"{_CH_DIG}\n{{@endProfile_profile_1}}\n", _UNBAL_ERR),
         (
-            "{@startChannel_DIGITAL_APP}A{@startProfile_profile_1}B"
-            "{@endChannel_DIGITAL_APP}C{@endProfile_profile_1}\n",
+            f"{_CH_DIG}A{{@startProfile_profile_1}}B{_CH_DIG_E}C{{@endProfile_profile_1}}\n",
             "overlapping inline",
         ),
         (
@@ -224,8 +212,7 @@ def test_malformed_conditionals_fail_fast(
 ) -> None:
     ws = _ws(tmp_path)
     ws.w("global_instruction.txt", content)
-    with pytest.raises(BuildError, match=err):
-        ws.build()
+    _fail(ws, err, ch=_DIGITAL)
 
 
 def test_yaml_pruning_and_app_yaml_settings(tmp_path: Path) -> None:
@@ -246,13 +233,14 @@ def test_yaml_pruning_and_app_yaml_settings(tmp_path: Path) -> None:
             "app.yaml": f"displayName: YAML App\nrootAgent: {_DIS_A}\n",
         },
     )
-    ws.build("out", ch=_VOICE)
-    out = tmp_path / "out"
+    out = ws.build("out", ch=_VOICE).out_dir
     assert not (out / "agents/pruned_agent_dir").exists()
     assert not (out / "tools/secret_tool_dir").exists()
     parent = _ry(out / "agents/yaml_parent/yaml_parent.yaml")
-    assert parent["childAgents"] == ["default_agent"]
-    assert parent["tools"] == ["active_tool"]
+    assert (parent["childAgents"], parent["tools"]) == (
+        ["default_agent"],
+        ["active_tool"],
+    )
     assert _ry(out / "agents/yaml_map_agent/yaml_map_agent.yml")["tools"] == {
         "active_tool": {"enabled": True}
     }
@@ -267,46 +255,34 @@ def test_yaml_pruning_and_app_yaml_settings(tmp_path: Path) -> None:
     }
 
 
-def test_entry_agent_validation_and_root_agent_alignment(
-    tmp_path: Path,
-) -> None:
+def test_entry_agent_and_root_agent_alignment(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     for bad, err in (
         ("nonexistent_agent", "does not match any surviving agent"),
-        ("pruned_agent_display", "cannot also be in disabled_agents"),
+        (_DIS_A, "cannot also be in disabled_agents"),
     ):
         _patch_ch(ws, entry_agent=bad)
-        with pytest.raises(BuildError, match=err):
-            ws.build(f"out_{bad}", ch=_VOICE)
-
+        _fail(ws, err, f"out_{bad}")
     ws.w(
         "app.json",
-        f'{{"name":"{_APP}","displayName":"Sample App","rootAgent":"default_agent"}}',
+        f'{{"name":"{_APP}","displayName":"Sample","rootAgent":"default_agent"}}',
     )
     full = f"{_APP}/agents/custom_entry"
     _patch_ch(ws, entry_agent=full)
-    ws.build("out_full", ch=_VOICE)
-    assert _rj(tmp_path / "out_full/app.json")["rootAgent"] == full
-    dep = _ry(tmp_path / "out_full/deployments/voice-telephony.yaml")
-    assert dep["entryAgent"] == full
-
+    out = ws.build("out_full", ch=_VOICE).out_dir
+    assert _rj(out / "app.json")["rootAgent"] == full
+    assert _ry(out / "deployments/voice-telephony.yaml")["entryAgent"] == full
     ws.edit_m(_POLICY, lambda d: d["channels"][_VOICE].pop("entry_agent"))
     for ref in (
         "pruned_agent_dir",
         "agents/pruned_agent_dir",
         f"{_APP}/agents/pruned_agent_dir",
     ):
-        ws.w(
-            "app.json",
-            f'{{"name":"{_APP}","displayName":"App","rootAgent":"{ref}"}}',
-        )
-        with pytest.raises(BuildError, match=r"(?i)rootAgent|entry_agent"):
-            ws.build("out_pruned_root", ch=_VOICE)
+        ws.w("app.json", f'{{"name":"{_APP}","rootAgent":"{ref}"}}')
+        _fail(ws, r"(?i)rootAgent|entry_agent", "out_pruned_root")
 
 
-def test_scoped_resource_path_pruning_and_openapi_non_mutation(
-    tmp_path: Path,
-) -> None:
+def test_scoped_resource_pruning_and_openapi(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _wf(
         ws,
@@ -328,34 +304,33 @@ def test_scoped_resource_path_pruning_and_openapi_non_mutation(
             ),
         },
     )
-    ws.build("out", ch=_VOICE)
-    out = tmp_path / "out"
+    out = ws.build("out", ch=_VOICE).out_dir
     ag = _rj(out / _DEF_AGENT)
-    assert ag["childAgents"] == ["custom_entry"]
-    assert ag["tools"] == ["active_tool"]
+    assert (ag["childAgents"], ag["tools"]) == (
+        ["custom_entry"],
+        ["active_tool"],
+    )
     assert ag["metadata"] == {
         "tools": ["active_tool"],
         "childAgents": ["custom_entry"],
     }
     yag = _ry(out / "agents/yaml_agent/yaml_agent.yaml")
-    assert yag["childAgents"] == ["custom_entry"]
-    assert yag["tools"] == ["active_tool"]
+    assert (yag["childAgents"], yag["tools"]) == (
+        ["custom_entry"],
+        ["active_tool"],
+    )
     oa = _ry(out / "tools/active_tool/open_api_tool/open_api_schema.yaml")
     assert oa["info"]["title"] == "Profile One API"
     assert oa["tools"] == ["active_tool", _DIS_T]
 
 
-def test_env_json_overrides_without_base_agents_pruning_and_unicode_dep(
-    tmp_path: Path,
-) -> None:
+def test_env_json_overrides_pruning_and_unicode_dep(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     (ws.core / "environment.json").unlink()
-    ws.build("out1")
-    assert _rj(tmp_path / "out1/environment.json") == {
+    assert _rj(ws.build("out1").out_dir / "environment.json") == {
         "overridden_key": "prod_val",
         "nested": {"replace": 2},
     }
-
     ws.edit_m(
         _IDENTITY, lambda d: d.__setitem__("display_name", "Nordic ÅÄÖ Bank")
     )
@@ -378,29 +353,27 @@ def test_env_json_overrides_without_base_agents_pruning_and_unicode_dep(
     )
     (ws.core / "app.json").unlink()
     ws.w("app.yaml", "# empty app config\n")
-
-    ws.build("out2", ch=_VOICE)
-    app = _ry(tmp_path / "out2/app.yaml")
-    assert app["displayName"] == "From Env App"
-    assert app["rootAgent"] == "custom_entry"
+    out2 = ws.build("out2", ch=_VOICE).out_dir
+    app = _ry(out2 / "app.yaml")
+    assert (app["displayName"], app["rootAgent"]) == (
+        "From Env App",
+        "custom_entry",
+    )
     assert app["languageSettings"]["supportedLanguageCodes"] == ["en", "es"]
-    env_out = _rj(tmp_path / "out2/environment.json")
+    env_out = _rj(out2 / "environment.json")
     assert env_out["agents"] == {"default_agent": {"temp": 0.5, "kept": True}}
     assert list(env_out["tools"]) == ["active_tool"]
-    assert "Nordic ÅÄÖ Bank VOICE_TELEPHONY" in (
-        tmp_path / "out2/deployments/voice-telephony.yaml"
-    ).read_text("utf-8")
-
+    dep_txt = (out2 / "deployments/voice-telephony.yaml").read_text("utf-8")
+    assert "Nordic ÅÄÖ Bank VOICE_TELEPHONY" in dep_txt
     ws.edit_m(
-        "profiles/profile_1/channel_policy.yaml",
+        _POLICY,
         lambda d: (
             d["api_routing"].__setitem__("root_ref", "pruned_agent_dir"),
-            d["channels"]["VOICE_TELEPHONY"].pop("entry_agent"),
+            d["channels"][_VOICE].pop("entry_agent"),
         ),
     )
     ws.w("app.yaml", 'rootAgent: "@@routing.root_ref@@"\n')
-    with pytest.raises(BuildError, match=r"rootAgent.*disabled"):
-        ws.build("out_tok_dis", ch="VOICE_TELEPHONY")
+    _fail(ws, r"rootAgent.*disabled", "out_tok_dis")
 
 
 _CORE_API_URL = "https://core.profile1.example.com"
@@ -432,32 +405,24 @@ def test_env_json_disabled_entries_pruned_before_render(
     ws = _ws(tmp_path)
     ws.env_prod(templates={"api": _API_TPL, "tools_key": "tools"})
     ws.w("environment.json", env_json)
-    ws.build("out", ch=_VOICE)
-    assert _rj(tmp_path / "out/environment.json")["tools"] == expected_tools
+    out = ws.build("out", ch=_VOICE).out_dir
+    assert _rj(out / "environment.json")["tools"] == expected_tools
 
 
-def test_env_json_without_disabled_resources_renders_and_rejects_bad_key_token(
-    tmp_path: Path,
-) -> None:
+def test_env_json_unpruned_renders_and_rejects_bad_key(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ws.env_prod(templates={"api": _API_TPL, "tools_key": "tools"})
     ws.w(
         "environment.json",
-        {"@@env.tools_key@@": {"active_tool": {"url": "@@routing.core_api@@"}}},
+        {"@@env.tools_key@@": {"active_tool": {"url": _CORE_TOK}}},
     )
-    ws.build("out_ok", ch="DIGITAL_APP")
-    assert _rj(tmp_path / "out_ok/environment.json")["tools"] == {
-        "active_tool": {"url": _CORE_API_URL}
-    }
-
+    out = ws.build("out_ok", ch=_DIGITAL).out_dir
+    assert _rj(out / "environment.json")["tools"] == _OK_MAP
     ws.w("environment.json", {"@@env.missing_key@@": {"active_tool": {}}})
-    with pytest.raises(BuildError, match=r"environment\.json:.*Unresolved"):
-        ws.build("out_bad", ch="DIGITAL_APP")
+    _fail(ws, r"environment\.json:.*Unresolved", "out_bad", ch=_DIGITAL)
 
 
-def test_tokenized_display_name_and_key_resolve_for_entry_agent(
-    tmp_path: Path,
-) -> None:
+def test_tokenized_display_name_resolves_entry_agent(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _lexicon(ws, display_key="displayName")
     ws.w(
@@ -465,9 +430,9 @@ def test_tokenized_display_name_and_key_resolve_for_entry_agent(
         {"@@profile.lexicon.display_key@@": "@@profile.display_name@@ Support"},
     )
     _patch_ch(ws, entry_agent="Profile One Support")
-    ws.build("out1", ch=_VOICE)
-    assert _rj(tmp_path / "out1/app.json")["rootAgent"] == "Profile One Support"
-    ag = _rj(tmp_path / "out1/agents/support_agent/support_agent.json")
+    out = ws.build("out1", ch=_VOICE).out_dir
+    assert _rj(out / "app.json")["rootAgent"] == "Profile One Support"
+    ag = _rj(out / "agents/support_agent/support_agent.json")
     assert ag["displayName"] == "Profile One Support"
 
 
@@ -475,8 +440,7 @@ def test_configless_agent_folder_cannot_be_entry_agent(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     (ws.core / "agents/empty_agent").mkdir()
     _patch_ch(ws, entry_agent="empty_agent")
-    with pytest.raises(BuildError, match="does not match any surviving agent"):
-        ws.build("out_empty", ch=_VOICE)
+    _fail(ws, "does not match any surviving agent", "out_empty")
 
 
 def _setup_exported_and_conditional_resources(ws: _WS) -> None:
@@ -508,14 +472,10 @@ def _setup_exported_and_conditional_resources(ws: _WS) -> None:
     )
 
 
-def test_exported_name_post_render_pruning_and_yaml_block_conditionals_voice(
-    tmp_path: Path,
-) -> None:
+def test_exported_name_and_yaml_block_conditionals(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _setup_exported_and_conditional_resources(ws)
-
-    ws.build("out_v", ch="VOICE_TELEPHONY")
-    ov = tmp_path / "out_v"
+    ov = ws.build("out_v", ch=_VOICE).out_dir
     assert not (ov / "agents/billing_dir").exists()
     assert _rj(ov / "app.json")["rootAgent"] == "Voice Cond Agent"
     assert _ry(ov / "agents/cond_agent/cond_agent.yaml") == {
@@ -527,30 +487,24 @@ def test_exported_name_post_render_pruning_and_yaml_block_conditionals_voice(
     assert _ry(ov / "tools/tok_tool/tok_tool.yaml") == {
         "displayName": "VoiceTool"
     }
-    def_ag = _rj(ov / "agents/default_agent/default_agent.json")
-    assert def_ag["childAgents"] == ["custom_entry"]
-    assert def_ag["tools"] == ["active_tool"]
+    def_ag = _rj(ov / _DEF_AGENT)
+    assert (def_ag["childAgents"], def_ag["tools"]) == (
+        ["custom_entry"],
+        ["active_tool"],
+    )
     assert _ry(ov / "agents/yaml_tok_agent/yaml_tok_agent.yaml")["tools"] == [
         "active_tool"
     ]
+    od = ws.build("out_d").out_dir
+    assert not (od / "agents/tok_agent").exists()
+    assert not (od / "tools/tok_tool").exists()
 
 
-def test_tokenized_conditional_identity_pruned_on_digital_channel(
+def test_disabled_resources_ignore_undefined_tokens_by_folder(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    _setup_exported_and_conditional_resources(ws)
-
-    ws.build("out_d")
-    assert not (tmp_path / "out_d/agents/tok_agent").exists()
-    assert not (tmp_path / "out_d/tools/tok_tool").exists()
-
-
-def test_disabled_resources_ignore_undefined_tokens_when_matched_by_folder(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    missing = {"displayName": "@@routing.missing@@"}
+    missing = '{"displayName":"@@routing.missing@@"}'
     ws.w("tools/secret_tool_dir/secret_tool_dir.json", missing)
     ws.w("agents/pruned_agent_dir/pruned_agent_dir.json", missing)
     _patch_ch(
@@ -558,39 +512,24 @@ def test_disabled_resources_ignore_undefined_tokens_when_matched_by_folder(
         disabled_agents=["pruned_agent_dir"],
         disabled_tools=["secret_tool_dir"],
     )
-    ws.build("out_ign", ch=_VOICE)
-    assert not (tmp_path / "out_ign/tools/secret_tool_dir").exists()
-    assert not (tmp_path / "out_ign/agents/pruned_agent_dir").exists()
+    out = ws.build("out_ign", ch=_VOICE).out_dir
+    assert not (out / "tools/secret_tool_dir").exists()
+    assert not (out / "agents/pruned_agent_dir").exists()
 
 
 @pytest.mark.parametrize(
-    ("collection", "first_rel", "second_rel", "shared_id"),
+    ("col", "r1", "r2", "sid"),
     [
-        (
-            "tools",
-            "tools/tool_a/tool_a.json",
-            "tools/tool_b/tool_b.json",
-            "tool_a",
-        ),
-        (
-            "agents",
-            "agents/ag_a/ag_a.json",
-            "agents/ag_b/ag_b.json",
-            "Shared Agent",
-        ),
+        ("tools", "tools/a/a.json", "tools/b/b.json", "a"),
+        ("agents", "agents/a/a.json", "agents/b/b.json", "Shared Agent"),
     ],
 )
-def test_ambiguous_duplicate_sibling_identifiers_fail_fast(
-    tmp_path: Path,
-    collection: str,
-    first_rel: str,
-    second_rel: str,
-    shared_id: str,
+def test_ambiguous_sibling_identifiers_fail_fast(
+    tmp_path: Path, col: str, r1: str, r2: str, sid: str
 ) -> None:
     ws = _ws(tmp_path)
-    ws.w(first_rel, {"displayName": shared_id})
-    ws.w(second_rel, {"displayName": shared_id})
-    _assert_ambiguous_build(ws, collection, shared_id, "out_dup", _VOICE)
+    _wf(ws, {r1: {"displayName": sid}, r2: {"displayName": sid}})
+    _fail(ws, f"Ambiguous {col} identifier '{sid}'", "out_dup")
 
 
 _TS = "{@startToolEnabled_active_tool}"
@@ -604,7 +543,7 @@ _AID_ERR = r"AgentEnabled.*identity"
 _SIBLING_DYN_KEY = (
     f"{_TS}display{_TE}"
     "{@startAgentEnabled_custom_entry}Name{@endAgentEnabled_custom_entry}"
-    "{@startToolEnabled_secret_tool_disabled}Suffix{@endToolEnabled_secret_tool_disabled}"
+    f"{{@startToolEnabled_{_DIS_T}}}Suffix{{@endToolEnabled_{_DIS_T}}}"
 )
 
 _AT_YAML = "tools/active_tool/active_tool.yaml"
@@ -619,13 +558,13 @@ _DYN_REJECT_CASES = [
     ("tools/c/c.yaml", f"{_AS}\ndisplayName: B\n{_AE}\n", _AID_ERR),
     (
         "tools/i/i.yaml",
-        f"  {_TS}\n  displayName: I\n  {_TE}\n  description: t\n",
+        f"  {_TS}\n  displayName: I\n  {_TE}\n  d: t\n",
         _NA_ERR,
     ),
     ("tools/b/b.yaml", f"displayName: |\n  {_TS}\n  N\n  {_TE}\n", _NA_ERR),
     (
         "tools/f/f.yaml",
-        f'{{\n{_TS}\n  "displayName": "F",\n{_TE}\n  "description": "t"\n}}\n',
+        f'{{\n{_TS}\n  "displayName": "F",\n{_TE}\n  "d": "t"\n}}\n',
         _NA_ERR,
     ),
     (
@@ -635,22 +574,18 @@ _DYN_REJECT_CASES = [
     ),
     (
         _AT_YAML,
-        f"_b: &b\n  o: 1\n  {_TS}\n  displayName: {_DIS_T}\n  {_TE}\n<<: *b\ndescription: Ok\n",
+        f"_b: &b\n  o: 1\n  {_TS}\n  displayName: {_DIS_T}\n  {_TE}\n<<: *b\nd: Ok\n",
         _CID_ERR,
     ),
     (
         _AT_YAML,
-        f"_b: &b\n  displayName: {_DIS_T}\n{_TS}\n<<: *b\n{_TE}\ndescription: Ok\n",
+        f"_b: &b\n  displayName: {_DIS_T}\n{_TS}\n<<: *b\n{_TE}\nd: Ok\n",
         _CID_ERR,
     ),
-    (
-        _AT_YAML,
-        f"{_TS}\n? displayName\n: {_DIS_T}\n{_TE}\ndescription: Ok\n",
-        _CID_ERR,
-    ),
+    (_AT_YAML, f"{_TS}\n? displayName\n: {_DIS_T}\n{_TE}\nd: Ok\n", _CID_ERR),
     (
         "tools/s/s.yaml",
-        f"{_TS}\n_b: &b\n  displayName: {_DIS_T}\n{_TE}\n{_TS}\n<<: *b\n{_TE}\ndescription: Ok\n",
+        f"{_TS}\n_b: &b\n  displayName: {_DIS_T}\n{_TE}\n{_TS}\n<<: *b\n{_TE}\nd: Ok\n",
         _CID_ERR,
     ),
     ("tools/n/n.yaml", f"displayName: N\n{_TS}\nname: null\n{_TE}\n", _CID_ERR),
@@ -661,6 +596,11 @@ _DYN_REJECT_CASES = [
     ),
     ("tools/k/k.json", json.dumps({_SIBLING_DYN_KEY: "C"}), _CID_ERR),
     ("tools/k/k.yaml", f'"{_SIBLING_DYN_KEY}": "C"\n', _CID_ERR),
+    (
+        "tools/sneaky/sneaky.json",
+        f'{{"displayName":"sneaky","openApiTool":{{"{{@startToolEnabled_{_DIS_T}}}name{{@endToolEnabled_{_DIS_T}}}":"dyn_name"}}}}',
+        _CID_ERR,
+    ),
 ]
 
 
@@ -674,13 +614,17 @@ def test_dynamic_identity_conditionals_rejected(
     if rel_path.endswith(".yaml") and json_cp.exists():
         json_cp.unlink()
     ws.w(rel_path, content)
-    with pytest.raises(BuildError, match=match):
-        ws.build("out", ch=_VOICE)
+    _fail(ws, match, "out")
 
 
-def test_static_channel_conditional_identity_and_json_dynamic_conditionals(
-    tmp_path: Path,
-) -> None:
+def test_dynamic_sibling_key_rejected_partial_truth(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    key = f"{_TS}displayName{_TE}{{@startToolEnabled_{_DIS_T}}}Suffix{{@endToolEnabled_{_DIS_T}}}"
+    ws.w("tools/sneaky/sneaky.json", {key: "Mutated"})
+    _fail(ws, _CID_ERR, "out", ch=_DIGITAL)
+
+
+def test_static_cond_identity_and_json_dynamic_conds(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _disable(ws, "disabled_agents", "static_voice_disabled")
     _wf(
@@ -692,28 +636,21 @@ def test_static_channel_conditional_identity_and_json_dynamic_conditionals(
             "agents/custom_entry/custom_entry.json": f'{{"displayName":"custom_entry","description{_TS}Extra{_TE}":"ok"}}',
         },
     )
-    ws.build("out_d")
-    static_out = (
-        tmp_path / "out_d/agents/static_cond_agent/static_cond_agent.yaml"
-    )
-    assert _ry(static_out) == {"displayName": "Digital Static"}
-
-    ws.build("out_v", ch=_VOICE)
-    ov = tmp_path / "out_v"
+    od = ws.build("out_d").out_dir
+    assert _ry(od / "agents/static_cond_agent/static_cond_agent.yaml") == {
+        "displayName": "Digital Static"
+    }
+    ov = ws.build("out_v", ch=_VOICE).out_dir
     assert not (ov / "agents/static_cond_agent").exists()
     assert _rj(ov / _DEF_AGENT)["description"] == "Base ACTIVE_OK"
     instr = (ov / _DEF_INSTR).read_text("utf-8")
     assert "LEAK" not in instr
     assert "KEEP_ACTIVE" in instr
-    assert (
-        _rj(ov / "agents/custom_entry/custom_entry.json")["descriptionExtra"]
-        == "ok"
-    )
+    ce = _rj(ov / "agents/custom_entry/custom_entry.json")
+    assert ce["descriptionExtra"] == "ok"
 
 
-def test_yaml_dynamic_conditionals_outside_identity_fields(
-    tmp_path: Path,
-) -> None:
+def test_yaml_dynamic_conditionals_outside_identity(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _wf(
         ws,
@@ -726,8 +663,7 @@ def test_yaml_dynamic_conditionals_outside_identity_fields(
             "tools/nested_param/nested_param.yaml": f"displayName: Nested Param Tool\nparameters:\n  {_TS}\n  name: active_param\n  {_TE}\n  {{@startToolEnabled_{_DIS_T}}}\n  name: secret_param\n  {{@endToolEnabled_{_DIS_T}}}\n",
         },
     )
-    ws.build("out_v", ch=_VOICE)
-    ov = tmp_path / "out_v"
+    ov = ws.build("out_v", ch=_VOICE).out_dir
     assert _ry(ov / "agents/yaml_desc_agent/yaml_desc_agent.yaml") == {
         "displayName": "YamlDescAgent",
         "description": "Base INLINE_ACTIVE",
@@ -738,21 +674,18 @@ def test_yaml_dynamic_conditionals_outside_identity_fields(
         "description": "Tool AGENT_ACTIVE",
         "agentActiveBlock": "kept",
     }
+    str_p = {"properties": {"name": {"type": "STRING"}}}
     assert _ry(ov / "tools/indented_ok/indented_ok.yaml")["parameters"] == {
         "properties": {"name": "string"}
     }
-    assert _ry(ov / "tools/block_flow/block_flow.yaml")["parameters"] == {
-        "properties": {"name": {"type": "STRING"}}
-    }
-    assert _ry(ov / "tools/root_flow/root_flow.yaml")["parameters"] == {
-        "properties": {"name": {"type": "STRING"}}
-    }
+    assert _ry(ov / "tools/block_flow/block_flow.yaml")["parameters"] == str_p
+    assert _ry(ov / "tools/root_flow/root_flow.yaml")["parameters"] == str_p
     assert _ry(ov / "tools/nested_param/nested_param.yaml")["parameters"] == {
         "name": "active_param"
     }
 
 
-def test_tool_subcontainer_identities_and_system_tool_non_collision(
+def test_tool_subcontainers_and_system_tool_non_collision(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -767,15 +700,14 @@ def test_tool_subcontainer_identities_and_system_tool_non_collision(
             "tools/sys_wrapped/sys_wrapped.json": '{"displayName":"keep_wrapped_end","systemTool":{"name":"end_session"}}',
         },
     )
-    _disable(
-        ws,
-        "disabled_tools",
+    dis = (
         "oa_only_disabled",
         "ds_only_disabled",
         "ds_sub_disabled",
         "profile_1_oa_dyn",
         "end_session",
     )
+    _disable(ws, "disabled_tools", *dis)
     out = ws.build("out_subcontainers", ch=_VOICE).out_dir
     for name in (
         "oa_standalone",
@@ -788,11 +720,16 @@ def test_tool_subcontainer_identities_and_system_tool_non_collision(
     assert (out / "tools/sys_wrapped/sys_wrapped.json").is_file()
 
 
-def test_snake_case_agent_refs_and_transfer_rules_pruned(
+def test_snake_case_refs_and_scoped_conditionals_mentions(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
     _disable(ws, "disabled_agents", "snake_pruned_display")
+    _lexicon(
+        ws,
+        disabled_tool_ref="tools/secret_tool_dir",
+        disabled_agent_ref="agents/pruned_agent_dir",
+    )
     _wf(
         ws,
         {
@@ -802,31 +739,6 @@ def test_snake_case_agent_refs_and_transfer_rules_pruned(
                 f'"transferRules":[{{"childAgent":"{_DIS_A}","condition":"a"}},{{"childAgent":"custom_entry","condition":"b"}}],'
                 '"transfer_rules":[{"child_agent":"agents/pruned_agent_dir","condition":"c"},{"child_agent":"custom_entry","condition":"d"}]}'
             ),
-        },
-    )
-    out = ws.build("out_snake", ch=_VOICE).out_dir
-    cfg = _rj(out / "agents/snake_agent/snake_agent.json")
-    assert cfg["child_agents"] == ["custom_entry"]
-    assert cfg["transferRules"] == [
-        {"childAgent": "custom_entry", "condition": "b"}
-    ]
-    assert cfg["transfer_rules"] == [
-        {"child_agent": "custom_entry", "condition": "d"}
-    ]
-    assert not (out / "agents/snake_pruned").exists()
-
-
-def test_scoped_conditionals_and_pruned_mentions(tmp_path: Path) -> None:
-    ws = _ws(tmp_path)
-    _lexicon(
-        ws,
-        disabled_tool_ref="tools/secret_tool_dir",
-        disabled_agent_ref="agents/pruned_agent_dir",
-    )
-    _wf(
-        ws,
-        {
-            "agents/snake_agent/snake_agent.json": '{"display_name":"snake_agent_display"}',
             "agents/snake_agent/instruction.txt": (
                 "{@startAgentEnabled_agents/pruned_agent_dir}HIDE_A{@endAgentEnabled_agents/pruned_agent_dir}\n"
                 "{@startAgentEnabled_agents/default_agent}KEEP_A{@endAgentEnabled_agents/default_agent}\n"
@@ -837,33 +749,49 @@ def test_scoped_conditionals_and_pruned_mentions(tmp_path: Path) -> None:
             ),
         },
     )
-    rep = ws.build("out_scoped", ch=_VOICE)
+    rep = ws.build("out_snake", ch=_VOICE)
+    cfg = _rj(rep.out_dir / "agents/snake_agent/snake_agent.json")
+    assert (
+        cfg["child_agents"],
+        cfg["transferRules"],
+        cfg["transfer_rules"],
+        (rep.out_dir / "agents/snake_pruned").exists(),
+    ) == (
+        ["custom_entry"],
+        [{"childAgent": "custom_entry", "condition": "b"}],
+        [{"child_agent": "custom_entry", "condition": "d"}],
+        False,
+    )
     inst = (rep.out_dir / "agents/snake_agent/instruction.txt").read_text(
         "utf-8"
     )
     assert all(s not in inst for s in ("HIDE_A", "HIDE_T"))
     assert all(s in inst for s in ("KEEP_A", "KEEP_T"))
     joined = "\n".join(rep.warnings)
-    assert "mentions pruned agent agents/pruned_agent_dir" in joined
-    assert "mentions pruned tool tools/secret_tool_dir" in joined
+    assert (
+        "mentions pruned agent agents/pruned_agent_dir" in joined,
+        "mentions pruned tool tools/secret_tool_dir" in joined,
+    ) == (True, True)
 
 
-def test_root_manifests_ignored_while_nested_tools_manifests_kept(
-    tmp_path: Path,
-) -> None:
+def test_root_manifests_ignored_nested_kept(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
-    ws.w("manifests/should_not_copy.txt", "root manifests ignored\n")
-    ws.w("tools/manifests/manifests.json", {"displayName": "manifests_tool"})
+    _wf(
+        ws,
+        {
+            "manifests/should_not_copy.txt": "root manifests ignored\n",
+            "tools/manifests/manifests.json": '{"displayName":"manifests_tool"}',
+        },
+    )
     out = ws.build("out_manifests", ch=_VOICE).out_dir
     assert not (out / "manifests").exists()
     assert (out / "tools/manifests/manifests.json").is_file()
 
 
-def test_yaml_inline_static_conditionals_allowed_and_dynamic_or_duplicate_identity_rejected(
+def test_yaml_inline_static_allowed_dynamic_or_dup_rejected(
     tmp_path: Path,
 ) -> None:
-    ws = _ws(tmp_path)
-    rel = "tools/static_inline/static_inline.yaml"
+    ws, rel = _ws(tmp_path), "tools/static_inline/static_inline.yaml"
     ws.w(
         rel,
         f'displayName: "{_CH_DIG}static_ch{_CH_DIG_E}'
@@ -871,27 +799,21 @@ def test_yaml_inline_static_conditionals_allowed_and_dynamic_or_duplicate_identi
     )
     out = ws.build("out_static_inline", ch=_DIGITAL).out_dir
     assert _ry(out / rel)["displayName"] == "static_ch_ok"
-
     for case_name, yaml_body in (
-        ("inline_agent_enabled", f'displayName: "{_AS}bad{_AE}"\n'),
-        ("inline_tool_enabled", f'displayName: "{_TS}bad{_TE}"\n'),
-        (
-            "dup_display_name",
-            "displayName: first\n@@profile.lexicon.dn_key@@: second\n",
-        ),
+        ("inline_agent", f'displayName: "{_AS}bad{_AE}"\n'),
+        ("inline_tool", f'displayName: "{_TS}bad{_TE}"\n'),
+        ("dup_dn", "displayName: first\n@@profile.lexicon.dn_key@@: second\n"),
     ):
-        case_ws = _ws(tmp_path / case_name)
-        _lexicon(case_ws, dn_key="display_name")
-        case_ws.w("tools/bad_tool/bad_tool.yaml", yaml_body)
-        with pytest.raises(BuildError):
-            case_ws.build("out_bad", ch=_DIGITAL)
+        cws = _ws(tmp_path / case_name)
+        _lexicon(cws, dn_key="display_name")
+        cws.w("tools/bad_tool/bad_tool.yaml", yaml_body)
+        _fail(cws, ".", "out_bad", ch=_DIGITAL)
 
 
-def test_yaml_dynamic_conditional_around_nameless_tool_container_allowed(
+def test_yaml_dynamic_conditional_nameless_tool_container(
     tmp_path: Path,
 ) -> None:
-    ws = _ws(tmp_path)
-    rel = "tools/cond_tool/cond_tool.yaml"
+    ws, rel = _ws(tmp_path), "tools/cond_tool/cond_tool.yaml"
     ws.w(
         rel,
         f"displayName: Cond Tool\n{_AS}\nopenApiTool:\n  url: https://example.com\n{_AE}\n",
@@ -901,9 +823,7 @@ def test_yaml_dynamic_conditional_around_nameless_tool_container_allowed(
     assert rendered["openApiTool"]["url"] == "https://example.com"
 
 
-def test_build_prunes_flat_tool_manifests_and_detects_flat_collisions(
-    tmp_path: Path,
-) -> None:
+def test_flat_tool_pruning_and_flat_collisions(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _wf(
         ws,
@@ -921,10 +841,8 @@ def test_build_prunes_flat_tool_manifests_and_detects_flat_collisions(
     tools = _rj(out / _DEF_AGENT)["tools"]
     assert "disabled_flat" not in tools
     assert "kept_flat" in tools
-
-    ws.w("tools/kept_flat.json", {"displayName": "Duplicate Flat"})
-    with pytest.raises(BuildError, match="Ambiguous tools identifier"):
-        ws.build("out_flat_collision", ch=_DIGITAL)
+    ws.w("tools/kept_flat.json", '{"displayName":"Duplicate Flat"}')
+    _fail(ws, "Ambiguous tools identifier", "out_flat_collision", ch=_DIGITAL)
 
 
 _DUAL_PRUNE_CASES = [
@@ -960,29 +878,25 @@ _DUAL_PRUNE_CASES = [
 
 
 @pytest.mark.parametrize(
-    ("channel", "policy_patch", "files", "removed_rel", "kept_rel"),
+    ("ch", "patch", "files", "rm_rel", "keep_rel"),
     _DUAL_PRUNE_CASES,
-    ids=[
-        "displayName_disabled",
-        "display_name_disabled",
-        "empty_last_sys_tool",
-    ],
+    ids=["displayName", "display_name", "empty_last_sys_tool"],
 )
-def test_dual_display_name_spellings_prune_disabled_resource(
+def test_dual_display_name_prune_disabled(
     tmp_path: Path,
-    channel: str,
-    policy_patch: dict[str, list[str]],
+    ch: str,
+    patch: dict[str, list[str]],
     files: dict[str, str],
-    removed_rel: str,
-    kept_rel: str,
+    rm_rel: str,
+    keep_rel: str,
 ) -> None:
     ws = _ws(tmp_path)
     _wf(ws, files)
-    if policy_patch:
-        _patch_ch(ws, channel, **policy_patch)
-    rep = ws.build("out_dual_disabled", ch=channel)
-    assert not (rep.out_dir / removed_rel).exists()
-    assert (rep.out_dir / kept_rel).is_dir()
+    if patch:
+        _patch_ch(ws, ch, **patch)
+    out = ws.build("out_dual_disabled", ch=ch).out_dir
+    assert not (out / rm_rel).exists()
+    assert (out / keep_rel).is_dir()
 
 
 _DUAL_COLLISION_CASES: list[tuple[str, dict[str, str], str]] = [
@@ -1006,56 +920,45 @@ _DUAL_COLLISION_CASES: list[tuple[str, dict[str, str], str]] = [
 
 
 @pytest.mark.parametrize(
-    ("collection", "files", "shared_id"),
+    ("col", "files", "sid"),
     _DUAL_COLLISION_CASES,
     ids=["dual_agent_display_name", "empty_last_displayName_system_tool"],
 )
-def test_dual_display_name_spellings_detect_collisions(
-    tmp_path: Path, collection: str, files: dict[str, str], shared_id: str
+def test_dual_display_name_collisions(
+    tmp_path: Path, col: str, files: dict[str, str], sid: str
 ) -> None:
     ws = _ws(tmp_path)
     _wf(ws, files)
-    _assert_ambiguous_build(
-        ws, collection, shared_id, "out_dual_collision", _VOICE
-    )
+    _fail(ws, f"Ambiguous {col} identifier '{sid}'", "out_dual_collision")
 
 
-def test_tokenized_identity_key_duplicating_literal_key_prunes_first_id(
+def test_tokenized_dup_identity_key_prunes_first_and_sys_fallback(
     tmp_path: Path,
 ) -> None:
-    """Every occurrence of a duplicated identity key contributes its rendered id."""
-    ws = _ws(tmp_path)
+    ws = _ws(tmp_path / "first")
     _lexicon(ws, id_key="name", first_name="first_name")
     ws.w(
         "tools/dup_key_tool/dup_key_tool.json",
         '{"name":"@@profile.lexicon.first_name@@","@@profile.lexicon.id_key@@":"second_name"}',
     )
     _disable(ws, "disabled_tools", "first_name")
-    rep = ws.build("out_dup_key", ch=_VOICE)
-    assert not (rep.out_dir / "tools/dup_key_tool").exists()
+    out = ws.build("out_dup_key", ch=_VOICE).out_dir
+    assert not (out / "tools/dup_key_tool").exists()
 
-
-def test_tokenized_identity_key_last_display_name_wins_over_system_tool(
-    tmp_path: Path,
-) -> None:
-    """The last displayName spelling in file order governs systemTool fallback."""
-    ws = _ws(tmp_path)
-    _lexicon(ws, id_key="displayName")
+    ws2 = _ws(tmp_path / "sys")
+    _lexicon(ws2, id_key="displayName")
     _wf(
-        ws,
+        ws2,
         {
             "tools/dup_key_tool/dup_key_tool.json": '{"displayName":"X","display_name":"","@@profile.lexicon.id_key@@":"Y","systemTool":{"name":"sys_disabled"}}',
             "tools/plain_sys/plain_sys.json": '{"systemTool":{"name":"sys_disabled"}}',
         },
     )
-    _disable(ws, "disabled_tools", "sys_disabled")
-    with pytest.raises(BuildError, match="Duplicate key 'displayName'"):
-        ws.build("out_dup_key", ch=_VOICE)
+    _disable(ws2, "disabled_tools", "sys_disabled")
+    _fail(ws2, "Duplicate key 'displayName'", "out_dup_key")
 
 
-def test_build_does_not_prune_flat_openapi_schema_as_a_tool(
-    tmp_path: Path,
-) -> None:
+def test_flat_openapi_schema_not_pruned_as_tool(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _wf(
         ws,
@@ -1065,17 +968,15 @@ def test_build_does_not_prune_flat_openapi_schema_as_a_tool(
             "tools/api_tool/api_tool.json": '{"displayName":"api"}',
         },
     )
-    rep = ws.build("out_flat_schema", ch=_DIGITAL)
-    assert (rep.out_dir / "tools/api.yaml").is_file()
-    assert (rep.out_dir / "tools/api_tool/api_tool.json").is_file()
+    out = ws.build("out_flat_schema", ch=_DIGITAL).out_dir
+    assert (out / "tools/api.yaml").is_file()
+    assert (out / "tools/api_tool/api_tool.json").is_file()
 
 
-def test_unpruned_channel_skips_collision_checks_and_validates_staged_root(
+def test_unpruned_channel_skips_collisions_validates_root(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    # Duplicate displayNames across folders and full/flat staged rootAgent refs
-    # succeed on channels without disabled_agents / disabled_tools.
     _wf(
         ws,
         {
@@ -1084,37 +985,29 @@ def test_unpruned_channel_skips_collision_checks_and_validates_staged_root(
             "agents/flat_root.yaml": "displayName: Flat Root\n",
             "tools/t_dup_a/t_dup_a.json": '{"displayName":"Shared Tool"}',
             "tools/t_dup_b/t_dup_b.json": '{"displayName":"Shared Tool"}',
-            "app.json": f'{{"name":"{_APP}","displayName":"Unpruned App","rootAgent":"{_APP}/agents/default_agent"}}',
         },
     )
-    rep = ws.build("out_unpruned", ch=_DIGITAL)
-    assert (
-        _rj(rep.out_dir / "app.json")["rootAgent"]
-        == f"{_APP}/agents/default_agent"
-    )
+    for ref in (
+        f"{_APP}/agents/default_agent",
+        "agents/default_agent",
+        "agents/flat_root",
+    ):
+        ws.w(
+            "app.json",
+            f'{{"name":"{_APP}","displayName":"App","rootAgent":"{ref}"}}',
+        )
+        out = ws.build("out_unpruned", ch=_DIGITAL).out_dir
+        assert _rj(out / "app.json")["rootAgent"] == ref
     ws.w(
         "app.json",
-        '{"displayName":"Unpruned App","rootAgent":"agents/flat_root"}',
+        '{"displayName":"App","rootAgent":"projects/other/locations/us/apps/a/agents/ext_root"}',
     )
-    rep_flat = ws.build("out_unpruned_flat", ch=_DIGITAL)
-    assert _rj(rep_flat.out_dir / "app.json")["rootAgent"] == "agents/flat_root"
-    # Nonexistent rootAgent fails closed even on unpruned channels.
-    ws.w(
-        "app.json",
-        '{"displayName":"Unpruned App","rootAgent":"projects/other/locations/us/apps/a/agents/ext_root"}',
-    )
-    with pytest.raises(BuildError, match=r"does not match any staged agent"):
-        ws.build("out_unpruned_missing_root", ch=_DIGITAL)
-    # Dynamic conditionals inside identity fields still fail closed even when
-    # the channel has no disabled lists.
-    ws.w(
-        "app.json", '{"displayName":"Unpruned App","rootAgent":"default_agent"}'
-    )
+    _fail(ws, "does not match any staged agent", "out_missing", ch=_DIGITAL)
+    ws.w("app.json", '{"displayName":"App","rootAgent":"default_agent"}')
     ws.w(
         "agents/dyn_bad/dyn_bad.json", f'{{"displayName":"{_TS}Illegal{_TE}"}}'
     )
-    with pytest.raises(BuildError, match=_TID_ERR):
-        ws.build("out_unpruned_dyn", ch=_DIGITAL)
+    _fail(ws, _TID_ERR, "out_unpruned_dyn", ch=_DIGITAL)
 
 
 _TS_HINT = r"only matches entries under 'tools/' \(not 'toolsets/'\)"
@@ -1167,37 +1060,28 @@ def test_unmatched_disabled_resources_fail_closed(
             '{"displayName":"Billing Toolset Display"}',
         )
     _patch_ch(ws, **patch)
-    with pytest.raises(BuildError, match=err_match):
-        ws.build("out_unmatched", ch=_VOICE)
+    _fail(ws, err_match, "out_unmatched")
 
 
-def test_manifest_pruned_records_canonical_folder_and_flat_stem_ids(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    ws.w(
-        "tools/flat_disabled.yaml",
-        "displayName: Flat Disabled Display\nopenApiTool:\n  url: https://ex\n",
-    )
-    _disable(ws, "disabled_tools", "Flat Disabled Display")
-    rep = ws.build("out_canon", ch=_VOICE)
-    manifest = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
-    assert manifest.pruned.agents == ("pruned_agent_dir",)
-    assert manifest.pruned.tools == ("flat_disabled", "secret_tool_dir")
-
-
-def test_agent_toolsets_openapi_operation_ids_are_preserved(
-    tmp_path: Path,
-) -> None:
-    """toolsets[].toolIds hold OpenAPI operationIds, not tools/ resources."""
+def test_manifest_pruned_ids_and_toolset_operation_ids(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     toolsets = [
         {"toolset": "billing_ts", "toolIds": [_DIS_T]},
         {"toolset": "orders_ts", "tool_ids": [_DIS_T, "list"]},
     ]
-    ws.w(_DEF_AGENT, {"displayName": "default_agent", "toolsets": toolsets})
-    rep = ws.build("out_toolsets", ch=_VOICE)
-    assert _rj(rep.out_dir / _DEF_AGENT)["toolsets"] == toolsets
+    _wf(
+        ws,
+        {
+            "tools/flat_disabled.yaml": "displayName: Flat Disabled Display\nopenApiTool:\n  url: https://ex\n",
+            _DEF_AGENT: {"displayName": "default_agent", "toolsets": toolsets},
+        },
+    )
+    _disable(ws, "disabled_tools", "Flat Disabled Display")
+    out = ws.build("out_canon", ch=_VOICE).out_dir
+    bm = BuildManifest.load_json(out / BUILD_MANIFEST_FILENAME)
+    assert bm.pruned.agents == ("pruned_agent_dir",)
+    assert bm.pruned.tools == ("flat_disabled", "secret_tool_dir")
+    assert _rj(out / _DEF_AGENT)["toolsets"] == toolsets
 
 
 _DANGLING_REF_CASES: list[tuple[str, str, str]] = [
@@ -1241,7 +1125,7 @@ _DANGLING_REF_CASES: list[tuple[str, str, str]] = [
 
 
 @pytest.mark.parametrize(("rel_path", "body", "match"), _DANGLING_REF_CASES)
-def test_dangling_pruned_refs_fail_closed_across_rendered_configs(
+def test_dangling_pruned_refs_fail_closed(
     tmp_path: Path, rel_path: str, body: str, match: str
 ) -> None:
     ws = _ws(tmp_path)
@@ -1249,11 +1133,10 @@ def test_dangling_pruned_refs_fail_closed_across_rendered_configs(
         f'{{"name":"{_APP}","displayName":"App","rootAgent":"default_agent"}}'
     )
     _wf(ws, {"app.json": app_json, rel_path: body})
-    with pytest.raises(BuildError, match=match):
-        ws.build("out_dangling", ch=_VOICE)
+    _fail(ws, match, "out_dangling")
 
 
-def test_pruned_channel_keeps_clean_yaml_verbatim_and_warns_inline_mentions(
+def test_clean_yaml_verbatim_and_inline_mention_warnings(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -1269,9 +1152,9 @@ def test_pruned_channel_keeps_clean_yaml_verbatim_and_warns_inline_mentions(
     rep = ws.build("out_inline_warn", ch=_VOICE)
     ev = rep.out_dir / "evaluations/clean_eval.yaml"
     assert ev.read_text("utf-8") == clean_eval
-    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
-    kinds = {e.kind for e in bm.provenance["evaluations/clean_eval.yaml"]}
-    assert kinds == {ProvenanceKind.VERBATIM}
+    assert _prov(rep.out_dir, "evaluations/clean_eval.yaml") == {
+        ProvenanceKind.VERBATIM
+    }
     joined = "\n".join(rep.warnings)
     assert f"{_DEF_AGENT} mentions pruned agent {_DIS_A}" in joined
     assert (
@@ -1280,13 +1163,10 @@ def test_pruned_channel_keeps_clean_yaml_verbatim_and_warns_inline_mentions(
     )
 
 
-def test_cross_app_resource_refs_are_not_over_pruned(tmp_path: Path) -> None:
-    ws = _ws(tmp_path)
-    other = f"{_APPS}/other_app"
-    other_tool, other_agent = (
-        f"{other}/tools/secret_tool_dir",
-        f"{other}/agents/pruned_agent_dir",
-    )
+def test_cross_app_resource_refs_not_over_pruned(tmp_path: Path) -> None:
+    ws, other = _ws(tmp_path), f"{_APPS}/other_app"
+    other_tool = f"{other}/tools/secret_tool_dir"
+    other_agent = f"{other}/agents/pruned_agent_dir"
     same_tool = f"{_APP}/tools/secret_tool_dir"
     _wf(
         ws,
@@ -1308,7 +1188,7 @@ def test_cross_app_resource_refs_are_not_over_pruned(tmp_path: Path) -> None:
     ("rel_path", "body"),
     [
         (
-            "agents/default_agent/default_agent.json",
+            _DEF_AGENT,
             '{"displayName":"default_agent","tools":["projects/p/locations/l/apps/myapp/tools/secret_tool_dir"]}',
         ),
         (
@@ -1326,20 +1206,24 @@ def test_full_resource_ref_without_app_name_fails_closed(
 ) -> None:
     ws = _ws(tmp_path)
     ws.w(rel_path, body)
-    with pytest.raises(BuildError, match=r"app config has no 'name'"):
-        ws.build("out_no_app_name", ch="VOICE_TELEPHONY")
+    _fail(ws, r"app config has no 'name'", "out_no_app_name")
 
 
 def test_url_with_disabled_segment_not_flagged(tmp_path: Path) -> None:
     ws, url = _ws(tmp_path), "https://api.example.com/tools/secret_tool_dir"
-    ws.w("evaluations/e.json", f'{{"url":"{url}"}}')
-    ws.w("evaluations/e.yaml", f"url: {url}\n")
-    rep = ws.build("out_url", ch="VOICE_TELEPHONY")
-    assert _rj(rep.out_dir / "evaluations/e.json")["url"] == url
-    assert _ry(rep.out_dir / "evaluations/e.yaml")["url"] == url
+    _wf(
+        ws,
+        {
+            "evaluations/e.json": f'{{"url":"{url}"}}',
+            "evaluations/e.yaml": f"url: {url}\n",
+        },
+    )
+    out = ws.build("out_url", ch=_VOICE).out_dir
+    assert _rj(out / "evaluations/e.json")["url"] == url
+    assert _ry(out / "evaluations/e.yaml")["url"] == url
 
 
-def test_conditional_kept_provenance_tracks_only_kept_non_modality_branches(
+def test_conditional_kept_provenance_tracks_only_kept_non_modality(
     tmp_path: Path,
 ) -> None:
     ws, p = _ws(tmp_path), _DEF_DIR
@@ -1356,8 +1240,8 @@ def test_conditional_kept_provenance_tracks_only_kept_non_modality_branches(
             f"{p}/kept_cond.yaml": f"base: ok\n{_CH_DIG}\ndigitalOnly: true\n{_CH_DIG_E}\n",
         },
     )
-    rep = ws.build("out_prov", ch=_DIGITAL)
-    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
+    out = ws.build("out_prov", ch=_DIGITAL).out_dir
+    bm = BuildManifest.load_json(out / BUILD_MANIFEST_FILENAME)
     pk = {r: {e.kind for e in es} for r, es in bm.provenance.items()}
     exp = {
         "environment.json": True,
@@ -1390,8 +1274,7 @@ def test_unrendered_files_reject_non_modality_conditionals(
     ws = _ws(tmp_path)
     ws.w(rel_path, content)
     err = r"Unrendered conditional tag\(s\) in unrendered file"
-    with pytest.raises(BuildError, match=err):
-        ws.build("out_unrendered_cond", ch=_DIGITAL)
+    _fail(ws, err, "out_unrendered_cond", ch=_DIGITAL)
 
 
 @pytest.mark.parametrize(
@@ -1403,15 +1286,23 @@ def test_unrendered_files_reject_non_modality_conditionals(
             "tools/active_tool/python_function/python_code.py",
             f'TAG = "{_CH_DIG}verbatim{_CH_DIG_E}"\n',
         ),
+        (
+            f"{_DEF_DIR}/mod_verbatim.json",
+            '{"instruction":"{@startModality_AUDIO}\\nval\\n{@endModality_AUDIO}\\n"}',
+        ),
+        (
+            f"{_DEF_DIR}/mod_verbatim.yaml",
+            "instruction: |\n  {@startModality_AUDIO}\n  val\n  {@endModality_AUDIO}\n",
+        ),
     ],
 )
-def test_unrendered_files_preserve_modality_tags_and_python_files(
+def test_unrendered_and_verbatim_files_preserve_modality_and_python(
     tmp_path: Path, rel_path: str, content: str
 ) -> None:
     ws = _ws(tmp_path)
     ws.w(rel_path, content)
-    rep = ws.build("out_unrendered_ok", ch=_DIGITAL)
-    assert (rep.out_dir / rel_path).read_text("utf-8") == content
+    out = ws.build("out_unrendered_ok", ch=_DIGITAL).out_dir
+    assert (out / rel_path).read_bytes() == content.encode()
 
 
 @pytest.mark.parametrize(
@@ -1438,47 +1329,47 @@ def test_malformed_conditional_tags_fail_closed(
 ) -> None:
     ws = _ws(tmp_path)
     ws.w(rel_path, content)
-    with pytest.raises(BuildError):
-        ws.build("out_malformed_cond", ch=_DIGITAL)
+    _fail(ws, ".", "out_malformed_cond", ch=_DIGITAL)
 
 
-@pytest.mark.parametrize("ch", ["DIGITAL_APP", "VOICE_TELEPHONY"])
+@pytest.mark.parametrize("ch", [_DIGITAL, _VOICE])
 def test_lowercase_at_start_or_end_prose_ships_verbatim(
     tmp_path: Path, ch: str
 ) -> None:
-    ws, prose = _ws(tmp_path), "Call the {@endpoint} helper and {@starter}.\n"
+    ws = _ws(tmp_path)
+    prose = (
+        "Call {@endpoint}, {@endpoint_url}, {@starter}, and {@startup_guide}.\n"
+    )
     for name in ("instruction.txt", "data.csv"):
-        ws.w(f"agents/default_agent/{name}", prose)
-    rep = ws.build("out_prose", ch=ch)
+        ws.w(f"{_DEF_DIR}/{name}", prose)
+    out = ws.build("out_prose", ch=ch).out_dir
     for name in ("instruction.txt", "data.csv"):
-        p = rep.out_dir / "agents/default_agent" / name
-        assert p.read_text("utf-8") == prose
+        assert (out / _DEF_DIR / name).read_text("utf-8") == prose
 
 
-def test_flat_openapi_schema_with_conditionals_not_treated_as_tool(
-    tmp_path: Path,
-) -> None:
+def test_flat_openapi_schema_with_conditionals_not_tool(tmp_path: Path) -> None:
     schema_body = (
         'openapi: "3.0.3"\ninfo:\n  title: Shared\n'
-        "{@startChannel_VOICE_TELEPHONY}\n"
-        "servers:\n  - url: https://voice.example.com\n"
-        "{@endChannel_VOICE_TELEPHONY}\n"
+        f"{_CH_V}\nservers:\n  - url: https://voice.example.com\n{_CH_VE}\n"
     )
     ws = _ws(tmp_path / "keep")
-    ws.w("tools/api.yaml", schema_body)
-    ws.w("tools/api_tool/api_tool.json", {"displayName": "api"})
-    rep = ws.build("out_ok", ch="VOICE_TELEPHONY")
-    assert (rep.out_dir / "tools/api.yaml").is_file()
-    assert (rep.out_dir / "tools/api_tool/api_tool.json").is_file()
-
+    _wf(
+        ws,
+        {
+            "tools/api.yaml": schema_body,
+            "tools/api_tool/api_tool.json": '{"displayName":"api"}',
+        },
+    )
+    out = ws.build("out_ok", ch=_VOICE).out_dir
+    assert (out / "tools/api.yaml").is_file()
+    assert (out / "tools/api_tool/api_tool.json").is_file()
     ws2 = _ws(tmp_path / "unmatched")
     ws2.w("tools/api.yaml", schema_body)
     _disable(ws2, "disabled_tools", "api")
-    with pytest.raises(BuildError, match=r"disabled_tools.*unmatched"):
-        ws2.build("out_unmatched", ch=_VOICE)
+    _fail(ws2, r"disabled_tools.*unmatched", "out_unmatched")
 
 
-def test_mcp_toolset_tool_overrides_preserved_when_standalone_tool_disabled(
+def test_mcp_overrides_kept_and_widget_source_tool_fails(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -1487,127 +1378,81 @@ def test_mcp_toolset_tool_overrides_preserved_when_standalone_tool_disabled(
         "toolsets/mcp_server/mcp_server.json",
         f'{{"displayName":"mcp_server","mcpToolset":{{"serverAddress":"https://mcp.example.com/mcp/","toolOverrides":{json.dumps(overrides)}}}}}',
     )
-    rep = ws.build("out_mcp", ch=_VOICE)
-    ts = _rj(rep.out_dir / "toolsets/mcp_server/mcp_server.json")
+    out = ws.build("out_mcp", ch=_VOICE).out_dir
+    ts = _rj(out / "toolsets/mcp_server/mcp_server.json")
     assert ts["mcpToolset"]["toolOverrides"] == overrides
-
-
-def test_widget_tool_source_tool_name_dangling_ref_fails_closed(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
     ws.w(
         "tools/card_widget/card_widget.json",
         f'{{"displayName":"card_widget","widgetTool":{{"name":"card_widget","dataMapping":{{"sourceToolName":"{_DIS_T}"}}}}}}',
     )
-    with pytest.raises(BuildError, match=rf"sourceToolName.*{_DIS_T}"):
-        ws.build("out_widget", ch=_VOICE)
+    _fail(ws, rf"sourceToolName.*{_DIS_T}", "out_widget")
 
 
-def test_tokenized_display_name_key_prevents_system_tool_identity_collision(
-    tmp_path: Path,
-) -> None:
+def test_tokenized_keys_system_tool_and_containers(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
-    _lexicon(ws, dn_key="displayName")
+    _lexicon(ws, dn_key="displayName", name_key="name", oa_key="openApiTool")
     _wf(
         ws,
         {
             "tools/wrapped_end/wrapped_end.json": '{"@@profile.lexicon.dn_key@@":"Wrapped End Tool","systemTool":{"name":"end_session"}}',
             "tools/plain_end/plain_end.json": '{"systemTool":{"name":"end_session"}}',
-        },
-    )
-    _disable(ws, "disabled_tools", "end_session")
-    rep = ws.build("out_sys_tok", ch=_VOICE)
-    assert (rep.out_dir / "tools/wrapped_end/wrapped_end.json").is_file()
-    assert not (rep.out_dir / "tools/plain_end").exists()
-
-
-def test_dynamic_conditional_in_nested_tool_container_key_rejected_even_when_false(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    ws.w(
-        "tools/sneaky/sneaky.json",
-        f'{{"displayName":"sneaky","openApiTool":{{"{{@startToolEnabled_{_DIS_T}}}name{{@endToolEnabled_{_DIS_T}}}":"dyn_name"}}}}',
-    )
-    with pytest.raises(BuildError, match=_CID_ERR):
-        ws.build("out_dyn_nested", ch=_VOICE)
-
-
-def test_dynamic_sibling_identity_key_rejected_across_partial_truth_assignments(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    key = f"{_TS}displayName{_TE}{{@startToolEnabled_{_DIS_T}}}Suffix{{@endToolEnabled_{_DIS_T}}}"
-    ws.w("tools/sneaky/sneaky.json", {key: "Mutated"})
-    with pytest.raises(BuildError, match=_CID_ERR):
-        ws.build("out_dyn_sibling", ch=_DIGITAL)
-
-
-def test_tokenized_tool_container_and_nested_name_keys_matched_during_pruning(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    _lexicon(ws, name_key="name", oa_key="openApiTool")
-    _wf(
-        ws,
-        {
             "tools/tok_sub/tok_sub.json": '{"openApiTool":{"@@profile.lexicon.name_key@@":"tok_sub_disabled"}}',
             "tools/tok_container/tok_container.json": '{"@@profile.lexicon.oa_key@@":{"name":"tok_container_disabled"}}',
         },
     )
-    _disable(ws, "disabled_tools", "tok_sub_disabled", "tok_container_disabled")
-    rep = ws.build("out_tok_container", ch=_VOICE)
-    assert not (rep.out_dir / "tools/tok_sub").exists()
-    assert not (rep.out_dir / "tools/tok_container").exists()
+    _disable(
+        ws,
+        "disabled_tools",
+        "end_session",
+        "tok_sub_disabled",
+        "tok_container_disabled",
+    )
+    out = ws.build("out_sys_tok", ch=_VOICE).out_dir
+    assert (out / "tools/wrapped_end/wrapped_end.json").is_file()
+    for name in ("plain_end", "tok_sub", "tok_container"):
+        assert not (out / "tools" / name).exists()
 
 
-def test_uppercase_config_extensions_enforced_for_pruning_and_identity_guards(
+def test_uppercase_extensions_pruning_and_identity_guards(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
     ws.w("tools/upper_dis/upper_dis.JSON", '{"displayName":"Upper Disabled"}')
     _disable(ws, "disabled_tools", "Upper Disabled")
-    rep = ws.build("out_upper_prune", ch=_VOICE)
-    assert not (rep.out_dir / "tools/upper_dis").exists()
+    out = ws.build("out_upper_prune", ch=_VOICE).out_dir
+    assert not (out / "tools/upper_dis").exists()
     ws.w(
         "tools/upper_tool/upper_tool.JSON",
         f'{{"displayName":"{_TS}Evil{_TE}"}}',
     )
-    with pytest.raises(BuildError, match=_CID_ERR):
-        ws.build("out_upper_dyn", ch=_VOICE)
+    _fail(ws, _CID_ERR, "out_upper_dyn")
 
 
-def test_env_json_pruned_list_entry_ignores_dead_tokenized_non_identity_key(
+def test_env_list_dead_key_and_literal_double_at_provenance(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    ws.w(
-        "environment.json",
-        f'{{"tools":[{{"displayName":"{_DIS_T}","{_BAD_TOK}":"dead"}},{{"name":"active_tool","url":"{_CORE_TOK}"}}]}}',
+    _wf(
+        ws,
+        {
+            "environment.json": f'{{"tools":[{{"displayName":"{_DIS_T}","{_BAD_TOK}":"dead"}},{{"name":"active_tool","url":"{_CORE_TOK}"}}]}}',
+            f"{_DEF_DIR}/notes.txt": "Use @@ as a delimiter.\n",
+        },
     )
-    rep = ws.build("out_env_list_key", ch=_VOICE)
-    assert _rj(rep.out_dir / "environment.json")["tools"] == [_OK_TOOL]
-
-
-def test_literal_double_at_in_text_file_not_marked_as_token_provenance(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    ws.w(f"{_DEF_DIR}/notes.txt", "Use @@ as a delimiter.\n")
-    rep = ws.build("out_lit_at", ch=_DIGITAL)
-    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
-    kinds = {e.kind for e in bm.provenance[f"{_DEF_DIR}/notes.txt"]}
+    out_v = ws.build("out_env_list_key", ch=_VOICE).out_dir
+    assert _rj(out_v / "environment.json")["tools"] == [_OK_TOOL]
+    ws.w("environment.json", "{}")
+    out_d = ws.build("out_lit_at", ch=_DIGITAL).out_dir
+    kinds = _prov(out_d, f"{_DEF_DIR}/notes.txt")
     assert ProvenanceKind.TOKEN not in kinds
     assert ProvenanceKind.VERBATIM in kinds
 
 
 @pytest.mark.parametrize("app_file", ["app.json", "app.yaml"])
-def test_app_config_dynamic_display_name_preserves_app_resource_name(
+def test_app_config_dynamic_display_name_preserves_app_name(
     tmp_path: Path, app_file: str
 ) -> None:
-    ws = _ws(tmp_path)
-    app_name = f"{_APPS}/my_app"
+    ws, app_name = _ws(tmp_path), f"{_APPS}/my_app"
     full_entry, dyn_title = (
         f"{app_name}/agents/custom_entry",
         f"{_TS}My App{_TE}",
@@ -1619,39 +1464,31 @@ def test_app_config_dynamic_display_name_preserves_app_resource_name(
         body = f'{{"name":"{app_name}","displayName":"{dyn_title}","rootAgent":"default_agent"}}'
     ws.w(app_file, body)
     _patch_ch(ws, entry_agent=full_entry)
-    rep = ws.build("out_app_dyn", ch=_VOICE)
-    cfg = (_ry if app_file == "app.yaml" else _rj)(rep.out_dir / app_file)
-    assert cfg["rootAgent"] == full_entry
-    assert cfg["displayName"] == "My App"
+    out = ws.build("out_app_dyn", ch=_VOICE).out_dir
+    cfg = (_ry if app_file == "app.yaml" else _rj)(out / app_file)
+    assert (cfg["rootAgent"], cfg["displayName"]) == (full_entry, "My App")
 
 
-def test_yaml_dual_display_name_with_dynamic_conditionals(
-    tmp_path: Path,
-) -> None:
+def test_yaml_dual_display_name_dynamic_conditionals(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     base = "displayName: Dual Tool\ndisplay_name: Dual Alias\n"
     ok_rel = "tools/dual_ok/dual_ok.yaml"
     ws.w(ok_rel, f"{base}{_TS}\ndescription: Uses active tool\n{_TE}\n")
-    rep = ws.build("out_dual_ok", ch=_VOICE)
-    assert _ry(rep.out_dir / ok_rel)["description"] == "Uses active tool"
-
+    out = ws.build("out_dual_ok", ch=_VOICE).out_dir
+    assert _ry(out / ok_rel)["description"] == "Uses active tool"
     ws.w(
         "tools/dual_bad/dual_bad.yaml",
         f"{base}{_TS}\ndisplay_name: Extra Alias\n{_TE}\n",
     )
-    with pytest.raises(BuildError, match=_TID_ERR):
-        ws.build("out_dual_bad", ch=_VOICE)
+    _fail(ws, _TID_ERR, "out_dual_bad")
 
 
 @pytest.mark.parametrize("col", ["agents", "tools"])
-def test_non_directory_resource_collection_fails_with_build_error(
-    tmp_path: Path, col: str
-) -> None:
+def test_non_dir_resource_collection_fails(tmp_path: Path, col: str) -> None:
     ws = _ws(tmp_path)
     shutil.rmtree(ws.core / col)
     (ws.core / col).write_text("not a directory\n", "utf-8")
-    with pytest.raises(BuildError, match=rf"disabled_{col}.*unmatched"):
-        ws.build("out_non_dir", ch=_VOICE)
+    _fail(ws, rf"disabled_{col}.*unmatched", "out_non_dir")
 
 
 @pytest.mark.parametrize(
@@ -1682,7 +1519,7 @@ def test_non_directory_resource_collection_fails_with_build_error(
     ],
     ids=["inline_json", "block_yaml_dyn_display", "conditional_key_json"],
 )
-def test_conditional_app_name_aligns_pruning_and_dangling_checks(
+def test_conditional_app_name_aligns_pruning_and_dangling(
     tmp_path: Path,
     app_file: str,
     app_body: str,
@@ -1699,22 +1536,19 @@ def test_conditional_app_name_aligns_pruning_and_dangling_checks(
     _patch_ch(ws, entry_agent=entry, disabled_tools=[same_tool])
     ws.w(
         _DEF_AGENT,
-        {
-            "displayName": "default_agent",
-            "tools": [same_tool, cross_tool, "active_tool"],
-        },
+        f'{{"displayName":"default_agent","tools":["{same_tool}","{cross_tool}","active_tool"]}}',
     )
-    rep = ws.build("out_ok", ch=_VOICE)
-    cfg = (_ry if app_file.endswith(".yaml") else _rj)(rep.out_dir / app_file)
-    assert cfg["name"] == expected_app
-    assert cfg["displayName"] == "Dyn"
-    assert cfg["rootAgent"] == entry
-    assert not (rep.out_dir / "tools/secret_tool_dir").exists()
-    assert _rj(rep.out_dir / _DEF_AGENT)["tools"] == [cross_tool, "active_tool"]
-
-    ws.w("evaluations/dangling.json", {"customRef": same_tool})
-    with pytest.raises(BuildError, match=r"dangling\.json.*secret_tool_dir"):
-        ws.build("out_fail", ch=_VOICE)
+    out = ws.build("out_ok", ch=_VOICE).out_dir
+    cfg = (_ry if app_file.endswith(".yaml") else _rj)(out / app_file)
+    assert (cfg["name"], cfg["displayName"], cfg["rootAgent"]) == (
+        expected_app,
+        "Dyn",
+        entry,
+    )
+    assert not (out / "tools/secret_tool_dir").exists()
+    assert _rj(out / _DEF_AGENT)["tools"] == [cross_tool, "active_tool"]
+    ws.w("evaluations/dangling.json", f'{{"customRef":"{same_tool}"}}')
+    _fail(ws, r"dangling\.json.*secret_tool_dir", "out_fail")
 
 
 _FULL_TOOL_TAG = f"ToolEnabled_{_APP}/tools/secret_tool_dir"
@@ -1723,83 +1557,63 @@ _SIBLING_APP_KEY = (
     f"{{@endAgentEnabled_custom_entry}}{{@startToolEnabled_{_DIS_T}}}X"
     f"{{@endToolEnabled_{_DIS_T}}}"
 )
-_DYN_APP_NAME_CASES = {
-    "inline_tool_json": (
-        "app.json",
-        f'{{"name":"{_APPS}/{_TS}dyn{_TE}","rootAgent":"default_agent"}}',
+_AJ, _AY, _RA = "app.json", "app.yaml", '"rootAgent":"default_agent"'
+_DYN_APP_NAME_CASES = [
+    (_AJ, f'{{"name":"{_APPS}/{_TS}dyn{_TE}",{_RA}}}'),
+    (_AJ, f'{{"name":"{_APPS}/{_AS}dyn{_AE}",{_RA}}}'),
+    (
+        _AJ,
+        f'{{"name":"{_APPS}/{{@start{_FULL_TOOL_TAG}}}a{{@end{_FULL_TOOL_TAG}}}",{_RA}}}',
     ),
-    "inline_agent_json": (
-        "app.json",
-        f'{{"name":"{_APPS}/{_AS}dyn{_AE}","rootAgent":"default_agent"}}',
-    ),
-    "full_tool_path_json": (
-        "app.json",
-        f'{{"name":"{_APPS}/{{@start{_FULL_TOOL_TAG}}}a{{@end{_FULL_TOOL_TAG}}}","rootAgent":"default_agent"}}',
-    ),
-    "dyn_key_json": (
-        "app.json",
-        f'{{"{_TS}name{_TE}":"{_APP}","rootAgent":"default_agent"}}',
-    ),
-    "block_yaml": (
-        "app.yaml",
+    (_AJ, f'{{"{_TS}name{_TE}":"{_APP}",{_RA}}}'),
+    (
+        _AY,
         f"{{@startToolEnabled_{_DIS_T}}}\nname: {_APPS}/f\n{{@endToolEnabled_{_DIS_T}}}\n{_TS}\nname: {_APPS}/t\n{_TE}\nrootAgent: default_agent\n",
     ),
-    "full_tool_path_yaml": (
-        "app.yaml",
+    (
+        _AY,
         f"{{@start{_FULL_TOOL_TAG}}}\nname: {_APP}\n{{@end{_FULL_TOOL_TAG}}}\nrootAgent: default_agent\n",
     ),
-    "inline_agent_yaml": (
-        "app.yaml",
-        f'name: "{_APPS}/{_AS}dyn{_AE}"\nrootAgent: default_agent\n',
-    ),
-    "sibling_dyn_key_yaml": (
-        "app.yaml",
-        f'"{_SIBLING_APP_KEY}": "{_APP}"\nrootAgent: default_agent\n',
-    ),
-}
+    (_AY, f'name: "{_APPS}/{_AS}dyn{_AE}"\nrootAgent: default_agent\n'),
+    (_AY, f'"{_SIBLING_APP_KEY}": "{_APP}"\nrootAgent: default_agent\n'),
+]
 
 
-@pytest.mark.parametrize("case", _DYN_APP_NAME_CASES)
+@pytest.mark.parametrize(("app_file", "app_body"), _DYN_APP_NAME_CASES)
 def test_dynamic_conditionals_in_app_name_rejected(
-    tmp_path: Path, case: str
+    tmp_path: Path, app_file: str, app_body: str
 ) -> None:
-    app_file, app_body = _DYN_APP_NAME_CASES[case]
     ws = _ws(tmp_path)
-    if app_file != "app.json":
-        (ws.core / "app.json").unlink()
+    if app_file != _AJ:
+        (ws.core / _AJ).unlink()
     ws.w(app_file, app_body)
-    with pytest.raises(BuildError, match=_CID_ERR):
-        ws.build("out_dyn_app_name", ch=_VOICE)
+    _fail(ws, _CID_ERR, "out_dyn_app_name")
 
 
-def test_unpruned_root_agent_rejects_docs_only_dir_and_accepts_uppercase_ext(
-    tmp_path: Path,
-) -> None:
+def test_unpruned_root_docs_only_and_upper_ext(tmp_path: Path) -> None:
     ws = _ws(tmp_path / "mixed")
-    ws.w("agents/docs_only/README.md", "# Docs only\n")
-    ws.w(
-        "agents/upper_agent/upper_agent.JSON", '{"displayName":"Upper Display"}'
+    _wf(
+        ws,
+        {
+            "agents/docs_only/README.md": "# Docs only\n",
+            "agents/upper_agent/upper_agent.JSON": '{"displayName":"Upper Display"}',
+            "agents/flat_upper.JSON": '{"displayName":"Flat Upper"}',
+            _AJ: '{"displayName":"App","rootAgent":"docs_only"}',
+        },
     )
-    ws.w("agents/flat_upper.JSON", '{"displayName":"Flat Upper"}')
-    ws.w("app.json", '{"displayName":"App","rootAgent":"docs_only"}')
-    with pytest.raises(BuildError, match="does not match any staged agent"):
-        ws.build("out_docs", ch=_DIGITAL)
+    _fail(ws, "does not match any staged agent", "out_docs", ch=_DIGITAL)
     for root in ("upper_agent", "Upper Display", "flat_upper"):
-        ws.w("app.json", f'{{"displayName":"App","rootAgent":"{root}"}}')
-        rep = ws.build(f"out_{root.replace(' ', '_')}", ch=_DIGITAL)
-        assert _rj(rep.out_dir / "app.json")["rootAgent"] == root
-
+        ws.w(_AJ, f'{{"displayName":"App","rootAgent":"{root}"}}')
+        out = ws.build(f"out_{root.replace(' ', '_')}", ch=_DIGITAL).out_dir
+        assert _rj(out / _AJ)["rootAgent"] == root
     ws_only = _ws(tmp_path / "only_docs")
     shutil.rmtree(ws_only.core / "agents")
     ws_only.w("agents/docs_only/README.md", "# Docs only\n")
-    ws_only.w("app.json", '{"displayName":"App","rootAgent":"docs_only"}')
-    with pytest.raises(BuildError, match="does not match any staged agent"):
-        ws_only.build("out_only_docs", ch=_DIGITAL)
+    ws_only.w(_AJ, '{"displayName":"App","rootAgent":"docs_only"}')
+    _fail(ws_only, "does not match any staged agent", "out_only", ch=_DIGITAL)
 
 
-def test_arbitrary_payload_containers_allow_user_tool_and_agent_keys(
-    tmp_path: Path,
-) -> None:
+def test_arbitrary_payload_containers_allow_user_keys(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ok = (
         f'{{"displayName":"payload_eval","golden":{{"turns":[{{"steps":[{{"toolCall":{{"tool":"active_tool","args":{{"tool":"{_DIS_T}","agent":"{_DIS_A}"}}}}}},'
@@ -1809,85 +1623,60 @@ def test_arbitrary_payload_containers_allow_user_tool_and_agent_keys(
         f'"sessionParameters":{{"tool":"{_DIS_T}","agent":"{_DIS_A}"}},"injectVariables":{{"tool":"{_DIS_T}","agent":"{_DIS_A}"}}}}'
     )
     ws.w("evaluations/payload_ok.json", ok)
-    rep = ws.build("out_payload_ok", ch=_VOICE)
-    assert _rj(rep.out_dir / "evaluations/payload_ok.json") == json.loads(ok)
-
+    out = ws.build("out_payload_ok", ch=_VOICE).out_dir
+    assert _rj(out / "evaluations/payload_ok.json") == json.loads(ok)
     bad = ok.replace(
         '"toolCall":{"tool":"active_tool"', f'"toolCall":{{"tool":"{_DIS_T}"', 1
     )
     ws.w("evaluations/payload_ok.json", bad)
-    with pytest.raises(BuildError, match=rf"toolCall\.tool.*{_DIS_T}"):
-        ws.build("out_payload_bad", ch=_VOICE)
+    _fail(ws, rf"toolCall\.tool.*{_DIS_T}", "out_payload_bad")
 
 
-def test_environment_json_enforces_dangling_ref_and_app_name_scoping(
-    tmp_path: Path,
-) -> None:
-    ws = _ws(tmp_path)
-    same_app, other_app = f"{_APPS}/myapp", f"{_APPS}/other_app"
-    same_tool = f"{same_app}/tools/secret_tool_dir"
-    cross_tool = f"{other_app}/tools/secret_tool_dir"
-    same_agent = f"{same_app}/agents/pruned_agent_dir"
+def test_env_json_dangling_ref_and_app_name_scoping(tmp_path: Path) -> None:
+    ws, sa, oa = _ws(tmp_path), f"{_APPS}/myapp", f"{_APPS}/other_app"
+    st, ct = f"{sa}/tools/secret_tool_dir", f"{oa}/tools/secret_tool_dir"
+    sag = f"{sa}/agents/pruned_agent_dir"
     for env_body in (
-        f'{{"tools":{{"{same_tool}":{{"url":"https://same"}}}}}}',
-        f'{{"agents":{{"{same_agent}":{{"temp":0.1}}}}}}',
+        f'{{"tools":{{"{st}":{{"url":"https://same"}}}}}}',
+        f'{{"agents":{{"{sag}":{{"temp":0.1}}}}}}',
     ):
         ws.w("environment.json", env_body)
-        with pytest.raises(BuildError, match=r"app config has no 'name'"):
-            ws.build("out_env_no_name", ch=_VOICE)
-
-    ws.w(
-        "app.json",
-        f'{{"name":"{same_app}","displayName":"Scoped","rootAgent":"default_agent"}}',
-    )
+        _fail(ws, r"app config has no 'name'", "out_env_no_name")
+    ws.w(_AJ, f'{{"name":"{sa}","displayName":"Scoped",{_RA}}}')
     ws.w(
         "environment.json",
-        f'{{"tools":{{"{same_tool}":{{"url":"https://same"}},"{cross_tool}":{{"url":"https://other"}},"active_tool":{{"url":"https://active"}}}}}}',
+        f'{{"tools":{{"{st}":{{"url":"https://same"}},"{ct}":{{"url":"https://other"}},"active_tool":{{"url":"https://active"}}}}}}',
     )
-    rep = ws.build("out_env_scoped", ch=_VOICE)
-    assert _rj(rep.out_dir / "environment.json")["tools"] == {
-        cross_tool: {"url": "https://other"},
+    out = ws.build("out_env_scoped", ch=_VOICE).out_dir
+    assert _rj(out / "environment.json")["tools"] == {
+        ct: {"url": "https://other"},
         "active_tool": {"url": "https://active"},
     }
 
 
-def test_environment_json_verbatim_and_pruning_without_overrides(
-    tmp_path: Path,
-) -> None:
+def test_env_json_verbatim_and_pruning_no_overrides(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ws.env_prod()
-    compact = (
-        '{"agents":{"pruned_agent_display":{"t":1},"default_agent":{"t":2}}}'
-    )
-    ws.w("environment.json", compact)
-    rep_dig = ws.build("out_env_verbatim", ch=_DIGITAL)
-    env_dig = rep_dig.out_dir / "environment.json"
-    assert env_dig.read_bytes() == compact.encode()
-    bm_dig = BuildManifest.load_json(rep_dig.out_dir / BUILD_MANIFEST_FILENAME)
-    dig_kinds = {e.kind for e in bm_dig.provenance["environment.json"]}
-    assert dig_kinds == {ProvenanceKind.VERBATIM}
-    rep_voice = ws.build("out_env_pruned", ch=_VOICE)
-    env_v = _rj(rep_voice.out_dir / "environment.json")
-    assert env_v == {"agents": {"default_agent": {"t": 2}}}
-    bm_v = BuildManifest.load_json(rep_voice.out_dir / BUILD_MANIFEST_FILENAME)
-    v_kinds = {e.kind for e in bm_v.provenance["environment.json"]}
-    assert v_kinds == {ProvenanceKind.ENV}
+    raw = '{"agents":{"pruned_agent_display":{"t":1},"default_agent":{"t":2}}}'
+    ws.w("environment.json", raw)
+    out_d = ws.build("out_env_verbatim", ch=_DIGITAL).out_dir
+    assert (out_d / "environment.json").read_bytes() == raw.encode()
+    assert _prov(out_d, "environment.json") == {ProvenanceKind.VERBATIM}
+    out_v = ws.build("out_env_pruned", ch=_VOICE).out_dir
+    assert _rj(out_v / "environment.json") == {
+        "agents": {"default_agent": {"t": 2}}
+    }
+    assert _prov(out_v, "environment.json") == {ProvenanceKind.ENV}
 
 
-def test_multiple_app_configs_reject_conflicting_names_and_allow_identical(
-    tmp_path: Path,
-) -> None:
+def test_multiple_app_configs_conflicting_and_same(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
-    ws.w("app.json", f'{{"name":"{_APP}","rootAgent":"default_agent"}}')
-    ws.w("app.yaml", f"name: {_APPS}/b\nrootAgent: default_agent\n")
-    with pytest.raises(BuildError, match=r"conflicting 'name' values") as ei:
-        ws.build("out_conflict", ch=_VOICE)
-    assert "Conditional tag" not in str(ei.value)
-
-    ws.w("app.yaml", f"name: {_APP}\nrootAgent: default_agent\n")
-    rep = ws.build("out_same", ch=_VOICE)
-    assert _rj(rep.out_dir / "app.json")["name"] == _APP
-    assert _ry(rep.out_dir / "app.yaml")["name"] == _APP
+    ws.w(_AJ, f'{{"name":"{_APP}",{_RA}}}')
+    ws.w(_AY, f"name: {_APPS}/b\nrootAgent: default_agent\n")
+    assert "Conditional tag" not in _fail(ws, r"conflicting 'name' values")
+    ws.w(_AY, f"name: {_APP}\nrootAgent: default_agent\n")
+    out = ws.build("out_same", ch=_VOICE).out_dir
+    assert (_rj(out / _AJ)["name"], _ry(out / _AY)["name"]) == (_APP, _APP)
 
 
 @pytest.mark.parametrize(
@@ -1903,40 +1692,138 @@ def test_non_mapping_agent_manifest_rejected_as_root_agent(
     ws = _ws(tmp_path)
     ws.edit_m(_POLICY, lambda d: d["channels"][_VOICE].pop("entry_agent", None))
     ws.w("agents/listy/listy.yaml", "- a\n- b\n")
-    ws.w("app.json", '{"displayName":"App","rootAgent":"listy"}')
-    with pytest.raises(BuildError, match=match):
-        ws.build("out_listy", ch=ch)
+    ws.w(_AJ, '{"displayName":"App","rootAgent":"listy"}')
+    _fail(ws, match, "out_listy", ch=ch)
 
 
-def test_non_mapping_agent_manifest_still_prunable_by_folder_name(
-    tmp_path: Path,
-) -> None:
+def test_non_mapping_agent_manifest_prunable(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ws.w("agents/listy/listy.yaml", "- a\n- b\n")
     _disable(ws, "disabled_agents", "listy")
-    rep = ws.build("out_listy_pruned", ch=_VOICE)
-    assert not (rep.out_dir / "agents/listy").exists()
+    assert not (ws.build("out_lp", ch=_VOICE).out_dir / "agents/listy").exists()
 
 
-def test_nested_openapi_schema_cannot_satisfy_root_agent(
+def test_nested_openapi_ignored_in_pruning_and_root(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    _wf(
+        ws,
+        {
+            "tools/schema/schema.json": '{"openapi":"3.0.3","paths":{}}',
+            "tools/real_tool/real_tool.json": '{"displayName":"schema"}',
+            "agents/schema/schema.json": '{"openapi":"3.0.3","paths":{}}',
+        },
+    )
+    _disable(ws, "disabled_tools", "schema")
+    out = ws.build("out_openapi_prune", ch=_VOICE).out_dir
+    assert (out / "tools/schema/schema.json").is_file()
+    assert not (out / "tools/real_tool").exists()
+    ws.w(_AJ, '{"rootAgent":"schema"}')
+    _fail(ws, "does not match any staged agent", "out_schema", ch=_DIGITAL)
+    ws.w(_AJ, f"{{{_RA}}}")
+    _disable(ws, "disabled_agents", "schema")
+    _fail(ws, "unmatched entry", "out_openapi_unmatched")
+
+
+def test_duplicate_flat_agent_stems_fail_pruned(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    ws.w("agents/bar.json", '{"displayName":"RealBar"}')
+    ws.w("agents/bar.yaml", "displayName: ShadowBar\n")
+    _disable(ws, "disabled_agents", "bar")
+    _fail(ws, "Ambiguous agents identifier 'bar'", "out_flat_agent_dup")
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content", "match"),
+    [
+        (
+            _DEF_AGENT,
+            '{"displayName":"default_agent","instruction":"{@startModality_AUDIO}\\nUnclosed\\n"}',
+            "Unbalanced modality tags",
+        ),
+        (
+            _DEF_AGENT,
+            '{"displayName":"default_agent","instruction":"Inline {@startModality_AUDIO}bad{@endModality_AUDIO}"}',
+            "own line",
+        ),
+        (
+            f"{_DEF_DIR}/default_agent.yaml",
+            "displayName: default_agent\ninstruction: |\n  {@startModality_AUDIO}\n  Speak.\n  {@endModality_TEXT}\n",
+            "mismatched modality",
+        ),
+        (
+            f"{_DEF_DIR}/default_agent.yaml",
+            f"displayName: default_agent\ninstruction: |\n  {{@startModality_AUDIO}}\n  Speak.\n  {_CH_V}\n  {{@endModality_AUDIO}}\n  {_CH_VE}\n",
+            "Unbalanced modality tags",
+        ),
+    ],
+)
+def test_modality_tags_validated_in_json_and_yaml_string_values(
+    tmp_path: Path, rel_path: str, content: str, match: str
+) -> None:
+    ws = _ws(tmp_path)
+    if rel_path.endswith(".yaml"):
+        (ws.core / _DEF_AGENT).unlink()
+    ws.w(rel_path, content)
+    with pytest.raises(BuildError, match=match):
+        ws.build("out_bad_modality", ch=_DIGITAL)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content"),
+    [
+        ("agents/schema/schema.json", {"openapi": "3.0.3", "paths": {}}),
+        ("agents/docs_only/README.md", "# Docs only\n"),
+        ("agents/listy/listy.json", "[1, 2, 3]\n"),
+    ],
+)
+def test_unpruned_channel_without_real_agents_allows_omitted_root_agent(
+    tmp_path: Path, rel_path: str, content: Any
+) -> None:
+    ws = _ws(tmp_path)
+    shutil.rmtree(ws.core / "agents")
+    ws.w(rel_path, content)
+    ws.w("app.json", {"displayName": "No Agents"})
+    rep = ws.build("out_no_agents", ch=_DIGITAL)
+    assert (rep.out_dir / rel_path).is_file()
+
+
+def test_manifestless_subdirs_ignored_during_pruning_and_collision_checks(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    ws.w("agents/schema/schema.json", {"openapi": "3.0.3", "paths": {}})
-    ws.w("app.json", {"rootAgent": "schema"})
-    with pytest.raises(BuildError, match="does not match any staged agent"):
-        ws.build("out_schema", ch=_DIGITAL)
-
-
-def test_nested_openapi_schema_ignored_during_pruning(tmp_path: Path) -> None:
-    ws = _ws(tmp_path)
-    ws.w("tools/schema/schema.json", {"openapi": "3.0.3", "paths": {}})
-    ws.w("tools/real_tool/real_tool.json", {"displayName": "schema"})
-    _disable(ws, "disabled_tools", "schema")
-    rep = ws.build("out_openapi_prune", ch=_VOICE)
-    assert (rep.out_dir / "tools/schema/schema.json").is_file()
+    ws.w("tools/schemas/orders.yaml", "openapi: '3.0.3'\npaths: {}\n")
+    ws.w("tools/real_tool/real_tool.json", {"displayName": "schemas"})
+    _disable(ws, "disabled_tools", "schemas")
+    rep = ws.build("out_schemas_subdir", ch=_VOICE)
+    assert (rep.out_dir / "tools/schemas/orders.yaml").is_file()
     assert not (rep.out_dir / "tools/real_tool").exists()
-    ws.w("agents/schema/schema.json", {"openapi": "3.0.3", "paths": {}})
-    _disable(ws, "disabled_agents", "schema")
+
+    ws.w("agents/docs_only/README.md", "# Notes\n")
+    _disable(ws, "disabled_agents", "docs_only")
     with pytest.raises(BuildError, match="unmatched entry"):
-        ws.build("out_openapi_unmatched", ch=_VOICE)
+        ws.build("out_docs_unmatched", ch=_VOICE)
+
+
+def test_environment_json_emits_stale_pruned_mention_warnings(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "environment.json",
+        {
+            "app": {
+                "variableDeclarations": [
+                    {
+                        "name": "hint",
+                        "schema": {
+                            "type": "STRING",
+                            "default": f"Use {{@AGENT: {_DIS_A}}} and {{@TOOL: {_DIS_T}}}.",
+                        },
+                    }
+                ]
+            }
+        },
+    )
+    rep = ws.build("out_env_mentions", ch=_VOICE)
+    assert any("environment.json" in w and _DIS_A in w for w in rep.warnings)
+    assert any("environment.json" in w and _DIS_T in w for w in rep.warnings)

@@ -18,15 +18,23 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import errno
 import hashlib
 import json
+import multiprocessing
 import os
+import shutil
+import stat
+import tempfile
 import threading
 import zipfile
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from cxas_scrapi.core import artifact_lock as artifact_lock_mod
 from cxas_scrapi.core import packaging as packaging_mod
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
@@ -40,7 +48,6 @@ from tests.cxas_scrapi.app_fixtures import make_app_dir as _make_app
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
 _SCHEMA_WITH_ENV_URL = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
 _SYMLINK_ERR = r"(?i)symlink"
@@ -1040,54 +1047,1078 @@ def test_package_env_var_openapi_schema_staged_resolved_and_protected(
     } <= set(resolved_tools)
 
 
-def test_package_rejects_descriptor_overwrite_targets(tmp_path: Path) -> None:
-    schema_body = "openapi: 3.0.0\npaths: {}\n"
+def test_package_rejects_descriptor_colliding_with_env_or_manifest_ref(
+    tmp_path: Path,
+) -> None:
     app_dir, _ = _make_app(
         tmp_path,
+        "desc_env_app",
         files={
-            "schema.artifact.json": schema_body,
-            "tools/t/t.json": _tool("t", openApiSchema="schema.artifact.json"),
+            "prompts/guide.artifact.json": "Prompt guide body\n",
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "instruction": "prompts/guide.artifact.json",
+                }
+            ),
         },
     )
-    out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    env_alias = out_dir / "pkg.artifact.json"
-    env_alias.write_text('{"app": {}}\n', encoding="utf-8")
-    dir_zip = out_dir / "dir_case.zip"
-    dir_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).mkdir()
-    hl_zip = out_dir / "hl.zip"
+    env_payload = '{"region": "us"}\n'
+    env_file = tmp_path / "release.artifact.json"
+    env_file.write_text(env_payload, encoding="utf-8")
+
+    # (a) desc_path collides with env_file (direct and hardlink)
+    env_zip = tmp_path / "release.zip"
+    with pytest.raises(ValueError, match="artifact descriptor"):
+        package_app_archive(app_dir, env_zip, env_file)
+    assert env_file.read_text("utf-8") == env_payload
+    assert not env_zip.exists()
+
+    hl_zip = tmp_path / "hardlink_env.zip"
+    os.link(env_file, hl_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX))
+    with pytest.raises(ValueError, match="artifact descriptor"):
+        package_app_archive(app_dir, hl_zip, env_file)
+    assert env_file.read_text("utf-8") == env_payload
+    assert not hl_zip.exists()
+
+    # (b) desc_path collides with a manifest-referenced file inside app_dir
+    guide_zip = app_dir / "prompts/guide.zip"
+    with pytest.raises(ValueError, match="artifact descriptor"):
+        package_app_archive(app_dir, guide_zip)
+    assert (app_dir / "prompts/guide.artifact.json").read_text(
+        "utf-8"
+    ) == "Prompt guide body\n"
+    assert not guide_zip.exists()
+
+    # (c) desc_path hardlinks to app.json inside app_dir
+    app_hl_zip = tmp_path / "hardlink_app.zip"
     os.link(
-        app_dir / "app.json", hl_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+        app_dir / "app.json", app_hl_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    )
+    with pytest.raises(ValueError, match="artifact descriptor"):
+        package_app_archive(app_dir, app_hl_zip)
+    assert not app_hl_zip.exists()
+
+
+def test_package_rejects_descriptor_colliding_with_dir_or_env_schema(
+    tmp_path: Path,
+) -> None:
+    # (c) desc_path collides with an archived directory in VALID_ARCHIVE_ROOTS
+    dir_app, _ = _make_app(
+        tmp_path,
+        "desc_dir_app",
+        files={"agents_store.artifact.json/a1/instruction.txt": "Hello\n"},
+    )
+    (dir_app / "agents").symlink_to(dir_app / "agents_store.artifact.json")
+    agents_zip = dir_app / "agents_store.zip"
+    with pytest.raises(ValueError, match="artifact descriptor"):
+        package_app_archive(dir_app, agents_zip)
+    assert not agents_zip.exists()
+    assert (
+        dir_app / "agents_store.artifact.json/a1/instruction.txt"
+    ).read_text("utf-8") == "Hello\n"
+
+    named_app, _ = _make_app(
+        tmp_path,
+        "named_app.artifact.json",
+        files={"agents/a1/instruction.txt": "Hi\n"},
+    )
+    named_zip = tmp_path / "named_app.zip"
+    with pytest.raises(ValueError, match="artifact descriptor"):
+        package_app_archive(named_app, named_zip)
+    assert not named_zip.exists()
+
+    # (d) desc_path collides with an $env_var-resolved OpenAPI schema ref
+    env_schema_app, schema_env = _make_app(
+        tmp_path,
+        "desc_env_schema_app",
+        files={
+            "schemas/orders.artifact.json": _SCHEMA_WITH_ENV_URL,
+            "tools/orders/orders.json": _tool(
+                "orders",
+                url="$env_var",
+                openApiSchema="$env_var",
+            ),
+        },
+        env={
+            "tools": {
+                "orders": {
+                    "openApiTool": {
+                        "url": "https://orders.prod.example.com",
+                        "openApiSchema": "schemas/orders.artifact.json",
+                    }
+                }
+            }
+        },
+    )
+    orders_zip = env_schema_app / "schemas/orders.zip"
+    with pytest.raises(ValueError, match="artifact descriptor"):
+        package_app_archive(env_schema_app, orders_zip, schema_env)
+    assert (env_schema_app / "schemas/orders.artifact.json").read_text(
+        "utf-8"
+    ) == _SCHEMA_WITH_ENV_URL
+    assert not orders_zip.exists()
+
+
+def test_package_rejects_output_zip_aliasing_descriptor(tmp_path: Path) -> None:
+    app_dir, _ = _make_app(tmp_path, "alias_app")
+    aliased_zip = tmp_path / "aliased.zip"
+    aliased_zip.write_bytes(b"preexisting-bytes")
+    aliased_desc = aliased_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    os.link(aliased_zip, aliased_desc)
+    with pytest.raises(ValueError, match="artifact descriptor"):
+        package_app_archive(app_dir, aliased_zip)
+    assert aliased_zip.read_bytes() == b"preexisting-bytes"
+    assert aliased_desc.read_bytes() == b"preexisting-bytes"
+
+
+def test_package_descriptor_replace_failure_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        files={"agents/a1/instruction.txt": "Hello v1\n"},
+    )
+    real_replace = os.replace
+    fail_target: list[Path] = []
+
+    def _failing_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if fail_target and Path(dst) == fail_target[0]:
+            raise OSError("simulated descriptor replace failure")
+        real_replace(src, dst)
+
+    # Fresh build: descriptor swap fails -> neither ZIP nor descriptor exists.
+    fresh_zip = tmp_path / "fresh/app.zip"
+    fresh_desc = fresh_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    fail_target.append(fresh_desc)
+    monkeypatch.setattr(os, "replace", _failing_replace)
+    with pytest.raises(OSError, match="simulated descriptor replace failure"):
+        package_app_archive(app_dir, fresh_zip)
+    assert not fresh_zip.exists()
+    assert not fresh_desc.exists()
+    assert list(fresh_zip.parent.iterdir()) == []
+
+    # Rerun: descriptor swap fails -> original ZIP and descriptor are restored.
+    fail_target.clear()
+    rerun_zip = tmp_path / "rerun/app.zip"
+    rerun_desc = rerun_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    package_app_archive(app_dir, rerun_zip)
+    orig_zip_bytes = rerun_zip.read_bytes()
+    orig_desc_bytes = rerun_desc.read_bytes()
+
+    (app_dir / "agents/a1/instruction.txt").write_text(
+        "Hello v2\n", encoding="utf-8"
+    )
+    fail_target.append(rerun_desc)
+    with pytest.raises(OSError, match="simulated descriptor replace failure"):
+        package_app_archive(app_dir, rerun_zip)
+    assert rerun_zip.read_bytes() == orig_zip_bytes
+    assert rerun_desc.read_bytes() == orig_desc_bytes
+    assert sorted(p.name for p in rerun_zip.parent.iterdir()) == [
+        rerun_desc.name,
+        rerun_zip.name,
+    ]
+
+
+def test_package_descriptor_directory_target_avoids_torn_state(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        files={"agents/a1/instruction.txt": "Hello v1\n"},
     )
 
-    for zip_target, env_arg in (
-        (out_dir / "pkg.zip", env_alias),
-        (app_dir / "schema.zip", None),
-        (dir_zip, None),
-        (hl_zip, None),
-    ):
-        with pytest.raises(ValueError, match="artifact descriptor"):
-            package_app_archive(app_dir, zip_target, env_arg)
-        assert not zip_target.exists()
-    assert env_alias.read_text("utf-8") == '{"app": {}}\n'
-    assert (app_dir / "schema.artifact.json").read_text("utf-8") == schema_body
+    # Fresh build where desc_path is an existing directory -> IsADirectoryError.
+    dir_fresh_zip = tmp_path / "dir_fresh/app.zip"
+    dir_fresh_desc = dir_fresh_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    dir_fresh_desc.mkdir(parents=True)
+    with pytest.raises(IsADirectoryError):
+        package_app_archive(app_dir, dir_fresh_zip)
+    assert not dir_fresh_zip.exists()
+    assert dir_fresh_desc.is_dir()
+    assert [p.name for p in dir_fresh_zip.parent.iterdir()] == [
+        dir_fresh_desc.name
+    ]
 
-    same_zip = out_dir / "same.zip"
-    same_zip.write_bytes(b"orig")
-    os.link(same_zip, same_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX))
-    with pytest.raises(ValueError, match="aliases artifact descriptor"):
-        package_app_archive(app_dir, same_zip)
-    assert same_zip.read_bytes() == b"orig"
+    # Rerun where desc_path was replaced by a directory -> original ZIP intact.
+    rerun_zip = tmp_path / "dir_rerun/app.zip"
+    rerun_desc = rerun_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    package_app_archive(app_dir, rerun_zip)
+    orig_zip_bytes = rerun_zip.read_bytes()
+
+    rerun_desc.unlink()
+    rerun_desc.mkdir()
+    (app_dir / "agents/a1/instruction.txt").write_text(
+        "Hello v2\n", encoding="utf-8"
+    )
+    with pytest.raises(IsADirectoryError):
+        package_app_archive(app_dir, rerun_zip)
+    assert rerun_zip.read_bytes() == orig_zip_bytes
+    assert rerun_desc.is_dir()
+    assert sorted(p.name for p in rerun_zip.parent.iterdir()) == [
+        rerun_desc.name,
+        rerun_zip.name,
+    ]
+
+
+def test_package_stages_space_containing_refs_and_guards_inline_or_unsafe(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "spaces_app",
+        app_cfg={"globalInstruction": "prompts/Global Guide.md"},
+        files={
+            "prompts/Global Guide.md": "# Global Guide\n",
+            "prompts/Brand Guide.txt": "Speak politely.\n",
+            "callbacks/my hook.py": "def hook(ctx):\n    return None\n",
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "instruction": "prompts/Brand Guide.txt",
+                    "beforeAgentCallbacks": [
+                        {"pythonCode": "callbacks/my hook.py"}
+                    ],
+                }
+            ),
+            "agents/inline_agent/inline_agent.json": json.dumps(
+                {
+                    "displayName": "inline_agent",
+                    "instruction": "Read the notes.txt",
+                    "beforeAgentCallbacks": [
+                        {"pythonCode": "def cb(ctx): return 'x.py'"}
+                    ],
+                }
+            ),
+            "agents/multiline/multiline.json": json.dumps(
+                {
+                    "displayName": "multiline",
+                    "instruction": "Line 1\nLine 2\nSee prompts/Brand Guide.txt",
+                    "afterAgentCallbacks": [
+                        {"pythonCode": "def after(ctx):\n    return 'x.py'\n"}
+                    ],
+                }
+            ),
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "spaces.zip")
+    assert _zip_text(out_zip, "prompts/Global Guide.md") == "# Global Guide\n"
+    assert _zip_text(out_zip, "prompts/Brand Guide.txt") == "Speak politely.\n"
+    assert (
+        _zip_text(out_zip, "callbacks/my hook.py")
+        == "def hook(ctx):\n    return None\n"
+    )
+
+    # Inline globalInstruction sentence ending in .txt does not break packaging.
+    inline_app, _ = _make_app(
+        tmp_path,
+        "inline_global_app",
+        app_cfg={"globalInstruction": "Read the notes.txt"},
+    )
+    assert "app.json" in _zip_names(
+        package_app_archive(inline_app, tmp_path / "inline_global.zip")
+    )
+
+    # Escaping ref with spaces is rejected.
+    outside_file = tmp_path / "outside file.txt"
+    outside_file.write_text("top secret\n", encoding="utf-8")
+    escape_app, _ = _make_app(
+        tmp_path,
+        "escape_space_app",
+        app_cfg={"globalInstruction": "../outside file.txt"},
+    )
+    escape_zip = tmp_path / "escape_space.zip"
+    with pytest.raises(ValueError, match="escapes"):
+        package_app_archive(escape_app, escape_zip)
+    assert not escape_zip.exists()
+    assert outside_file.read_text("utf-8") == "top secret\n"
+
+    # Hidden dotfile ref with spaces is rejected.
+    hidden_app, _ = _make_app(
+        tmp_path,
+        "hidden_space_app",
+        files={
+            ".secrets/Brand Guide.txt": "secret\n",
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "instruction": ".secrets/Brand Guide.txt",
+                }
+            ),
+        },
+    )
+    hidden_zip = tmp_path / "hidden_space.zip"
+    with pytest.raises(ValueError, match="hidden dotfiles or dot-directories"):
+        package_app_archive(hidden_app, hidden_zip)
+    assert not hidden_zip.exists()
+
+
+def test_package_build_manifest_single_read_immune_to_concurrent_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_v1 = json.dumps(
+        {
+            "schema_version": "1.0",
+            "member": {
+                "profile_id": "brand_alpha",
+                "channel": "WEB",
+                "environment": "prod",
+            },
+            "inputs": {},
+            "outputs": {},
+        }
+    )
+    manifest_v2 = json.dumps(
+        {
+            "schema_version": "1.0",
+            "member": {
+                "profile_id": "brand_beta",
+                "channel": "VOICE",
+                "environment": "staging",
+            },
+            "inputs": {},
+            "outputs": {},
+        }
+    )
+    app_dir, _ = _make_app(
+        tmp_path,
+        "toctou_app",
+        files={
+            BUILD_MANIFEST_FILENAME: manifest_v1,
+            "agents/a1/instruction.txt": "Hello\n",
+        },
+    )
+    manifest_path = app_dir / BUILD_MANIFEST_FILENAME
+
+    # Mutate source manifest mid-staging (when root files are copied).
+    real_copy2 = shutil.copy2
+    mutated = False
+
+    def _mutating_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutated
+        if not mutated:
+            mutated = True
+            manifest_path.write_text(manifest_v2, encoding="utf-8")
+        return real_copy2(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", _mutating_copy2)
+    out_zip = package_app_archive(app_dir, tmp_path / "dist/toctou.zip")
+    monkeypatch.undo()
+
+    assert mutated
+    assert manifest_path.read_text("utf-8") == manifest_v2
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        zip_manifest_bytes = zf.read(BUILD_MANIFEST_FILENAME)
+    assert zip_manifest_bytes == manifest_v1.encode("utf-8")
+
+    desc = ArtifactDescriptor.load_json(
+        out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    )
+    assert desc.member == MemberSpec(
+        profile_id="brand_alpha", channel="WEB", environment="prod"
+    )
+    assert (
+        desc.build_manifest_sha256
+        == hashlib.sha256(zip_manifest_bytes).hexdigest()
+    )
+    assert desc.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
+
+    # Non-regular .cxas-build-manifest.json (directory) fails fast.
+    dir_manifest_app, _ = _make_app(tmp_path, "dir_manifest_app")
+    (dir_manifest_app / BUILD_MANIFEST_FILENAME).mkdir()
+    with pytest.raises(
+        ValueError, match=r"\.cxas-build-manifest\.json.*regular file"
+    ):
+        package_app_archive(dir_manifest_app, tmp_path / "dist/dir_man.zip")
+
+
+def test_package_resolves_env_vars_from_readonly_input_files(
+    tmp_path: Path,
+) -> None:
+    app_dir, env_file = _make_app(
+        tmp_path,
+        "readonly_env_app",
+        app_cfg={
+            "displayName": "ReadOnly Env App",
+            "variableDeclarations": [
+                {
+                    "name": "api_host",
+                    "schema": {"type": "STRING", "default": "$env_var"},
+                }
+            ],
+            "languageSettings": {
+                "defaultLanguageCode": "en",
+                "enableMultilingualSupport": "$env_var",
+            },
+        },
+        files={
+            "schemas/api.yaml": _SCHEMA_WITH_ENV_URL,
+            "tools/orders/orders.json": _tool(
+                "orders",
+                url="$env_var",
+                openApiSchema="schemas/api.yaml",
+            ),
+        },
+        env={
+            "app": {
+                "variableDeclarations": [
+                    {
+                        "name": "api_host",
+                        "schema": {"default": "api.readonly.example.com"},
+                    }
+                ],
+                "languageSettings": {"enableMultilingualSupport": "true"},
+            },
+            **_tools_env(orders="https://orders.readonly.example.com"),
+        },
+    )
+    assert env_file is not None
+    ro_paths = [
+        app_dir / "app.json",
+        app_dir / "tools/orders/orders.json",
+        app_dir / "schemas/api.yaml",
+        env_file,
+    ]
+    for path in ro_paths:
+        path.chmod(0o444)
+    try:
+        resolved_app: list[str] = []
+        resolved_tools: list[str] = []
+        out_zip = package_app_archive(
+            app_dir,
+            tmp_path / "dist/readonly.zip",
+            env_file,
+            resolved_env_vars=resolved_app,
+            resolved_tool_env_vars=resolved_tools,
+        )
+    finally:
+        for path in ro_paths:
+            path.chmod(0o644)
+
+    assert resolved_app == ["api_host"]
+    assert resolved_tools == ["orders.openApiTool.url"]
+    staged_app = json.loads(_zip_text(out_zip, "app.json"))
+    assert (
+        staged_app["variableDeclarations"][0]["schema"]["default"]
+        == "api.readonly.example.com"
+    )
+    assert staged_app["languageSettings"]["enableMultilingualSupport"] is True
+    staged_tool = json.loads(_zip_text(out_zip, "tools/orders/orders.json"))
+    assert staged_tool["openApiTool"]["url"] == (
+        "https://orders.readonly.example.com"
+    )
+
+
+@pytest.mark.parametrize(
+    "inline_code",
+    [
+        "# TODO implement hook.py",
+        "pass  # see handler.py",
+        "import json  # schema.json",
+        "x = 1  # from notes.txt",
+    ],
+    ids=["comment_only", "pass_comment", "import_comment", "assign_comment"],
+)
+def test_package_allows_inline_single_line_python_code_ending_with_extension(
+    tmp_path: Path, inline_code: str
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "inline_py_app",
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": inline_code}],
+                }
+            ),
+            "tools/py_fn/py_fn.json": json.dumps(
+                {
+                    "displayName": "py_fn",
+                    "pythonFunction": {"pythonCode": inline_code},
+                }
+            ),
+            "guardrails/g1/g1.json": json.dumps(
+                {
+                    "displayName": "g1",
+                    "codeCallback": {
+                        "beforeAgentCallback": {"pythonCode": inline_code}
+                    },
+                }
+            ),
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "inline_py.zip")
+    assert "agents/root/root.json" in _zip_names(out_zip)
+    assert "tools/py_fn/py_fn.json" in _zip_names(out_zip)
+    assert "guardrails/g1/g1.json" in _zip_names(out_zip)
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "Never read ~/.ssh/config.txt",
+        "Never commit ./.env.json",
+        "Never expose /.secrets/creds.yaml",
+        "Do not read ../../../secret.txt",
+    ],
+    ids=["tilde_hidden", "dot_slash_hidden", "root_hidden", "parent_example"],
+)
+def test_package_allows_inline_instruction_prose_mentioning_paths(
+    tmp_path: Path, prompt: str
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "inline_prose_app",
+        app_cfg={"displayName": "prose", "globalInstruction": prompt},
+        files={
+            "agents/root/root.json": json.dumps(
+                {"displayName": "root", "instruction": prompt}
+            )
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "inline_prose.zip")
+    assert "app.json" in _zip_names(out_zip)
+    assert "agents/root/root.json" in _zip_names(out_zip)
+
+
+def test_package_resolves_app_yml_env_vars_and_booleans(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "yml_env_app"
+    app_dir.mkdir()
+    (app_dir / "app.yml").write_text(
+        (
+            "displayName: Yml Env App\n"
+            "variableDeclarations:\n"
+            "  - name: api_host\n"
+            "    schema:\n"
+            "      type: STRING\n"
+            "      default: $env_var\n"
+            "languageSettings:\n"
+            "  defaultLanguageCode: en\n"
+            "  enableMultilingualSupport: $env_var\n"
+        ),
+        encoding="utf-8",
+    )
+    env_file = tmp_path / "yml_env.json"
+    env_file.write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {
+                            "name": "api_host",
+                            "schema": {"default": "api.yml.example.com"},
+                        }
+                    ],
+                    "languageSettings": {"enableMultilingualSupport": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"environment\.json was not found"):
+        package_app_archive(app_dir, tmp_path / "missing_yml_env.zip")
+
+    resolved: list[str] = []
+    out_zip = package_app_archive(
+        app_dir,
+        tmp_path / "yml_env.zip",
+        env_file,
+        resolved_env_vars=resolved,
+    )
+    assert resolved == ["api_host"]
+    staged_yml = _zip_text(out_zip, "app.yml")
+    assert "api.yml.example.com" in staged_yml
+    assert "$env_var" not in staged_yml
+
+    bool_only_dir = tmp_path / "yml_bool_only"
+    bool_only_dir.mkdir()
+    (bool_only_dir / "app.yml").write_text(
+        "languageSettings:\n  enableMultilingualSupport: $env_var\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"Unresolved boolean '\$env_var'"):
+        package_app_archive(bool_only_dir, tmp_path / "yml_bool_fail.zip")
+
+
+@pytest.mark.parametrize(
+    "bad_wrapper",
+    ["agent\x00evil", "agent\nevil", "agent\revil", "   "],
+    ids=["nul_byte", "newline", "carriage_return", "whitespace_only"],
+)
+def test_package_rejects_control_chars_and_blank_wrapper_dir(
+    tmp_path: Path, bad_wrapper: str
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "bad_wrapper_app",
+        files={"agents/a1/instruction.txt": "Hello\n"},
+    )
+    out_zip = tmp_path / "bad_wrapper.zip"
+    with pytest.raises(ValueError, match=r"(?i)wrapper|invalid"):
+        package_app_archive(app_dir, out_zip, wrapper_dir=bad_wrapper)
+    assert not out_zip.exists()
+
+
+def test_package_double_failure_preserves_backup_and_reports_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "double_fail_app",
+        files={"agents/a1/instruction.txt": "Hello v1\n"},
+    )
+    out_zip = tmp_path / "dist/app.zip"
+    desc_path = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    package_app_archive(app_dir, out_zip)
+    orig_zip_bytes = out_zip.read_bytes()
+
+    (app_dir / "agents/a1/instruction.txt").write_text(
+        "Hello v2\n", encoding="utf-8"
+    )
+    real_replace = os.replace
+    calls = 0
+
+    def _double_failing_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if Path(dst) == desc_path:
+            raise OSError("simulated descriptor failure")
+        if calls >= 3 and Path(dst) == out_zip:
+            raise OSError("simulated rollback failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _double_failing_replace)
+    with pytest.raises(
+        OSError, match="simulated descriptor failure"
+    ) as exc_info:
+        package_app_archive(app_dir, out_zip)
+    msg = str(exc_info.value)
+    assert "simulated rollback failure" in msg
+
+    backups = sorted(out_zip.parent.glob(f".{out_zip.name}.*.bak"))
+    assert len(backups) == 1
+    assert str(backups[0]) in msg
+    assert backups[0].read_bytes() == orig_zip_bytes
+    assert list(out_zip.parent.glob("*.tmp")) == []
+
+
+def test_package_published_files_respect_umask_and_existing_mode(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "mode_app",
+        files={"agents/a1/instruction.txt": "Hello\n"},
+    )
+    probe = tmp_path / "umask_probe"
+    probe.touch()
+    expected_mode = stat.S_IMODE(probe.stat().st_mode)
+
+    out_zip = package_app_archive(app_dir, tmp_path / "dist/app.zip")
+    desc_path = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    assert stat.S_IMODE(out_zip.stat().st_mode) == expected_mode
+    assert stat.S_IMODE(desc_path.stat().st_mode) == expected_mode
+    assert ".cxas-mode-probe" not in _zip_names(out_zip)
+
+    # Rerunning preserves custom permissions on existing targets.
+    out_zip.chmod(0o640)
+    desc_path.chmod(0o640)
+    package_app_archive(app_dir, out_zip)
+    assert stat.S_IMODE(out_zip.stat().st_mode) == 0o640
+    assert stat.S_IMODE(desc_path.stat().st_mode) == 0o640
+
+
+def test_package_allows_inline_dot_slash_prose_ending_in_extension(
+    tmp_path: Path,
+) -> None:
+    prompt = "Reply in plain text/.txt"
+    app_dir, _ = _make_app(
+        tmp_path,
+        "dot_slash_prose_app",
+        app_cfg={"displayName": "prose", "globalInstruction": prompt},
+        files={
+            "agents/root/root.json": json.dumps(
+                {"displayName": "root", "instruction": prompt}
+            )
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "dot_slash_prose.zip")
+    assert "app.json" in _zip_names(out_zip)
+    assert "agents/root/root.json" in _zip_names(out_zip)
+
+
+def _make_member_manifest(profile_id: str, channel: str) -> str:
+    return json.dumps(
+        {
+            "schema_version": "1.0",
+            "member": {
+                "profile_id": profile_id,
+                "channel": channel,
+                "environment": "prod",
+            },
+            "inputs": {},
+            "outputs": {},
+        }
+    )
+
+
+def _package_worker(app_dir: Path, out_zip: Path, iterations: int) -> None:
+    for _ in range(iterations):
+        package_app_archive(app_dir, out_zip)
+
+
+def _assert_zip_and_descriptor_consistent(out_zip: Path) -> None:
+    desc_path = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    zip_bytes = out_zip.read_bytes()
+    desc = ArtifactDescriptor.load_json(desc_path)
+    assert desc.zip_sha256 == hashlib.sha256(zip_bytes).hexdigest()
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        manifest_bytes = zf.read(BUILD_MANIFEST_FILENAME)
+    assert (
+        desc.build_manifest_sha256 == hashlib.sha256(manifest_bytes).hexdigest()
+    )
+    manifest_data = json.loads(manifest_bytes.decode("utf-8"))
+    assert desc.member is not None
+    assert desc.member.to_dict() == manifest_data["member"]
+    assert sorted(p.name for p in out_zip.parent.iterdir()) == [
+        desc_path.name,
+        out_zip.name,
+    ]
+
+
+def test_package_concurrent_multiprocess_publish_keeps_pair_consistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_a, _ = _make_app(
+        tmp_path,
+        "mp_app_a",
+        files={
+            BUILD_MANIFEST_FILENAME: _make_member_manifest("brand_a", "WEB"),
+            "agents/a1/instruction.txt": "Brand A prompt\n" * 200,
+        },
+    )
+    app_b, _ = _make_app(
+        tmp_path,
+        "mp_app_b",
+        files={
+            BUILD_MANIFEST_FILENAME: _make_member_manifest("brand_b", "VOICE"),
+            "agents/a1/instruction.txt": "Brand B prompt\n" * 200,
+        },
+    )
+    out_zip = tmp_path / "shared/app.zip"
+    repo_root = Path(__file__).resolve().parents[3]
+    py_path = os.pathsep.join(
+        p
+        for p in (
+            str(repo_root / "src"),
+            str(repo_root),
+            os.environ.get("PYTHONPATH", ""),
+        )
+        if p
+    )
+    monkeypatch.setenv("PYTHONPATH", py_path)
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = [
+        ctx.Process(target=_package_worker, args=(app_a, out_zip, 8)),
+        ctx.Process(target=_package_worker, args=(app_b, out_zip, 8)),
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+
+    _assert_zip_and_descriptor_consistent(out_zip)
+
+
+def test_package_concurrent_multithread_publish_keeps_pair_consistent(
+    tmp_path: Path,
+) -> None:
+    app_a, _ = _make_app(
+        tmp_path,
+        "mt_app_a",
+        files={
+            BUILD_MANIFEST_FILENAME: _make_member_manifest("brand_a", "WEB"),
+            "agents/a1/instruction.txt": "Thread A\n" * 200,
+        },
+    )
+    app_b, _ = _make_app(
+        tmp_path,
+        "mt_app_b",
+        files={
+            BUILD_MANIFEST_FILENAME: _make_member_manifest("brand_b", "VOICE"),
+            "agents/a1/instruction.txt": "Thread B\n" * 200,
+        },
+    )
+    out_zip = tmp_path / "shared_mt/app.zip"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [
+            pool.submit(_package_worker, app_a, out_zip, 10),
+            pool.submit(_package_worker, app_b, out_zip, 10),
+        ]
+        for fut in futs:
+            fut.result()
+
+    _assert_zip_and_descriptor_consistent(out_zip)
+
+
+def test_package_repackaging_readonly_outputs_preserves_0444_mode(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "ro_output_app",
+        files={"agents/a1/instruction.txt": "Hello v1\n"},
+    )
+    out_zip = tmp_path / "dist/app.zip"
+    desc_path = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    package_app_archive(app_dir, out_zip)
+
+    (app_dir / "agents/a1/instruction.txt").write_text(
+        "Hello v2\n", encoding="utf-8"
+    )
+    out_zip.chmod(0o444)
+    desc_path.chmod(0o444)
+    try:
+        package_app_archive(app_dir, out_zip)
+        assert stat.S_IMODE(out_zip.stat().st_mode) == 0o444
+        assert stat.S_IMODE(desc_path.stat().st_mode) == 0o444
+        assert _zip_text(out_zip, "agents/a1/instruction.txt") == "Hello v2\n"
+        desc = ArtifactDescriptor.load_json(desc_path)
+        assert (
+            desc.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
+        )
+    finally:
+        out_zip.chmod(0o644)
+        desc_path.chmod(0o644)
+
+
+@pytest.mark.parametrize(
+    "inline_stmt",
+    [
+        "del state.py",
+        "return state.py",
+        "assert state.py",
+        "raise err.py",
+        "yield state.py",
+        "await state.py",
+    ],
+    ids=["del", "return", "assert", "raise", "yield", "await"],
+)
+def test_package_treats_valid_python_statements_as_inline_code(
+    tmp_path: Path, inline_stmt: str
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "ast_inline_app",
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": inline_stmt}],
+                }
+            )
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "ast_inline.zip")
+    assert "agents/root/root.json" in _zip_names(out_zip)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock",
+)
+def test_package_publish_lock_fallback_and_symlink_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "lock_fallback_app",
+        files={"agents/a1/instruction.txt": "Hello\n"},
+    )
+    clean_tmp = tmp_path / "clean_tmp"
+    clean_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(clean_tmp))
+
+    # Normal POSIX publish locks output_zip.parent directly: no .lock files.
+    out_zip = tmp_path / "dist/app.zip"
+    package_app_archive(app_dir, out_zip)
+    assert out_zip.is_file()
+    assert list(out_zip.parent.glob("*.lock")) == []
+    assert list(clean_tmp.rglob("*.lock")) == []
+
+    # Simulated NFS/SMB EBADF on directory flock falls back to sibling lock.
+    real_fcntl = artifact_lock_mod._fcntl
+    assert real_fcntl is not None
+    failed_once = False
+
+    def _ebadf_on_dir_flock(fd: int, op: int) -> None:
+        nonlocal failed_once
+        if op == real_fcntl.LOCK_EX and not failed_once:
+            failed_once = True
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        real_fcntl.flock(fd, op)
+
+    monkeypatch.setattr(
+        artifact_lock_mod,
+        "_fcntl",
+        SimpleNamespace(
+            LOCK_EX=real_fcntl.LOCK_EX,
+            LOCK_UN=real_fcntl.LOCK_UN,
+            flock=_ebadf_on_dir_flock,
+        ),
+    )
+    out_zip2 = tmp_path / "dist2/app.zip"
+    package_app_archive(app_dir, out_zip2)
+    assert failed_once
+    assert out_zip2.is_file()
+    lock_file = out_zip2.with_name(f".{out_zip2.name}.lock")
+    assert lock_file.is_file()
+
+    # Fallback refuses to follow a dangling symlink planted at .app.zip.lock.
+    victim = tmp_path / "should_not_be_created.txt"
+    lock_file.unlink()
+    lock_file.symlink_to(victim)
+    failed_once = False
+    with pytest.raises(OSError, match=r"(?i)symbolic link|symlink|loop"):
+        package_app_archive(app_dir, out_zip2)
+    assert not victim.exists()
+
+
+def test_package_stages_special_char_and_versioned_callback_paths(
+    tmp_path: Path,
+) -> None:
+    callback_paths = (
+        "callbacks/team's_hook.py",
+        "callbacks/my-hook.py",
+        "callbacks/2/hook.py",
+        "callbacks/hook (1).py",
+        "callbacks/hook (v2).py",
+        "callbacks/1.0/hook.py",
+        "callbacks/a+b.py",
+        "callbacks/-hook.py",
+        "callbacks/True/hook.py",
+        "callbacks/None/hook.py",
+    )
+    app_dir, _ = _make_app(
+        tmp_path,
+        "special_versioned_cb_app",
+        files={
+            **{p: "def hook(ctx):\n    return None\n" for p in callback_paths},
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [
+                        {"pythonCode": p} for p in callback_paths
+                    ],
+                }
+            ),
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "special_ver_cb.zip")
+    names = set(_zip_names(out_zip))
+    for path_ref in callback_paths:
+        assert path_ref in names
+
+
+@pytest.mark.parametrize(
+    "missing_ref",
+    [
+        "callbacks/team's_missing.py",
+        "callbacks/missing.py",
+        "callbacks/my-missing.py",
+        "callbacks/hook (1).py",
+        "callbacks/a+b.py",
+        "callbacks/1.0/missing.py",
+    ],
+    ids=[
+        "apostrophe",
+        "plain",
+        "hyphen",
+        "parenthesized",
+        "plus",
+        "versioned_dir",
+    ],
+)
+def test_package_rejects_missing_callback_paths(
+    tmp_path: Path, missing_ref: str
+) -> None:
+    missing_app, _ = _make_app(
+        tmp_path,
+        "missing_cb_app",
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": missing_ref}],
+                }
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="not found"):
+        package_app_archive(missing_app, tmp_path / "missing_cb.zip")
+
+
+def test_package_treats_spaced_subtraction_expr_as_inline_python_code(
+    tmp_path: Path,
+) -> None:
+    app_dir, _ = _make_app(
+        tmp_path,
+        "spaced_sub_inline_app",
+        files={
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": "x - y.py"}],
+                }
+            )
+        },
+    )
+    out_zip = package_app_archive(app_dir, tmp_path / "spaced_sub.zip")
+    assert "agents/root/root.json" in _zip_names(out_zip)
+
+
+def test_package_stages_callback_with_hash(tmp_path: Path) -> None:
+    cb_path = "callbacks/notify#v2.py"
+    app_dir, _ = _make_app(
+        tmp_path,
+        "hash_cb_app",
+        files={
+            cb_path: "def hook(ctx):\n    return None\n",
+            "agents/root/root.json": json.dumps(
+                {
+                    "displayName": "root",
+                    "beforeAgentCallbacks": [{"pythonCode": cb_path}],
+                }
+            ),
+        },
+    )
+    archive = package_app_archive(app_dir, tmp_path / "hash_cb.zip")
+    assert cb_path in _zip_names(archive)
 
 
 def _install_publish_serialization_hooks(
-    monkeypatch: pytest.MonkeyPatch, role: threading.local, events: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    role: threading.local,
+    events: list[str],
+    out_zip: Path,
+    desc_path: Path,
 ) -> tuple[threading.Event, threading.Event, threading.Event, threading.Event]:
     t1_wrote, allow_t1 = threading.Event(), threading.Event()
     t2_wait, t2_in_zip = threading.Event(), threading.Event()
+    zip_resolved = out_zip.resolve()
+    desc_resolved = desc_path.resolve()
     orig_lock = packaging_mod.artifact_lock
-    orig_zip = packaging_mod._write_deterministic_zip
-    orig_desc = packaging_mod._write_artifact_descriptor
+    real_replace = os.replace
 
     @contextlib.contextmanager
     def _wrapped_lock(
@@ -1098,28 +2129,26 @@ def _install_publish_serialization_hooks(
         with orig_lock(zip_path, *related):
             yield
 
-    def _wrapped_zip(target: Path, temp_dir: Path, prefix: Any) -> str:
+    def _wrapped_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
         tag = getattr(role, "name", "")
-        if tag == "t2":
-            t2_in_zip.set()
-        events.append(f"{tag}_zip")
-        sha = orig_zip(target, temp_dir, prefix)
-        if tag == "t1":
-            t1_wrote.set()
-            assert allow_t1.wait(timeout=5.0)
-        return sha
-
-    def _wrapped_desc(
-        d_path: Path, sha: str, member: MemberSpec | None, m_sha: str
-    ) -> Path:
-        events.append(f"{getattr(role, 'name', '')}_desc")
-        return orig_desc(d_path, sha, member, m_sha)
+        dst_path = Path(dst)
+        if dst_path == zip_resolved:
+            if tag == "t2":
+                t2_in_zip.set()
+            events.append(f"{tag}_zip")
+            real_replace(src, dst)
+            if tag == "t1":
+                t1_wrote.set()
+                assert allow_t1.wait(timeout=5.0)
+            return
+        if dst_path == desc_resolved:
+            events.append(f"{tag}_desc")
+        real_replace(src, dst)
 
     monkeypatch.setattr(packaging_mod, "artifact_lock", _wrapped_lock)
-    monkeypatch.setattr(packaging_mod, "_write_deterministic_zip", _wrapped_zip)
-    monkeypatch.setattr(
-        packaging_mod, "_write_artifact_descriptor", _wrapped_desc
-    )
+    monkeypatch.setattr(os, "replace", _wrapped_replace)
     return t1_wrote, allow_t1, t2_wait, t2_in_zip
 
 
@@ -1133,7 +2162,9 @@ def test_package_concurrent_calls_serialize_publish_atomically(
 
     role, events = threading.local(), []
     t1_wrote, allow_t1, t2_wait, t2_in_zip = (
-        _install_publish_serialization_hooks(monkeypatch, role, events)
+        _install_publish_serialization_hooks(
+            monkeypatch, role, events, out_zip, desc_path
+        )
     )
 
     def _run(tag: str, src: Path) -> Path:

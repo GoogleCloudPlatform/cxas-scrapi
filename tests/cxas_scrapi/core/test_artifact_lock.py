@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import errno
 import multiprocessing
 import os
+import stat
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -280,3 +283,141 @@ def test_artifact_lock_raises_when_parent_is_regular_file(
     blocker.write_text("x", encoding="utf-8")
     with pytest.raises(FileExistsError), artifact_lock(blocker / "app.zip"):
         pass
+
+
+def _patch_dir_flock_error(monkeypatch: pytest.MonkeyPatch, err_no: int) -> Any:
+    real_fcntl = artifact_lock_mod._fcntl
+    assert real_fcntl is not None
+
+    def _flock(fd: int, op: int) -> None:
+        if op == real_fcntl.LOCK_EX and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(err_no, os.strerror(err_no))
+        real_fcntl.flock(fd, op)
+
+    monkeypatch.setattr(
+        artifact_lock_mod,
+        "_fcntl",
+        SimpleNamespace(
+            LOCK_EX=real_fcntl.LOCK_EX,
+            LOCK_UN=real_fcntl.LOCK_UN,
+            flock=_flock,
+        ),
+    )
+    return real_fcntl
+
+
+def _try_nonblocking_file_flock(lock_file: Path, real_fcntl: Any) -> bool:
+    fd = os.open(lock_file, os.O_RDWR)
+    try:
+        real_fcntl.flock(fd, real_fcntl.LOCK_EX | real_fcntl.LOCK_NB)
+        real_fcntl.flock(fd, real_fcntl.LOCK_UN)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock fallback test",
+)
+@pytest.mark.parametrize(
+    "fallback_errno",
+    [errno.EBADF, errno.ENOLCK, errno.EOPNOTSUPP],
+    ids=["ebadf", "enolck", "eopnotsupp"],
+)
+def test_artifact_lock_posix_dir_flock_fallback_on_fallback_errnos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback_errno: int
+) -> None:
+    real_fcntl = _patch_dir_flock_error(monkeypatch, fallback_errno)
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    zip_path = artifact_dir / "app.zip"
+    lock_file = artifact_dir / ".app.zip.lock"
+
+    with artifact_lock(zip_path):
+        assert lock_file.is_file()
+        assert stat.S_IMODE(lock_file.stat().st_mode) & 0o077 == 0
+        assert not _try_nonblocking_file_flock(lock_file, real_fcntl)
+    assert _try_nonblocking_file_flock(lock_file, real_fcntl)
+
+    victim = tmp_path / "victim.txt"
+    lock_file.unlink()
+    lock_file.symlink_to(victim)
+    with (
+        pytest.raises(OSError, match=r"(?i)symbolic link|symlink|loop"),
+        artifact_lock(zip_path),
+    ):
+        pass
+    assert not victim.exists()
+
+    _patch_dir_flock_error(monkeypatch, errno.EACCES)
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    with (
+        pytest.raises(PermissionError) as exc_info,
+        artifact_lock(other_dir / "app.zip"),
+    ):
+        pass
+    assert exc_info.value.errno == errno.EACCES
+    assert list(other_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock fallback test",
+)
+def test_artifact_lock_body_ebadf_does_not_trigger_fallback(
+    tmp_path: Path,
+) -> None:
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    zip_path = artifact_dir / "app.zip"
+
+    with (
+        pytest.raises(OSError, match="body error") as exc_info,
+        artifact_lock(zip_path),
+    ):
+        raise OSError(errno.EBADF, "body error")
+
+    assert exc_info.value.errno == errno.EBADF
+    assert list(artifact_dir.iterdir()) == []
+    assert _try_nonblocking_dir_flock(artifact_dir)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock fallback test",
+)
+@pytest.mark.parametrize(
+    "same_dir", [False, True], ids=["cross_dir", "same_dir"]
+)
+def test_artifact_lock_posix_fallback_on_symlinked_archive_uses_target_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_dir: bool
+) -> None:
+    real_fcntl = _patch_dir_flock_error(monkeypatch, errno.EBADF)
+    link_dir = tmp_path / "dir_a"
+    link_dir.mkdir()
+    target_dir = link_dir if same_dir else (tmp_path / "other_dir")
+    target_dir.mkdir(exist_ok=True)
+    target = target_dir / "release.zip"
+    target.write_bytes(b"zip")
+    symlink_zip = link_dir / "latest.zip"
+    symlink_zip.symlink_to(target)
+
+    target_lock = target_dir / ".release.zip.lock"
+    link_lock = link_dir / ".latest.zip.lock"
+    with artifact_lock(symlink_zip):
+        assert target_lock.is_file()
+        assert not _try_nonblocking_file_flock(target_lock, real_fcntl)
+        if same_dir:
+            assert not link_lock.exists()
+        else:
+            assert link_lock.is_file()
+            assert not _try_nonblocking_file_flock(link_lock, real_fcntl)
+            assert not (target_dir / ".latest.zip.lock").exists()
+
+    assert _try_nonblocking_file_flock(target_lock, real_fcntl)
+    if not same_dir:
+        assert _try_nonblocking_file_flock(link_lock, real_fcntl)
