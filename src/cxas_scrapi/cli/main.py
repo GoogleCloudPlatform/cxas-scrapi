@@ -1944,7 +1944,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     e2e_group.add_argument(
-        "--target",
+        "--profile",
         choices=["standard", "direct", "custom"],
         default="standard",
         help=(
