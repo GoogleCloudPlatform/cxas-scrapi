@@ -1777,15 +1777,18 @@ class BidiInteractiveSession:
             if variables:
                 audio_payload["variables"] = variables
             return [{"audio": audio_payload}]
-        elif text.startswith("event:"):
-            event_name = text[len("event:") :].strip()
+
+        stripped = text.strip()
+        lowered = stripped.lower()
+        if lowered.startswith("event:"):
+            event_name = stripped[len("event:") :].strip()
             items: list[dict[str, Any]] = []
             if variables:
                 items.append({"variables": variables})
             items.append({"event": {"event": event_name}})
             return items
-        elif text.startswith("dtmf:"):
-            dtmf_digits = text[len("dtmf:") :].strip()
+        elif lowered.startswith("dtmf:"):
+            dtmf_digits = stripped[len("dtmf:") :].strip()
             items = []
             if variables:
                 items.append({"variables": variables})

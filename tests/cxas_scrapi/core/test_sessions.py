@@ -1610,3 +1610,66 @@ def test_bidi_session_handler_run_rejects_invalid_config(
     assert session.handler.ws_app is None
     assert session.wst is None
     mock_thread.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_item"),
+    [
+        ("EVENT:WELCOME", {"event": {"event": "WELCOME"}}),
+        ("  Event: Custom_Event  ", {"event": {"event": "Custom_Event"}}),
+        ("DTMF:1", {"dtmf": "1"}),
+        ("  Dtmf: 12#* ", {"dtmf": "12#*"}),
+    ],
+    ids=[
+        "upper_event",
+        "mixed_event_whitespace",
+        "upper_dtmf",
+        "mixed_dtmf_whitespace",
+    ],
+)
+@patch("cxas_scrapi.core.sessions.AudioTransformer")
+def test_prepare_turn_input_directive_casing_and_whitespace(
+    mock_audio_transformer_cls: typing.Any,
+    raw_text: str,
+    expected_item: dict[str, typing.Any],
+) -> None:
+    """event:/dtmf: prefixes match case-insensitively with whitespace trimmed."""
+    mock_client = MagicMock(location="us", token="fake", rate_limiter=None)
+    session = BidiInteractiveSession(
+        sessions_client=mock_client,
+        session_id="s1",
+        config={"session": "s1"},
+    )
+
+    items = session._prepare_turn_input(raw_text, variables={"k": "v"})
+
+    assert items == [{"variables": {"k": "v"}}, expected_item]
+    mock_audio_transformer_cls.assert_not_called()
+
+
+@patch("cxas_scrapi.core.sessions.AudioTransformer")
+def test_prepare_turn_input_preserves_spoken_text_for_tts(
+    mock_audio_transformer_cls: typing.Any,
+) -> None:
+    """Non-directive utterances still pass unmodified text to TTS."""
+    mock_transformer = mock_audio_transformer_cls.return_value
+    mock_transformer.text_to_speech_bytes.return_value = {
+        "audio_bytes": b"pcm",
+        "text": "  hello there  ",
+    }
+    mock_client = MagicMock(
+        location="us", token="fake", rate_limiter=None, project_id="p"
+    )
+    session = BidiInteractiveSession(
+        sessions_client=mock_client,
+        session_id="s1",
+        config={"session": "s1"},
+    )
+
+    items = session._prepare_turn_input("  hello there  ")
+
+    assert items == [{"audio": {"audio": b"pcm", "text": "  hello there  "}}]
+    assert (
+        mock_transformer.text_to_speech_bytes.call_args.kwargs["text"]
+        == "  hello there  "
+    )
