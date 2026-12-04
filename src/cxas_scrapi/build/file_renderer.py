@@ -410,7 +410,8 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     has_pruning = bool(
         ctx.renderer.disabled_agents or ctx.renderer.disabled_tools
     )
-    needs_render = has_conditional_markers(text) or "@@" in text
+    # Double-quoted YAML scalars can spell template markers using escapes.
+    needs_render = has_conditional_markers(text) or "@@" in text or "\\" in text
     if not any((needs_render, is_app, has_pruning)):
         parsed = read_yaml_text(path, text)
         if MODALITY_KIND in text:

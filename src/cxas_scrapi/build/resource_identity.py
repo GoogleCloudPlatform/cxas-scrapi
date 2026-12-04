@@ -660,15 +660,15 @@ def record_expected_identity_if_dynamic(
     renderer: BuildRenderer,
     expected_resource_ids: dict[Path, ResourceIdentity],
 ) -> None:
-    """Validate dynamic conditionals on unpruned resources and record ID."""
-    if rel_path in expected_resource_ids or not has_conditional_markers(
-        raw_text
-    ):
+    """Validate dynamic conditionals (raw or escaped) and record ID."""
+    if rel_path in expected_resource_ids:
         return
-    col = _resource_collection(rel_path)
-    if col is None or not any(
+    if (col := _resource_collection(rel_path)) is None:
+        return
+    has_dyn = has_conditional_markers(raw_text) and any(
         m.group(2) in DYNAMIC_COND_KINDS for m in TAG_RE.finditer(raw_text)
-    ):
+    )
+    if not has_dyn and "\\" not in raw_text:
         return
     prelim = replace(renderer, allow_resource_conditionals=False)
     res = read_entry_identities(path, prelim, col, allow_token_error=False)

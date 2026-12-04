@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from cxas_scrapi.build.builder import BuildError, build_all
+from cxas_scrapi.build.template_engine import ConditionalSyntaxError
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     BuildManifest,
@@ -1736,6 +1737,11 @@ def test_duplicate_flat_agent_stems_fail_pruned(tmp_path: Path) -> None:
     ("rel_path", "content", "match"),
     [
         (
+            f"{_DEF_DIR}/default_agent.yaml",
+            r'instruction: "\u007b@startModali\u0074y_AUDIO}"',
+            "Unbalanced modality tags",
+        ),
+        (
             _DEF_AGENT,
             '{"displayName":"default_agent","instruction":"{@startModality_AUDIO}\\nUnclosed\\n"}',
             "Unbalanced modality tags",
@@ -1827,3 +1833,32 @@ def test_environment_json_emits_stale_pruned_mention_warnings(
     rep = ws.build("out_env_mentions", ch=_VOICE)
     assert any("environment.json" in w and _DIS_A in w for w in rep.warnings)
     assert any("environment.json" in w and _DIS_T in w for w in rep.warnings)
+
+
+def test_escaped_yaml_token_renders_in_agent_instruction(
+    tmp_path: Path,
+) -> None:
+    ws, p = _ws(tmp_path), f"{_DEF_DIR}/default_agent.yaml"
+    raw = 'displayName: rx\npattern: "\\\\d+"\n'
+    (ws.core / _DEF_AGENT).unlink()
+    ws.w(p, r'instruction: "\u0040\u0040build.channel\u0040\u0040"')
+    ws.w("tools/rx/rx.yaml", raw)
+    ws.w("agents/l/l.json", r'["\n"]')
+    ws.w("agents/ly/ly.yaml", '- "\\n"\n')
+    ws.w("agents/s/s.json", r'{"openapi":"3.0.0","info":{"title":"a\nb"}}')
+    ws.w("agents/sy/sy.yaml", 'openapi: "3.0.0"\ninfo: {title: "a\\nb"}\n')
+    out = ws.build("out_escaped_token", ch=_DIGITAL).out_dir
+    assert _ry(out / p)["instruction"] == _DIGITAL
+    assert (out / "tools/rx/rx.yaml").read_text("utf-8") == raw
+    assert _prov(out, "tools/rx/rx.yaml") == {ProvenanceKind.VERBATIM}
+
+
+@pytest.mark.parametrize("ext", [".json", ".yaml"])
+def test_escaped_dynamic_cond_unpruned(tmp_path: Path, ext: str) -> None:
+    ws = _ws(tmp_path)
+    tag = r"\u007b@startAgentEnabled_foo\u007dX\u007b@endAgentEnabled_foo\u007d"
+    tpl = '{{"displayName":"{}"}}' if ext == ".json" else 'displayName: "{}"'
+    ws.w(f"agents/esc/esc{ext}", tpl.format(tag))
+    with pytest.raises(BuildError, match=_AID_ERR) as ei:
+        ws.build("out_escaped_dyn", ch=_DIGITAL)
+    assert isinstance(ei.value.__cause__, ConditionalSyntaxError)
