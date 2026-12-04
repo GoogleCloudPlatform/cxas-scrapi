@@ -231,3 +231,68 @@ def test_watch_mode_detects_file_save_and_applies_patch(
         writer.join(timeout=2.0)
 
     assert backend.agent.instruction == "Live hot-reloaded via cxas watch!"
+
+
+def _patch_args(workspace: Path, *extra: str) -> object:
+    return cli_main.get_parser().parse_args(
+        [
+            "push",
+            "--patch",
+            "--app-dir",
+            str(workspace),
+            "--to",
+            APP_NAME,
+            *extra,
+        ]
+    )
+
+
+def _edit_billing(workspace: Path) -> None:
+    (workspace / "agents" / "billing_agent" / "instruction.txt").write_text(
+        "Hot-patched billing prompt via cxas CLI!", encoding="utf-8"
+    )
+
+
+def test_cxas_push_patch_refuses_protected_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K2: --patch against a protected target needs --allow-protected/CI."""
+    import yaml  # noqa: PLC0415
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    (tmp_path / ".git").mkdir()
+    targets = tmp_path / ".cxas" / "targets"
+    targets.mkdir(parents=True)
+    (targets / "qa.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "demo-proj",
+                    "location": "us-central1",
+                    "app_id": "support-app",
+                },
+                "protected": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "agent_dir_root").mkdir()
+    workspace = _setup_cli_workspace(tmp_path / "agent_dir_root")
+    _edit_billing(workspace)
+    monkeypatch.chdir(tmp_path)
+    backend = _CliFakeBackend()
+    args = _patch_args(workspace, "--target", "qa")
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(_CliClientAdapter(backend), APP_NAME),
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        args.func(args)
+    assert excinfo.value.code == 1
+    assert "protected" in capsys.readouterr().err
+    assert backend.agent.instruction == "Original billing instruction."
