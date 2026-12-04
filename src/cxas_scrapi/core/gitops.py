@@ -542,10 +542,18 @@ def _render_gitlab_ci(
     promote_job = ""
     if model == "branches":
         promote_job = """
+# Runs from a pipeline schedule with variable CXAS_JOB=promote. Needs git
+# (fetch) and glab (open the MR), which python:3.11-slim lacks. glab reads a
+# masked GITLAB_TOKEN CI/CD variable (project access token, `api` scope).
 promote-dev-to-qa:
   stage: release
+  image: alpine:3.20
+  variables:
+    GIT_DEPTH: "0"
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CXAS_JOB == "promote"'
+  before_script:
+    - apk add --no-cache bash git glab
   script:
     - bash scripts/promote.sh dev qa
 """
@@ -680,11 +688,12 @@ release_prod:
       --on-console-diff=fail
     - cxas deployments promote --target prod --version "$CI_COMMIT_TAG"
 {promote_job}
+# Runs from a pipeline schedule with variable CXAS_JOB=cleanup.
 nightly_workspace_cleanup:
   stage: cleanup
   <<: *install_cxas
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CXAS_JOB == "cleanup"'
   script:
     - >
       cxas workspace cleanup

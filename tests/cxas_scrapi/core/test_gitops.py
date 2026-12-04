@@ -179,6 +179,9 @@ def test_scaffold_gitops_repo_gitlab_provider(
     assert "release_qa" in gl_data
     assert "release_prod" in gl_data
     assert "nightly_workspace_cleanup" in gl_data
+    assert gl_data["nightly_workspace_cleanup"]["rules"] == [
+        {"if": '$CI_PIPELINE_SOURCE == "schedule" && $CXAS_JOB == "cleanup"'}
+    ]
     raw_gl = (tmp_path / ".gitlab-ci.yml").read_text(encoding="utf-8")
     assert "ENV_DEV_JSON" in raw_gl
     assert "ENV_QA_JSON" in raw_gl
@@ -355,7 +358,20 @@ def test_scaffold_gitops_repo_branches_model_all_providers(
     )
     assert "mr-title-lint" in gl_data
     assert "promote-dev-to-qa" in gl_data
-    assert gl_data["promote-dev-to-qa"]["stage"] == "release"
+    promote = gl_data["promote-dev-to-qa"]
+    assert promote["stage"] == "release"
+    assert promote["rules"] == [
+        {"if": '$CI_PIPELINE_SOURCE == "schedule" && $CXAS_JOB == "promote"'}
+    ]
+    assert "python" not in promote["image"]
+    assert any(
+        "git" in cmd and "glab" in cmd for cmd in promote["before_script"]
+    )
+    assert promote["variables"]["GIT_DEPTH"] == "0"
+    assert (
+        gl_data["nightly_workspace_cleanup"]["rules"][0]["if"]
+        != promote["rules"][0]["if"]
+    )
 
     # 3. SSM / Cloud Build
     ssm_dir = tmp_path / "ssm"
