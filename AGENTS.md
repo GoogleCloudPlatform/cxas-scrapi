@@ -41,6 +41,7 @@ This workspace provides several specialized AI skills to assist with development
 - **`cxas-configurable-dashboards`**: Author, validate, and manage CCAI Insights Configurable Dashboards declaratively via YAML, Vega-Lite specs, and SQL metrics queries.
 - **`cxas-self-steering-agent`**: Builds and refactors self-steering CXAS conversational agents with one root agent, Jinja progressive disclosure (`open_playbook` and `load_task`, dynamic tool hiding), and deterministic actions (`set_next_agent_actions`).
 - **`cxas-sim-eval`**: A utility skill for converting CXAS golden evaluations to SCRAPI SimulationEvals test cases.
+- **`cxas-vector-steering`**: Opt-in two-tower hybrid semantic vector intent routing skill for large-catalog (`50–500+` intents) CXAS/CES and Google ADK agents — pairs stateless Cloud Run Functions + Vertex AI Vector Search with `before_model_callback` fast-routing (`--routing-mode auto`), calibrated ambiguity gating, multi-tenant isolation, offline threshold calibration, and strict `update_intent` allowlist validation (complements `cxas-self-steering-agent`, which remains preferred for `<40` tasks with zero external GCP infra).
 
 ## CLI Features
 
