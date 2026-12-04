@@ -34,6 +34,7 @@ import yaml
 
 from cxas_scrapi.collab.drift import (
     DriftDetectedError,
+    changes_since_creation,
     check_drift,
     record_last_push,
 )
@@ -260,9 +261,23 @@ def app_pull(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
+    # Default to the target's app_dir (like push / workspace up / llm-lint)
+    # so tracked base values for overridden keys are found and preserved.
+    target_dir = getattr(args, "target_dir", None)
+    app_dir_name = getattr(args, "app_dir_name", None)
+    if (
+        target_dir is None
+        and app_dir_name is None
+        and profile is not None
+        and profile.app_dir is not None
+    ):
+        target_dir = str(profile.app_dir.parent)
+        app_dir_name = profile.app_dir.name
+    target_dir = target_dir or "."
+
     branch_name = getattr(args, "branch", None)
     if branch_name:
-        _prepare_pull_branch(branch_name, cwd=args.target_dir)
+        _prepare_pull_branch(branch_name, cwd=target_dir)
 
     print(f"Pulling app: {app_identifier}")
 
@@ -281,10 +296,10 @@ def app_pull(args: argparse.Namespace) -> None:
     _app_pull(
         apps_client,
         app_name,
-        args.target_dir,
+        target_dir,
         getattr(args, "overwrite", False),
         app_version=app_version,
-        app_dir_name=getattr(args, "app_dir_name", None),
+        app_dir_name=app_dir_name,
         profile=profile,
         accept_target_overrides=getattr(args, "accept_target_overrides", False),
     )
@@ -585,7 +600,7 @@ def _app_pull(
             if restored_keys:
                 print(
                     "Warning: Preserved tracked base value(s) for "
-                    f"profile-overridden key(s): {', '.join(restored_keys)}. "
+                    f"target-overridden key(s): {', '.join(restored_keys)}. "
                     "Pass --accept-target-overrides to overwrite them with "
                     "remote values.",
                     file=sys.stderr,
@@ -629,11 +644,47 @@ def app_push(args: argparse.Namespace) -> str | None:
             args.location = profile.target.location
 
     if getattr(args, "patch", False):
-        from cxas_scrapi.cli.hot_patch_cli import (
-            run_hot_patch_cli,  # noqa: PLC0415
+        from cxas_scrapi.cli.hot_patch_cli import (  # noqa: PLC0415
+            resolve_patch_target,
+            run_hot_patch_cli,
         )
 
-        return run_hot_patch_cli(args)
+        if getattr(args, "dry_run", False):
+            return run_hot_patch_cli(args)
+
+        # --patch mutates CES too: apply the same protected, lock and
+        # console-diff gates as a full push before hot-patching.
+        try:
+            guard_protected_mutation(
+                profile,
+                command="push",
+                allow_protected=getattr(args, "allow_protected", False),
+            )
+        except ProfileError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        scoped_client, patch_app_name = resolve_patch_target(args)
+        parts = patch_app_name.split("/")
+        gate_apps = Apps(project_id=parts[1], location=parts[3])
+        caller = current_user()
+        existing_meta, is_natively_locked, active_lock = (
+            _safe_existing_app_state(gate_apps, patch_app_name)
+        )
+        _enforce_push_gates(
+            target_app_name=patch_app_name,
+            meta_store=AppMetadataStore(
+                patch_app_name, apps=gate_apps, user=caller
+            ),
+            existing_meta=existing_meta,
+            is_natively_locked=is_natively_locked,
+            active_lock=active_lock,
+            caller=caller,
+            with_lock=False,  # --patch has no unlock/re-lock lease.
+            on_console_diff=getattr(args, "on_console_diff", None) or "warn",
+        )
+        return run_hot_patch_cli(
+            args, apps_client=scoped_client, target_app_name=patch_app_name
+        )
 
     target_app = getattr(args, "to", None)
     app_name_arg = getattr(args, "app_name", None)
@@ -853,6 +904,82 @@ def _atomic_push_lock(
             meta_store._relock_best_effort()
 
 
+def _enforce_push_gates(
+    *,
+    target_app_name: str | None,
+    meta_store: AppMetadataStore | None,
+    existing_meta: Mapping[str, str],
+    is_natively_locked: bool,
+    active_lock: dict[str, Any] | None,
+    caller: str,
+    with_lock: bool,
+    on_console_diff: str,
+) -> None:
+    """Lock and console-diff gates shared by full and ``--patch`` pushes."""
+    # 1. Enforce foreign edit lock (never overridden even by --force).
+    if active_lock and active_lock.get("by") != caller:
+        err = LockHeldError(active_lock)
+        print(f"Error: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    if (
+        target_app_name
+        and is_natively_locked
+        and not with_lock
+        and not (active_lock and active_lock.get("by") == caller)
+    ):
+        print(
+            f"Error: App '{target_app_name}' is natively locked. "
+            "Pass --with-lock to atomically unlock/push/re-lock, or run "
+            "`cxas app-unlock` first.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # 2. Stateless CES-side drift gate against cxas.last_push. Without a
+    # baseline, --on-console-diff=fail still checks for edits since the app
+    # was created, so a never-pushed app cannot silently lose Console edits.
+    has_baseline = f"{METADATA_PREFIX}last_push" in existing_meta
+    if (
+        target_app_name
+        and meta_store is not None
+        and on_console_diff != "overwrite"
+        and (has_baseline or on_console_diff == "fail")
+    ):
+        try:
+            drift_report = (
+                check_drift(target_app_name, store=meta_store)
+                if has_baseline
+                else changes_since_creation(target_app_name)
+            )
+        except Exception as drift_err:  # noqa: BLE001
+            if on_console_diff == "fail":
+                print(
+                    f"Error: Console-diff check failed on {target_app_name}: "
+                    f"{drift_err}. Refusing to push with "
+                    "--on-console-diff=fail; fix the error or re-run with "
+                    "--on-console-diff=overwrite.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(
+                f"Warning: Console-diff check skipped: {drift_err}",
+                file=sys.stderr,
+            )
+            drift_report = None
+        if drift_report is not None and (
+            drift_report.has_drift
+            or (not drift_report.has_baseline and drift_report.entries)
+        ):
+            if on_console_diff == "fail":
+                print(
+                    f"Error: {DriftDetectedError(drift_report)}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(f"Warning: {drift_report.format_summary()}", file=sys.stderr)
+
+
 def _app_push(
     app_dir: str,
     apps_client: Apps = None,
@@ -886,46 +1013,16 @@ def _app_push(
         else None
     )
 
-    # 1. Enforce foreign edit lock (never overridden even by --force).
-    if active_lock and active_lock.get("by") != caller:
-        err = LockHeldError(active_lock)
-        print(f"Error: {err}", file=sys.stderr)
-        sys.exit(1)
-
-    if (
-        target_app_name
-        and is_natively_locked
-        and not with_lock
-        and not (active_lock and active_lock.get("by") == caller)
-    ):
-        print(
-            f"Error: App '{target_app_name}' is natively locked. "
-            "Pass --with-lock to atomically unlock/push/re-lock, or run "
-            "`cxas app-unlock` first.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    # 2. Stateless CES-side drift gate against cxas.last_push.
-    if (
-        target_app_name
-        and meta_store is not None
-        and on_console_diff != "overwrite"
-        and f"{METADATA_PREFIX}last_push" in existing_meta
-    ):
-        try:
-            drift_report = check_drift(target_app_name, store=meta_store)
-        except Exception as drift_err:  # noqa: BLE001
-            logger.debug("Drift check skipped: %s", drift_err)
-            drift_report = None
-        if drift_report is not None and drift_report.has_drift:
-            if on_console_diff == "fail":
-                print(
-                    f"Error: {DriftDetectedError(drift_report)}",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            print(f"Warning: {drift_report.format_summary()}", file=sys.stderr)
+    _enforce_push_gates(
+        target_app_name=target_app_name,
+        meta_store=meta_store,
+        existing_meta=existing_meta,
+        is_natively_locked=is_natively_locked,
+        active_lock=active_lock,
+        caller=caller,
+        with_lock=with_lock,
+        on_console_diff=on_console_diff,
+    )
 
     # 3. Pre-check --fail-if-version-exists before mutating CES.
     if (
@@ -1008,7 +1105,7 @@ def _app_push(
             print_profile_warnings(overlay_warnings)
             if staged_cfg is not None:
                 print(
-                    f"Applied profile '{profile.name}' overrides to staged "
+                    f"Applied target '{profile.name}' overrides to staged "
                     f"{staged_cfg.name}"
                 )
 

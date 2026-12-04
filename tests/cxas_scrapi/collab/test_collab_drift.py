@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from cxas_scrapi.collab.drift import (
+    changes_since_creation,
     check_drift,
     is_drift_entry,
     record_last_push,
@@ -154,3 +155,63 @@ def test_record_last_push_writes_max_seq() -> None:
     store.set_last_push.assert_called_once_with(
         seq=15, git_sha="1234567", by="alice"
     )
+
+
+def test_changes_since_creation_ignores_app_creation_and_bookkeeping() -> None:
+    cl_client = mock.MagicMock()
+    cl_client.list_changelogs.return_value = [
+        _cl(
+            5,
+            resource_type="App",
+            action="Update",
+            resource=APP_NAME,
+            description="Update App fields: metadata",
+        ),
+        _cl(
+            3,
+            resource_type="AppVersion",
+            action="Create",
+            resource=f"{APP_NAME}/versions/v1",
+            description="Create AppVersion",
+        ),
+        _cl(
+            2,
+            resource_type="App",
+            action="Update",
+            resource=APP_NAME,
+            description="Update App fields: description",
+        ),
+        _cl(
+            1,
+            resource_type="App",
+            action="Create",
+            resource=APP_NAME,
+            description="Create App",
+        ),
+    ]
+
+    report = changes_since_creation(APP_NAME, changelogs=cl_client)
+    assert report.has_baseline is False
+    assert report.has_drift is False
+    assert [e.seq for e in report.entries] == [2]
+    assert report.latest_seq == 5
+    summary = report.format_summary()
+    assert "since the app was created" in summary
+    assert "seq 2" in summary
+    assert "--on-console-diff=overwrite" in summary
+
+
+def test_changes_since_creation_fresh_app_has_no_entries() -> None:
+    cl_client = mock.MagicMock()
+    cl_client.list_changelogs.return_value = [
+        _cl(
+            1,
+            resource_type="App",
+            action="Create",
+            resource=APP_NAME,
+            description="Create App",
+        ),
+    ]
+    report = changes_since_creation(APP_NAME, changelogs=cl_client)
+    assert report.entries == []
+    assert "No cxas.last_push baseline" in report.format_summary()
