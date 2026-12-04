@@ -22,6 +22,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -1639,6 +1640,20 @@ def deployments_update(args: argparse.Namespace) -> None:
     print(f"Deployment updated successfully: {deployment.name}")
 
 
+_VERSION_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+)
+
+
+def _looks_like_version_id(value: str) -> bool:
+    """True for a bare version UUID or a full ``.../versions/<id>`` path."""
+    if not value:
+        return False
+    if value.startswith("projects/") and "/versions/" in value:
+        return True
+    return bool(_VERSION_ID_RE.match(value))
+
+
 def deployments_promote(args: argparse.Namespace) -> None:
     """Promotes app to live traffic."""
     from google.api_core.exceptions import NotFound
@@ -1714,9 +1729,17 @@ def deployments_promote(args: argparse.Namespace) -> None:
                 resolved_ver = Versions(app_name=app_name).resolve_version_name(
                     args.version
                 )
-            except ValueError as e:
-                print(f"Error resolving version '{args.version}': {e}")
-                sys.exit(1)
+            except Exception as e:  # noqa: BLE001
+                if not _looks_like_version_id(args.version):
+                    print(f"Error resolving version '{args.version}': {e}")
+                    sys.exit(1)
+                # Same as before version lookup existed: pass IDs and resource
+                # paths straight through and let the Deployments API validate.
+                print(
+                    f"Warning: could not resolve version '{args.version}' "
+                    f"({e}); using it as given."
+                )
+                resolved_ver = args.version
             kwargs["app_version"] = resolved_ver
         if traffic_split:
             kwargs["traffic_split"] = traffic_split
