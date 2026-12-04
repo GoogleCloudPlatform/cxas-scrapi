@@ -508,3 +508,57 @@ def test_run_end_to_end_builds_config_and_calls_service() -> None:
     assert config_arg.consolidate is True
     assert config_arg.run_stage_3 is True
     assert config_arg.persist_bundle is True
+
+
+@pytest.mark.parametrize(
+    ("profile", "expect_consolidate"),
+    [("direct", False), ("custom", True), ("standard", True)],
+)
+def test_run_end_to_end_honors_parsed_profile_flag(
+    profile: str, expect_consolidate: bool
+) -> None:
+    """`cxas migrate dfcx --run --profile <p>` reaches MigrationConfig.
+
+    Regression: the flag was renamed to ``--target`` while
+    ``run_end_to_end`` still reads ``args.profile``, so every profile
+    silently resolved to ``standard``.
+    """
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    args = get_parser().parse_args(
+        [
+            "migrate",
+            "dfcx",
+            "--run",
+            "--source-agent-id",
+            "projects/p/locations/us/agents/uuid",
+            "--project-id",
+            "p",
+            "--target-name",
+            "my_target",
+            "--profile",
+            profile,
+            "--yes",
+        ]
+    )
+    assert args.profile == profile
+
+    fake_cx_api = MagicMock()
+    fake_cx_api.fetch_full_agent_details.return_value = _make_source()
+    fake_service = MagicMock()
+    fake_service.ir = MagicMock()
+    fake_service.run_migration = AsyncMock(return_value=None)
+
+    with (
+        patch.object(
+            migration_cli, "ConversationalAgentsAPI", return_value=fake_cx_api
+        ),
+        patch.object(
+            migration_cli, "MigrationService", return_value=fake_service
+        ),
+    ):
+        migration_cli.run_end_to_end(args)
+
+    config_arg = fake_service.run_migration.call_args.kwargs["config"]
+    assert config_arg.profile == profile
+    assert config_arg.consolidate is expect_consolidate
