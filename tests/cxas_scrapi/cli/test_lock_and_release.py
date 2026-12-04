@@ -975,3 +975,83 @@ def test_push_drift_check_error_warns_visibly_with_warn(
     err = capsys.readouterr().err
     assert "Console-diff check skipped: 503 UNAVAILABLE" in err
     fake_apps.import_app.assert_called_once()
+
+
+def _unbaselined_apps() -> mock.MagicMock:
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.return_value = types.App(
+        name=APP_NAME, locked=False, metadata={}, etag="e1"
+    )
+    lro = mock.MagicMock()
+    lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
+    fake_apps.import_app.return_value = lro
+    return fake_apps
+
+
+def _changelog(seq: int, action: str, description: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        sequence_number=seq,
+        action=action,
+        resource_type="App",
+        resource=APP_NAME,
+        display_name="test-app",
+        author="console@example.com",
+        description=description,
+        create_time=None,
+    )
+
+
+def test_push_without_baseline_fail_blocks_console_edits_since_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K4: no cxas.last_push + Console edit + fail must not push silently."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir, _ = _baselined_app_dir_and_apps(tmp_path)
+    fake_apps = _unbaselined_apps()
+    cl_client = mock.MagicMock()
+    cl_client.list_changelogs.return_value = [
+        _changelog(2, "Update", "Update App fields: description"),
+        _changelog(1, "Create", "Create App"),
+    ]
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch(
+            "cxas_scrapi.collab.drift._get_changelogs_client",
+            return_value=cl_client,
+        ),
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="fail"))
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "since the app was created" in err
+    assert "Update App fields: description" in err
+    fake_apps.import_app.assert_not_called()
+
+
+def test_push_without_baseline_fail_allows_freshly_created_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """K4: the first push to an unedited new app still works under fail."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir, _ = _baselined_app_dir_and_apps(tmp_path)
+    fake_apps = _unbaselined_apps()
+    cl_client = mock.MagicMock()
+    cl_client.list_changelogs.return_value = [
+        _changelog(1, "Create", "Create App"),
+    ]
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch(
+            "cxas_scrapi.collab.drift._get_changelogs_client",
+            return_value=cl_client,
+        ),
+        mock.patch("cxas_scrapi.cli.app.record_last_push") as mock_rec,
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="fail"))
+    fake_apps.import_app.assert_called_once()
+    mock_rec.assert_called_once()

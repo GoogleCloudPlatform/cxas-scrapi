@@ -86,18 +86,24 @@ class DriftReport:
 
     def format_summary(self) -> str:
         """Render a concise human-readable drift report."""
-        if not self.has_baseline:
+        if not self.has_baseline and not self.entries:
             return f"No cxas.last_push baseline recorded on {self.app_name}."
         if not self.entries:
             return (
                 f"No drift detected on {self.app_name} "
                 f"(baseline seq={self.baseline_seq})."
             )
+        if self.has_baseline:
+            since = (
+                f"since last push (seq {self.baseline_seq}, by "
+                f"{self.baseline_by or 'unknown'}, at "
+                f"{self.baseline_at or 'unknown'})"
+            )
+        else:
+            since = "since the app was created (no cxas.last_push baseline)"
         lines = [
             f"Drift detected on {self.app_name}: {len(self.entries)} "
-            f"out-of-band change(s) since last push "
-            f"(seq {self.baseline_seq}, by {self.baseline_by or 'unknown'}, "
-            f"at {self.baseline_at or 'unknown'}):"
+            f"out-of-band change(s) {since}:"
         ]
         for entry in self.entries[:10]:
             label = entry.display_name or entry.resource or entry.resource_type
@@ -237,18 +243,7 @@ def check_drift(
             continue
         if not is_drift_entry(entry):
             continue
-        drift_entries.append(
-            DriftEntry(
-                seq=seq,
-                author=str(getattr(entry, "author", "") or ""),
-                action=_enum_name(getattr(entry, "action", "")),
-                resource_type=_enum_name(getattr(entry, "resource_type", "")),
-                resource=str(getattr(entry, "resource", "") or ""),
-                display_name=str(getattr(entry, "display_name", "") or ""),
-                description=str(getattr(entry, "description", "") or ""),
-                time=_format_time(getattr(entry, "create_time", None)),
-            )
-        )
+        drift_entries.append(_to_drift_entry(entry, seq))
 
     drift_entries.sort(key=lambda e: e.seq)
     return DriftReport(
@@ -260,6 +255,55 @@ def check_drift(
         baseline_at=baseline.get("at"),
         latest_seq=latest_seq,
         entries=drift_entries,
+    )
+
+
+def _to_drift_entry(entry: Any, seq: int) -> DriftEntry:
+    return DriftEntry(
+        seq=seq,
+        author=str(getattr(entry, "author", "") or ""),
+        action=_enum_name(getattr(entry, "action", "")),
+        resource_type=_enum_name(getattr(entry, "resource_type", "")),
+        resource=str(getattr(entry, "resource", "") or ""),
+        display_name=str(getattr(entry, "display_name", "") or ""),
+        description=str(getattr(entry, "description", "") or ""),
+        time=_format_time(getattr(entry, "create_time", None)),
+    )
+
+
+def _is_app_creation(entry: Any) -> bool:
+    resource_type = _enum_name(getattr(entry, "resource_type", "")).lower()
+    action = _enum_name(getattr(entry, "action", "")).lower()
+    return resource_type == "app" and action == "create"
+
+
+def changes_since_creation(
+    app_name: str,
+    *,
+    changelogs: Any = None,
+) -> DriftReport:
+    """Config changes since app creation, for apps with no ``cxas.last_push``.
+
+    The returned report has ``has_baseline=False`` (so ``has_drift`` stays
+    False); callers inspect ``entries`` to decide how to gate the push.
+    """
+    cl_client = _get_changelogs_client(app_name, changelogs)
+    entries: list[DriftEntry] = []
+    latest_seq = 0
+    for entry in cl_client.list_changelogs():
+        seq = getattr(entry, "sequence_number", None)
+        if not isinstance(seq, int):
+            continue
+        latest_seq = max(latest_seq, seq)
+        if _is_app_creation(entry) or not is_drift_entry(entry):
+            continue
+        entries.append(_to_drift_entry(entry, seq))
+    entries.sort(key=lambda e: e.seq)
+    return DriftReport(
+        app_name=app_name,
+        has_baseline=False,
+        latest_seq=latest_seq,
+        entries=entries,
     )
 
 

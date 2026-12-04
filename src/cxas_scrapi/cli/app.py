@@ -34,6 +34,7 @@ import yaml
 
 from cxas_scrapi.collab.drift import (
     DriftDetectedError,
+    changes_since_creation,
     check_drift,
     record_last_push,
 )
@@ -934,15 +935,22 @@ def _app_push(
         )
         sys.exit(1)
 
-    # 2. Stateless CES-side drift gate against cxas.last_push.
+    # 2. Stateless CES-side drift gate against cxas.last_push. Without a
+    # baseline, --on-console-diff=fail still checks for edits since the app
+    # was created, so a never-pushed app cannot silently lose Console edits.
+    has_baseline = f"{METADATA_PREFIX}last_push" in existing_meta
     if (
         target_app_name
         and meta_store is not None
         and on_console_diff != "overwrite"
-        and f"{METADATA_PREFIX}last_push" in existing_meta
+        and (has_baseline or on_console_diff == "fail")
     ):
         try:
-            drift_report = check_drift(target_app_name, store=meta_store)
+            drift_report = (
+                check_drift(target_app_name, store=meta_store)
+                if has_baseline
+                else changes_since_creation(target_app_name)
+            )
         except Exception as drift_err:  # noqa: BLE001
             if on_console_diff == "fail":
                 print(
@@ -958,7 +966,10 @@ def _app_push(
                 file=sys.stderr,
             )
             drift_report = None
-        if drift_report is not None and drift_report.has_drift:
+        if drift_report is not None and (
+            drift_report.has_drift
+            or (not drift_report.has_baseline and drift_report.entries)
+        ):
             if on_console_diff == "fail":
                 print(
                     f"Error: {DriftDetectedError(drift_report)}",
