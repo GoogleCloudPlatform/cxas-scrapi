@@ -499,6 +499,10 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     Opt-in governance rule enabled by setting `require_agent_contracts: true` in `cxaslint.yaml` (emits zero findings by default). Validates that every non-root sub-agent directory under `agents/` has a corresponding `<agent_name>.md` contract document in `contracts_dir` (default: `docs/contracts`).
 
+    *Triggers:* `require_agent_contracts: true` is set and a sub-agent directory under `agents/` (other than the app's root agent) has no `<agent_name>.md` file in `contracts_dir`, resolved against the project root, the app root, or the app directory.
+
+    *Fix:* Create `<contracts_dir>/<agent_name>.md` for the sub-agent (copy from `<contracts_dir>/_template.md`), or point `contracts_dir` in `cxaslint.yaml` at the directory that holds the contracts.
+
 === "V — Schema"
 
     Rules in the `V` category validate resource configs against the CES protobuf schema. These catch structural issues that would cause API errors on push.
@@ -599,6 +603,9 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     *Triggers:* A tool writes more than `max_flat_variables` (default 2) declared non-OBJECT variables.
 
     *Fix:* Move them into one OBJECT variable, declared with `properties` and a `default`, and write the whole object from that tool. Tune the threshold with `options: V106: max_flat_variables: N`, or exclude names with `ignore: [...]`.
+
+    ---
+
     **V107 — allowed-variable-prefixes**
 
     Opt-in governance rule enabled by setting `allowed_variable_prefixes` in `cxaslint.yaml` (emits zero findings when unset or empty). Validates that every variable declared in `app.json`/`app.yaml` `variableDeclarations` starts with one of the configured prefixes.
