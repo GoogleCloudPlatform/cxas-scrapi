@@ -36,10 +36,12 @@ import yaml
 from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import DefaultCredentialsError, RefreshError
 
+from cxas_scrapi.build import builder
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push, archive_verify, hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.core import packaging as packaging_mod
+from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
     BUILD_MARKER_FILE,
     ArtifactDescriptor,
@@ -48,6 +50,7 @@ from cxas_scrapi.core.contracts import (
 )
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
+from tests.cxas_scrapi.build_fixtures import make_build_workspace
 from tests.cxas_scrapi.cli.cli_helpers import (
     RecordingAppsClient,
     clear_build_modules,
@@ -1557,3 +1560,52 @@ def test_load_verified_archive_rejects_traversal_dir_and_windows_drive_entries(
         ValueError, match=re.escape(f"contains unsafe path '{extra_name}'")
     ):
         archive_push.load_verified_archive(str(zip_path))
+
+
+def test_rebuild_during_descriptor_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = make_build_workspace(tmp_path)
+    release = ws.build(zip_=True)
+    archive = release.zip_path
+    assert archive is not None
+    ready = archive_push.prepare_archive_push(
+        str(archive), _archive_ns(archive)
+    )
+    update = replace(ready.descriptor, app_version=_V1)
+    ws.w("global_instruction.txt", "Second release")
+    at_publish = threading.Event()
+    save = ArtifactDescriptor.save_json
+    swap = builder.swap_staging_dir
+
+    def signal_after_swap(staging: Path, out: Path) -> Path | None:
+        backup = swap(staging, out)
+        at_publish.set()
+        return backup
+
+    @contextlib.contextmanager
+    def signal_before_lock(
+        path: Path | str, *others: Path | str
+    ) -> Iterator[None]:
+        at_publish.set()
+        with artifact_lock(path, *others):
+            yield
+
+    monkeypatch.setattr(builder, "swap_staging_dir", signal_after_swap)
+    monkeypatch.setattr(
+        builder, "artifact_lock", signal_before_lock, raising=False
+    )
+    rebuilds: list[concurrent.futures.Future[Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+
+        def rebuild_then_save(self: ArtifactDescriptor, target: Path) -> None:
+            rebuilds.append(pool.submit(ws.build, zip_=True))
+            assert at_publish.wait(timeout=10)
+            save(self, target)
+
+        monkeypatch.setattr(ArtifactDescriptor, "save_json", rebuild_then_save)
+        assert archive_push._persist_descriptor_update(ready, update) is None
+    rebuilds[0].result()
+    _assert_r2_final_state(
+        archive, ready.desc_path, ready.descriptor.zip_sha256
+    )

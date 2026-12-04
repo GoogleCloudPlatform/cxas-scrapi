@@ -67,6 +67,7 @@ from cxas_scrapi.build.template_engine import (
     BuildRenderer,
 )
 from cxas_scrapi.build.tokens import BuildError
+from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     PrunedResources,
@@ -282,6 +283,25 @@ def _create_staging_dir(out_dir: Path, created: list[Path]) -> Path:
         ) from exc
 
 
+def _publish_staged_targets(
+    staged: list[tuple[Path, BuildReport]],
+) -> list[tuple[Path, Path | None]]:
+    """Swap staged targets into place under ``artifact_lock`` with rollback."""
+    # Lock the names in their stable parents across swaps and rollback.
+    outputs = [report.out_dir for _, report in staged]
+    swapped: list[tuple[Path, Path | None]] = []
+    with artifact_lock(outputs[0], *outputs[1:]):
+        try:
+            for idx, (staging, report) in enumerate(staged):
+                backup = swap_staging_dir(staging, report.out_dir)
+                swapped.append((report.out_dir, backup))
+                staged[idx] = (report.out_dir, report)
+        except BaseException:
+            rollback_swapped_targets(swapped)
+            raise
+    return swapped
+
+
 def _build_targets(
     core_dir: Path,
     manifests: Manifests,
@@ -303,7 +323,6 @@ def _build_targets(
     created: list[Path] = []
     staging_dirs: list[Path] = []
     staged: list[tuple[Path, BuildReport]] = []
-    swapped: list[tuple[Path, Path | None]] = []
     try:
         for target, out_dir in targets:
             # Stage as a sibling of out_dir so the final swap is a
@@ -320,12 +339,8 @@ def _build_targets(
                     package_zip=package_zip,
                 )
             )
-        for idx, (staging, report) in enumerate(staged):
-            backup = swap_staging_dir(staging, report.out_dir)
-            swapped.append((report.out_dir, backup))
-            staged[idx] = (report.out_dir, report)
+        swapped = _publish_staged_targets(staged)
     except BaseException:
-        rollback_swapped_targets(swapped)
         for staging_dir in staging_dirs:
             make_tree_writable(staging_dir)
             shutil.rmtree(staging_dir, ignore_errors=True)

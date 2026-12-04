@@ -21,6 +21,7 @@ import contextlib
 import errno
 import multiprocessing
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -103,7 +104,7 @@ def test_artifact_lock_serializes_across_processes_distinct_tmpdirs_and_symlink_
     worker_a, worker_b = tmp_path / "worker_a", tmp_path / "worker_b"
     worker_a.mkdir()
     worker_b.mkdir()
-    parent_tmp = worker_b if os.name == "posix" else worker_a
+    parent_tmp = worker_b
     log_path = tmp_path / "lock_events.log"
     acquiring_os, entered = threading.Event(), threading.Event()
     orig_lock = artifact_lock_mod._os_fd_lock
@@ -178,7 +179,8 @@ def test_artifact_lock_releases_on_exception(tmp_path: Path) -> None:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         assert pool.submit(_reacquire).result(timeout=5.0)
-    assert list(artifact_dir.iterdir()) == []
+    if os.name == "posix":
+        assert list(artifact_dir.iterdir()) == []
 
 
 def test_artifact_lock_fails_closed_without_os_backend(
@@ -324,8 +326,8 @@ def _try_nonblocking_file_flock(lock_file: Path, real_fcntl: Any) -> bool:
 )
 @pytest.mark.parametrize(
     "fallback_errno",
-    [errno.EBADF, errno.ENOLCK, errno.EOPNOTSUPP],
-    ids=["ebadf", "enolck", "eopnotsupp"],
+    [errno.EBADF, errno.EOPNOTSUPP],
+    ids=["ebadf", "eopnotsupp"],
 )
 def test_artifact_lock_posix_dir_flock_fallback_on_fallback_errnos(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback_errno: int
@@ -342,8 +344,46 @@ def test_artifact_lock_posix_dir_flock_fallback_on_fallback_errnos(
         assert not _try_nonblocking_file_flock(lock_file, real_fcntl)
     assert _try_nonblocking_file_flock(lock_file, real_fcntl)
 
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock fallback test",
+)
+@pytest.mark.parametrize(
+    "fatal_errno",
+    [errno.ENOLCK, errno.EACCES],
+    ids=["enolck", "eacces"],
+)
+def test_artifact_lock_posix_dir_flock_does_not_fallback_on_enolck_or_eacces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fatal_errno: int
+) -> None:
+    _patch_dir_flock_error(monkeypatch, fatal_errno)
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    with (
+        pytest.raises(
+            OSError, match=re.escape(os.strerror(fatal_errno))
+        ) as exc_info,
+        artifact_lock(artifact_dir / "app.zip"),
+    ):
+        pass
+    assert exc_info.value.errno == fatal_errno
+    assert list(artifact_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock fallback test",
+)
+def test_artifact_lock_posix_fallback_rejects_symlink_lock_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_dir_flock_error(monkeypatch, errno.EBADF)
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    zip_path = artifact_dir / "app.zip"
+    lock_file = artifact_dir / ".app.zip.lock"
     victim = tmp_path / "victim.txt"
-    lock_file.unlink()
     lock_file.symlink_to(victim)
     with (
         pytest.raises(OSError, match=r"(?i)symbolic link|symlink|loop"),
@@ -351,17 +391,6 @@ def test_artifact_lock_posix_dir_flock_fallback_on_fallback_errnos(
     ):
         pass
     assert not victim.exists()
-
-    _patch_dir_flock_error(monkeypatch, errno.EACCES)
-    other_dir = tmp_path / "other"
-    other_dir.mkdir()
-    with (
-        pytest.raises(PermissionError) as exc_info,
-        artifact_lock(other_dir / "app.zip"),
-    ):
-        pass
-    assert exc_info.value.errno == errno.EACCES
-    assert list(other_dir.iterdir()) == []
 
 
 @pytest.mark.skipif(
@@ -421,3 +450,47 @@ def test_artifact_lock_posix_fallback_on_symlinked_archive_uses_target_name(
     assert _try_nonblocking_file_flock(target_lock, real_fcntl)
     if not same_dir:
         assert _try_nonblocking_file_flock(link_lock, real_fcntl)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX flock fallback",
+)
+def test_fallback_locks_resolved_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _patch_dir_flock_error(monkeypatch, errno.EOPNOTSUPP)
+    release = tmp_path / "release"
+    release.mkdir()
+    descriptor = release / "prod.artifact.json"
+    descriptor.write_text("{}", encoding="utf-8")
+    alias = tmp_path / "copy.artifact.json"
+    alias.symlink_to(descriptor)
+    shared = release / ".prod.artifact.json.lock"
+    shared.touch()
+    for archive, sidecar in (
+        (release / "prod.zip", descriptor),
+        (tmp_path / "copy.zip", alias),
+    ):
+        with artifact_lock(archive, sidecar):
+            assert not _try_nonblocking_file_flock(shared, backend)
+
+
+def test_windows_uses_packagers_destination_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "files" / "prod.zip"
+    archive.parent.mkdir()
+    expected = archive.with_name(".prod.zip.lock")
+    expected.touch()
+    observed: list[bool] = []
+
+    def observe(fd: int) -> None:
+        observed.append(os.path.samestat(os.fstat(fd), expected.stat()))
+
+    monkeypatch.setattr(artifact_lock_mod, "_fcntl", None)
+    monkeypatch.setattr(artifact_lock_mod, "_msvcrt", object())
+    monkeypatch.setattr(artifact_lock_mod, "_msvcrt_lock", observe)
+    monkeypatch.setattr(artifact_lock_mod, "_msvcrt_unlock", lambda _fd: None)
+    with artifact_lock(archive):
+        assert observed == [True]

@@ -21,10 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import hashlib
 import os
-import stat
-import tempfile
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -42,26 +39,20 @@ except ImportError:
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-# Shared temp lock-dir prefix for non-POSIX (Windows) fallback locking.
-_LOCK_DIR_PREFIX = "cxas-scrapi-package-locks"
 _NO_LOCK_BACKEND_MSG = (
     "No supported OS file-locking backend (fcntl or msvcrt) is available."
 )
-_DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.ENOLCK, errno.EOPNOTSUPP)
+_DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.EOPNOTSUPP)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 
 
-def _artifact_lock_dir() -> Path:
-    lock_dir = Path(tempfile.gettempdir()) / _LOCK_DIR_PREFIX
-    with contextlib.suppress(FileExistsError):
-        os.mkdir(lock_dir, 0o700)
-    st = os.lstat(lock_dir)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise OSError(
-            f"Artifact lock path is not a regular directory: {lock_dir}"
-        )
-    return lock_dir
+def _flock_ex(fd: int) -> None:
+    _fcntl.flock(fd, _fcntl.LOCK_EX)
+
+
+def _flock_un(fd: int) -> None:
+    _fcntl.flock(fd, _fcntl.LOCK_UN)
 
 
 def _msvcrt_lock(fd: int) -> None:
@@ -120,8 +111,18 @@ def _os_fd_lock(
             os.close(fd)
 
 
+def _sibling_lock(
+    target: Path,
+    acquire: Callable[[int], None],
+    release: Callable[[int], None],
+) -> contextlib.AbstractContextManager[None]:
+    lock = target.with_name(f".{target.name}.lock")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    return _os_fd_lock(lock, flags, acquire, release, mode=0o600)
+
+
 @contextlib.contextmanager
-def _posix_dir_lock(parent: Path, fallback_path: Path) -> Iterator[None]:
+def _posix_dir_lock(parent: Path, fallback_paths: list[Path]) -> Iterator[None]:
     with _thread_key_lock(str(parent)):
         if not parent.is_dir():
             parent.mkdir(parents=True, exist_ok=True)
@@ -131,62 +132,60 @@ def _posix_dir_lock(parent: Path, fallback_path: Path) -> Iterator[None]:
                     _os_fd_lock(
                         parent,
                         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-                        lambda fd: _fcntl.flock(fd, _fcntl.LOCK_EX),
-                        lambda fd: _fcntl.flock(fd, _fcntl.LOCK_UN),
+                        _flock_ex,
+                        _flock_un,
                     )
                 )
             except OSError as exc:
                 if exc.errno not in _DIR_LOCK_FALLBACK_ERRNOS:
                     raise
-                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-                stack.enter_context(
-                    _os_fd_lock(
-                        fallback_path,
-                        flags,
-                        lambda fd: _fcntl.flock(fd, _fcntl.LOCK_EX),
-                        lambda fd: _fcntl.flock(fd, _fcntl.LOCK_UN),
-                        mode=0o600,
+                for path in fallback_paths:
+                    stack.enter_context(
+                        _sibling_lock(path, _flock_ex, _flock_un)
                     )
-                )
             yield
 
 
-def _posix_lock_targets(paths: tuple[Path, ...]) -> list[tuple[Path, Path]]:
-    primary_parent = paths[0].parent.resolve()
-    targets: dict[Path, Path] = {
-        primary_parent: primary_parent / f".{paths[0].name}.lock"
-    }
-    for idx, candidate in enumerate(paths):
-        if candidate.is_symlink():
-            with contextlib.suppress(OSError, RuntimeError):
-                resolved = candidate.resolve(strict=True)
-                fallback = resolved.parent / f".{resolved.name}.lock"
-                if idx == 0:
-                    targets[resolved.parent] = fallback
-                else:
-                    targets.setdefault(resolved.parent, fallback)
-    return sorted(targets.items(), key=lambda item: str(item[0]))
+def _lock_targets(paths: tuple[Path, ...]) -> dict[Path, list[Path]]:
+    targets: set[Path] = set()
+    for path in paths:
+        parent = path.parent.resolve()
+        link_target = parent / path.name
+        resolved = link_target
+        with contextlib.suppress(OSError, RuntimeError):
+            resolved = path.resolve()
+        targets.add(resolved)
+        if resolved.parent != parent:
+            targets.add(link_target)
+    groups: dict[Path, list[Path]] = {}
+    for target in sorted(targets, key=str):
+        groups.setdefault(target.parent, []).append(target)
+    return groups
 
 
 @contextlib.contextmanager
-def _posix_dirs_lock(targets: list[tuple[Path, Path]]) -> Iterator[None]:
+def _windows_dir_lock(parent: Path, targets: list[Path]) -> Iterator[None]:
+    if not parent.is_dir():
+        parent.mkdir(parents=True, exist_ok=True)
     with contextlib.ExitStack() as stack:
-        for parent, fallback_path in targets:
-            stack.enter_context(_posix_dir_lock(parent, fallback_path))
+        for target in targets:
+            stack.enter_context(_thread_key_lock(os.path.normcase(str(target))))
+            stack.enter_context(
+                _sibling_lock(target, _msvcrt_lock, _msvcrt_unlock)
+            )
         yield
 
 
 @contextlib.contextmanager
-def _windows_file_lock(zip_path: Path) -> Iterator[None]:
-    canonical = os.path.realpath(zip_path)
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    with _thread_key_lock(os.path.normcase(canonical)):
-        lock_path = _artifact_lock_dir() / f"{digest}.lock"
-        with _os_fd_lock(
-            lock_path, flags, _msvcrt_lock, _msvcrt_unlock, mode=0o600
-        ):
-            yield
+def _lock_artifacts(
+    paths: tuple[Path, ...], *, use_posix: bool
+) -> Iterator[None]:
+    groups = _lock_targets(paths)
+    dir_lock = _posix_dir_lock if use_posix else _windows_dir_lock
+    with contextlib.ExitStack() as stack:
+        for parent in sorted(groups, key=str):
+            stack.enter_context(dir_lock(parent, groups[parent]))
+        yield
 
 
 def artifact_lock(
@@ -198,18 +197,18 @@ def artifact_lock(
     On POSIX, acquires a non-reentrant ``flock`` on the destination directory
     (``O_RDONLY | O_DIRECTORY``), serializing all artifacts in that directory
     without creating lock files or depending on ``TMPDIR``. If directory
-    locking fails with ``EBADF``, ``ENOLCK``, or ``EOPNOTSUPP`` (for example on
-    network filesystems such as NFS/SMB), falls back to locking a sibling
-    ``.<name>.lock`` file opened with ``O_NOFOLLOW`` and mode ``0o600``.
+    locking fails with ``EBADF`` or ``EOPNOTSUPP`` (for example on network
+    filesystems such as NFS/SMB), falls back to locking sibling
+    ``.<name>.lock`` files opened with ``O_NOFOLLOW`` and mode ``0o600``.
     Symlink targets for ``zip_path`` and any ``related`` paths are resolved
     before acquiring locks so their target parent directories are also locked
     in sorted canonical order. Must not be nested. On Windows (non-POSIX),
-    falls back to a per-user temp lock file via ``msvcrt.locking`` keyed on
-    ``realpath(zip_path)`` only.
+    locks sibling ``.<name>.lock`` files via ``msvcrt.locking``. Both
+    file-based backends lock all resolved targets so callers sharing either an
+    archive or its descriptor serialize.
     """
-    if os.name == "posix" and _fcntl is not None:
-        paths = (Path(zip_path), *(Path(p) for p in related))
-        return _posix_dirs_lock(_posix_lock_targets(paths))
-    if _msvcrt is not None:
-        return _windows_file_lock(Path(zip_path))
-    raise OSError(_NO_LOCK_BACKEND_MSG)
+    use_posix = os.name == "posix" and _fcntl is not None
+    if not use_posix and _msvcrt is None:
+        raise OSError(_NO_LOCK_BACKEND_MSG)
+    paths = (Path(zip_path), *(Path(p) for p in related))
+    return _lock_artifacts(paths, use_posix=use_posix)

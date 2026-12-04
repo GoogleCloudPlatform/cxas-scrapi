@@ -524,7 +524,13 @@ def _persist_descriptor_update(
     if descriptor == ready.descriptor:
         return None
     try:
-        with artifact_lock(ready.zip_path, ready.desc_path):
+        # A build publishes by replacing the entire output directory.
+        build_dirs = (
+            (ready.resolved_desc_path.parent,)
+            if ready.descriptor.member is not None
+            else ()
+        )
+        with artifact_lock(ready.zip_path, ready.desc_path, *build_dirs):
             save_target = ready.desc_path.resolve(strict=True)
             if _descriptor_changed_on_disk(ready, save_target):
                 print(
