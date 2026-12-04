@@ -17,31 +17,50 @@
 from __future__ import annotations
 
 import hashlib
-import io
-import stat
 import sys
 import time
-import zipfile
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import GoogleAuthError
 
-from cxas_scrapi.core.artifact_lock import artifact_lock
-from cxas_scrapi.core.contracts import (
-    ArtifactDescriptor,
-    artifact_descriptor_path,
+from cxas_scrapi.cli.archive_verify import (
+    VerifiedArchive,
+    load_verified_archive,
 )
+from cxas_scrapi.core.artifact_lock import artifact_lock
+from cxas_scrapi.core.contracts import ArtifactDescriptor
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.core.versions import Versions
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 if TYPE_CHECKING:
     import argparse
+    from pathlib import Path
 
     from cxas_scrapi.core.apps import Apps
+
+__all__ = [
+    "ARCHIVE_PUSH_ERRORS",
+    "DEPLOYMENTS_SEGMENT",
+    "DRAFT_VERSION_LITERALS",
+    "DRAFT_VERSION_SUFFIX",
+    "OVERWRITE_CONFLICT_STRATEGY",
+    "PROJECTS_PREFIX",
+    "VERSIONS_SEGMENT",
+    "PreparedArchivePush",
+    "VerifiedArchive",
+    "create_pushed_version",
+    "handle_import_result",
+    "load_verified_archive",
+    "prepare_archive_push",
+    "push_archive",
+    "upload_app_bytes",
+    "validate_deployment_target",
+    "validate_local_deployment_target",
+    "validate_pinnable_app_version",
+    "validate_push_flags",
+]
 
 OVERWRITE_CONFLICT_STRATEGY = "OVERWRITE"
 PROJECTS_PREFIX = "projects/"
@@ -127,6 +146,7 @@ def upload_app_bytes(
 
 
 def _is_valid_ces_app_name(prefix: str) -> bool:
+    """Return ``True`` for ``projects/<p>/locations/<l>/apps/<a>``."""
     parts = prefix.split("/")
     return (
         len(parts) == 6
@@ -137,6 +157,7 @@ def _is_valid_ces_app_name(prefix: str) -> bool:
 
 
 def _is_valid_resource_or_id(value: str, segment: str) -> bool:
+    """Return ``True`` for a bare ID or ``<app><segment><leaf_id>``."""
     if segment not in value:
         return "/" not in value and value.split() == [value]
     prefix, leaf_id = value.rsplit(segment, 1)
@@ -187,95 +208,8 @@ def validate_pinnable_app_version(
     return normalized
 
 
-def _read_locked_archive_pair(
-    zip_path: Path, desc_path: Path
-) -> tuple[ArtifactDescriptor, bytes, Path]:
-    with artifact_lock(zip_path, desc_path):
-        if not zip_path.is_file():
-            raise FileNotFoundError(f"Archive file not found: {zip_path}")
-        if not desc_path.is_file():
-            raise FileNotFoundError(
-                f"Artifact descriptor not found: {desc_path} "
-                f"(expected sibling descriptor for '{zip_path.name}')"
-            )
-        resolved_desc = desc_path.resolve(strict=True)
-        descriptor = ArtifactDescriptor.load_json(resolved_desc)
-        app_content = zip_path.read_bytes()
-    return descriptor, app_content, resolved_desc
-
-
-def _extract_archive_members(
-    infos: list[zipfile.ZipInfo],
-) -> tuple[list[PurePosixPath], list[str]]:
-    members: list[PurePosixPath] = []
-    unsafe: list[str] = []
-    for info in infos:
-        norm = info.filename.replace("\\", "/")
-        member = PurePosixPath(norm)
-        if (
-            member.is_absolute()
-            or ".." in member.parts
-            or PureWindowsPath(norm).drive
-        ):
-            unsafe.append(info.filename)
-        elif not (norm.endswith("/") or stat.S_ISDIR(info.external_attr >> 16)):
-            members.append(member)
-    return members, unsafe
-
-
-def _validate_archive_zip(zip_path: Path, app_content: bytes) -> None:
-    try:
-        with zipfile.ZipFile(io.BytesIO(app_content), "r") as zf:
-            infos = zf.infolist()
-    except zipfile.BadZipFile as exc:
-        raise ValueError(
-            f"Archive '{zip_path}' is not a valid ZIP file."
-        ) from exc
-    members, unsafe = _extract_archive_members(infos)
-    prefixes = {p.parts[:-1] for p in members if p.name in APP_CONFIG_FILENAMES}
-    if not any(all(m.parts[: len(p)] == p for m in members) for p in prefixes):
-        names = "/".join(APP_CONFIG_FILENAMES)
-        raise ValueError(
-            f"Archive '{zip_path}' does not contain an app config ({names})."
-        )
-    if unsafe:
-        raise ValueError(
-            f"Archive '{zip_path}' contains unsafe path '{unsafe[0]}'."
-        )
-
-
-def _load_verified_archive(
-    archive: str,
-) -> tuple[bytes, Path, Path, Path, ArtifactDescriptor]:
-    if not archive or not archive.strip():
-        raise ValueError("--archive must be a non-empty file path.")
-    zip_path = Path(archive)
-    # Reject missing/broken paths before resolving the lock key.
-    if not zip_path.is_file():
-        raise FileNotFoundError(f"Archive file not found: {zip_path}")
-    desc_path = artifact_descriptor_path(zip_path)
-    desc, content, resolved_desc = _read_locked_archive_pair(
-        zip_path, desc_path
-    )
-    actual_sha = hashlib.sha256(content).hexdigest()
-    if actual_sha != desc.zip_sha256:
-        raise ValueError(
-            f"Archive SHA-256 mismatch for '{zip_path}': "
-            f"expected {desc.zip_sha256}, got {actual_sha}"
-        )
-    _validate_archive_zip(zip_path, content)
-    return content, zip_path, desc_path, resolved_desc, desc
-
-
-def load_verified_archive(
-    archive: str,
-) -> tuple[bytes, Path, Path, ArtifactDescriptor]:
-    """Load an archive ZIP and verify its SHA-256 against ``.artifact.json``."""
-    content, z_path, d_path, _, desc = _load_verified_archive(archive)
-    return content, z_path, d_path, desc
-
-
 def _normalize_deployment_arg(deployment: str) -> str:
+    """Validate and trim a ``--deployment`` ID or full resource name."""
     normalized = deployment.strip()
     if not normalized:
         raise ValueError(
@@ -322,6 +256,7 @@ def _check_target_ownership(
     create_version: bool,
     has_explicit_version: bool = False,
 ) -> str:
+    """Verify validated ``deployment`` and ``app_version`` match target."""
     has_full_path = DEPLOYMENTS_SEGMENT in deployment
     if target_app_name is None:
         return _validate_new_app_deployment(
@@ -361,7 +296,7 @@ def validate_deployment_target(
 ) -> str:
     """Validate ``--deployment`` syntax and cross-app compatibility before upload."""
     normalized = _normalize_deployment_arg(deployment)
-    concrete = (
+    concrete_version = (
         validate_pinnable_app_version(descriptor_app_version)
         if target_app_name is not None and not create_version
         else None
@@ -369,7 +304,7 @@ def validate_deployment_target(
     return _check_target_ownership(
         normalized,
         target_app_name,
-        concrete_version=concrete,
+        concrete_version=concrete_version,
         create_version=create_version,
         has_explicit_version=has_explicit_version,
     )
@@ -437,23 +372,25 @@ def validate_local_deployment_target(
     prepared: PreparedArchivePush, args: argparse.Namespace
 ) -> None:
     """Reject locally-detectable deployment/app mismatches before client setup."""
-    dep = prepared.deployment
-    if dep is None:
+    deployment = prepared.deployment
+    if deployment is None:
         return
     identifier = getattr(args, "to", None) or getattr(args, "app_name", None)
     if not identifier:
         local_target: str | None = None
     elif PROJECTS_PREFIX in identifier:
         local_target = identifier
-    elif DEPLOYMENTS_SEGMENT in dep:
-        local_target = dep.rsplit(DEPLOYMENTS_SEGMENT, 1)[0]
+    elif DEPLOYMENTS_SEGMENT in deployment:
+        local_target = deployment.rsplit(DEPLOYMENTS_SEGMENT, 1)[0]
     else:
         return
-    ver = prepared.effective_app_version
+    app_version = prepared.effective_app_version
     _check_target_ownership(
-        dep,
+        deployment,
         local_target,
-        concrete_version=ver.strip() if ver is not None else None,
+        concrete_version=(
+            app_version.strip() if app_version is not None else None
+        ),
         create_version=prepared.create_version,
         has_explicit_version=prepared.app_version is not None,
     )
@@ -463,7 +400,7 @@ def prepare_archive_push(
     archive: str, args: argparse.Namespace
 ) -> PreparedArchivePush:
     """Validate local archive, descriptor, SHA-256, and pin preconditions."""
-    content, z_path, d_path, r_desc, desc = _load_verified_archive(archive)
+    verified = load_verified_archive(archive)
     deployment = getattr(args, "deployment", None)
     explicit_app_version = getattr(args, "app_version", None)
     create_version = bool(getattr(args, "create_version", False))
@@ -475,15 +412,15 @@ def prepare_archive_push(
     if deployment is not None:
         deployment = _normalize_deployment_arg(deployment)
         if not create_version and normalized_app_version is None:
-            validate_pinnable_app_version(desc.app_version)
+            validate_pinnable_app_version(verified.descriptor.app_version)
     return PreparedArchivePush(
-        app_content=content,
-        zip_path=z_path,
-        desc_path=d_path,
-        descriptor=desc,
+        app_content=verified.app_content,
+        zip_path=verified.zip_path,
+        desc_path=verified.desc_path,
+        descriptor=verified.descriptor,
         deployment=deployment,
         create_version=create_version,
-        resolved_desc_path=r_desc,
+        resolved_desc_path=verified.resolved_desc_path,
         app_version=normalized_app_version,
     )
 
@@ -495,17 +432,23 @@ def create_pushed_version(
 ) -> str:
     """Create an AppVersion for ``app_name`` and record it on ``args``."""
     print(f"Creating version for {app_name}...")
-    client = Versions(app_name=app_name, creds=apps_client.creds)
-    name = (
+    versions_client = Versions(app_name=app_name, creds=apps_client.creds)
+    version_display_name = (
         getattr(args, "version_name", None)
         or f"import-{time.strftime('%Y%m%d%H%M%S')}"
     )
-    desc = getattr(args, "version_description", None)
-    version = client.create_version(display_name=name, description=desc)
-    print(f"Created app version: {version.name} with display name {name}")
+    version_description = getattr(args, "version_description", None)
+    version = versions_client.create_version(
+        display_name=version_display_name, description=version_description
+    )
+    version_name = version.name
+    print(
+        f"Created app version: {version_name} "
+        f"with display name {version_display_name}"
+    )
     if args is not None:
-        args.created_version_name = version.name
-    return version.name
+        args.created_version_name = version_name
+    return version_name
 
 
 def _pin_deployment_version(
@@ -514,6 +457,7 @@ def _pin_deployment_version(
     deployment: str,
     concrete_version: str,
 ) -> tuple[str, str]:
+    """Pin a validated ``deployment`` to a concrete ``app_version``."""
     deployment_id = deployment.rsplit(DEPLOYMENTS_SEGMENT, 1)[-1]
     deployments_client = Deployments(app_name=app_name, creds=apps_client.creds)
     updated = deployments_client.update_deployment(
@@ -533,13 +477,16 @@ def _run_post_upload_steps(
     ready: PreparedArchivePush,
     args: argparse.Namespace | None,
 ) -> tuple[ArtifactDescriptor, Exception | None]:
+    """Run version creation and/or deployment pinning after upload."""
     descriptor = ready.descriptor
     try:
         if ready.create_version:
-            ver = create_pushed_version(apps_client, app_name, args)
+            version_name = create_pushed_version(apps_client, app_name, args)
             # A prior deployment pin refers to an older version (possibly of
             # another app); drop it until a pin for the new version succeeds.
-            descriptor = replace(descriptor, app_version=ver, deployment=None)
+            descriptor = replace(
+                descriptor, app_version=version_name, deployment=None
+            )
 
         if ready.deployment is None:
             return descriptor, None
@@ -548,10 +495,12 @@ def _run_post_upload_steps(
             raise ValueError(
                 "Cannot pin --deployment without a concrete app_version."
             )
-        ver, pinned = _pin_deployment_version(
+        concrete_version, pinned_name = _pin_deployment_version(
             apps_client, app_name, ready.deployment, pin_version.strip()
         )
-        descriptor = replace(descriptor, app_version=ver, deployment=pinned)
+        descriptor = replace(
+            descriptor, app_version=concrete_version, deployment=pinned_name
+        )
     except ARCHIVE_PUSH_ERRORS as exc:
         return descriptor, exc
     return descriptor, None
@@ -597,6 +546,7 @@ def _finalize_archive_push(
     ready: PreparedArchivePush,
     args: argparse.Namespace | None,
 ) -> None:
+    """Create an AppVersion and/or pin a deployment, persisting updates."""
     if not app_name:
         raise ValueError(
             "Uploaded archive, but the import did not return an app "
@@ -636,14 +586,14 @@ def push_archive(
 ) -> str | None:
     """Upload a verified ``.zip`` archive verbatim and update its descriptor."""
     if prepared.deployment is not None:
-        dep = validate_deployment_target(
+        deployment = validate_deployment_target(
             prepared.deployment,
             target_app_name,
             descriptor_app_version=prepared.effective_app_version,
             create_version=prepared.create_version,
             has_explicit_version=prepared.app_version is not None,
         )
-        prepared = replace(prepared, deployment=dep)
+        prepared = replace(prepared, deployment=deployment)
     member = prepared.descriptor.member
     if member is not None:
         print(

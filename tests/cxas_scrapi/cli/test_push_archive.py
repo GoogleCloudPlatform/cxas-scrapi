@@ -36,7 +36,7 @@ from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import DefaultCredentialsError, RefreshError
 
 from cxas_scrapi.cli import app as app_mod
-from cxas_scrapi.cli import archive_push, hot_patch_cli
+from cxas_scrapi.cli import archive_push, archive_verify, hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.core import packaging as packaging_mod
 from cxas_scrapi.core.contracts import (
@@ -1013,10 +1013,8 @@ def test_load_verified_archive_accepts_root_and_normalized_app_configs(
 ) -> None:
     payload = _make_zip_bytes({config_entry: "displayName: Valid\n"})
     zip_path, _, raw_bytes = _make_archive_pair(tmp_path, zip_bytes=payload)
-    loaded_bytes, loaded_zip, _, _ = archive_push.load_verified_archive(
-        str(zip_path)
-    )
-    assert (loaded_bytes, loaded_zip) == (raw_bytes, zip_path)
+    verified = archive_push.load_verified_archive(str(zip_path))
+    assert (verified.app_content, verified.zip_path) == (raw_bytes, zip_path)
 
 
 def test_push_archive_prints_descriptor_member_before_upload(
@@ -1328,12 +1326,12 @@ def test_concurrent_load_verified_archive_window_c_blocks_on_publish(
     wrote_zip, allow_desc = _pause_packager_between_zip_and_desc(
         monkeypatch, role, events
     )
-    loader_wait = _signal_on_lock(monkeypatch, archive_push, role, "loader")
+    loader_wait = _signal_on_lock(monkeypatch, archive_verify, role, "loader")
     rec = _make_recorder(monkeypatch, role, "loader")
     loader_read = rec(ArtifactDescriptor, "load_json", "loader_read", events)
     (app_dir / "app.yaml").write_text("displayName: R2\n", encoding="utf-8")
 
-    r_pkg, loaded = _run_serialized_pair(
+    r_pkg, verified = _run_serialized_pair(
         role,
         ("pkg", lambda: package_app_archive(app_dir, zip_path)),
         ("loader", lambda: archive_push.load_verified_archive(str(zip_path))),
@@ -1342,10 +1340,12 @@ def test_concurrent_load_verified_archive_window_c_blocks_on_publish(
         second_waiting=loader_wait,
         second_entered=loader_read,
     )
-    loaded_bytes, _, _, loaded_desc = loaded
     assert (r_pkg, events) == (zip_path.resolve(), ["pkg_desc", "loader_read"])
-    assert hashlib.sha256(loaded_bytes).hexdigest() == loaded_desc.zip_sha256
-    assert loaded_desc.zip_sha256 != r1.zip_sha256
+    assert (
+        hashlib.sha256(verified.app_content).hexdigest()
+        == verified.descriptor.zip_sha256
+    )
+    assert verified.descriptor.zip_sha256 != r1.zip_sha256
 
 
 def _chmod_zero(zip_path: Path, _desc_path: Path) -> None:
@@ -1454,12 +1454,12 @@ def test_concurrent_load_via_cross_dir_symlink_blocks_on_packager(
     wrote_zip, allow_desc = _pause_packager_between_zip_and_desc(
         monkeypatch, role, events
     )
-    loader_wait = _signal_on_lock(monkeypatch, archive_push, role, "loader")
+    loader_wait = _signal_on_lock(monkeypatch, archive_verify, role, "loader")
     rec = _make_recorder(monkeypatch, role, "loader")
     loader_read = rec(ArtifactDescriptor, "load_json", "loader_read", events)
     (app_dir / "app.yaml").write_text("displayName: R2\n", encoding="utf-8")
 
-    r_pkg, loaded = _run_serialized_pair(
+    r_pkg, verified = _run_serialized_pair(
         role,
         ("pkg", lambda: package_app_archive(app_dir, real_zip)),
         ("loader", lambda: archive_push.load_verified_archive(str(link_zip))),
@@ -1468,10 +1468,12 @@ def test_concurrent_load_via_cross_dir_symlink_blocks_on_packager(
         second_waiting=loader_wait,
         second_entered=loader_read,
     )
-    loaded_bytes, _, _, loaded_desc = loaded
     assert (r_pkg, events) == (real_zip.resolve(), ["pkg_desc", "loader_read"])
-    assert hashlib.sha256(loaded_bytes).hexdigest() == loaded_desc.zip_sha256
-    assert loaded_desc.zip_sha256 != r1.zip_sha256
+    assert (
+        hashlib.sha256(verified.app_content).hexdigest()
+        == verified.descriptor.zip_sha256
+    )
+    assert verified.descriptor.zip_sha256 != r1.zip_sha256
 
 
 @pytest.mark.parametrize(
@@ -1496,9 +1498,10 @@ def test_push_archive_create_version_preserves_symlinked_descriptor(
     assert ArtifactDescriptor.load_json(real_desc).app_version == _V1
     (app_dir / "app.yaml").write_text("displayName: R2\n", encoding="utf-8")
     package_app_archive(app_dir, real_zip)
-    _, _, _, reloaded = archive_push.load_verified_archive(str(link_zip))
+    verified = archive_push.load_verified_archive(str(link_zip))
     assert (
-        reloaded.zip_sha256 == hashlib.sha256(real_zip.read_bytes()).hexdigest()
+        verified.descriptor.zip_sha256
+        == hashlib.sha256(real_zip.read_bytes()).hexdigest()
     )
 
 
