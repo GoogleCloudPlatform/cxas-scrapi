@@ -886,3 +886,92 @@ def test_strip_cxas_metadata_on_pull_json_and_yaml(tmp_path: Path) -> None:
         (yaml_dir / "app.yaml").read_text(encoding="utf-8")
     )
     assert "metadata" not in pulled_yaml
+
+
+def _push_args(app_dir: Path, **overrides: object) -> argparse.Namespace:
+    base = {
+        "app_dir": str(app_dir),
+        "to": APP_NAME,
+        "app_name": None,
+        "display_name": None,
+        "env_file": None,
+        "project_id": None,
+        "location": None,
+        "overwrite": False,
+        "with_lock": False,
+        "on_console_diff": "warn",
+        "fail_if_version_exists": False,
+        "create_version": False,
+        "target": None,
+        "allow_protected": False,
+        "dry_run": False,
+    }
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def _baselined_app_dir_and_apps(tmp_path: Path) -> tuple[Path, mock.MagicMock]:
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "My App", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.return_value = types.App(
+        name=APP_NAME,
+        locked=False,
+        metadata={"cxas.last_push": json.dumps({"seq": 5, "by": "a@x.com"})},
+        etag="e1",
+    )
+    lro = mock.MagicMock()
+    lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
+    fake_apps.import_app.return_value = lro
+    return app_dir, fake_apps
+
+
+def test_push_drift_check_error_fails_closed_with_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K3: a check_drift error must not let --on-console-diff=fail through."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir, fake_apps = _baselined_app_dir_and_apps(tmp_path)
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch(
+            "cxas_scrapi.cli.app.check_drift",
+            side_effect=RuntimeError("403 PERMISSION_DENIED changelogs"),
+        ),
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="fail"))
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "Console-diff check failed" in err
+    assert "PERMISSION_DENIED" in err
+    fake_apps.import_app.assert_not_called()
+
+
+def test_push_drift_check_error_warns_visibly_with_warn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K3: with warn, a check_drift error is surfaced, then the push runs."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir, fake_apps = _baselined_app_dir_and_apps(tmp_path)
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch(
+            "cxas_scrapi.cli.app.check_drift",
+            side_effect=RuntimeError("503 UNAVAILABLE"),
+        ),
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="warn"))
+    err = capsys.readouterr().err
+    assert "Console-diff check skipped: 503 UNAVAILABLE" in err
+    fake_apps.import_app.assert_called_once()

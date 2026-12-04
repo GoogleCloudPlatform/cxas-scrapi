@@ -944,7 +944,19 @@ def _app_push(
         try:
             drift_report = check_drift(target_app_name, store=meta_store)
         except Exception as drift_err:  # noqa: BLE001
-            logger.debug("Drift check skipped: %s", drift_err)
+            if on_console_diff == "fail":
+                print(
+                    f"Error: Console-diff check failed on {target_app_name}: "
+                    f"{drift_err}. Refusing to push with "
+                    "--on-console-diff=fail; fix the error or re-run with "
+                    "--on-console-diff=overwrite.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(
+                f"Warning: Console-diff check skipped: {drift_err}",
+                file=sys.stderr,
+            )
             drift_report = None
         if drift_report is not None and drift_report.has_drift:
             if on_console_diff == "fail":
