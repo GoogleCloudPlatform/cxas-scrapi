@@ -88,6 +88,17 @@ _DEFAULT_GEMINI_MODEL = _DEFAULT_SIM_USER_MODEL
 _LATENCY_POLL_INTERVAL_S = 5.0
 
 
+def _normalize_modality(modality: Any, default: str | None = "text") -> str:
+    """Normalizes string or Enum modality values to lowercase strings."""
+    raw = modality.value if isinstance(modality, enum.Enum) else modality
+    if raw is None:
+        return "" if default is None else default
+    normalized = str(raw).strip().lower()
+    if not normalized and default is not None:
+        return default
+    return normalized
+
+
 class Step(pydantic.BaseModel):
     goal: str = ""
     success_criteria: str = ""
@@ -98,6 +109,11 @@ class Step(pydantic.BaseModel):
     static_utterance: str = ""
     # Variable injects are only supported for the first step
     inject_variables: dict[str, Any] = {}
+
+    @pydantic.field_validator("inject_variables", mode="before")
+    @classmethod
+    def _coerce_none_inject_variables(cls, value: Any) -> Any:
+        return {} if value is None else value
 
     def model_dump(self, **kwargs: typing.Any) -> typing.Any:
         kwargs.setdefault("exclude_defaults", True)
@@ -251,13 +267,7 @@ class LLMUserConversation(Conversation):
         for step in test_case["steps"]:
             self.steps_progress.append(
                 StepProgress(
-                    step=Step(
-                        **{
-                            k: v
-                            for k, v in step.items()
-                            if k != "inject_variables"
-                        }
-                    ),
+                    step=Step(**step),
                     status=StepStatus.NOT_STARTED,
                     justification="",
                 )
@@ -376,8 +386,9 @@ class LLMUserConversation(Conversation):
                 if utterance.strip().startswith(("event:", "dtmf:")):
                     utterance = utterance.strip()
                 session_params = self.test_case.get("session_parameters", {})
-                inject_vars = self.test_case["steps"][active_idx].get(
-                    "inject_variables", {}
+                inject_vars = (
+                    self.test_case["steps"][active_idx].get("inject_variables")
+                    or {}
                 )
                 merged_vars = {**session_params, **inject_vars}
                 return utterance, merged_vars
@@ -426,7 +437,7 @@ class LLMUserConversation(Conversation):
                                 "static_utterance"
                             ]
                         if (
-                            "inject_variables" in orig
+                            orig.get("inject_variables")
                             and not prog.step.inject_variables
                         ):
                             prog.step.inject_variables = orig[
@@ -748,7 +759,7 @@ class SimulationEvals(Apps):
         Returns:
             (requires_local: bool, reason: str)
         """
-        if test_case.get("modality") == "audio":
+        if _normalize_modality(test_case.get("modality")) == "audio":
             return True, "Audio modality requires local client simulation"
         if test_case.get("audio_expectations"):
             return True, "audio_expectations requires local client simulation"
@@ -1319,7 +1330,7 @@ class SimulationEvals(Apps):
 
         # In audio modality how the agent sounds is the thing being judged,
         # so listen to it by default rather than reading a transcript of it.
-        if modality == "audio" and not config.use_audio:
+        if _normalize_modality(modality) == "audio" and not config.use_audio:
             config = config.model_copy(update={"use_audio": True})
 
         latencies, start_time = self._conversation_latency(
@@ -1721,6 +1732,7 @@ class SimulationEvals(Apps):
             audio_analysis: Run multimodal audio checks, acoustic metrics,
                 and voice drift analysis. Defaults to instance setting.
         """
+        modality = _normalize_modality(modality, default=None)
         sim_user_model = sim_user_model or _DEFAULT_SIM_USER_MODEL
         eval_model = eval_model or _DEFAULT_EVAL_MODEL
         if session_id is None:
@@ -2595,6 +2607,7 @@ class SimulationEvals(Apps):
             sim_user_tts_model: TTS model for simulated callers. Leave as
                 None for the default; "" uses plain Cloud TTS (no model).
         """
+        modality = _normalize_modality(modality, default=None)
         if expectations_only is not None:
             self.expectations_only = expectations_only
         if sim_user_voices is not None:
@@ -2608,7 +2621,9 @@ class SimulationEvals(Apps):
                 str(tc.get("name") or "")
                 for tc in test_cases
                 if isinstance(tc, Mapping)
-                and str(tc.get("modality") or modality or "text").lower()
+                and _normalize_modality(
+                    tc.get("modality"), default=modality or "text"
+                )
                 == "audio"
                 and not (
                     isinstance(tc.get("voice_config"), Mapping)
@@ -2647,8 +2662,10 @@ class SimulationEvals(Apps):
                 effective_tc = dict(tc) if isinstance(tc, dict) else {}
                 if (
                     modality
-                    and modality.lower() != "text"
-                    and "modality" not in effective_tc
+                    and modality != "text"
+                    and not _normalize_modality(
+                        effective_tc.get("modality"), default=None
+                    )
                 ):
                     effective_tc["modality"] = modality
                 if (
