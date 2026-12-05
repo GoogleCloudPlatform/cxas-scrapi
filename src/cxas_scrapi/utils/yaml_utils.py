@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -74,19 +75,70 @@ def _check_confined_symlink(
     return target
 
 
-def _parse_confined_rel_parts(raw_rel: str, ctx: str) -> tuple[str, ...]:
-    normalized = raw_rel.replace("\\", "/")
-    posix = PurePosixPath(normalized)
-    if (
-        not normalized
+def _is_unsafe_relative_path(raw_rel: str, posix: PurePosixPath) -> bool:
+    normalized = posix.as_posix()
+    return (
+        not raw_rel
+        or "\x00" in raw_rel
         or Path(raw_rel).is_absolute()
         or normalized.startswith("/")
         or ".." in posix.parts
-    ):
+        or any(":" in part for part in posix.parts)
+    )
+
+
+def _parse_confined_rel_parts(raw_rel: str, ctx: str) -> tuple[str, ...]:
+    normalized = raw_rel.replace("\\", "/")
+    posix = PurePosixPath(normalized)
+    if _is_unsafe_relative_path(raw_rel, posix):
         raise ValueError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
     return tuple(part for part in posix.parts if part not in ("", "."))
+
+
+def is_symlink_path(path: Path) -> bool:
+    """Return True if ``path`` exists as a symlink, False if missing.
+
+    Propagates unexpected ``OSError`` values (such as ``EACCES`` or
+    ``ENAMETOOLONG``) instead of silently returning ``False``.
+    """
+    try:
+        return stat.S_ISLNK(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _resolve_error(raw_rel: str, ctx: str, exc: Exception) -> ValueError:
+    return ValueError(
+        f"Referenced path '{raw_rel}'{ctx} could not be resolved: {exc}"
+    )
+
+
+def _resolve_or_raise(path: Path, raw_rel: str, ctx: str) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise _resolve_error(raw_rel, ctx, exc) from exc
+
+
+def _is_symlink_or_raise(path: Path, raw_rel: str, ctx: str) -> bool:
+    try:
+        return is_symlink_path(path)
+    except OSError as exc:
+        raise _resolve_error(raw_rel, ctx, exc) from exc
+
+
+def _resolve_root_or_raise(root: Path, raw_rel: str, ctx: str) -> Path:
+    resolved = _resolve_or_raise(root, raw_rel, ctx)
+    try:
+        resolved.stat()
+    except OSError as exc:
+        if not isinstance(exc, FileNotFoundError) or _is_symlink_or_raise(
+            root, raw_rel, ctx
+        ):
+            raise _resolve_error(raw_rel, ctx, exc) from exc
+    return resolved
 
 
 def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
@@ -97,13 +149,14 @@ def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
     """
     ctx = f" in '{label}'" if label else ""
     parts = _parse_confined_rel_parts(raw_rel, ctx)
-    resolved_root = root.resolve()
+    resolved_root = _resolve_root_or_raise(root, raw_rel, ctx)
     cur = resolved_root
     for part in parts:
         cur = cur / part
-        if cur.is_symlink():
+        if _is_symlink_or_raise(cur, raw_rel, ctx):
             _check_confined_symlink(cur, resolved_root, raw_rel, ctx)
-    if not cur.resolve().is_relative_to(resolved_root):
+    resolved = _resolve_or_raise(cur, raw_rel, ctx)
+    if not resolved.is_relative_to(resolved_root):
         raise ValueError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )

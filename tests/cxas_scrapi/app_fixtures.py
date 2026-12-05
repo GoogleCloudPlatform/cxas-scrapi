@@ -17,12 +17,12 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
 
 import yaml
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def write_file(path: Path, body: str | bytes | dict[str, Any]) -> Path:
@@ -73,3 +73,36 @@ def make_app_dir(
         else None
     )
     return app_dir, env_file
+
+
+def write_tree(
+    root: Path, files: dict[str, str | bytes | dict[str, Any]]
+) -> Path:
+    """Write a mapping of relative paths under ``root`` via ``write_file``."""
+    root.mkdir(parents=True, exist_ok=True)
+    for rel, body in files.items():
+        write_file(root / rel, body)
+    return root
+
+
+def exec_isolated(target: str | Path, expr: str) -> str:
+    """Run Python source (or file) in ``python -I`` and eval ``expr``."""
+    src = (
+        target.read_text(encoding="utf-8")
+        if isinstance(target, Path)
+        else target
+    ).removeprefix("\ufeff")
+    code = (
+        "import sys; ns = {}; "
+        "exec(compile(sys.stdin.read(), '<bundled>', 'exec'), ns); "
+        f"print(eval({expr!r}, ns))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        input=src,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    return proc.stdout.strip()

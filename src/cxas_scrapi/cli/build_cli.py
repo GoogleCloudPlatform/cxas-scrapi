@@ -56,6 +56,7 @@ def _run_all_builds(args: argparse.Namespace) -> None:
         out_root=args.out,
         environment=args.env,
         package_zip=args.zip,
+        bundle_python_lib=args.bundle_python_lib,
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports]))
@@ -81,6 +82,7 @@ def _run_single_build(args: argparse.Namespace) -> None:
         environment=args.env,
         out_dir=args.out,
         package_zip=args.zip,
+        bundle_python_lib=args.bundle_python_lib,
     )
     if args.json:
         print(report.model_dump_json())
@@ -177,6 +179,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     parser_build.add_argument(
         "--json", action="store_true", help="Emit JSON build report(s)."
+    )
+    parser_build.add_argument(
+        "--bundle-python-lib",
+        action="store_true",
+        help=(
+            "Bundle referenced python_lib/ modules into staged callback and "
+            "tool .py entrypoints."
+        ),
     )
     parser_build.set_defaults(func=app_build)
 

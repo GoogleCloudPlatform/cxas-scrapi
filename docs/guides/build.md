@@ -233,6 +233,26 @@ Each built app directory includes:
 - `.cxas-build-manifest.json` (source, tokens, brand variables, pruned resource IDs, per-file provenance)
 - Optional `<profile_id>_<channel-slug>.zip` and sibling `<profile_id>_<channel-slug>.artifact.json` descriptor when `--zip` / `package_zip=True` is passed
 
+## Shared Python Bundler
+
+Passing `--bundle-python-lib` to `cxas build` (or `bundle_python_lib=True` to
+`build_app` / `build_all`) bundles shared modules from `python_lib/` into
+staged manifest-referenced callback, guardrail, and `pythonFunction` tool `.py`
+entrypoints that import `python_lib` (leaving `python_lib/` omitted from
+packaged ZIPs and source files untouched).
+
+For each entrypoint that imports `python_lib`, the bundler computes the
+transitive AST closure (supporting explicit packages, implicit namespace
+packages, and relative imports), preserves leading BOM/shebang/coding-cookie,
+docstring, and `from __future__` headers plus CRLF line endings, and prepends a
+deterministic `sys.modules` bootstrap in topological order. Missing
+`python_lib.*` modules, escaping relative imports, import cycles, symlinks,
+invalid syntax, and outputs exceeding `64 KiB` per entrypoint (plus a `32 MiB`
+total uncompressed ZIP archive budget when `--bundle-python-lib` is combined
+with `--zip`) fail the build closed.
+Unreferenced entrypoints stay byte-identical, and bundling is a no-op when
+`--bundle-python-lib` is omitted or `python_lib/` is absent.
+
 ## Follow-ups
 
 - `$env_var` resolution inside `cxas package` currently uses the same YAML 1.1 parser as `cxas push`; YAML 1.2 for env resolution is tracked as a follow-up.

@@ -270,6 +270,7 @@ def write_build_manifest(ctx: StagingContext) -> Path:
         tokens=dict(sorted(ctx.renderer.replacements.items())),
         brand_variables=dict(sorted(ctx.brand_variables.items())),
         provenance=provenance,
+        python_lib=ctx.python_lib,
     )
     manifest_path = ctx.staging_dir / BUILD_MANIFEST_FILENAME
     manifest.save_json(manifest_path)

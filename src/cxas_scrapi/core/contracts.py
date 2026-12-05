@@ -378,6 +378,7 @@ class BuildManifest(_JsonContract):
     provenance: Mapping[str, tuple[ProvenanceEntry, ...]] = field(
         default_factory=dict
     )
+    python_lib: Mapping[str, Any] | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -404,9 +405,16 @@ class BuildManifest(_JsonContract):
                 }
             ),
         )
+        object.__setattr__(
+            self,
+            "python_lib",
+            _freeze_value(self.python_lib)
+            if self.python_lib is not None
+            else None,
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "member": self.member.to_dict(),
             "source": self.source.to_dict(),
@@ -420,6 +428,9 @@ class BuildManifest(_JsonContract):
                 for k, entries in self.provenance.items()
             },
         }
+        if self.python_lib is not None:
+            payload["python_lib"] = _unfreeze_value(self.python_lib)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Any) -> BuildManifest:
@@ -437,6 +448,11 @@ class BuildManifest(_JsonContract):
             tokens=_any_dict(data, "tokens"),
             brand_variables=_any_dict(data, "brand_variables"),
             provenance=_parse_provenance_map(data.get("provenance")),
+            python_lib=(
+                _any_dict(data, "python_lib")
+                if data.get("python_lib") is not None
+                else None
+            ),
         )
 
 

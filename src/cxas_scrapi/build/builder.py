@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,7 +31,11 @@ from cxas_scrapi.build.app_config import (
     validate_final_app_configs,
 )
 from cxas_scrapi.build.brand_variables import compute_brand_variables
-from cxas_scrapi.build.context import ENV_JSON_FILENAME, StagingContext
+from cxas_scrapi.build.context import (
+    ENV_JSON_FILENAME,
+    StagingContext,
+    record_provenance,
+)
 from cxas_scrapi.build.file_renderer import (
     extract_app_resource_name,
     render_single_file,
@@ -67,9 +72,11 @@ from cxas_scrapi.build.template_engine import (
     BuildRenderer,
 )
 from cxas_scrapi.build.tokens import BuildError
+from cxas_scrapi.core import python_bundler
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
+    ProvenanceKind,
     PrunedResources,
 )
 from cxas_scrapi.core.packaging import package_app_archive
@@ -86,6 +93,8 @@ __all__ = [
     "is_build_output",
     "merge_app_config",
 ]
+
+MAX_TOTAL_ARCHIVE_BYTES = 32 * 1024 * 1024
 
 
 class BuildReport(BaseModel):
@@ -211,8 +220,44 @@ def _prepare_staging_context(
     )
 
 
+def _package_staged_zip(
+    ctx: StagingContext, slug: str, *, check_budget: bool
+) -> None:
+    staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
+    try:
+        package_app_archive(ctx.staging_dir, staged_zip, wrapper_dir="agent")
+    except (OSError, ValueError) as exc:
+        raise BuildError(f"Failed to package {staged_zip.name}: {exc}") from exc
+    if not check_budget:
+        return
+    with zipfile.ZipFile(staged_zip, "r") as zf:
+        total_bytes = sum(info.file_size for info in zf.infolist())
+    if total_bytes > MAX_TOTAL_ARCHIVE_BYTES:
+        raise BuildError(
+            f"Archive {staged_zip.name} exceeds total archive budget: "
+            f"{total_bytes} bytes > {MAX_TOTAL_ARCHIVE_BYTES} bytes."
+        )
+
+
+def _maybe_bundle_python_lib(
+    ctx: StagingContext, *, enabled: bool
+) -> tuple[Path, ...]:
+    if not enabled:
+        return ()
+    try:
+        report = python_bundler.bundle_python_lib(ctx.staging_dir)
+    except python_bundler.PythonBundlerError as exc:
+        raise BuildError(f"python_lib bundling failed: {exc}") from exc
+    ctx.python_lib = report.to_dict()
+    for rel_posix in report.bundled_bytes:
+        record_provenance(
+            ctx, rel_posix, f"core/{rel_posix}", ProvenanceKind.MERGED
+        )
+    return report.bundled_files
+
+
 def _run_staging_build(
-    ctx: StagingContext, *, package_zip: bool
+    ctx: StagingContext, *, package_zip: bool, bundle_python_lib: bool = False
 ) -> tuple[list[str], str]:
     warnings: list[str] = []
     for root, dirs, files in os.walk(ctx.staging_dir):
@@ -225,20 +270,13 @@ def _run_staging_build(
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
         warnings.extend(render_single_file(fpath, ctx))
-    validate_final_app_configs(ctx, extra_files=extra_files)
+    bundled_files = _maybe_bundle_python_lib(ctx, enabled=bundle_python_lib)
+    validate_final_app_configs(ctx, extra_files=[*extra_files, *bundled_files])
     slug = write_deployment_manifest(ctx)
     (ctx.staging_dir / BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
     write_build_manifest(ctx)
     if package_zip:
-        staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
-        try:
-            package_app_archive(
-                ctx.staging_dir, staged_zip, wrapper_dir="agent"
-            )
-        except (OSError, ValueError) as exc:
-            raise BuildError(
-                f"Failed to package {staged_zip.name}: {exc}"
-            ) from exc
+        _package_staged_zip(ctx, slug, check_budget=bundle_python_lib)
     return warnings, slug
 
 
@@ -250,11 +288,14 @@ def _stage_target(
     staging: Path,
     *,
     package_zip: bool,
+    bundle_python_lib: bool = False,
 ) -> tuple[Path, BuildReport]:
     pid, ch, env = target
     try:
         ctx = _prepare_staging_context(core_dir, staging, manifests, target)
-        warnings, slug = _run_staging_build(ctx, package_zip=package_zip)
+        warnings, slug = _run_staging_build(
+            ctx, package_zip=package_zip, bundle_python_lib=bundle_python_lib
+        )
     except BuildError as exc:
         # Report source paths, never the temporary staging dir.
         raise BuildError(str(exc).replace(str(staging), str(core_dir))) from exc
@@ -307,6 +348,7 @@ def _build_targets(
     targets: list[tuple[tuple[str, str, str], Path]],
     *,
     package_zip: bool = False,
+    bundle_python_lib: bool = False,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -336,6 +378,7 @@ def _build_targets(
                     out_dir,
                     staging_dir,
                     package_zip=package_zip,
+                    bundle_python_lib=bundle_python_lib,
                 )
             )
         swapped = _publish_staged_targets(staged)
@@ -360,6 +403,7 @@ def build_app(
     out_dir: str | Path,
     *,
     package_zip: bool = False,
+    bundle_python_lib: bool = False,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -371,6 +415,7 @@ def build_app(
         load_manifests(mpath),
         [(tgt, out)],
         package_zip=package_zip,
+        bundle_python_lib=bundle_python_lib,
     )[0]
 
 
@@ -381,6 +426,7 @@ def build_all(
     environment: str,
     *,
     package_zip: bool = False,
+    bundle_python_lib: bool = False,
 ) -> list[BuildReport]:
     """Build every ``(profile_id, channel)`` pair declared in manifests."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -403,6 +449,7 @@ def build_all(
         manifests,
         targets,
         package_zip=package_zip,
+        bundle_python_lib=bundle_python_lib,
     )
     prune_stale_build_outputs(
         out_root_path, {out_dir.resolve() for _, out_dir in targets}

@@ -16,6 +16,7 @@ import os
 import sys
 import typing
 import webbrowser
+from collections.abc import Iterator
 from unittest.mock import MagicMock, create_autospec
 
 import google.cloud.ces_v1beta as real_ces
@@ -84,6 +85,9 @@ if "--run-online" not in sys.argv:
     sys.modules["google.cloud.dialogflowcx_v3beta1.types"] = mock_dfcx_types
 
 # Now safe to import GeminiGenerate (which triggers other cxas_scrapi imports)
+from cxas_scrapi.core.python_bundler import (  # noqa: E402
+    is_python_lib_module,
+)
 from cxas_scrapi.utils.gemini import GeminiGenerate  # noqa: E402
 
 
@@ -179,3 +183,17 @@ def mock_webbrowser(monkeypatch: typing.Any) -> None:
     monkeypatch.setattr(
         webbrowser, "open_new_tab", lambda *args, **kwargs: True
     )
+
+
+@pytest.fixture
+def isolated_python_lib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    """Purge ``python_lib`` modules from ``sys.modules`` before/after tests."""
+    for mod in [m for m in sys.modules if is_python_lib_module(m)]:
+        monkeypatch.delitem(sys.modules, mod, raising=False)
+    try:
+        yield
+    finally:
+        for mod in [m for m in sys.modules if is_python_lib_module(m)]:
+            sys.modules.pop(mod, None)
