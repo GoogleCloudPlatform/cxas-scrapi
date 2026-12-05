@@ -36,6 +36,11 @@ import yaml
 from google.cloud.ces_v1beta import types as ces_types
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 
+from cxas_scrapi.utils.yaml_utils import (
+    YAML_EXTENSIONS,
+    iter_category_manifests,
+)
+
 logger = logging.getLogger(__name__)
 
 ENV_VAR_PLACEHOLDER = "$env_var"
@@ -615,21 +620,11 @@ def _dict_has_bool_placeholders(
 
 def _iter_component_manifests(cat_dir: str) -> list[tuple[str, str, bool]]:
     """Yields `(entry_name, file_path, is_yaml)` under a category directory."""
-    manifests: list[tuple[str, str, bool]] = []
-    if not os.path.isdir(cat_dir):
-        return manifests
-    for entry in sorted(os.listdir(cat_dir)):
-        entry_path = os.path.join(cat_dir, entry)
-        if os.path.isdir(entry_path):
-            for ext in (".json", ".yaml", ".yml"):
-                fpath = os.path.join(entry_path, f"{entry}{ext}")
-                if os.path.isfile(fpath):
-                    manifests.append((entry, fpath, ext in (".yaml", ".yml")))
-        elif os.path.isfile(entry_path):
-            stem, ext = os.path.splitext(entry)
-            if ext in (".json", ".yaml", ".yml") and stem:
-                manifests.append((stem, entry_path, ext in (".yaml", ".yml")))
-    return manifests
+    cat = Path(cat_dir)
+    return [
+        (entry, str(p), p.suffix.lower() in YAML_EXTENSIONS)
+        for entry, p in iter_category_manifests(cat.parent, cat.name)
+    ]
 
 
 def has_bool_env_var_placeholders(agent_dir: str) -> bool:

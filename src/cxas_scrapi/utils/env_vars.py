@@ -22,6 +22,11 @@ from typing import Any
 
 import yaml
 
+from cxas_scrapi.utils.yaml_utils import (
+    YAML_EXTENSIONS,
+    iter_category_manifests,
+)
+
 ENV_VAR_PLACEHOLDER = "$env_var"
 CONNECTION_NAME_RE = re.compile(
     r"^projects/[^/\s]+/locations/[^/\s]+/connections/[^/\s]+$"
@@ -242,13 +247,13 @@ def _find_app_config_file(app_dir: Path) -> Path | None:
 
 def _load_config_file(path: Path) -> Any:
     text = path.read_text(encoding="utf-8")
-    if path.suffix in (".yaml", ".yml"):
+    if path.suffix.lower() in YAML_EXTENSIONS:
         return yaml.safe_load(text)
     return json.loads(text)
 
 
 def _write_config_file(path: Path, data: dict[str, Any]) -> None:
-    if path.suffix in (".yaml", ".yml"):
+    if path.suffix.lower() in YAML_EXTENSIONS:
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     else:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -715,30 +720,6 @@ def _get_field_validator(
     return None
 
 
-def _iter_category_manifests(
-    app_dir: Path, category: str
-) -> list[tuple[str, Path]]:
-    """Yield ``(entry_stem, manifest_path)`` under ``<app_dir>/<category>``."""
-    cat_dir = app_dir / category
-    if not cat_dir.is_dir():
-        return []
-    manifests: list[tuple[str, Path]] = []
-    for child in sorted(cat_dir.iterdir()):
-        if child.is_dir():
-            for ext in (".json", ".yaml", ".yml"):
-                candidate = child / f"{child.name}{ext}"
-                if candidate.is_file():
-                    manifests.append((child.name, candidate))
-                    break
-        elif (
-            child.is_file()
-            and child.suffix in (".json", ".yaml", ".yml")
-            and child.stem
-        ):
-            manifests.append((child.stem, child))
-    return manifests
-
-
 def _get_resource_candidate_keys(
     category: str, entry: str, data: dict[str, Any]
 ) -> tuple[str, tuple[str, ...]]:
@@ -910,7 +891,7 @@ def collect_tool_and_toolset_env_var_placeholders(
 
     for category in _TOOL_AND_TOOLSET_CATEGORIES:
         cat_desc = descriptors.get(category)
-        for entry, mpath in _iter_category_manifests(root, category):
+        for entry, mpath in iter_category_manifests(root, category):
             try:
                 data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):
@@ -1326,7 +1307,7 @@ def preserve_tool_and_toolset_env_vars_on_pull(
             else {}
         )
 
-        for entry, mpath in _iter_category_manifests(root, category):
+        for entry, mpath in iter_category_manifests(root, category):
             try:
                 data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):
