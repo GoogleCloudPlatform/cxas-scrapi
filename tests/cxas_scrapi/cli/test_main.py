@@ -94,6 +94,49 @@ def test_get_parser_evals_report() -> None:
     assert args.timestamped is False
     # Absent flag must stay None (not False) so it defers to the YAML.
     assert args.naturalness is None
+    assert args.use_decisions_api is False
+    assert args.decisions_backend == "gemini-api"
+    assert args.decisions_model is None
+    assert args.decisions_threshold == 0.5
+    assert args.decisions_confidence_threshold == 0.8
+    assert args.decisions_project is None
+    assert args.decisions_endpoint is None
+
+
+def test_get_parser_evals_report_decisions_api_flags() -> None:
+    """Test parser parses Decisions API flags on evals report."""
+    parser = get_parser()
+    args = parser.parse_args(
+        [
+            "evals",
+            "report",
+            "--output-dir",
+            "/path/to/output",
+            "--use-decisions-api",
+            "--decisions-backend",
+            "gemini-api",
+            "--decisions-model",
+            "gemini-decision-1",
+            "--decisions-threshold",
+            "0.6",
+            "--decisions-confidence-threshold",
+            "0.85",
+            "--decisions-project",
+            "decisions-project",
+            "--decisions-endpoint",
+            "https://custom-aiplatform.example.com",
+        ]
+    )
+    assert args.use_decisions_api is True
+    assert args.decisions_backend == "gemini-api"
+    assert args.decisions_model == "gemini-decision-1"
+    assert args.decisions_threshold == 0.6
+    assert args.decisions_confidence_threshold == 0.85
+    assert args.decisions_project == "decisions-project"
+    assert (
+        args.decisions_endpoint
+        == "https://custom-aiplatform.example.com"
+    )
 
 
 @pytest.mark.parametrize(

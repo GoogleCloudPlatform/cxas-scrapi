@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import asyncio
+import hashlib
 import logging
+import math
 import threading
 import time
 import typing
@@ -24,12 +26,56 @@ from tenacity import (
     AsyncRetrying,
     RetryCallState,
     Retrying,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
     wait_random,
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_DECISIONS_MODEL = "gemini-decision-exp"
+DEFAULT_GEMINI_API_DECISIONS_MODEL = "gemini-decision-1"
+_DEFAULT_VERTEX_DECISIONS_ENDPOINT = "https://aiplatform.googleapis.com"
+_DEFAULT_GEMINI_API_DECISIONS_ENDPOINT = (
+    "https://generativelanguage.googleapis.com"
+)
+
+
+def _is_retryable_decisions_error(exc: BaseException) -> bool:
+    """Returns False for deterministic local errors and non-transient 4xx/501."""
+    if isinstance(exc, (ValueError, TypeError, KeyError, AttributeError)):
+        return False
+    status_code = (
+        getattr(exc, "status_code", None)
+        or getattr(exc, "code", None)
+        or getattr(getattr(exc, "response", None), "status_code", None)
+    )
+    if isinstance(status_code, int) and (
+        (400 <= status_code < 500 and status_code not in (408, 409, 429))
+        or status_code == 501
+    ):
+        return False
+    msg = str(exc)
+    if any(
+        code in msg
+        for code in (
+            "PERMISSION_DENIED",
+            "UNAUTHENTICATED",
+            "NOT_FOUND",
+            "INVALID_ARGUMENT",
+            "UNIMPLEMENTED",
+        )
+    ):
+        return False
+    return True
+
+
+def _redact_secret(text: str, secret: str | None) -> str:
+    """Redacts `secret` (if non-empty) from `text` prior to logging."""
+    if secret:
+        return text.replace(secret, "[REDACTED]")
+    return text
 
 
 def _log_before_sleep(retry_state: RetryCallState) -> None:
@@ -79,6 +125,8 @@ class GeminiGenerate:
         self.project_id = project_id
         self.location = location
         self.credentials = credentials
+        self._creds_lock = threading.Lock()
+        self._adc_credentials: typing.Any = None
         self._thread_local = threading.local()
         self.semaphore = asyncio.Semaphore(max_concurrent_requests)
 
@@ -93,6 +141,70 @@ class GeminiGenerate:
                 credentials=self.credentials,
             )
         return self._thread_local.client
+
+    @property
+    def decisions_client(self) -> genai.Client:
+        """Get or create a thread-local genai.Client pinned to location='global'.
+
+        Vertex AI Decisions API is served exclusively at `locations/global`.
+        """
+        return self._get_decisions_client()
+
+    def _get_decisions_client(
+        self,
+        project_id: str | None = None,
+        endpoint: str | None = None,
+        api_key: str | None = None,
+    ) -> genai.Client:
+        """Returns a thread-local genai.Client configured for Decisions API."""
+        target_endpoint = endpoint.rstrip("/") if endpoint else None
+        if api_key:
+            cache: dict[tuple[Any, ...], genai.Client] = getattr(
+                self._thread_local, "decisions_clients", {}
+            )
+            key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+            cache_key = ("gemini_api", target_endpoint, key_digest)
+            if cache_key not in cache:
+                http_options: dict[str, Any] = {"api_version": "v1beta"}
+                if target_endpoint:
+                    http_options["base_url"] = target_endpoint
+                cache[cache_key] = genai.Client(
+                    vertexai=False,
+                    api_key=api_key,
+                    http_options=http_options,
+                )
+                self._thread_local.decisions_clients = cache
+            return cache[cache_key]
+
+        target_project = project_id or self.project_id
+        if (
+            target_project == self.project_id
+            and target_endpoint is None
+            and self.location == "global"
+        ):
+            return self.client
+
+        cache = getattr(self._thread_local, "decisions_clients", {})
+        cache_key = ("vertex", target_project, target_endpoint)
+        if cache_key not in cache:
+            if self.location != "global":
+                logger.info(
+                    "Vertex Decisions API requires location='global'; "
+                    "overriding configured vertex_location=%r for Decisions "
+                    "calls.",
+                    self.location,
+                )
+            client_kwargs: dict[str, Any] = {
+                "vertexai": True,
+                "project": target_project,
+                "location": "global",
+                "credentials": self.credentials,
+            }
+            if target_endpoint:
+                client_kwargs["http_options"] = {"base_url": target_endpoint}
+            cache[cache_key] = genai.Client(**client_kwargs)
+            self._thread_local.decisions_clients = cache
+        return cache[cache_key]
 
     def _build_contents(
         self,
@@ -426,3 +538,230 @@ class GeminiGenerate:
         except Exception:
             logger.exception("Gemini embedding generation failed")
             return []
+
+    def _create_decision_rest(
+        self,
+        input_text: str,
+        questions: dict[str, dict[str, Any]],
+        model_name: str,
+        project_id: str | None = None,
+        endpoint: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Fallback REST call to Decisions API when SDK lacks `.decisions`."""
+        import requests
+
+        if api_key:
+            base_url = (
+                endpoint or _DEFAULT_GEMINI_API_DECISIONS_ENDPOINT
+            ).rstrip("/")
+            url = f"{base_url}/v1beta/decisions"
+            headers = {
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json",
+            }
+        else:
+            import google.auth
+            from google.auth.transport.requests import Request as AuthRequest
+
+            with self._creds_lock:
+                creds = self.credentials or self._adc_credentials
+                if creds is None:
+                    creds, _ = google.auth.default(
+                        scopes=[
+                            "https://www.googleapis.com/auth/cloud-platform"
+                        ]
+                    )
+                    self._adc_credentials = creds
+                if not getattr(creds, "valid", False) or getattr(
+                    creds, "expired", False
+                ):
+                    creds.refresh(AuthRequest())
+                token = creds.token
+                quota_project = getattr(creds, "quota_project_id", None)
+
+            target_project = project_id or self.project_id
+            if not target_project:
+                raise ValueError(
+                    "Vertex AI Decisions API requires a non-empty project_id."
+                )
+            base_url = (endpoint or _DEFAULT_VERTEX_DECISIONS_ENDPOINT).rstrip(
+                "/"
+            )
+            url = (
+                f"{base_url}/v1beta1/"
+                f"projects/{target_project}/locations/global/decisions"
+            )
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            }
+            if quota_project:
+                headers["x-goog-user-project"] = quota_project
+
+        payload = {
+            "model": model_name,
+            "input": input_text,
+            "questions": questions,
+        }
+        resp = requests.post(url, headers=headers, json=payload, timeout=120)
+        resp.raise_for_status()
+        return resp.json()
+
+    @staticmethod
+    def _parse_decision_answers(
+        raw_answers: dict[str, Any],
+    ) -> dict[str, dict[str, float]]:
+        """Extracts finite `(noul, confidence)` pairs from SDK or REST answers."""
+        parsed: dict[str, dict[str, float]] = {}
+        for qid, ans in raw_answers.items():
+            if isinstance(ans, dict):
+                noul = ans.get("noul")
+                confidence = ans.get("confidence")
+            else:
+                noul = getattr(ans, "noul", None)
+                confidence = getattr(ans, "confidence", None)
+            if noul is None or confidence is None:
+                continue
+            noul_val = float(noul)
+            conf_val = float(confidence)
+            if math.isfinite(noul_val) and math.isfinite(conf_val):
+                parsed[qid] = {
+                    "noul": noul_val,
+                    "confidence": conf_val,
+                }
+        return parsed
+
+    def create_decision(
+        self,
+        input_text: str,
+        questions: dict[str, dict[str, Any]],
+        model_name: str | None = None,
+        project_id: str | None = None,
+        endpoint: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, dict[str, float]] | None:
+        """Evaluates structured decision questions via the Decisions API.
+
+        Uses `google-genai`'s `client.decisions.create(...)` when available,
+        falling back to REST for older SDK releases. Targets Vertex AI by
+        default, or the public Gemini Developer API when `api_key` is provided.
+
+        Args:
+            input_text: Shared context string evaluated across all questions.
+            questions: Mapping of `{question_id: question_dict}` (e.g.
+              `{"q0": {"type": "noul", "instructions": "Did the agent...?"}}`).
+            model_name: Decisions model ID. Defaults to `gemini-decision-1`
+              when `api_key` is set, or `gemini-decision-exp` on Vertex AI.
+            project_id: Optional GCP project override for Vertex Decisions API
+              calls (defaults to `self.project_id`).
+            endpoint: Optional API base URL override (defaults to the standard
+              Vertex AI or Gemini Developer API endpoint).
+            api_key: Optional Gemini Developer API key. When set, calls
+              `generativelanguage.googleapis.com/v1beta/decisions`.
+
+        Returns:
+            Mapping of `{question_id: {"noul": float, "confidence": float}}`,
+            or `None` if blocked by prompt safety feedback or if the call fails.
+        """
+        if not questions:
+            return {}
+
+        target_model = model_name or (
+            DEFAULT_GEMINI_API_DECISIONS_MODEL
+            if api_key
+            else DEFAULT_DECISIONS_MODEL
+        )
+
+        try:
+            client = self._get_decisions_client(
+                project_id=project_id,
+                endpoint=endpoint,
+                api_key=api_key,
+            )
+            if hasattr(client, "decisions"):
+                # google-genai's Decisions.create already performs built-in
+                # exponential-backoff retries on 408/409/429/5XX, so avoid
+                # wrapping it in a second Tenacity retry loop.
+                response = client.decisions.create(
+                    model=target_model,
+                    input=input_text,
+                    questions=questions,
+                )
+                prompt_feedback = getattr(response, "prompt_feedback", None)
+                block_reason = getattr(prompt_feedback, "block_reason", None)
+                if block_reason:
+                    logger.warning(
+                        "Decisions API blocked input (%s); falling "
+                        "back to generative judge.",
+                        block_reason,
+                    )
+                    return None
+                raw_answers = getattr(response, "answers", None) or {}
+                return self._parse_decision_answers(raw_answers)
+
+            def _log_rest_retry(retry_state: RetryCallState) -> None:
+                exc = (
+                    retry_state.outcome.exception()
+                    if retry_state.outcome
+                    else None
+                )
+                err_msg = _redact_secret(
+                    f"{type(exc).__name__}: {exc}" if exc else "unknown error",
+                    api_key,
+                )
+                sleep_s = (
+                    retry_state.next_action.sleep
+                    if retry_state.next_action
+                    else 0.0
+                )
+                logger.warning(
+                    "  Decisions REST attempt %d failed: %s "
+                    "(retrying in %.1fs)...",
+                    retry_state.attempt_number,
+                    err_msg,
+                    sleep_s,
+                )
+
+            for attempt in Retrying(
+                stop=stop_after_attempt(5),
+                wait=wait_exponential(multiplier=10, exp_base=1.5)
+                + wait_random(0, 3),
+                sleep=time.sleep,
+                retry=retry_if_exception(_is_retryable_decisions_error),
+                before_sleep=_log_rest_retry,
+                reraise=True,
+            ):
+                with attempt:
+                    data = self._create_decision_rest(
+                        input_text=input_text,
+                        questions=questions,
+                        model_name=target_model,
+                        project_id=project_id,
+                        endpoint=endpoint,
+                        api_key=api_key,
+                    )
+                    prompt_feedback = (
+                        data.get("prompt_feedback")
+                        or data.get("promptFeedback")
+                        or {}
+                    )
+                    block_reason = prompt_feedback.get(
+                        "block_reason"
+                    ) or prompt_feedback.get("blockReason")
+                    if block_reason:
+                        logger.warning(
+                            "Decisions API blocked input (%s); falling "
+                            "back to generative judge.",
+                            block_reason,
+                        )
+                        return None
+                    raw_answers = data.get("answers") or {}
+                    return self._parse_decision_answers(raw_answers)
+        except Exception as exc:
+            logger.warning(
+                "Decisions API call failed (%s); falling back to generative "
+                "judge.",
+                _redact_secret(str(exc), api_key),
+            )
+            return None

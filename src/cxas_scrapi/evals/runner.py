@@ -136,6 +136,7 @@ def run_all_evals(
     platform_sims: bool = False,
     sim_user_voices: list[str] | None = None,
     sim_user_tts_model: str | None = None,
+    decisions_config: typing.Any | None = None,
 ) -> typing.Any:
     """Runs all evaluations and returns aggregated results.
 
@@ -397,6 +398,8 @@ def run_all_evals(
                     sim_eval_kwargs["sim_user_voices"] = sim_user_voices
                 if sim_user_tts_model is not None:
                     sim_eval_kwargs["sim_user_tts_model"] = sim_user_tts_model
+                if decisions_config is not None:
+                    sim_eval_kwargs["decisions_config"] = decisions_config
                 sim_evals = SimulationEvals(**sim_eval_kwargs)
                 test_cases = []
                 for sf in sim_files:
@@ -501,16 +504,19 @@ def run_all_evals(
                 shadow_files, filter_files, exclude_files
             )
             if shadow_files:
-                shadow_evals = ShadowEvals(
-                    app_name=app_name,
-                    rate_limiter=rate_limiter,
+                shadow_eval_kwargs: dict[str, typing.Any] = {
+                    "app_name": app_name,
+                    "rate_limiter": rate_limiter,
                     # Expectations are mandatory on every shadow case and are
                     # the pass criteria; goals are only inferred guidance.
-                    expectations_only=True,
-                    deployment_id=deployment_id,
-                    vertex_location=vertex_location,
-                    naturalness=naturalness,
-                )
+                    "expectations_only": True,
+                    "deployment_id": deployment_id,
+                    "vertex_location": vertex_location,
+                    "naturalness": naturalness,
+                }
+                if decisions_config is not None:
+                    shadow_eval_kwargs["decisions_config"] = decisions_config
+                shadow_evals = ShadowEvals(**shadow_eval_kwargs)
                 shadow_cases = []
                 for sf in shadow_files:
                     cases = shadow_evals.load_shadow_test_cases_from_file(sf)

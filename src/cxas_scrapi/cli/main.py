@@ -949,6 +949,73 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
             "Warning: --bq-create-dataset and --bq-location are ignored "
             "without --bq-dataset."
         )
+    if getattr(args, "use_decisions_api", False):
+        import math
+
+        from cxas_scrapi.utils.eval_utils import DecisionsConfig
+
+        decisions_threshold = getattr(args, "decisions_threshold", 0.5)
+        decisions_confidence_threshold = getattr(
+            args, "decisions_confidence_threshold", 0.8
+        )
+        if not (
+            math.isfinite(decisions_threshold)
+            and 0.0 <= decisions_threshold <= 1.0
+        ):
+            print(
+                "Error: --decisions-threshold must be a finite number "
+                f"between 0.0 and 1.0, got {decisions_threshold}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if not (
+            math.isfinite(decisions_confidence_threshold)
+            and 0.0 <= decisions_confidence_threshold <= 1.0
+        ):
+            print(
+                "Error: --decisions-confidence-threshold must be a finite "
+                "number between 0.0 and 1.0, "
+                f"got {decisions_confidence_threshold}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        decisions_backend = getattr(args, "decisions_backend", "gemini-api")
+        decisions_project = getattr(args, "decisions_project", None)
+        decisions_api_key: str | None = None
+        if decisions_backend == "gemini-api":
+            decisions_api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+            if not decisions_api_key:
+                print(
+                    "Error: --use-decisions-api requires the GEMINI_API_KEY "
+                    "environment variable to be set.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        extra_report_kwargs["decisions_config"] = DecisionsConfig(
+            enabled=True,
+            model=getattr(args, "decisions_model", None),
+            threshold=decisions_threshold,
+            confidence_threshold=decisions_confidence_threshold,
+            project_id=decisions_project,
+            endpoint=getattr(args, "decisions_endpoint", None),
+            api_key=decisions_api_key,
+        )
+    elif any(
+        [
+            getattr(args, "decisions_model", None) is not None,
+            getattr(args, "decisions_project", None) is not None,
+            getattr(args, "decisions_endpoint", None) is not None,
+            getattr(args, "decisions_backend", "gemini-api") != "gemini-api",
+            getattr(args, "decisions_threshold", 0.5) != 0.5,
+            getattr(args, "decisions_confidence_threshold", 0.8) != 0.8,
+        ]
+    ):
+        print(
+            "Warning: --decisions-* flags have no effect without "
+            "--use-decisions-api.",
+            file=sys.stderr,
+        )
     if any(
         k in extra_report_kwargs
         for k in (
@@ -2167,6 +2234,60 @@ def get_parser() -> argparse.ArgumentParser:
             "Gemini model name to use for evaluating expectations "
             "(default: gemini-3.5-flash-lite)."
         ),
+    )
+    parser_report.add_argument(
+        "--use-decisions-api",
+        action="store_true",
+        default=False,
+        help=(
+            "Evaluate binary text expectations with the Gemini Decisions API "
+            "(requires GEMINI_API_KEY in the environment), escalating "
+            "failures and low-confidence cases to --eval-model."
+        ),
+    )
+    parser_report.add_argument(
+        "--decisions-backend",
+        choices=["vertex", "gemini-api"],
+        default="gemini-api",
+        help=argparse.SUPPRESS,
+    )
+    parser_report.add_argument(
+        "--decisions-model",
+        default=None,
+        help=(
+            "Optional Decisions API model ID override when "
+            "--use-decisions-api is set (default: gemini-decision-1)."
+        ),
+    )
+    parser_report.add_argument(
+        "--decisions-threshold",
+        type=float,
+        default=0.5,
+        help=(
+            "Calibrated P(Met) cutoff in [0.0, 1.0] for Decisions API "
+            "pass/fail (default: 0.5)."
+        ),
+    )
+    parser_report.add_argument(
+        "--decisions-confidence-threshold",
+        type=float,
+        default=0.8,
+        help=(
+            "Confidence cutoff in [0.0, 1.0] below which Decisions API "
+            "answers are escalated to --eval-model for adjudication "
+            "(default: 0.8)."
+        ),
+    )
+    # Hidden overrides for custom project/endpoint routing.
+    parser_report.add_argument(
+        "--decisions-project",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    parser_report.add_argument(
+        "--decisions-endpoint",
+        default=None,
+        help=argparse.SUPPRESS,
     )
     parser_report.add_argument(
         "--include",
