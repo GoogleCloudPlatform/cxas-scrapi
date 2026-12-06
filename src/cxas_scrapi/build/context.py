@@ -65,3 +65,4 @@ class StagingContext:
         default_factory=dict
     )
     surviving_agents: frozenset[str] = field(default_factory=frozenset)
+    python_lib: dict[str, Any] | None = None

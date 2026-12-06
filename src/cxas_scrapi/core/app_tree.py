@@ -180,6 +180,15 @@ def _try_resolve_existing(
         if ignore_name_too_long and exc.errno == errno.ENAMETOOLONG:
             return None
         raise
+    except ValueError as exc:
+        cause = exc.__cause__
+        if (
+            ignore_name_too_long
+            and isinstance(cause, OSError)
+            and cause.errno == errno.ENAMETOOLONG
+        ):
+            return None
+        raise
 
 
 def resolve_confined_manifest_ref(

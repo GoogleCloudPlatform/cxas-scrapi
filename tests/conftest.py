@@ -16,6 +16,7 @@ import os
 import sys
 import typing
 import webbrowser
+from collections.abc import Callable, Iterator
 from unittest.mock import MagicMock, create_autospec
 
 import google.cloud.ces_v1beta as real_ces
@@ -179,3 +180,44 @@ def mock_webbrowser(monkeypatch: typing.Any) -> None:
     monkeypatch.setattr(
         webbrowser, "open_new_tab", lambda *args, **kwargs: True
     )
+
+
+def _python_lib_module_names() -> tuple[str, ...]:
+    return tuple(
+        mod
+        for mod in sys.modules
+        if mod == "python_lib" or mod.startswith("python_lib.")
+    )
+
+
+def _strip_cxas_finders(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "meta_path",
+        [
+            finder
+            for finder in sys.meta_path
+            if not getattr(finder, "_cxas_meta_finder", False)
+        ],
+    )
+
+
+@pytest.fixture
+def isolated_python_lib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[[], None]]:
+    """Purge ``python_lib`` modules and ``_CXAS_SHARED_BUNDLE`` finders."""
+    for mod in _python_lib_module_names():
+        monkeypatch.delitem(sys.modules, mod, raising=False)
+    _strip_cxas_finders(monkeypatch)
+
+    def _purge() -> None:
+        for mod in _python_lib_module_names():
+            sys.modules.pop(mod, None)
+        _strip_cxas_finders(monkeypatch)
+
+    try:
+        yield _purge
+    finally:
+        for mod in _python_lib_module_names():
+            sys.modules.pop(mod, None)

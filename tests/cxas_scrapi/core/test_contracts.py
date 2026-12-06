@@ -318,3 +318,15 @@ def test_atomic_write_target_handles_target_vanishing_before_stat(
 
     assert target.read_text(encoding="utf-8") == "replaced"
     assert sorted(target.parent.iterdir()) == [target]
+
+
+def test_build_manifest_python_lib_deep_frozen_and_round_trip() -> None:
+    manifest = BuildManifest(
+        member=MemberSpec("b", "WEB", "prod"),
+        python_lib={"modules": ["python_lib.a"], "meta": {"count": 1}},
+    )
+    assert manifest.python_lib is not None
+    assert isinstance(manifest.python_lib["modules"], tuple)
+    with pytest.raises(TypeError):
+        manifest.python_lib["meta"]["count"] = 2  # type: ignore[index]
+    assert BuildManifest.from_dict(manifest.to_dict()) == manifest

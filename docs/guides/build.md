@@ -205,5 +205,33 @@ Each built app directory includes:
 - Updated `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to any configured `entry_agent`, which must match a staged agent under `agents/`—a surviving one when agent pruning is active)
 - Merged `environment.json`
 - Generated `deployments/<channel-slug>.yaml` **build metadata** (`profileId`, `channelProfile`, countries, languages, modalities, `entryAgent`; local metadata excluded from ZIPs, **not** a live CES Deployment)
-- `.cxas-build-manifest.json` (schema version and target member identity)
+- `.cxas-build-manifest.json` (schema version, target member identity, and `python_lib` bundle summary when present)
 - Optional `<profile_id>_<channel-slug>.zip` and sibling `<profile_id>_<channel-slug>.artifact.json` descriptor when `package_zip=True`
+
+## Shared Python Bundler
+
+`cxas build` automatically bundles shared Python modules from a `python_lib/`
+directory into callback entrypoints (`agents/*/*_callbacks*/**/python_code.py`
+and `agents/*/callbacks/**/python_code.py`) and Python tool entrypoints
+(`tools/*/python_function/python_code.py`).
+
+For each entrypoint, the bundler computes the transitive dependency closure
+from `python_lib/` and embeds only the reachable modules in a single
+deterministic `class _CXAS_SHARED_BUNDLE:` block, preserving leading
+BOM/shebang/coding-cookie/docstring/`from __future__` headers and CRLF line
+endings. It validates compile-time Python syntax and unresolved `python_lib`
+imports, and enforces a `64 KiB` per-file bundle budget (`32 MiB` total archive
+budget on `cxas build --zip`).
+
+Re-running bundling on an already-bundled entrypoint replaces any valid prior
+`class _CXAS_SHARED_BUNDLE:` block idempotently while rejecting tampered or
+malformed blocks with `BundleDigestMismatchError`.
+
+In parallel, `pythonEnvFiles/pythonEnvFiles.yaml` and
+`pythonEnvFiles/content/python_lib/*.py` are synthesized from `python_lib/`
+while preserving any existing non-`python_lib/` entries declared in
+`pythonEnvFiles.yaml`. Passing `--native-python-env` on `cxas build` validates
+`python_lib/` and entrypoint imports, synthesizes `pythonEnvFiles/`, skips
+inline `_CXAS_SHARED_BUNDLE` injection, and strips any existing
+`_CXAS_SHARED_BUNDLE` block from staged `python_code.py` files (leaving
+unbundled files untouched) for native `PythonEnvFile` imports.

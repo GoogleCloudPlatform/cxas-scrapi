@@ -28,10 +28,11 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
 
@@ -173,31 +174,59 @@ class MemberSpec:
         )
 
 
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, (dict, MappingProxyType)):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return value
+
+
+def _unfreeze_value(value: Any) -> Any:
+    if isinstance(value, (dict, MappingProxyType)):
+        return {k: _unfreeze_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unfreeze_value(item) for item in value]
+    return value
+
+
 @dataclass(frozen=True)
 class BuildManifest(_JsonContract):
     """Deterministic manifest emitted by ``cxas build`` into each member dir."""
 
     member: MemberSpec
+    python_lib: Mapping[str, Any] | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         _validate_schema_version(self.schema_version, context="Build manifest")
+        if self.python_lib is not None:
+            object.__setattr__(
+                self, "python_lib", _freeze_value(self.python_lib)
+            )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "member": self.member.to_dict(),
         }
+        if self.python_lib is not None:
+            payload["python_lib"] = _unfreeze_value(self.python_lib)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Any) -> BuildManifest:
         if not isinstance(data, dict):
             raise ValueError("Build manifest root must be a JSON object.")
+        raw_python_lib = data.get("python_lib")
+        if raw_python_lib is not None and not isinstance(raw_python_lib, dict):
+            raise ValueError("Expected object for 'python_lib'.")
         return cls(
             schema_version=_validate_schema_version(
                 data.get("schema_version"), context="Build manifest"
             ),
             member=MemberSpec.from_dict(data.get("member")),
+            python_lib=raw_python_lib,
         )
 
 
