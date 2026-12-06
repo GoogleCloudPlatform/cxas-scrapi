@@ -19,19 +19,21 @@ manifests/
 
 ### `profiles/profile_1/identity.yaml`
 
-Domain-owned profile identity, lexicon, URLs, explicit `languages` (optional; defaults to `tts_voices` keys), and TTS voice bindings:
+Domain-owned profile identity, grouped `profile_variables` (persona, lexicon, URLs), and `settings` (explicit `languages` — optional, defaults to `tts_voices` keys — and TTS voice bindings):
 
 ```yaml
 profile_id: profile_1
 display_name: Profile One
-assistant_title: Virtual Assistant
-legal_entity: Profile One Financial Inc.
-tone_guidelines: Clear, concise, and helpful.
-lexicon: { account: Checking Account }
-urls: { support: https://support.profile1.example.com }
-languages: ["en"]
-tts_voices:
-  en: { voice: en-US-Standard-A, speaking_rate: 1.0 }
+profile_variables:
+  assistant_title: Virtual Assistant
+  legal_entity: Profile One Financial Inc.
+  tone_guidelines: Clear, concise, and helpful.
+  lexicon: { account: Checking Account }
+  urls: { support: https://support.profile1.example.com }
+settings:
+  languages: ["en"]
+  tts_voices:
+    en: { voice: en-US-Standard-A, speaking_rate: 1.0 }
 ```
 
 ### `profiles/profile_1/channel_policy.yaml`
@@ -63,7 +65,7 @@ app:
   audioProcessingConfig: { inactivityTimeout: 300s }
 ```
 
-Full CES `App` proto/schema linting is `cxas lint`'s responsibility. `build_app` and `build_all` validate manifest schemas, token resolution, `rootAgent` alignment (rejecting top-level `snake_case` `root_agent` and forbidden server-managed keys), shipped `brand.*` Python references, and cross-profile identity leaks. When `app:` is present, overlays apply in order (later layers win):
+Full CES `App` proto/schema linting is `cxas lint`'s responsibility. `build_app` and `build_all` validate manifest schemas, token resolution, `rootAgent` alignment (rejecting top-level `snake_case` `root_agent` and forbidden server-managed keys), shipped `profile_*` Python references, and cross-profile identity leaks. When `app:` is present, overlays apply in order (later layers win):
 
 1. `core/app.{json,yaml,yml}` (after token rendering)
 2. `envs/<env>.yaml` `app:` (tokens rendered before merging)
@@ -106,14 +108,14 @@ Output is staged and swapped atomically so failed builds never leave half-writte
 
 Tokens resolve across `.json`, `.yaml`/`.yml`, `.txt`/`.md` (under the archive roots, where `.txt` and `.md` files are rendered and modality-checked), and extensionless OpenAPI schema files, and fail fast if any `@@...@@` token remains in any shipped non-`.py` file. Quote `@@...@@` YAML scalars (e.g. `url: "@@routing.api_base@@"`).
 
-Python (`.py`) files are **copied verbatim** without token substitution; read build-injected `brand.*` app variables at runtime instead:
+Python (`.py`) files are **copied verbatim** without token substitution; read build-injected `profile_*` app variables at runtime instead:
 
 ```python
-brand_name = context.get_variable("brand.display_name")
+brand_name = context.get_variable("profile_display_name")
 greeting = f"Welcome to {brand_name}"
 ```
 
-The build merges typed `brand.*` entries into `variableDeclarations` (`brand.profile_id`, `brand.display_name`, `brand.channel`, `brand.environment`, plus configured `brand.assistant_title`, `brand.legal_entity`, `brand.tone_guidelines`, `brand.lexicon.<key>`, `brand.urls.<key>`) and verifies every `brand.*` variable referenced in shipped `.py` files is declared in the built app.
+The build merges typed `profile_*` entries into `variableDeclarations` (`profile_id`, `profile_display_name`, `profile_channel`, `profile_environment`, plus configured `profile_assistant_title`, `profile_legal_entity`, `profile_tone_guidelines`, `profile_lexicon_<key>`, `profile_urls_<key>`) and verifies every `profile_*` variable referenced in shipped `.py` files is declared in the built app.
 
 - **Profile**: `@@profile.{profile_id,display_name,assistant_title,legal_entity,tone_guidelines}@@`, `@@profile.lexicon.<key>@@`, `@@profile.urls.<key>@@`
 - **Global identity block**: `@@profile.identity_block@@` in `global_instruction.txt` (prepended if omitted)

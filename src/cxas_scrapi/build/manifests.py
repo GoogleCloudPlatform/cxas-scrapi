@@ -41,6 +41,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -50,6 +51,9 @@ from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.utils.yaml_utils import load_yaml_12
 
 _SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_VAR_KEY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
 _JSON_SCALAR_TYPES = (str, bool, int, float, type(None))
 _T = TypeVar("_T")
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
@@ -166,6 +170,50 @@ class TtsVoice(_StrictModel):
     speaking_rate: float = Field(default=1.0, gt=0.0, le=4.0)
 
 
+class ProfileVariables(_StrictModel):
+    """Profile-scoped persona, lexicon, and URL variables."""
+
+    assistant_title: str | None = None
+    legal_entity: str | None = None
+    tone_guidelines: str | None = None
+    lexicon: dict[str, str] = Field(default_factory=dict)
+    urls: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("lexicon", "urls")
+    @classmethod
+    def _valid_identifier_keys(
+        cls, value: dict[str, str], info: ValidationInfo
+    ) -> dict[str, str]:
+        for key in value:
+            if not key or any(ch not in _VAR_KEY_CHARS for ch in key):
+                raise ValueError(
+                    f"{info.field_name} key '{key}' must match "
+                    "^[A-Za-z0-9_]+$ so generated CES variable names are valid."
+                )
+        return value
+
+
+class ProfileSettings(_StrictModel):
+    """App-level language and TTS voice settings for a build profile."""
+
+    languages: list[str] = Field(default_factory=list)
+    tts_voices: dict[str, TtsVoice] = Field(default_factory=dict)
+
+    @field_validator("languages")
+    @classmethod
+    def _valid_languages(cls, value: list[str]) -> list[str]:
+        return _validate_unique_non_blank_list(value, "languages")
+
+    @model_validator(mode="after")
+    def _default_languages_from_tts(self) -> ProfileSettings:
+        if not self.languages and self.tts_voices:
+            langs = _validate_unique_non_blank_list(
+                list(self.tts_voices), "languages"
+            )
+            object.__setattr__(self, "languages", langs)
+        return self
+
+
 class ProfileIdentity(_StrictModel):
     """Business-owned description of a build profile.
 
@@ -178,27 +226,10 @@ class ProfileIdentity(_StrictModel):
 
     profile_id: _ProfileId
     display_name: _NonBlankStr
-    assistant_title: str | None = None
-    legal_entity: str | None = None
-    tone_guidelines: str | None = None
-    lexicon: dict[str, str] = Field(default_factory=dict)
-    urls: dict[str, str] = Field(default_factory=dict)
-    tts_voices: dict[str, TtsVoice] = Field(default_factory=dict)
-    languages: list[str] = Field(default_factory=list)
-
-    @field_validator("languages")
-    @classmethod
-    def _valid_languages(cls, value: list[str]) -> list[str]:
-        return _validate_unique_non_blank_list(value, "languages")
-
-    @model_validator(mode="after")
-    def _default_languages_from_tts(self) -> ProfileIdentity:
-        if not self.languages and self.tts_voices:
-            langs = _validate_unique_non_blank_list(
-                list(self.tts_voices), "languages"
-            )
-            object.__setattr__(self, "languages", langs)
-        return self
+    profile_variables: ProfileVariables = Field(
+        default_factory=ProfileVariables
+    )
+    settings: ProfileSettings = Field(default_factory=ProfileSettings)
 
 
 class ChannelCapabilities(_StrictModel):

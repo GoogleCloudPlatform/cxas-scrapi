@@ -54,7 +54,7 @@ def write_deployment_manifest(ctx: StagingContext) -> str:
         "environment": ctx.environment,
         "channelProfile": {"channelType": CHANNEL_PROFILE_TYPES[ctx.channel]},
         "supportedCountries": ctx.policy.supported_countries,
-        "supportedLanguages": ctx.profile.languages,
+        "supportedLanguages": ctx.profile.settings.languages,
         "supportedModalities": ctx.channel_caps.supported_modalities,
         "deeplinkWidgets": ctx.channel_caps.deeplink_widgets,
     }

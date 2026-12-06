@@ -160,8 +160,8 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
         "VOICE_TELEPHONY",
         "prod",
     )
-    assert rv.brand_variables["brand.display_name"] == "Profile One"
-    assert rv.brand_variables["brand.channel"] == "VOICE_TELEPHONY"
+    assert rv.brand_variables["profile_display_name"] == "Profile One"
+    assert rv.brand_variables["profile_channel"] == "VOICE_TELEPHONY"
     os.utime(ws.core / "app.json", (1_750_000_000, 1_750_000_000))
     out2 = tmp_path / "out2"
     r2 = build_all(ws.core, ws.manifests, out2, "prod", package_zip=True)
@@ -295,7 +295,10 @@ def test_dict_key_placeholder_substitution_entry_agent_and_duplicates(
 ) -> None:
     ws = _ws(tmp_path)
     ws.edit_m(
-        _ID1, lambda d: d["lexicon"].__setitem__("display_key", "displayName")
+        _ID1,
+        lambda d: d["profile_variables"]["lexicon"].__setitem__(
+            "display_key", "displayName"
+        ),
     )
     ws.edit_m(
         _POL1,
@@ -423,7 +426,7 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     (ws.core / "app.yml").unlink()
     ws.w("app.json", '{"displayName":"Sample App","rootAgent":"default_agent"}')
     no_files = {
-        "profiles/profile_no/identity.yaml": "profile_id: profile_no\ndisplay_name: Nordic\nlanguages: [en, no]\nlexicon:\n  account: Konto\nurls:\n  support: https://support.nordic.example.com\n",
+        "profiles/profile_no/identity.yaml": "profile_id: profile_no\ndisplay_name: Nordic\nprofile_variables:\n  lexicon:\n    account: Konto\n  urls:\n    support: https://support.nordic.example.com\nsettings:\n  languages: [en, no]\n",
         "profiles/profile_no/channel_policy.yaml": "profile_id: profile_no\nsupported_countries: [NO]\napi_routing:\n  core_api: https://core.nordic.example.com\nchannels:\n  DIGITAL_APP:\n    supported_modalities: [TEXT]\n",
         "locales/content_blocks.yaml": "blocks:\n  profile_no:\n    NO:\n      no:\n        disclosure: Norsk informasjon.\n",
     }
@@ -443,9 +446,11 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     id_uni = {
         "profile_id": "profile_1",
         "display_name": tricky,
-        "legal_entity": 'Acme "Legal" GmbH & Co. KG \\ €',
-        "lexicon": {"account": 'Giro "Konto" \\ äöüß€'},
-        "urls": {"support": "https://example.de/hilfe?q=äöü&a=1"},
+        "profile_variables": {
+            "legal_entity": 'Acme "Legal" GmbH & Co. KG \\ €',
+            "lexicon": {"account": 'Giro "Konto" \\ äöüß€'},
+            "urls": {"support": "https://example.de/hilfe?q=äöü&a=1"},
+        },
     }
     ws.m(_ID1, id_uni)
     png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\x80\x81"
@@ -622,9 +627,9 @@ def test_env_app_block_parity_across_json_yaml_yml_and_anchors(
     assert merged["timeZoneSettings"] == {"timeZone": "Europe/Oslo"}
     assert merged["audioProcessingConfig"] == {"inactivityTimeout": "300s"}
     decls = merged["variableDeclarations"]
-    non_brand = [d for d in decls if not d["name"].startswith("brand.")]
+    non_profile = [d for d in decls if not d["name"].startswith("profile_")]
     exp_d = {"name": "country", "schema": {"type": "STRING", "default": "NO"}}
-    assert non_brand == [exp_d]
+    assert non_profile == [exp_d]
 
 
 _APP_OK = "displayName: App\nrootAgent: default_agent\n"
@@ -682,7 +687,7 @@ def test_docs_build_guide_env_app_example_passes_cxas_lint(
         gr: '{"displayName":"profile_safety_guardrail","enabled":true,"contentFilter":{"bannedContents":["forbidden_phrase"],"matchType":"SIMPLE_STRING_MATCH"},"action":{"respondImmediately":{"responses":[{"text":"Cannot help."}]}}}',
     }
     man_f = {
-        _ID1: "profile_id: profile_1\ndisplay_name: Profile One\nlanguages: [en]\ntts_voices:\n  en:\n    voice: en-US-Standard-A\n    speaking_rate: 1.0\n",
+        _ID1: "profile_id: profile_1\ndisplay_name: Profile One\nsettings:\n  languages: [en]\n  tts_voices:\n    en:\n      voice: en-US-Standard-A\n      speaking_rate: 1.0\n",
         _POL1: "profile_id: profile_1\nsupported_countries: [US]\nchannels:\n  WEB:\n    supported_modalities: [TEXT]\n",
         "envs/prod.yaml": "environment: prod\ntemplates:\n  gcp_project: example-prod-{profile_slug}-{env}\n  api: https://api.example.com/{env}/{service}\noverrides:\n  endpoint_region: us-central1\napp:\n  timeZoneSettings:\n    timeZone: America/New_York\n  guardrails: [profile_safety_guardrail]\n  audioProcessingConfig:\n    inactivityTimeout: 300s\n",
     }
@@ -717,9 +722,7 @@ def test_build_zip_preserves_yaml12_strings_when_resolving_env_vars(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    ws.edit_m(
-        _ID1, lambda d: (d.pop("languages", None), d.pop("tts_voices", None))
-    )
+    ws.edit_m(_ID1, lambda d: d.pop("settings", None))
     (ws.core / "app.json").unlink()
     _put(
         ws,
@@ -762,10 +765,13 @@ def test_global_instruction_identity_block_and_verbatim_template_syntax(
     ws = _ws(tmp_path)
     v_tone = "Keep @@profile.internal literal."
     v_blk = "Notice @@profile.internal verbatim."
-    ws.edit_m(_ID1, lambda d: d.__setitem__("tone_guidelines", v_tone))
+    ws.edit_m(
+        _ID1,
+        lambda d: d["profile_variables"].__setitem__("tone_guidelines", v_tone),
+    )
     blk = f'blocks:\n  profile_1:\n    US:\n      en:\n        disclosure: "{v_blk}"\n'
     ws.m("locales/content_blocks.yaml", blk)
-    raw_py = 'F_STR = f"v=@@profile.tone_guidelines@@"\nRF_STR = rf"v=@@profile.tone_guidelines@@"\nB_LIT = b"v=@@profile.tone_guidelines@@"\ndef helper(context) -> str:\n    # @@profile.display_name@@ and {@startChannel_VOICE_TELEPHONY}\n    return f"{context.get_variable(\'brand.display_name\')}"\n'
+    raw_py = 'F_STR = f"v=@@profile.tone_guidelines@@"\nRF_STR = rf"v=@@profile.tone_guidelines@@"\nB_LIT = b"v=@@profile.tone_guidelines@@"\ndef helper(context) -> str:\n    # @@profile.display_name@@ and {@startChannel_VOICE_TELEPHONY}\n    return f"{context.get_variable(\'profile_display_name\')}"\n'
     files = {
         _GI: "HEADER\n@@profile.identity_block@@\nBody for @@profile.display_name@@\nFOOTER\n",
         f"agents/default_agent/{_GI}": "Nested body for @@profile.display_name@@\n",
@@ -916,8 +922,8 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
     _put(
         ws,
         {
-            "app.json": '{"displayName":"@@profile.display_name@@","rootAgent":"default_agent","variableDeclarations":[{"name":"API_KEY","description":"User secret","schema":{"type":"STRING","default":"$env_var"}},{"name":["unhashable"],"schema":{"type":"STRING"}},{"name":"brand.display_name","description":"stale","schema":{"type":"STRING","default":"stale"}}]}',
-            _PY: 'def fn(context):\n    return context.get_variable("brand.display_name"), context.variables["brand.lexicon.account"], context.variables.get("brand.channel")\n',
+            "app.json": '{"displayName":"@@profile.display_name@@","rootAgent":"default_agent","variableDeclarations":[{"name":"API_KEY","description":"User secret","schema":{"type":"STRING","default":"$env_var"}},{"name":["unhashable"],"schema":{"type":"STRING"}},{"name":"profile_display_name","description":"stale","schema":{"type":"STRING","default":"stale"}}]}',
+            _PY: 'def fn(context):\n    return context.get_variable("profile_display_name"), context.variables["profile_lexicon_account"], context.variables.get("profile_channel")\n',
         },
     )
     rep = ws.build("out_brand_json", ch="VOICE_TELEPHONY")
@@ -927,21 +933,21 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
     }
     exp = {
         "API_KEY": "$env_var",
-        "brand.profile_id": "profile_1",
-        "brand.display_name": "Profile One",
-        "brand.assistant_title": "Profile One Assistant",
-        "brand.legal_entity": "Profile One Corp",
-        "brand.tone_guidelines": "Helpful and concise.",
-        "brand.channel": "VOICE_TELEPHONY",
-        "brand.environment": "prod",
-        "brand.lexicon.account": "Checking Account",
-        "brand.urls.support": "https://support.profile1.example.com",
+        "profile_id": "profile_1",
+        "profile_display_name": "Profile One",
+        "profile_assistant_title": "Profile One Assistant",
+        "profile_legal_entity": "Profile One Corp",
+        "profile_tone_guidelines": "Helpful and concise.",
+        "profile_channel": "VOICE_TELEPHONY",
+        "profile_environment": "prod",
+        "profile_lexicon_account": "Checking Account",
+        "profile_urls_support": "https://support.profile1.example.com",
     }
     assert {k: by_name[k] for k in exp} == {
         k: {"type": "STRING", "default": v} for k, v in exp.items()
     }
-    assert rep.brand_variables["brand.display_name"] == "Profile One"
-    assert rep.brand_variables["brand.lexicon.account"] == "Checking Account"
+    assert rep.brand_variables["profile_display_name"] == "Profile One"
+    assert rep.brand_variables["profile_lexicon_account"] == "Checking Account"
     (ws.core / "app.json").unlink()
     ws.w(
         "app.yaml",
@@ -952,16 +958,16 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
         d["name"]: d["schema"]["default"]
         for d in _ry(out_y / "app.yaml")["variableDeclarations"]
     }
-    assert yv["brand.channel"] == "DIGITAL_APP"
-    assert yv["brand.urls.support"] == "https://support.profile1.example.com"
+    assert yv["profile_channel"] == "DIGITAL_APP"
+    assert yv["profile_urls_support"] == "https://support.profile1.example.com"
 
 
 _UNDECLARED_CASES = [
-    ('context.get_variable("brand.nonexistent")', "brand.nonexistent"),
-    ('context.get_variable(key="brand.kw_missing")', "brand.kw_missing"),
-    ('context.get_variable(variable_name="brand.vn")', "brand.vn"),
-    ('context.variables["brand.missing"]', "brand.missing"),
-    ('context.variables.get("brand.unknown")', "brand.unknown"),
+    ('context.get_variable("profile_nonexistent")', "profile_nonexistent"),
+    ('context.get_variable(key="profile_kw_missing")', "profile_kw_missing"),
+    ('context.get_variable(variable_name="profile_vn")', "profile_vn"),
+    ('context.variables["profile_missing"]', "profile_missing"),
+    ('context.variables.get("profile_unknown")', "profile_unknown"),
 ]
 
 

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Deterministic ``brand.*`` app variables and the two brand safety checks
+"""Deterministic ``profile_*`` app variables and the two profile safety checks
 (undeclared Python references, cross-profile identity leaks)."""
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ __all__ = [
 
 KEY_VAR_DECLS_CAMEL = "variableDeclarations"
 _KEY_VAR_DECLS_SNAKE = "variable_declarations"
-_BRAND_VAR_PREFIX = "brand."
+_PROFILE_VAR_PREFIX = "profile_"
 _GET_VARIABLE_KWARGS: frozenset[str] = frozenset(
     {"key", "name", "variable_name"}
 )
@@ -56,21 +56,22 @@ _SKIP_LEAK_SCAN_FILES = frozenset({BUILD_MANIFEST_FILENAME, BUILD_MARKER_FILE})
 def compute_brand_variables(
     profile: ProfileIdentity, channel: str, environment: str
 ) -> dict[str, Any]:
-    """Return deterministic ``brand.*`` app variable defaults for a member."""
+    """Return deterministic ``profile_*`` app variable defaults for a member."""
+    pv = profile.profile_variables
     raw: dict[str, Any] = {
-        "brand.profile_id": profile.profile_id,
-        "brand.display_name": profile.display_name,
-        "brand.channel": channel,
-        "brand.environment": environment,
+        "profile_id": profile.profile_id,
+        "profile_display_name": profile.display_name,
+        "profile_channel": channel,
+        "profile_environment": environment,
     }
     for attr in ("assistant_title", "legal_entity", "tone_guidelines"):
-        val = getattr(profile, attr, None)
+        val = getattr(pv, attr, None)
         if val:
-            raw[f"brand.{attr}"] = val
-    for k, v in sorted(profile.lexicon.items()):
-        raw[f"brand.lexicon.{k}"] = v
-    for k, v in sorted(profile.urls.items()):
-        raw[f"brand.urls.{k}"] = v
+            raw[f"profile_{attr}"] = val
+    for k, v in sorted(pv.lexicon.items()):
+        raw[f"profile_lexicon_{k}"] = v
+    for k, v in sorted(pv.urls.items()):
+        raw[f"profile_urls_{k}"] = v
     return dict(sorted(raw.items()))
 
 
@@ -174,7 +175,7 @@ def _extract_brand_ref_from_node(node: ast.AST) -> str | None:
             if (
                 isinstance(arg, ast.Constant)
                 and isinstance(arg.value, str)
-                and arg.value.startswith(_BRAND_VAR_PREFIX)
+                and arg.value.startswith(_PROFILE_VAR_PREFIX)
             ):
                 return arg.value
     if (
@@ -182,7 +183,7 @@ def _extract_brand_ref_from_node(node: ast.AST) -> str | None:
         and _is_variables_target(node.value)
         and isinstance(node.slice, ast.Constant)
         and isinstance(node.slice.value, str)
-        and node.slice.value.startswith(_BRAND_VAR_PREFIX)
+        and node.slice.value.startswith(_PROFILE_VAR_PREFIX)
     ):
         return node.slice.value
     return None
@@ -206,17 +207,18 @@ def check_python_brand_var_refs(
             ref = _extract_brand_ref_from_node(node)
             if ref is not None and ref not in declared_vars:
                 raise BuildError(
-                    f"{rel}: references undeclared brand variable '{ref}'."
+                    f"{rel}: references undeclared profile variable '{ref}'."
                 )
 
 
 def _profile_identity_values(profile: ProfileIdentity) -> set[str]:
+    pv = profile.profile_variables
     vals: set[str] = {profile.display_name}
     for attr in ("legal_entity", "assistant_title"):
-        val = getattr(profile, attr, None)
+        val = getattr(pv, attr, None)
         if isinstance(val, str) and val:
             vals.add(val)
-    for url in profile.urls.values():
+    for url in pv.urls.values():
         if url:
             vals.add(url)
     return vals
