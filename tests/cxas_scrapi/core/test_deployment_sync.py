@@ -120,6 +120,40 @@ def _sample_proto_deployment(
     return dep
 
 
+@pytest.mark.parametrize("existing", [True, False])
+def test_sync_channel_profile_settings(tmp_path: Path, existing: bool) -> None:
+    app = "projects/p/locations/us/apps/a"
+    dep = _sample_proto_deployment(app)
+    dep.experiment_config = types.ExperimentConfig()
+    dep.channel_profile.profile_id = "helpdesk"
+    security = dep.channel_profile.web_widget_config.security_settings
+    security.enable_origin_check = True
+    security.allowed_origins.append("https://support.example")
+    export_deployments_to_dir(_FakeDeploymentsClient(app, [dep]), tmp_path)
+
+    with patch.object(cli_app.Deployments, "__init__", return_value=None):
+        client = cli_app.Deployments(app)
+    client.app_name = app
+    client.client = MagicMock()
+    client.client.list_deployments.return_value = [dep] if existing else []
+    sync_deployments_from_dir(client, tmp_path)
+    rpc = (
+        client.client.update_deployment
+        if existing
+        else client.client.create_deployment
+    )
+    request = rpc.call_args.kwargs["request"]
+    profile = request.deployment.channel_profile
+    assert profile.web_widget_config.security_settings == security
+    assert profile.profile_id == "helpdesk"
+    if existing:
+        assert "channel_profile.profile_id" in request.update_mask.paths
+        assert (
+            "channel_profile.web_widget_config.security_settings"
+            in request.update_mask.paths
+        )
+
+
 def test_is_build_metadata_deployment_classification() -> None:
     assert _is_build_metadata_deployment(
         {
@@ -330,6 +364,42 @@ def test_sync_deployments_create_update_skip_and_version_normalization(
     }
 
 
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("percentage", [0, 20])
+def test_sync_preserves_experiment_release(
+    tmp_path: Path, existing: bool, percentage: int
+) -> None:
+    app = "projects/p/locations/us/apps/a"
+    dep = _sample_proto_deployment(app)
+    release = dep.experiment_config.version_release
+    release.state = types.ExperimentConfig.State.PENDING
+    for allocation, share in zip(
+        release.traffic_allocations, [percentage, 100 - percentage], strict=True
+    ):
+        allocation.id = allocation.app_version.split("/")[-1]
+        allocation.traffic_percentage = share
+    export_deployments_to_dir(_FakeDeploymentsClient(app, [dep]), tmp_path)
+    with patch.object(cli_app.Deployments, "__init__", return_value=None):
+        client = cli_app.Deployments(app)
+    client.app_name = app
+    client.creds = None
+    client.client = MagicMock()
+    client.client.list_deployments.return_value = [dep] if existing else []
+    with patch("cxas_scrapi.core.deployments.Versions") as versions:
+        versions.return_value.list_versions.return_value = [
+            types.AppVersion(name=a.app_version)
+            for a in release.traffic_allocations
+        ]
+        sync_deployments_from_dir(client, tmp_path)
+    rpc = (
+        client.client.update_deployment
+        if existing
+        else client.client.create_deployment
+    )
+    actual = rpc.call_args.kwargs["request"].deployment.experiment_config
+    assert actual.version_release == release
+
+
 def test_sync_deployments_rejects_symlinks_traversal_and_excluded_from_zip(
     tmp_path: Path,
 ) -> None:
@@ -449,3 +519,60 @@ def test_cli_pull_and_push_sync_deployments_wiring(tmp_path: Path) -> None:
 
     assert len(fake_dep_client.updated_calls) == 1
     assert fake_dep_client.updated_calls[0][0] == "web-prod"
+
+
+def test_cli_push_sync_deployments_validates_before_upload(
+    tmp_path: Path,
+) -> None:
+    """A malformed deployment YAML must abort before the app is uploaded."""
+    app_root = tmp_path / "app"
+    (app_root / "deployments").mkdir(parents=True)
+    (app_root / "app.json").write_text('{"displayName": "A"}\n', "utf-8")
+    (app_root / "deployments" / "web.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "deploymentId": "web",
+                "displayName": "Web",
+                "channelProfile": {"channelType": "NOT_A_CHANNEL"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    push_args = argparse.Namespace(
+        overwrite=True,
+        native_python_env=False,
+        create_version=False,
+        sync_deployments=True,
+    )
+    with (
+        patch(
+            "cxas_scrapi.cli.app.upload_app_bytes",
+            return_value="projects/p/locations/us/apps/a1",
+        ) as mock_upload,
+        patch("cxas_scrapi.cli.app.Deployments") as mock_dep_cls,
+        pytest.raises(SystemExit),
+    ):
+        cli_app._app_push(
+            app_dir=str(app_root),
+            apps_client=MagicMock(),
+            target_app_name="projects/p/locations/us/apps/a1",
+            identifier="projects/p/locations/us/apps/a1",
+            args=push_args,
+        )
+    mock_upload.assert_not_called()
+    mock_dep_cls.assert_not_called()
+
+
+def test_push_restores_false_channel_settings_from_pull(tmp_path: Path) -> None:
+    app = "projects/p/locations/us/apps/a"
+    dep = _sample_proto_deployment(app)
+    dep.channel_profile.disable_dtmf = False
+    dep.channel_profile.disable_barge_in_control = False
+    client = _FakeDeploymentsClient(app, [dep])
+    export_deployments_to_dir(client, tmp_path)
+    dep.channel_profile.disable_dtmf = True
+    dep.channel_profile.disable_barge_in_control = True
+    sync_deployments_from_dir(client, tmp_path)
+    _, update = client.updated_calls[0]
+    assert update["disable_dtmf"] is False
+    assert update["disable_barge_in_control"] is False

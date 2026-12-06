@@ -44,6 +44,7 @@ from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
 from cxas_scrapi.core.deployment_sync import (
     export_deployments_to_dir,
     sync_deployments_from_dir,
+    validate_deployments_dir,
 )
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.core.versions import Versions
@@ -524,6 +525,10 @@ def _app_push(
     ]
 
     try:
+        if args and getattr(args, "sync_deployments", False):
+            # Fail on malformed deployment YAMLs before uploading the app.
+            validate_deployments_dir(Path(app_dir))
+
         for item in valid_roots:
             src_path = os.path.join(app_dir, item)
             if os.path.exists(src_path):

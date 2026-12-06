@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
+from google.cloud.ces_v1beta import types
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.message import Message as ProtoMessage
 from pydantic import (
@@ -61,11 +62,15 @@ _OPTIONAL_CREATE_KWARGS = (
     "modality",
     "theme",
     "web_widget_title",
+    "security_settings",
+    "profile_id",
     "disable_dtmf",
     "disable_barge_in_control",
     "persona_property",
     "noise_suppression_level",
     "traffic_split",
+    "release_state",
+    "allocation_ids",
 )
 
 
@@ -100,7 +105,14 @@ def _deployment_to_raw_dict(deployment: Any) -> dict[str, Any]:
         return dict(deployment)
     pb = getattr(deployment, "_pb", deployment)
     if isinstance(pb, ProtoMessage):
-        return MessageToDict(pb, preserving_proto_field_name=False)
+        data = MessageToDict(pb, preserving_proto_field_name=False)
+        profile = data.get("channelProfile")
+        if isinstance(profile, dict):
+            # Proto JSON elides false scalars. An absent YAML field means
+            # "leave unchanged" to update_deployment's field mask.
+            profile.setdefault("disableDtmf", False)
+            profile.setdefault("disableBargeInControl", False)
+        return data
     raise TypeError(
         "Expected a CES Deployment proto or mapping, "
         f"got {type(deployment).__name__}."
@@ -252,7 +264,23 @@ def _normalize_app_version(app_version: str, app_name: str | None) -> str:
     return app_version
 
 
+class _WidgetSecuritySpec(BaseModel):
+    enable_public_access: StrictBool | None = Field(
+        None, alias="enablePublicAccess"
+    )
+    enable_origin_check: StrictBool | None = Field(
+        None, alias="enableOriginCheck"
+    )
+    allowed_origins: list[StrictStr] | None = Field(
+        None, alias="allowedOrigins"
+    )
+    enable_recaptcha: StrictBool | None = Field(None, alias="enableRecaptcha")
+
+
 class _WebWidgetSpec(BaseModel):
+    security_settings: _WidgetSecuritySpec | None = Field(
+        None, alias="securitySettings"
+    )
     modality: str | None = None
     theme: str | None = None
     web_widget_title: StrictStr | None = Field(
@@ -275,6 +303,7 @@ class _WebWidgetSpec(BaseModel):
 
 
 class _ChannelProfileSpec(BaseModel):
+    profile_id: StrictStr | None = Field(None, alias="profileId")
     channel_type: str | None = Field(default=None, alias="channelType")
     disable_dtmf: StrictBool | None = Field(default=None, alias="disableDtmf")
     disable_barge_in_control: StrictBool | None = Field(
@@ -314,9 +343,10 @@ class _ChannelProfileSpec(BaseModel):
 
 
 class _TrafficAllocationSpec(BaseModel):
+    id: StrictStr | None = None
     app_version: StrictStr = Field(alias="appVersion")
     traffic_percentage: StrictInt = Field(
-        alias="trafficPercentage", ge=0, le=100
+        default=0, alias="trafficPercentage", ge=0, le=100
     )
 
     @field_validator("app_version")
@@ -328,6 +358,13 @@ class _TrafficAllocationSpec(BaseModel):
 
 
 class _VersionReleaseSpec(BaseModel):
+    state: str | None = None
+
+    @field_validator("state")
+    @classmethod
+    def _val_release_state(cls, value: str) -> str:
+        return _resolve_enum_member(types.ExperimentConfig.State, value)
+
     traffic_allocations: list[_TrafficAllocationSpec] | None = Field(
         default=None, alias="trafficAllocations"
     )
@@ -410,6 +447,15 @@ class _DeploymentYamlSpec(BaseModel):
             fields["traffic_split"] = _build_traffic_split(
                 vr.traffic_allocations, app_name
             )
+            if vr.state is not None:
+                fields["release_state"] = vr.state
+            allocation_ids = {
+                _normalize_app_version(a.app_version, app_name): a.id
+                for a in vr.traffic_allocations
+                if a.id is not None
+            }
+            if allocation_ids:
+                fields["allocation_ids"] = allocation_ids
         return fields
 
 
@@ -497,6 +543,17 @@ def _require_create_fields(
         )
 
 
+def validate_deployments_dir(app_root: Path | str) -> None:
+    """Parse and validate ``<app_root>/deployments`` without any API calls.
+
+    Lets ``cxas push --sync-deployments`` fail on a malformed deployment YAML
+    before the app itself is uploaded.
+    """
+    _root, dep_dir = _resolve_deployments_dir(app_root)
+    if dep_dir.exists():
+        _collect_deployment_specs(dep_dir, None)
+
+
 def sync_deployments_from_dir(
     deployments_client: Any, app_root: Path | str
 ) -> dict[str, list[str]]:
@@ -552,4 +609,5 @@ def sync_deployments_from_dir(
 __all__ = [
     "export_deployments_to_dir",
     "sync_deployments_from_dir",
+    "validate_deployments_dir",
 ]
