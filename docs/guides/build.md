@@ -289,3 +289,43 @@ intentionally removed), and the build fails when an entrypoint imports
 The matching `C025` (`shared-python-bundle-integrity`) lint rule re-checks
 built apps for missing, stale, or malformed bundle blocks and is gated behind
 `CXAS_EXPERIMENTAL_PROFILES=1`.
+
+## Syncing Deployments (`--sync-deployments`)
+
+> Experimental: `--sync-deployments` and `cxas init --template` / `--no-input`
+> are only registered when `CXAS_EXPERIMENTAL_PROFILES` is set.
+
+CES `ExportApp` and `ImportApp` ZIP archives intentionally omit `Deployment`
+resources (`deployments/` is never packed into `ImportApp` ZIPs). Pass
+`--sync-deployments` on `cxas pull` or `cxas push` to synchronize live CES
+deployments via the Deployments API alongside the app bundle:
+
+```bash
+cxas pull my-ces-app --target-dir ./pulled --sync-deployments
+cxas push --app-dir ./pulled/my-ces-app --to my-ces-app --sync-deployments
+```
+
+- On `cxas pull --sync-deployments`, live deployments are written to
+  `deployments/<deployment_id>.yaml` with volatile fields (`name`, `createTime`,
+  `updateTime`, `etag`) stripped, without removing existing `cxas build`
+  channel-metadata YAMLs.
+- On `cxas push --sync-deployments`, local `deployments/*.yaml` files are synced
+  via `create_deployment` / `update_deployment` while `cxas build`
+  channel-metadata YAMLs (containing `profileId` without `deploymentId`,
+  `appVersion`, or `experimentConfig`) are automatically skipped.
+
+## Starter Onboarding (`cxas init --template multibrand`)
+
+Scaffold a ready-to-build, lint-clean two-brand (`brand_alpha`, `brand_beta`)
+starter workspace containing `core/`, `manifests/`, and `README.md`:
+
+```bash
+cxas init --template multibrand --target-dir ./my-multibrand-app
+cxas build --core-dir ./my-multibrand-app/core \
+  --manifests-dir ./my-multibrand-app/manifests --env dev \
+  --out ./my-multibrand-app/dist --all
+cxas lint --app-dir ./my-multibrand-app/dist/brand_alpha/digital_app
+```
+
+Pass `--force` to overwrite existing files or `--no-input` in CI environments to
+fail cleanly rather than prompting interactively.

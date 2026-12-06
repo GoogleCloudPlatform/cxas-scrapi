@@ -283,6 +283,21 @@ def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
     return cur
 
 
+def assert_no_symlink_in_path(path: Path, root: Path, *, label: str) -> None:
+    """Reject symlinks along ``path`` up to ``root`` and escapes."""
+    resolved_root = root.resolve()
+    curr = path
+    while True:
+        if curr.is_symlink():
+            raise ValueError(f"Symlinks are not permitted in {label}: {curr}")
+        if curr in (root, resolved_root, curr.parent):
+            break
+        curr = curr.parent
+    resolved = path.resolve()
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise ValueError(f"Path escapes {label} ({resolved_root}): {path}")
+
+
 class Yaml12SafeLoader(yaml.SafeLoader):
     """PyYAML SafeLoader overriding implicit booleans to YAML 1.2 rules.
 

@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import argparse
+import importlib.resources as importlib_resources
 import io
 import json
 import logging
@@ -40,6 +41,11 @@ from cxas_scrapi.cli.archive_push import (
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
+from cxas_scrapi.core.deployment_sync import (
+    export_deployments_to_dir,
+    sync_deployments_from_dir,
+)
+from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.core.versions import Versions
 from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
@@ -51,6 +57,7 @@ from cxas_scrapi.utils.env_vars import (
     resolve_tool_and_toolset_env_vars_in_dir,
 )
 from cxas_scrapi.utils.feature_flags import is_profiles_enabled
+from cxas_scrapi.utils.yaml_utils import assert_no_symlink_in_path
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +151,7 @@ def app_pull(args: argparse.Namespace) -> None:
         getattr(args, "overwrite", False),
         app_version=app_version,
         app_dir_name=getattr(args, "app_dir_name", None),
+        args=args,
     )
 
 
@@ -154,6 +162,7 @@ def _app_pull(
     overwrite: bool = False,
     app_version: str | None = None,
     app_dir_name: str | None = None,
+    args: argparse.Namespace | None = None,
 ) -> None:
     """Helper to pull an app from CXAS."""
     try:
@@ -364,11 +373,26 @@ def _app_pull(
                     "updated environment.json."
                 )
 
+        if args and getattr(args, "sync_deployments", False):
+            deployments_client = Deployments(
+                app_name=app_name, creds=apps_client.creds
+            )
+            exported_deps = export_deployments_to_dir(
+                deployments_client, Path(pulled_app_root)
+            )
+            print(
+                f"Synced {len(exported_deps)} deployment(s) to "
+                f"{Path(pulled_app_root) / 'deployments'}."
+            )
+
         print("Successfully pulled app.")
 
     except Exception as e:
         print(f"Failed to pull app: {e}")
         sys.exit(1)
+
+
+_TEMPLATE_IGNORED_NAMES = ("__pycache__", ".DS_Store")
 
 
 class _PushTarget(NamedTuple):
@@ -592,6 +616,20 @@ def _app_push(
 
         if args and getattr(args, "create_version", False) and app_name:
             create_pushed_version(apps_client, app_name, args)
+
+        if args and getattr(args, "sync_deployments", False) and app_name:
+            deployments_client = Deployments(
+                app_name=app_name, creds=apps_client.creds
+            )
+            sync_summary = sync_deployments_from_dir(
+                deployments_client, Path(app_dir)
+            )
+            print(
+                "Synced deployments: "
+                f"{len(sync_summary['created'])} created, "
+                f"{len(sync_summary['updated'])} updated, "
+                f"{len(sync_summary['skipped'])} skipped."
+            )
 
         return app_name
 
@@ -979,11 +1017,114 @@ def app_lint(args: argparse.Namespace) -> None:
     report.print_and_exit(json_output, show_fixes)
 
 
-def app_init(args: argparse.Namespace) -> None:
-    """Handles the 'init' command -- copies skill files."""
+def _template_children(node: Any) -> list[Any]:
+    """Sorted children of a template Traversable, minus build/OS droppings."""
+    return [
+        child
+        for child in sorted(node.iterdir(), key=lambda c: c.name)
+        if child.name not in _TEMPLATE_IGNORED_NAMES
+        and not child.name.endswith(".pyc")
+    ]
 
-    target_dir = Path(getattr(args, "target_dir", ".")).resolve()
-    force = getattr(args, "force", False)
+
+def _copy_template_traversable(src_node: Any, dest: Path, root: Path) -> None:
+    """Recursively copy an ``importlib.resources`` Traversable into ``dest``."""
+    assert_no_symlink_in_path(dest, root, label="init target directory")
+    if src_node.is_dir():
+        dest.mkdir(parents=True, exist_ok=True)
+        for child in _template_children(src_node):
+            _copy_template_traversable(child, dest / child.name, root)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(src_node.read_bytes())
+
+
+def _plan_template_writes(
+    entries: list[Any], target_dir: Path, *, force: bool, no_input: bool
+) -> list[tuple[Any, Path, bool]]:
+    """Resolve every overwrite prompt up front; returns (item, dest, write)."""
+    overwrite_all = force
+    plan: list[tuple[Any, Path, bool]] = []
+    for item in entries:
+        dest = target_dir / item.name
+        should_write = True
+        if dest.exists() and not overwrite_all:
+            choice = _prompt_overwrite(item.name, no_input)
+            if choice == "abort":
+                print("Aborted.")
+                sys.exit(0)
+            if choice == "all":
+                overwrite_all = True
+            elif choice == "skip":
+                should_write = False
+        plan.append((item, dest, should_write))
+    return plan
+
+
+def _init_multibrand_template(
+    target_dir: Path, *, force: bool, no_input: bool
+) -> None:
+    """Scaffold the bundled multi-brand starter (`core/`, `manifests/`)."""
+    template_root = (
+        importlib_resources.files("cxas_scrapi.templates") / "multibrand"
+    )
+    if not template_root.is_dir():
+        print(
+            "ERROR: Bundled 'multibrand' template not found in "
+            "cxas_scrapi.templates.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    entries = _template_children(template_root)
+
+    # Check top-level destination entries for symlinks/escapes before prompting.
+    try:
+        for item in entries:
+            assert_no_symlink_in_path(
+                target_dir / item.name,
+                target_dir,
+                label="init target directory",
+            )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    plan = _plan_template_writes(
+        entries, target_dir, force=force, no_input=no_input
+    )
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    copied, skipped = 0, 0
+    for item, dest, should_write in plan:
+        if not should_write:
+            skipped += 1
+            print(f"  Skipped: {item.name}")
+            continue
+        try:
+            assert_no_symlink_in_path(
+                dest, target_dir, label="init target directory"
+            )
+            if dest.is_dir():
+                shutil.rmtree(dest)
+            elif dest.exists():
+                dest.unlink()
+            _copy_template_traversable(item, dest, target_dir)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+        copied += 1
+        print(f"  Created: {item.name}")
+
+    print(
+        f"\nDone. {copied} scaffolded, {skipped} skipped "
+        f"(template=multibrand in {target_dir})."
+    )
+
+
+def _install_skills(target_dir: Path, *, force: bool, no_input: bool) -> None:
+    """Copy the bundled agent skill files (default ``cxas init``)."""
     skills_root = Path(sys.prefix) / "share" / "cxas-scrapi" / "skills"
 
     if not skills_root.exists():
@@ -998,10 +1139,14 @@ def app_init(args: argparse.Namespace) -> None:
 
     for item in sorted(skills_root.iterdir()):
         dest = target_dir / item.name
-        if dest.exists() and not overwrite_all:
-            choice = _prompt_overwrite(
-                item.name, getattr(args, "no_input", False)
+        if dest.is_symlink():
+            print(
+                f"ERROR: Refusing to write through symlink during init: {dest}",
+                file=sys.stderr,
             )
+            sys.exit(1)
+        if dest.exists() and not overwrite_all:
+            choice = _prompt_overwrite(item.name, no_input)
             if choice == "abort":
                 print("Aborted.")
                 sys.exit(0)
@@ -1023,6 +1168,33 @@ def app_init(args: argparse.Namespace) -> None:
         print(f"  Installed: {item.name}")
 
     print(f"\nDone. {copied} installed, {skipped} skipped.")
+
+
+def app_init(args: argparse.Namespace) -> None:
+    """Handles the 'init' command -- copies skills or scaffolds templates."""
+    raw_target = Path(getattr(args, "target_dir", "."))
+    if raw_target.is_symlink():
+        print(
+            f"ERROR: Symlinks are not permitted for --target-dir: {raw_target}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if raw_target.exists() and not raw_target.is_dir():
+        print(
+            f"ERROR: --target-dir is not a directory: {raw_target}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    target_dir = raw_target.resolve()
+    force = bool(getattr(args, "force", False))
+    no_input = bool(getattr(args, "no_input", False))
+    template = getattr(args, "template", None) or "default"
+
+    if template == "multibrand":
+        _init_multibrand_template(target_dir, force=force, no_input=no_input)
+    else:
+        _install_skills(target_dir, force=force, no_input=no_input)
 
 
 def _prompt_overwrite(name: str, no_input: bool = False) -> str:
