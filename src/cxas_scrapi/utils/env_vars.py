@@ -851,6 +851,8 @@ def _detect_openapi_schema_placeholder(
 
 def collect_tool_and_toolset_env_var_placeholders(
     app_dir: str | Path,
+    *,
+    manifests: set[Path] | None = None,
 ) -> list[ResourceEnvPlaceholder]:
     """Return all non-boolean ``"$env_var"`` placeholders across ``tools/``
     and ``toolsets/`` manifests (including OpenAPI schemas with ``$env_var``).
@@ -862,6 +864,8 @@ def collect_tool_and_toolset_env_var_placeholders(
     for category in _TOOL_AND_TOOLSET_CATEGORIES:
         cat_desc = descriptors.get(category)
         for entry, mpath in iter_category_manifests(root, category):
+            if manifests is not None and mpath not in manifests:
+                continue
             try:
                 data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):
@@ -1030,6 +1034,8 @@ def validate_tool_and_toolset_env_vars(
     app_dir: str | Path,
     env_data: Any,
     env_label: str = "environment.json",
+    *,
+    manifests: set[Path] | None = None,
 ) -> tuple[
     list[tuple[ResourceEnvPlaceholder, Any]],
     list[str],
@@ -1040,7 +1046,9 @@ def validate_tool_and_toolset_env_vars(
 
     Returns ``(resolutions, resolved_labels, issues)``.
     """
-    placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
+    placeholders = collect_tool_and_toolset_env_var_placeholders(
+        app_dir, manifests=manifests
+    )
     if not placeholders:
         return [], [], []
 
@@ -1167,12 +1175,16 @@ def validate_tool_and_toolset_env_vars(
 
 def resolve_tool_and_toolset_env_vars_in_dir(
     app_dir: str | Path,
+    *,
+    manifests: set[Path] | None = None,
 ) -> list[str]:
     """Resolve ``"$env_var"`` placeholders across staged ``tools/`` and
     ``toolsets/`` manifests (and OpenAPI schemas) from ``environment.json``.
     """
     root = Path(app_dir)
-    placeholders = collect_tool_and_toolset_env_var_placeholders(root)
+    placeholders = collect_tool_and_toolset_env_var_placeholders(
+        root, manifests=manifests
+    )
     if not placeholders:
         return []
 
@@ -1198,7 +1210,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         raise ValueError(f"Invalid JSON in environment.json: {e}") from e
 
     resolutions, resolved_labels, issues = validate_tool_and_toolset_env_vars(
-        root, env_data
+        root, env_data, manifests=manifests
     )
     if issues:
         raise ValueError("; ".join(i.message for i in issues))

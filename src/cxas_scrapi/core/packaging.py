@@ -98,6 +98,7 @@ class _StagedInputs:
     files: list[Path] = field(default_factory=list)
     dirs: list[Path] = field(default_factory=list)
     schemas: list[Path] = field(default_factory=list)
+    manifest_refs: set[tuple[Path, str]] = field(default_factory=set)
     member: MemberSpec | None = None
 
 
@@ -173,16 +174,14 @@ def _copy_filtered_tree(
 
 def _copy_staged_ref(
     app_dir: Path, temp_dir: Path, resolved: Path, staged: _StagedInputs
-) -> bool:
+) -> None:
     physical = resolved.resolve()
     staged.schemas.extend(
         p for p in (resolved, physical) if p not in staged.schemas
     )
     dst = temp_dir / resolved.relative_to(app_dir)
-    if dst.exists():
-        return False
-    _stage_tree_file(resolved, physical, dst, staged)
-    return True
+    if not dst.exists():
+        _stage_tree_file(resolved, physical, dst, staged)
 
 
 def _stage_single_manifest_refs(
@@ -201,10 +200,12 @@ def _stage_single_manifest_refs(
         resolved = resolve_visible_manifest_ref(
             app_dir, manifest_rel, ref, kind, required=required
         )
-        if resolved is not None and _copy_staged_ref(
-            app_dir, temp_dir, resolved, staged
-        ):
-            added = True
+        if resolved is not None:
+            _copy_staged_ref(app_dir, temp_dir, resolved, staged)
+            key = (fpath, ref)
+            if key not in staged.manifest_refs:
+                added = True
+                staged.manifest_refs.add(key)
     return added
 
 
@@ -578,11 +579,13 @@ def _stage_and_resolve(
     _validate_output_targets(output_zip, desc_path, resolved_app_dir, staged)
     _validate_staged_env_file(temp_dir)
     _resolve_staged_env(temp_dir)
+    prior_refs = staged.manifest_refs.copy()
     if _stage_manifest_references(resolved_app_dir, temp_dir, staged):
         _validate_output_targets(
             output_zip, desc_path, resolved_app_dir, staged
         )
-        resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
+        changed = {path for path, _ in staged.manifest_refs - prior_refs}
+        resolve_tool_and_toolset_env_vars_in_dir(temp_dir, manifests=changed)
     return staged
 
 

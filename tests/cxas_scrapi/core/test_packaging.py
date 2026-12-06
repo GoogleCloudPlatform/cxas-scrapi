@@ -906,13 +906,17 @@ def test_package_atomic_rerun_failure_preserves_existing_artifacts(
     ]
 
 
+@pytest.mark.parametrize(
+    "schema_ref", ["schemas/api.yaml", "tools/orders/schema.yaml"]
+)
 def test_package_env_var_openapi_schema_staged_resolved_and_protected(
     tmp_path: Path,
+    schema_ref: str,
 ) -> None:
     app_dir, env_file = _make_app(
         tmp_path,
         files={
-            "schemas/api.yaml": _SCHEMA_WITH_ENV_URL,
+            schema_ref: _SCHEMA_WITH_ENV_URL,
             "tools/orders/orders.json": _tool(
                 "orders", url="$env_var", openApiSchema="$env_var"
             ),
@@ -922,13 +926,13 @@ def test_package_env_var_openapi_schema_staged_resolved_and_protected(
                 "orders": {
                     "openApiTool": {
                         "url": "https://orders.prod.example.com",
-                        "openApiSchema": "schemas/api.yaml",
+                        "openApiSchema": schema_ref,
                     }
                 }
             }
         },
     )
-    schema_file = app_dir / "schemas/api.yaml"
+    schema_file = app_dir / schema_ref
 
     # The $env_var-resolved schema path is only known after resolution; it
     # must still be protected as an output_zip target.
@@ -940,11 +944,11 @@ def test_package_env_var_openapi_schema_staged_resolved_and_protected(
     out_zip = package_app_archive(
         app_dir, tmp_path / "env_schema.zip", env_file
     )
-    staged_schema = _zip_text(out_zip, "agent/schemas/api.yaml")
+    staged_schema = _zip_text(out_zip, f"agent/{schema_ref}")
     staged_tool = json.loads(
         _zip_text(out_zip, "agent/tools/orders/orders.json")
     )
-    assert staged_tool["openApiTool"]["openApiSchema"] == "schemas/api.yaml"
+    assert staged_tool["openApiTool"]["openApiSchema"] == schema_ref
     assert "https://orders.prod.example.com" in staged_schema
     assert "$env_var" not in staged_schema
     assert schema_file.read_text("utf-8") == _SCHEMA_WITH_ENV_URL
