@@ -1302,9 +1302,7 @@ def test_s002_handles_non_string_toolset_name_and_non_list_tool_ids(
     cfg = LintConfig()
     ctx = build_context(tmp_path, cfg, disc)
     report = LintReport()
-    run_rules(
-        build_registry(), cfg, ctx, disc, report, specific_rules={"S002"}
-    )
+    run_rules(build_registry(), cfg, ctx, disc, report, specific_rules={"S002"})
     assert [r.rule_id for r in report.results] == []
 
 
@@ -1408,9 +1406,5 @@ def test_a019_deduplicates_supported_languages_case_insensitively(
     cfg = LintConfig()
     ctx = build_context(tmp_path, cfg, disc)
     report = LintReport()
-    run_rules(
-        build_registry(), cfg, ctx, disc, report, specific_rules={"A019"}
-    )
+    run_rules(build_registry(), cfg, ctx, disc, report, specific_rules={"A019"})
     assert report.results == []
-
-

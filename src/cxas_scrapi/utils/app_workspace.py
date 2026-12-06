@@ -347,9 +347,7 @@ def _resource_openapi_schema_paths(
     """
     candidates: list[Path] = []
     cfg = (
-        load_config_dict(res.report_path)
-        if res.report_path.is_file()
-        else None
+        load_config_dict(res.report_path) if res.report_path.is_file() else None
     )
     has_explicit_schema = False
     if isinstance(cfg, dict):

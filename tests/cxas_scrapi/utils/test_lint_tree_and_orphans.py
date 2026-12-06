@@ -235,7 +235,9 @@ def test_s014_clean_tree_zero_errors(tmp_path: Path) -> None:
     _make_json_agent(tmp_path, "refunds")
     _make_json_agent(tmp_path, "support")
 
-    assert AgentTreeCycle().check(app_json, "", make_lint_context(tmp_path)) == []
+    assert (
+        AgentTreeCycle().check(app_json, "", make_lint_context(tmp_path)) == []
+    )
 
 
 # ── S015: orphaned-agent ────────────────────────────────────────────────
@@ -276,7 +278,10 @@ def test_s015_silent_when_root_agent_missing_or_invalid(tmp_path: Path) -> None:
         app_json = write_json(app_root / "app.json", app_data)
         _make_json_agent(app_root, "root")
         _make_json_agent(app_root, "orphan")
-        assert OrphanedAgent().check(app_json, "", make_lint_context(app_root)) == []
+        assert (
+            OrphanedAgent().check(app_json, "", make_lint_context(app_root))
+            == []
+        )
 
 
 def test_s015_resolves_display_name_and_yaml_app(tmp_path: Path) -> None:
@@ -301,7 +306,9 @@ def test_s015_resolves_display_name_and_yaml_app(tmp_path: Path) -> None:
         name="projects/p/locations/us/apps/a/agents/tech-id",
     )
 
-    assert OrphanedAgent().check(app_yaml, "", make_lint_context(yaml_app)) == []
+    assert (
+        OrphanedAgent().check(app_yaml, "", make_lint_context(yaml_app)) == []
+    )
 
     # Also verify Discovery discovers app.yml and .yml agent configs cleanly
     yml_app = tmp_path / "yml_app"
@@ -634,7 +641,9 @@ def test_s014_dense_k6_figure8_snake_case_and_malformed_children(
         ["node_a", "node_c", "node_a"],
         ["root_agent", "node_a", "node_b", "root_agent"],
     ]
-    assert len(AgentTreeCycle().check(fig8_app, "", make_lint_context(fig8))) == 2
+    assert (
+        len(AgentTreeCycle().check(fig8_app, "", make_lint_context(fig8))) == 2
+    )
 
     # Malformed childAgents entries must not crash or false-fire
     mal = tmp_path / "mal"
@@ -692,11 +701,13 @@ def test_s016_s017_broken_root_app_plus_orphan_and_ref_formats(
     write_json(broken / "toolsets" / "ts_dead.json", {})
     write_json(broken / "guardrails" / "gr_attached.json", {})
     write_json(broken / "guardrails" / "gr_dead.json", {})
-    assert [r.file for r in UnusedToolset().check(b_app, "", make_lint_context(broken))] == [
-        "toolsets/ts_dead.json"
-    ]
     assert [
-        r.file for r in UnusedGuardrail().check(b_app, "", make_lint_context(broken))
+        r.file
+        for r in UnusedToolset().check(b_app, "", make_lint_context(broken))
+    ] == ["toolsets/ts_dead.json"]
+    assert [
+        r.file
+        for r in UnusedGuardrail().check(b_app, "", make_lint_context(broken))
     ] == ["guardrails/gr_dead.json"]
 
     # App+orphan shared guardrail, dict/relative/flat .yml refs, malformed items
@@ -913,7 +924,9 @@ def test_dict_child_agents_resolved_across_s014_to_s018(
         tmp_path / "agents" / "returns" / "returns.json",
         {"displayName": "Returns", "childAgents": [{"displayName": "Root"}]},
     )
-    cycle_res = AgentTreeCycle().check(app_json, "", make_lint_context(tmp_path))
+    cycle_res = AgentTreeCycle().check(
+        app_json, "", make_lint_context(tmp_path)
+    )
     assert [r.rule_id for r in cycle_res] == ["S014"]
 
 

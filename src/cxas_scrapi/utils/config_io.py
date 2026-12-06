@@ -84,9 +84,7 @@ def load_config_dict(path: Path) -> dict[str, typing.Any] | None:
     return parse_config_content(path, raw)
 
 
-def find_dir_config(
-    resource_dir: Path, stem: str | None = None
-) -> Path | None:
+def find_dir_config(resource_dir: Path, stem: str | None = None) -> Path | None:
     """Return ``<stem>.json``, ``<stem>.yaml``, or ``<stem>.yml`` if present."""
     name = stem if stem is not None else resource_dir.name
     for ext in CONFIG_EXTENSIONS:

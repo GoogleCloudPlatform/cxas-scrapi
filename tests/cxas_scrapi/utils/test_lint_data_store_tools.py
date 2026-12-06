@@ -451,7 +451,9 @@ def test_t018_connector_datastore_never_include_passes_and_engine_source(
     )
     rule = DataStoreFilterParameterBehavior()
     assert rule.check(p_ok, p_ok.read_text(), make_lint_context(tmp_path)) == []
-    res_warn = rule.check(p_warn, p_warn.read_text(), make_lint_context(tmp_path))
+    res_warn = rule.check(
+        p_warn, p_warn.read_text(), make_lint_context(tmp_path)
+    )
     assert [r.rule_id for r in res_warn] == ["T018"]
     assert res_warn[0].severity == Severity.WARNING
 
@@ -624,7 +626,9 @@ def test_t018_top_level_filter_parameter_behavior(
     )
     assert (
         DataStoreFilterParameterBehavior().check(
-            ok_path, ok_path.read_text(encoding="utf-8"), make_lint_context(tmp_path)
+            ok_path,
+            ok_path.read_text(encoding="utf-8"),
+            make_lint_context(tmp_path),
         )
         == []
     )
@@ -640,7 +644,9 @@ def test_t018_top_level_filter_parameter_behavior(
         ext=".yaml",
     )
     err_res = DataStoreFilterParameterBehavior().check(
-        err_path, err_path.read_text(encoding="utf-8"), make_lint_context(tmp_path)
+        err_path,
+        err_path.read_text(encoding="utf-8"),
+        make_lint_context(tmp_path),
     )
     assert [r.rule_id for r in err_res] == ["T018"]
     assert err_res[0].severity == Severity.ERROR

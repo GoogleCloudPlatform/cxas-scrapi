@@ -198,11 +198,18 @@ def test_t020_env_file_override_and_corrupt_env_ignored_cleanly(
 
     # Corrupt JSON and non-dict environment.json are ignored cleanly
     (tmp_path / "environment.json").write_text("{bad json", encoding="utf-8")
-    assert ToolToolsetEnvVarParity().check(app_json, "", make_lint_context(tmp_path)) == []
+    assert (
+        ToolToolsetEnvVarParity().check(
+            app_json, "", make_lint_context(tmp_path)
+        )
+        == []
+    )
     (tmp_path / "list_env.json").write_text("[]", encoding="utf-8")
     assert (
         ToolToolsetEnvVarParity().check(
-            app_json, "", make_lint_context(tmp_path, env_file=tmp_path / "list_env.json")
+            app_json,
+            "",
+            make_lint_context(tmp_path, env_file=tmp_path / "list_env.json"),
         )
         == []
     )
@@ -693,7 +700,10 @@ def test_t021_openapi_schema_valid_and_invalid_cases(tmp_path: Path) -> None:
             },
         },
     )
-    assert OpenApiSchemaValidity().check(app_json, "", make_lint_context(tmp_path)) == []
+    assert (
+        OpenApiSchemaValidity().check(app_json, "", make_lint_context(tmp_path))
+        == []
+    )
 
     # Invalid YAML syntax
     bad_yaml = (
@@ -742,7 +752,9 @@ def test_t021_openapi_schema_valid_and_invalid_cases(tmp_path: Path) -> None:
     sym_dir.mkdir(parents=True)
     os.symlink(outside, sym_dir / "open_api_schema.yaml")
 
-    results = OpenApiSchemaValidity().check(app_json, "", make_lint_context(tmp_path))
+    results = OpenApiSchemaValidity().check(
+        app_json, "", make_lint_context(tmp_path)
+    )
     files = {r.file for r in results}
     assert "tools/bad_yaml/open_api_tool/open_api_schema.yaml" in files
     assert "tools/bad_utf8/open_api_tool/open_api_schema.yaml" in files
@@ -853,7 +865,9 @@ def test_s018_self_transfer_and_orphaned_agent_target(tmp_path: Path) -> None:
         {"displayName": "Orphan Helper"},
     )
 
-    results = AgentRefSelfOrOrphan().check(app_json, "", make_lint_context(tmp_path))
+    results = AgentRefSelfOrOrphan().check(
+        app_json, "", make_lint_context(tmp_path)
+    )
     assert len(results) == 2
     assert all(
         r.rule_id == "S018" and r.severity == Severity.WARNING for r in results
@@ -996,7 +1010,10 @@ def test_t021_uppercase_scheme_path_traversal_and_malformed_shapes(
         app / "tools" / "escape" / "escape.json",
         {"openApiTool": {"openApiSchema": f"../{outside.name}"}},
     )
-    assert OpenApiSchemaValidity().check(app_json, "", make_lint_context(app)) == []
+    assert (
+        OpenApiSchemaValidity().check(app_json, "", make_lint_context(app))
+        == []
+    )
 
     # Non-mapping YAML, non-list servers, non-dict server item, malformed IPv6
     (app / "tools" / "list_doc" / "open_api_tool").mkdir(parents=True)
@@ -1038,7 +1055,9 @@ def test_a019_voice_missing_audio_empty_tts_and_digital_override(
         app_a / "deployments" / "voice.yaml", {"channel": "VOICE_TELEPHONY"}
     )
     assert (
-        VoiceLanguageTtsParity().check(cfg_a, cfg_a.read_text(), make_lint_context(app_a))
+        VoiceLanguageTtsParity().check(
+            cfg_a, cfg_a.read_text(), make_lint_context(app_a)
+        )
         == []
     )
 
@@ -1073,7 +1092,9 @@ def test_a019_voice_missing_audio_empty_tts_and_digital_override(
     # Digital deployment overrides retained audioProcessingConfig -> 0 warnings
     write_yaml(app_b / "deployments" / "voice.yml", {"channel": "WEB"})
     assert (
-        VoiceLanguageTtsParity().check(cfg_b, cfg_b.read_text(), make_lint_context(app_b))
+        VoiceLanguageTtsParity().check(
+            cfg_b, cfg_b.read_text(), make_lint_context(app_b)
+        )
         == []
     )
 
@@ -1175,7 +1196,9 @@ def test_a019_default_language_case_insensitive_bcp47(tmp_path: Path) -> None:
     )
     assert (
         VoiceLanguageTtsParity().check(
-            app_json, app_json.read_text(encoding="utf-8"), make_lint_context(tmp_path)
+            app_json,
+            app_json.read_text(encoding="utf-8"),
+            make_lint_context(tmp_path),
         )
         == []
     )
@@ -1299,7 +1322,9 @@ def test_t021_shared_openapi_schema_across_multiple_tools(
             },
         )
 
-    t021_res = OpenApiSchemaValidity().check(app_json, "", make_lint_context(tmp_path))
+    t021_res = OpenApiSchemaValidity().check(
+        app_json, "", make_lint_context(tmp_path)
+    )
     assert len(t021_res) == 1
     assert t021_res[0].file == "schemas/shared.yml"
 
