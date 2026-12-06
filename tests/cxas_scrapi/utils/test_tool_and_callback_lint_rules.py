@@ -366,3 +366,20 @@ def test_c007_ignores_comments_and_bypass_tool_prefixes(
     assert ToolNamingConvention().check(f, f.read_text(), ctx) == []
     assert WrongFunctionName().check(f, f.read_text(), ctx) == []
     assert WrongArgCount().check(f, f.read_text(), ctx) == []
+
+
+def test_t012_flat_tool_uses_referenced_function_docstring(
+    tmp_path: Path, context: LintContext
+) -> None:
+    manifest = tmp_path / "tools" / "lookup.yaml"
+    manifest.parent.mkdir()
+    manifest.write_text(
+        "pythonFunction:\n  name: lookup\n  pythonCode: sources/lookup.py\n"
+    )
+    source = tmp_path / "sources" / "lookup.py"
+    source.parent.mkdir()
+    source.write_text(
+        "def helper():\n    pass\n\ndef lookup():\n"
+        '    """Look up the current balance."""\n    return 0\n'
+    )
+    assert MissingToolDescriptionInJSON().check(manifest, "", context) == []

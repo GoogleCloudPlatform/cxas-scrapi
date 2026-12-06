@@ -797,7 +797,7 @@ class MissingToolDescriptionInJSON(Rule):
             and active_tool_type == "pythonFunction"
             and json_path is not None
         ):
-            app_root = json_path.parent.parent.parent
+            app_root = context.resolve_app_root(json_path) or context.app_dir
             py_func_cfg = tool_config.get("pythonFunction")
             code_ref = (
                 py_func_cfg.get("pythonCode")
@@ -818,9 +818,7 @@ class MissingToolDescriptionInJSON(Rule):
                     py_text = py_path.read_text(
                         encoding="utf-8", errors="replace"
                     )
-                    fn_node = _find_tool_ast_function(
-                        py_text, json_path.parent.name
-                    )
+                    fn_node = _find_tool_ast_function(py_text, json_path.stem)
                     if (
                         fn_node is not None
                         and (ast.get_docstring(fn_node) or "").strip()
