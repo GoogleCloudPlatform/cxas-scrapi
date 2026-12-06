@@ -124,7 +124,7 @@ def test_init_multibrand_scaffolds_overwrite_guards_and_cli(
     assert manifests.content_blocks is not None
     for b_id in manifests.profiles:
         for country in manifests.policy(b_id).supported_countries:
-            for lang in manifests.profile(b_id).languages:
+            for lang in manifests.profile(b_id).settings.languages:
                 assert manifests.content_blocks.blocks_for(b_id, country, lang)
 
     # 2. Re-running with --no-input (without --force) fails cleanly without clobbering.
