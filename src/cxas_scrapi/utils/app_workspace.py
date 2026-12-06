@@ -175,6 +175,16 @@ def _find_dir_config(
     return None
 
 
+def load_dir_config(
+    resource_dir: Path, stem: str | None = None
+) -> tuple[dict[str, typing.Any] | None, Path | None]:
+    """Load ``<stem>.{json,yaml,yml}`` from ``resource_dir``."""
+    cfg_path = _find_dir_config(resource_dir, stem=stem)
+    if cfg_path is None:
+        return None, None
+    return _load_config_dict(cfg_path), cfg_path
+
+
 def _load_app_config(
     app_root: Path,
 ) -> tuple[Path | None, dict[str, typing.Any] | None]:
@@ -339,8 +349,7 @@ def _load_resource_entry(
 ) -> tuple[str, Path, dict[str, typing.Any] | None] | None:
     """Return ``(key, report_path, cfg)`` for a directory or flat config."""
     if entry.is_dir():
-        cfg_path = _find_dir_config(entry)
-        cfg = _load_config_dict(cfg_path) if cfg_path is not None else None
+        cfg, cfg_path = load_dir_config(entry)
         return entry.name, cfg_path or entry, cfg
     if entry.is_file() and entry.suffix.lower() in CONFIG_EXTENSIONS:
         return entry.stem, entry, _load_config_dict(entry)
@@ -548,6 +557,17 @@ class AgentGraph:
     adjacency: dict[str, list[str]] = field(default_factory=dict)
     reachable: set[str] = field(default_factory=set)
     cycles: list[list[str]] = field(default_factory=list)
+    _resolve_ref: typing.Callable[[typing.Any], str | None] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def resolve_ref(self, ref: typing.Any) -> str | None:
+        """Resolve an agent reference string or dict to a directory name."""
+        if self._resolve_ref is None:
+            self._resolve_ref = _build_agent_ref_resolver(
+                set(self.agent_dirs.keys()), self.agent_configs
+            )
+        return self._resolve_ref(ref)
 
 
 def _canonicalize_cycle(
@@ -750,6 +770,7 @@ def _resolve_agent_graph_with_app_config(
         adjacency=adjacency,
         reachable=reachable,
         cycles=cycles,
+        _resolve_ref=resolve_ref,
     )
 
 
@@ -1107,7 +1128,7 @@ def _app_model_is_voice(
         ms = get_field(app_cfg, FIELD_MODEL_SETTINGS)
         if isinstance(ms, dict) and isinstance(ms.get("model"), str):
             candidates.append(ms["model"])
-    if agent_models:
+    if isinstance(agent_models, dict):
         candidates.extend(
             m for m in agent_models.values() if isinstance(m, str)
         )
@@ -1139,9 +1160,10 @@ class AppWorkspace:
         ) = None
         self._openapi_schema_paths: list[tuple[str, str, Path]] | None = None
         self._deployment_files: list[Path] | None = None
-        self._voice_cache: dict[
-            tuple[str | None, tuple[tuple[str, str], ...]], bool
-        ] = {}
+        self._deployment_voice_loaded: bool = False
+        self._deployment_voice: bool | None = None
+        self._app_channel_voice_loaded: bool = False
+        self._app_channel_voice: bool | None = None
 
     @property
     def app_config(self) -> tuple[Path | None, dict[str, typing.Any] | None]:
@@ -1202,41 +1224,37 @@ class AppWorkspace:
             self._deployment_files = discover_deployment_files(self.app_root)
         return self._deployment_files
 
+    @property
+    def deployment_voice(self) -> bool | None:
+        """Cached voice classification from ``deployments/*.{yaml,yml}``."""
+        if not self._deployment_voice_loaded:
+            self._deployment_voice = _check_deployment_files_voice(
+                self.deployment_files
+            )
+            self._deployment_voice_loaded = True
+        return self._deployment_voice
+
+    @property
+    def app_channel_voice(self) -> bool | None:
+        """Cached voice classification from ``app.{json,yaml,yml}`` channel."""
+        if not self._app_channel_voice_loaded:
+            _, app_cfg = self.app_config
+            self._app_channel_voice = _app_channel_is_voice(app_cfg)
+            self._app_channel_voice_loaded = True
+        return self._app_channel_voice
+
     def is_voice_app(
         self,
         model: str | None = None,
         agent_models: dict[str, str] | None = None,
     ) -> bool:
-        """Cached voice-app classification for this workspace and model set."""
-        # Malformed configs may carry non-string (possibly unhashable) model
-        # values; ``_app_model_is_voice`` ignores them, so drop them here to
-        # keep the cache key hashable and sortable.
-        if not isinstance(model, str):
-            model = None
-        agent_models = {
-            k: v
-            for k, v in (
-                agent_models.items() if isinstance(agent_models, dict) else ()
-            )
-            if isinstance(k, str) and isinstance(v, str)
-        }
-        key = (model, tuple(sorted(agent_models.items())))
-        if key in self._voice_cache:
-            return self._voice_cache[key]
-
-        dep_voice = _check_deployment_files_voice(self.deployment_files)
-        if dep_voice is not None:
-            result = dep_voice
-        else:
-            _, app_cfg = self.app_config
-            channel_voice = _app_channel_is_voice(app_cfg)
-            result = (
-                channel_voice
-                if channel_voice is not None
-                else _app_model_is_voice(model, agent_models, app_cfg)
-            )
-        self._voice_cache[key] = result
-        return result
+        """Voice-app classification for this workspace and model set."""
+        if self.deployment_voice is not None:
+            return self.deployment_voice
+        if self.app_channel_voice is not None:
+            return self.app_channel_voice
+        _, app_cfg = self.app_config
+        return _app_model_is_voice(model, agent_models, app_cfg)
 
 
 def is_voice_app(context: typing.Any) -> bool:

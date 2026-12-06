@@ -30,23 +30,26 @@ from pathlib import Path
 
 import yaml
 
-from cxas_scrapi.utils.linter import (
+from cxas_scrapi.utils.app_workspace import (
     APP_CONFIG_NAMES,
     CONFIG_EXTENSIONS,
     AgentGraph,
-    LintContext,
-    LintResult,
     LocalResource,
-    Rule,
-    Severity,
     ToolsetValidationBehavior,
-    _build_agent_ref_resolver,
     _load_config_dict,
     get_toolset_tools,
+    load_dir_config,
     match_local_resources,
     normalize_path,
     rel_to_project,
+    resolve_app_root,
     resolve_safe_app_file,
+)
+from cxas_scrapi.utils.linter import (
+    LintContext,
+    LintResult,
+    Rule,
+    Severity,
     rule,
 )
 
@@ -456,22 +459,6 @@ _SINGLETON_GUARDRAIL_TYPES = {
 }
 
 
-def _load_guardrail_config(guardrail_dir: Path) -> dict | None:
-    """Load ``<name>.yaml`` or ``<name>.json`` from a guardrail directory."""
-    for file_name, loader in (
-        (f"{guardrail_dir.name}.yaml", yaml.safe_load),
-        (f"{guardrail_dir.name}.json", json.loads),
-    ):
-        config_path = guardrail_dir / file_name
-        if config_path.exists():
-            try:
-                data = loader(config_path.read_text())
-            except Exception:
-                return None
-            return data if isinstance(data, dict) else None
-    return None
-
-
 @rule("structure")
 class SingletonGuardrailTypes(Rule):
     """At most one guardrail of each singleton type exists per app.
@@ -495,7 +482,7 @@ class SingletonGuardrailTypes(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         guardrail_dir = file_path if file_path.is_dir() else file_path.parent
-        config = _load_guardrail_config(guardrail_dir)
+        config, _ = load_dir_config(guardrail_dir)
         if config is None:
             return []
 
@@ -507,7 +494,7 @@ class SingletonGuardrailTypes(Rule):
             for sibling in sorted(guardrail_dir.parent.iterdir()):
                 if not sibling.is_dir() or sibling.name == guardrail_dir.name:
                     continue
-                sibling_config = _load_guardrail_config(sibling)
+                sibling_config, _ = load_dir_config(sibling)
                 if sibling_config and any(k in sibling_config for k in keys):
                     duplicates.append(sibling.name)
             if duplicates:
@@ -529,89 +516,12 @@ class SingletonGuardrailTypes(Rule):
         return results
 
 
-def _find_app_root_for_path(file_path: Path, context: LintContext) -> Path:
-    """Resolve the app root directory from context or file_path hierarchy."""
-    if context.app_root and context.app_root.exists():
-        return context.app_root
-    if (context.app_dir / "app.json").exists() or (
-        context.app_dir / "app.yaml"
-    ).exists():
-        return context.app_dir
-    if file_path.name in ("app.json", "app.yaml"):
-        return file_path.parent
-    if file_path.parent.parent.name in (
-        "agents",
-        "tools",
-        "toolsets",
-        "guardrails",
-    ):
-        return file_path.parent.parent.parent
-    if file_path.parent.name in ("agents", "tools", "toolsets", "guardrails"):
-        return file_path.parent.parent
-    return context.app_dir
-
-
-def _load_resource_dir_config(
-    resource_dir: Path,
-) -> tuple[dict | None, Path | None]:
-    """Load ``<name>.yaml`` or ``<name>.json`` from a resource directory."""
-    name = resource_dir.name
-    yaml_path = resource_dir / f"{name}.yaml"
-    json_path = resource_dir / f"{name}.json"
-    if yaml_path.exists():
-        try:
-            data = yaml.safe_load(yaml_path.read_text())
-            return (data if isinstance(data, dict) else None), yaml_path
-        except Exception:
-            return None, yaml_path
-    if json_path.exists():
-        try:
-            data = json.loads(json_path.read_text())
-            return (data if isinstance(data, dict) else None), json_path
-        except Exception:
-            return None, json_path
-    return None, None
-
-
-def _add_config_identifiers(cfg: dict | None, known: set[str]) -> None:
-    """Add ``displayName`` and ``name`` (plus last segment) from ``cfg``."""
-    if not isinstance(cfg, dict):
-        return
-    disp = cfg.get("displayName") or cfg.get("display_name")
-    if isinstance(disp, str) and disp:
-        known.add(disp)
-    cfg_name = cfg.get("name")
-    if isinstance(cfg_name, str) and cfg_name:
-        known.add(cfg_name)
-        known.add(cfg_name.rsplit("/", 1)[-1])
-
-
-def _collect_known_resource_names(app_root: Path, subdir: str) -> set[str]:
-    """Collect valid resource identifiers (dir, stem, displayName, name)."""
-    parent = app_root / subdir
-    if not parent.exists() or not parent.is_dir():
-        return set()
+def _known_resource_names(resources: list[LocalResource]) -> set[str]:
+    """Return exact identifiers plus underscore-as-space aliases."""
     known: set[str] = set()
-    for entry in parent.iterdir():
-        if entry.name.startswith("."):
-            continue
-        if entry.is_dir():
-            known.add(entry.name)
-            known.add(entry.name.replace("_", " "))
-            cfg, _ = _load_resource_dir_config(entry)
-            _add_config_identifiers(cfg, known)
-        elif entry.is_file() and entry.suffix in (".json", ".yaml", ".yml"):
-            known.add(entry.stem)
-            known.add(entry.stem.replace("_", " "))
-            try:
-                cfg = (
-                    json.loads(entry.read_text())
-                    if entry.suffix == ".json"
-                    else yaml.safe_load(entry.read_text())
-                )
-            except Exception:
-                cfg = None
-            _add_config_identifiers(cfg, known)
+    for res in resources:
+        known.update(res.identifiers)
+        known.add(res.key.replace("_", " "))
     return known
 
 
@@ -680,8 +590,11 @@ class AppResourceReferences(Rule):
         if not isinstance(app_config, dict):
             return []
 
-        app_root = _find_app_root_for_path(file_path, context)
-        known_guardrails = _collect_known_resource_names(app_root, "guardrails")
+        ws = context.get_workspace(file_path)
+        app_root = ws.app_root
+        known_guardrails = _known_resource_names(
+            ws.local_resources("guardrails")
+        )
         results: list[LintResult] = []
 
         for gr in app_config.get("guardrails") or []:
@@ -752,9 +665,12 @@ class AgentResourceReferences(Rule):
         if not isinstance(agent_config, dict):
             return []
 
-        app_root = _find_app_root_for_path(file_path, context)
-        known_guardrails = _collect_known_resource_names(app_root, "guardrails")
-        known_toolsets = _collect_known_resource_names(app_root, "toolsets")
+        ws = context.get_workspace(file_path)
+        app_root = ws.app_root
+        known_guardrails = _known_resource_names(
+            ws.local_resources("guardrails")
+        )
+        known_toolsets = _known_resource_names(ws.local_resources("toolsets"))
         results: list[LintResult] = []
 
         for gr in agent_config.get("guardrails") or []:
@@ -842,11 +758,11 @@ class ToolFileReferences(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         tool_dir = file_path if file_path.is_dir() else file_path.parent
-        config_data, target_path = _load_resource_dir_config(tool_dir)
+        config_data, target_path = load_dir_config(tool_dir)
         if not config_data or not target_path:
             return []
 
-        app_root = _find_app_root_for_path(tool_dir, context)
+        app_root = resolve_app_root(tool_dir, context)
         results: list[LintResult] = []
 
         py_fn = config_data.get("pythonFunction") or config_data.get(
@@ -916,7 +832,7 @@ class ToolsetFileReferences(Rule):
     ) -> list[LintResult]:
         toolset_dir = file_path if file_path.is_dir() else file_path.parent
         toolset_name = toolset_dir.name
-        config_data, target_path = _load_resource_dir_config(toolset_dir)
+        config_data, target_path = load_dir_config(toolset_dir)
         if not config_data or not target_path:
             return []
 
@@ -932,7 +848,7 @@ class ToolsetFileReferences(Rule):
         if not _is_file_path_ref(schema_path):
             return []
 
-        app_root = _find_app_root_for_path(toolset_dir, context)
+        app_root = resolve_app_root(toolset_dir, context)
         results: list[LintResult] = []
 
         expected_prefix = f"toolsets/{toolset_name}/"
@@ -1301,9 +1217,6 @@ class AgentRefSelfOrOrphan(Rule):
         if not graph.agent_dirs:
             return []
 
-        resolve_ref = _build_agent_ref_resolver(
-            set(graph.agent_dirs.keys()), graph.agent_configs
-        )
         results: list[LintResult] = []
         for agent_name, agent_dir in sorted(graph.agent_dirs.items()):
             loaded = _read_agent_instruction(
@@ -1314,7 +1227,7 @@ class AgentRefSelfOrOrphan(Rule):
             inst_text, report_rel = loaded
             results.extend(
                 self._scan_instruction_refs(
-                    agent_name, inst_text, report_rel, graph, resolve_ref
+                    agent_name, inst_text, report_rel, graph, graph.resolve_ref
                 )
             )
         return results

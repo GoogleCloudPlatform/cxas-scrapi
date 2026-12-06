@@ -26,6 +26,10 @@ from typing import Any
 import pytest
 import yaml
 
+from cxas_scrapi.utils.app_workspace import (
+    discover_deployment_files,
+    is_voice_app,
+)
 from cxas_scrapi.utils.env_vars import (
     collect_tool_and_toolset_env_var_placeholders,
     resolve_tool_and_toolset_env_vars_in_dir,
@@ -44,8 +48,6 @@ from cxas_scrapi.utils.linter import (
     Severity,
     build_context,
     build_registry,
-    discover_deployment_files,
-    is_voice_app,
     run_rules,
 )
 

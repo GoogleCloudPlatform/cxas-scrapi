@@ -19,18 +19,17 @@ from pathlib import Path
 
 import pytest
 
+from cxas_scrapi.utils.app_workspace import LIVE_AUDIO_MODELS, is_voice_app
 from cxas_scrapi.utils.lint_rules.callbacks import VoiceBeforeModelToolMutation
 from cxas_scrapi.utils.lint_rules.config import VoiceLanguageTtsParity
 from cxas_scrapi.utils.lint_rules.tools import DataStoreVoiceModality
 from cxas_scrapi.utils.linter import (
-    LIVE_AUDIO_MODELS,
     Discovery,
     LintConfig,
     LintContext,
     LintReport,
     build_context,
     build_registry,
-    is_voice_app,
     run_rules,
 )
 

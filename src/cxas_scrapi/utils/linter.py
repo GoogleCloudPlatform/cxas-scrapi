@@ -37,52 +37,22 @@ from pathlib import Path
 import yaml
 
 from cxas_scrapi.utils.app_workspace import (
-    _MAX_AGENT_CYCLES,  # noqa: F401
     APP_CONFIG_NAMES,
-    COMPOSITE_V2_MODELS,  # noqa: F401
     CONFIG_EXTENSIONS,
-    DEFAULT_ENV_FILENAME,  # noqa: F401
     FIELD_CHILD_AGENTS,
     FIELD_DISPLAY_NAME,
     FIELD_MODEL_SETTINGS,
-    FIELD_OPEN_API_SCHEMA,  # noqa: F401
-    FIELD_OPEN_API_TOOL,  # noqa: F401
-    FIELD_OPEN_API_TOOLSET,  # noqa: F401
-    FIELD_ROOT_AGENT,  # noqa: F401
-    LIVE_AUDIO_MODELS,  # noqa: F401
-    NON_VOICE_MODALITIES,  # noqa: F401
-    VOICE_CHANNEL_TYPES,  # noqa: F401
-    VOICE_MODALITIES,  # noqa: F401
-    VOICE_MODELS,  # noqa: F401
-    AgentGraph,  # noqa: F401
     AppWorkspace,
-    LocalResource,  # noqa: F401
-    ToolsetResolution,  # noqa: F401
     ToolsetValidationBehavior,
     _build_agent_ref_resolver,
-    _find_cycles,  # noqa: F401
     _find_dir_config,
     _iter_subdirs,
-    _load_app_config,  # noqa: F401
     _load_config_dict,
-    collect_attached_guardrails,  # noqa: F401
-    discover_deployment_files,  # noqa: F401
-    discover_local_resources,  # noqa: F401
-    discover_openapi_schema_paths,  # noqa: F401
-    extract_resource_ref_candidates,  # noqa: F401
     get_field,
     get_toolset_tools,
-    is_voice_app,  # noqa: F401
-    match_local_resources,  # noqa: F401
     normalize_path,
-    parse_config_content,  # noqa: F401
     rel_to_project,
-    resolve_agent_graph,  # noqa: F401
     resolve_app_root,
-    resolve_safe_app_file,  # noqa: F401
-)
-from cxas_scrapi.utils.env_vars import (
-    ENV_VAR_PLACEHOLDER,  # noqa: F401
 )
 
 # ── Severity ─────────────────────────────────────────────────────────────

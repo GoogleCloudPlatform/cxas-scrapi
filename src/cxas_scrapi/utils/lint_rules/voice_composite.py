@@ -31,9 +31,11 @@ from pathlib import Path
 
 import yaml
 
-from cxas_scrapi.utils.linter import (
+from cxas_scrapi.utils.app_workspace import (
     COMPOSITE_V2_MODELS,
     LIVE_AUDIO_MODELS,
+)
+from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
     Rule,
