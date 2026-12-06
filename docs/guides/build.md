@@ -1,8 +1,16 @@
-# Profile-Based Build
+# Profile-Based Build and Packaging
+
+> **Experimental feature:** `cxas build`, `cxas package`, and
+> `cxas push --archive` are gated behind the `CXAS_EXPERIMENTAL_PROFILES`
+> environment variable (`1`, `true`, or `yes`):
+>
+> ```bash
+> export CXAS_EXPERIMENTAL_PROFILES=1
+> ```
 
 ## Overview
 
-`cxas_scrapi.build` builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory and Pydantic-validated YAML manifests. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
+The `cxas build` command builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory and Pydantic-validated YAML manifests. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
 
 ## One App per environment
 
@@ -89,6 +97,54 @@ blocks:
     US:
       en:
         greeting: "Hello from Profile One!"
+```
+
+## Commands
+
+Build every `(profile, channel)` pair declared in `manifests/`:
+
+```bash
+cxas build --core-dir core/ --manifests-dir manifests/ --env prod --out dist/ --all
+```
+
+Build a single `(profile, channel)` target and package it to a deterministic ZIP:
+
+```bash
+cxas build \
+  --core-dir core/ \
+  --manifests-dir manifests/ \
+  --profile profile_1 \
+  --channel WEB \
+  --env prod \
+  --out dist/profile_1/web \
+  --zip
+```
+
+Package any CES app directory into a deterministic ZIP archive (ZIPs emitted by
+`cxas build --zip` and `cxas package` place app contents under a top-level
+`agent/` wrapper directory, matching `cxas push` and CES import archives):
+
+```bash
+cxas package --app-dir dist/profile_1/web --zip dist/profile_1_web.zip
+```
+
+Inject a custom `environment.json` while packaging:
+
+```bash
+cxas package \
+  --app-dir dist/profile_1/web \
+  --env-file envs/prod_environment.json \
+  --zip dist/profile_1_web.zip
+```
+
+Upload a packaged archive verbatim (the sibling `.artifact.json` descriptor is
+required and its SHA-256 is checked before any API call), optionally creating a
+version and/or pinning a deployment to the created version (`--create-version`),
+an explicit `--app-version`, or the `app_version` recorded in `.artifact.json`:
+
+```bash
+cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --deployment <id>]
+cxas push --archive dist/profile_1_web.zip --to my-ces-app --deployment <id> --app-version <app>/versions/<version_id>
 ```
 
 ## Python API

@@ -20,14 +20,65 @@ push paths stay decoupled from the build package.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import secrets
+import stat
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
+
+
+def _create_umask_temp_file(target: Path) -> Path:
+    """Create an exclusive sibling temp file honoring the process umask."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    for _ in range(16):
+        candidate = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise FileExistsError(f"Could not create unique temp file for {target}")
+
+
+@contextlib.contextmanager
+def atomic_write_target(target: Path) -> Iterator[Path]:
+    """Yield a sibling temp path and atomically replace ``target`` on exit."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    try:
+        target_stat = target.lstat()
+    except FileNotFoundError:
+        target_stat = None
+    if target_stat is not None and not stat.S_ISLNK(target_stat.st_mode):
+        existing_mode = stat.S_IMODE(target_stat.st_mode)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=target.parent,
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+    else:
+        tmp_path = _create_umask_temp_file(target)
+    try:
+        yield tmp_path
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 class _JsonContract:
@@ -49,20 +100,36 @@ class _JsonContract:
         return cls.from_dict(raw)
 
     def save_json(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
+        with atomic_write_target(path) as tmp:
+            tmp.write_text(self.to_json(), encoding="utf-8")
 
 
 CONTRACT_SCHEMA_VERSION = "1.0"
 _CONTRACT_MAJOR_VERSION = CONTRACT_SCHEMA_VERSION.split(".", 1)[0]
 ARTIFACT_DESCRIPTOR_SUFFIX = ".artifact.json"
 BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
+BUILD_MARKER_FILE = ".cxas-build-output"
+
+
+def artifact_descriptor_path(zip_path: Path | str) -> Path:
+    """Return the sibling ``.artifact.json`` path for ``zip_path``."""
+    path = Path(zip_path)
+    return path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
 
 
 def _require_str(mapping: dict[str, Any], key: str, *, context: str) -> str:
     val = mapping.get(key)
     if not isinstance(val, str) or not val:
         raise ValueError(f"{context} requires a non-empty string '{key}'.")
+    return val
+
+
+def _nullable_str(mapping: dict[str, Any], key: str) -> str | None:
+    val = mapping.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"Expected string or null for '{key}'.")
     return val
 
 
@@ -141,6 +208,7 @@ class ArtifactDescriptor(_JsonContract):
     zip_sha256: str
     member: MemberSpec | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
+    app_version: str | None = None
 
     def __post_init__(self) -> None:
         _validate_schema_version(
@@ -158,6 +226,8 @@ class ArtifactDescriptor(_JsonContract):
         }
         if self.member is not None:
             payload["member"] = self.member.to_dict()
+        if self.app_version is not None:
+            payload["app_version"] = self.app_version
         return payload
 
     @classmethod
@@ -176,4 +246,5 @@ class ArtifactDescriptor(_JsonContract):
             zip_sha256=_require_str(
                 data, "zip_sha256", context="Artifact descriptor"
             ),
+            app_version=_nullable_str(data, "app_version"),
         )
