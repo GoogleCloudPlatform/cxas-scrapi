@@ -62,6 +62,34 @@ from cxas_scrapi.utils.linter import (
 from cxas_scrapi.utils.voice_detection import is_voice_app
 
 FUNC_DEF_RE = re.compile(r"def\s+(\w+)\s*\(([^)]*)\)")
+_TOOL_TYPE_KEYS: tuple[str, ...] = (
+    "clientFunction",
+    "client_function",
+    "openApiTool",
+    "open_api_tool",
+    "googleSearchTool",
+    "google_search_tool",
+    "connectorTool",
+    "connector_tool",
+    "dataStoreTool",
+    "data_store_tool",
+    "pythonFunction",
+    "python_function",
+    "mcpTool",
+    "mcp_tool",
+    "fileSearchTool",
+    "file_search_tool",
+    "systemTool",
+    "system_tool",
+    "agentTool",
+    "agent_tool",
+    "remoteAgentTool",
+    "remote_agent_tool",
+    "widgetTool",
+    "widget_tool",
+)
+_PYTHON_FUNCTION_KEYS: tuple[str, str] = ("pythonFunction", "python_function")
+_PYTHON_CODE_KEYS: tuple[str, str] = ("pythonCode", "python_code")
 
 
 def _find_tool_function(
@@ -904,7 +932,9 @@ def _resolve_tool_python_path(
 ) -> Path | None:
     """Resolve a tool's Python source path safely inside ``app_root``."""
     code_ref = (
-        py_func_cfg.get("pythonCode") if isinstance(py_func_cfg, dict) else None
+        get_field(py_func_cfg, _PYTHON_CODE_KEYS)
+        if isinstance(py_func_cfg, dict)
+        else None
     )
     if isinstance(code_ref, str) and code_ref.strip():
         safe = resolve_safe_app_file(app_root, code_ref)
@@ -941,27 +971,12 @@ class MissingToolDescriptionInJSON(Rule):
         if not tool_config:
             return []
 
-        tool_types = [
-            "clientFunction",
-            "openApiTool",
-            "googleSearchTool",
-            "connectorTool",
-            "dataStoreTool",
-            "pythonFunction",
-            "mcpTool",
-            "fileSearchTool",
-            "systemTool",
-            "agentTool",
-            "remoteAgentTool",
-            "widgetTool",
-        ]
-
         description = tool_config.get("description")
         field_name = "description"
         fix_msg = "Add a 'description' key to the tool's JSON file."
 
         active_tool_type = None
-        for t in tool_types:
+        for t in _TOOL_TYPE_KEYS:
             if tool_config.get(t) is not None:
                 active_tool_type = t
                 break
@@ -972,11 +987,11 @@ class MissingToolDescriptionInJSON(Rule):
                 if isinstance(tool_obj, dict):
                     description = tool_obj.get("description")
                 field_name = f"{active_tool_type}.description"
-                if active_tool_type == "pythonFunction":
+                if active_tool_type in _PYTHON_FUNCTION_KEYS:
                     fix_msg = (
                         "Add a docstring to the Python tool function or a "
-                        "'description' key to the 'pythonFunction' object in "
-                        "the tool's JSON file."
+                        f"'description' key to the '{active_tool_type}' object "
+                        "in the tool's JSON file."
                     )
                 else:
                     fix_msg = (
@@ -986,12 +1001,12 @@ class MissingToolDescriptionInJSON(Rule):
 
         if (
             (not description or not str(description).strip())
-            and active_tool_type == "pythonFunction"
+            and active_tool_type in _PYTHON_FUNCTION_KEYS
             and json_path is not None
         ):
             app_root = json_path.parent.parent.parent
             py_path = _resolve_tool_python_path(
-                app_root, json_path, tool_config.get("pythonFunction")
+                app_root, json_path, tool_config.get(active_tool_type)
             )
             if py_path is not None:
                 try:
@@ -1121,20 +1136,7 @@ class CompositeToolConversationalPacing(Rule):
         r"(?:^|_)mock(?:$|_)",
     )
 
-    TOOL_TYPES = (
-        "clientFunction",
-        "openApiTool",
-        "googleSearchTool",
-        "connectorTool",
-        "dataStoreTool",
-        "pythonFunction",
-        "mcpTool",
-        "fileSearchTool",
-        "systemTool",
-        "agentTool",
-        "remoteAgentTool",
-        "widgetTool",
-    )
+    TOOL_TYPES = _TOOL_TYPE_KEYS
 
     def _is_terminal(self, tool_name: str) -> bool:
         name_lower = tool_name.lower()

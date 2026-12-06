@@ -267,6 +267,7 @@ def _parse_openapi_toolset_tools(
     if not isinstance(paths, dict):
         return []
 
+    allowed = allowed_tool_ids if isinstance(allowed_tool_ids, list) else None
     tools: list[str] = []
     for path_str, methods in paths.items():
         if not isinstance(methods, dict):
@@ -277,7 +278,7 @@ def _parse_openapi_toolset_tools(
             op_id = _extract_operation_id(
                 str(path_str), str(method_name), details
             )
-            if op_id and (not allowed_tool_ids or op_id in allowed_tool_ids):
+            if op_id and (not allowed or op_id in allowed):
                 tools.append(f"{toolset_name}_{op_id}")
     return tools
 
@@ -288,8 +289,11 @@ def get_toolset_tools(
     allowed_tool_ids: list[str] | None = None,
 ) -> ToolsetResolution:
     """Parse toolset config and resolve its validation behavior and tools."""
+    if not isinstance(toolset_name, str) or not toolset_name:
+        return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
+
     # Explicitly empty allowed_tool_ids means NO tools are assigned.
-    if allowed_tool_ids is not None and not allowed_tool_ids:
+    if isinstance(allowed_tool_ids, list) and not allowed_tool_ids:
         return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
 
     toolset_dir = app_root / "toolsets" / toolset_name
