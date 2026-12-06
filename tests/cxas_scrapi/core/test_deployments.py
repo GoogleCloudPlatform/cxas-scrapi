@@ -524,8 +524,7 @@ def test_validate_noise_suppression_level() -> None:
     )
     assert Deployments.validate_noise_suppression_level("High") == "high"
     assert (
-        Deployments.validate_noise_suppression_level("very_high")
-        == "very_high"
+        Deployments.validate_noise_suppression_level("very_high") == "very_high"
     )
 
     with pytest.raises(ValueError, match="Invalid noise_suppression_level"):
