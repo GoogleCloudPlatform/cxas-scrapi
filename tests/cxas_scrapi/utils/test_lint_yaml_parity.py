@@ -1256,3 +1256,161 @@ def test_a016_counts_yaml_guardrails_with_snake_case_display_name(
     )
     assert [r.rule_id for r in results] == ["A016"]
 
+
+def test_s002_handles_non_string_toolset_name_and_non_list_tool_ids(
+    tmp_path: Path,
+) -> None:
+    """S002 does not crash when YAML toolset entries have non-str/non-list."""
+    (tmp_path / "app.yaml").write_text(
+        "name: demo\ndisplayName: Demo\nrootAgent: root\n",
+        encoding="utf-8",
+    )
+    root_dir = tmp_path / "agents" / "root"
+    root_dir.mkdir(parents=True)
+    (root_dir / "root.yaml").write_text(
+        "displayName: root\n"
+        "tools:\n"
+        "  - end_session\n"
+        "toolsets:\n"
+        "  - toolset: 456\n"
+        "  - toolset: oa_ts\n"
+        "    toolIds: 999\n",
+        encoding="utf-8",
+    )
+    (root_dir / "instruction.txt").write_text(
+        "Use {@TOOL: oa_ts_getItems}.\n",
+        encoding="utf-8",
+    )
+    ts_dir = tmp_path / "toolsets" / "oa_ts" / "open_api_toolset"
+    ts_dir.mkdir(parents=True)
+    (tmp_path / "toolsets" / "oa_ts" / "oa_ts.yaml").write_text(
+        "displayName: oa_ts\n"
+        "openApiToolset:\n"
+        "  openApiSchema: toolsets/oa_ts/open_api_toolset/open_api_schema.yaml\n",
+        encoding="utf-8",
+    )
+    (ts_dir / "open_api_schema.yaml").write_text(
+        "openapi: 3.0.0\n"
+        "paths:\n"
+        "  /items:\n"
+        "    get:\n"
+        "      operationId: getItems\n",
+        encoding="utf-8",
+    )
+
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    cfg = LintConfig()
+    ctx = build_context(tmp_path, cfg, disc)
+    report = LintReport()
+    run_rules(
+        build_registry(), cfg, ctx, disc, report, specific_rules={"S002"}
+    )
+    assert [r.rule_id for r in report.results] == []
+
+
+def test_t012_and_t014_support_snake_case_yaml_tool_configs(
+    tmp_path: Path,
+) -> None:
+    """T012 and T014 recognize snake_case tool blocks in YAML tool configs."""
+    (tmp_path / "app.yaml").write_text(
+        "name: demo\n"
+        "displayName: Demo\n"
+        "rootAgent: root\n"
+        "modelSettings:\n"
+        "  model: gemini-composite-v1\n",
+        encoding="utf-8",
+    )
+    root_dir = tmp_path / "agents" / "root"
+    root_dir.mkdir(parents=True)
+    (root_dir / "root.yaml").write_text(
+        "displayName: root\n"
+        "tools:\n"
+        "  - end_session\n"
+        "  - py_snake\n"
+        "  - oa_snake\n",
+        encoding="utf-8",
+    )
+    (root_dir / "instruction.txt").write_text(
+        "Use {@TOOL: py_snake} and {@TOOL: oa_snake}.\n",
+        encoding="utf-8",
+    )
+
+    py_dir = tmp_path / "tools" / "py_snake" / "python_function"
+    py_dir.mkdir(parents=True)
+    (tmp_path / "tools" / "py_snake" / "py_snake.yaml").write_text(
+        "displayName: py_snake\n"
+        "python_function:\n"
+        "  name: py_snake\n"
+        "  python_code: tools/py_snake/python_function/python_code.py\n",
+        encoding="utf-8",
+    )
+    (py_dir / "python_code.py").write_text(
+        'def py_snake(query: str = "") -> dict:\n'
+        '    """Look up info. Before calling this tool, speak a brief '
+        'conversational pacing phrase."""\n'
+        '    return {"ok": True}\n',
+        encoding="utf-8",
+    )
+
+    oa_dir = tmp_path / "tools" / "oa_snake"
+    oa_dir.mkdir(parents=True)
+    (oa_dir / "oa_snake.yaml").write_text(
+        "displayName: oa_snake\n"
+        "open_api_tool:\n"
+        "  name: oa_snake\n"
+        "  description: Fetch orders immediately.\n",
+        encoding="utf-8",
+    )
+
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    cfg = LintConfig()
+    ctx = build_context(tmp_path, cfg, disc)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        cfg,
+        ctx,
+        disc,
+        report,
+        specific_rules={"T012", "T014"},
+    )
+    t012_files = [r.file for r in report.results if r.rule_id == "T012"]
+    t014_files = [r.file for r in report.results if r.rule_id == "T014"]
+    assert t012_files == []
+    assert t014_files == ["tools/oa_snake/oa_snake.yaml"]
+
+
+def test_a019_deduplicates_supported_languages_case_insensitively(
+    tmp_path: Path,
+) -> None:
+    """A019 treats BCP-47 case variants as one language for multilingual."""
+    (tmp_path / "app.yaml").write_text(
+        "name: demo\n"
+        "displayName: Demo\n"
+        "rootAgent: root\n"
+        "languageSettings:\n"
+        "  defaultLanguageCode: en-US\n"
+        "  supportedLanguageCodes:\n"
+        "    - en-US\n"
+        "    - en-us\n"
+        "  enableMultilingualSupport: false\n",
+        encoding="utf-8",
+    )
+    root_dir = tmp_path / "agents" / "root"
+    root_dir.mkdir(parents=True)
+    (root_dir / "root.yaml").write_text(
+        "displayName: root\ntools:\n  - end_session\n",
+        encoding="utf-8",
+    )
+    (root_dir / "instruction.txt").write_text("Hi.\n", encoding="utf-8")
+
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    cfg = LintConfig()
+    ctx = build_context(tmp_path, cfg, disc)
+    report = LintReport()
+    run_rules(
+        build_registry(), cfg, ctx, disc, report, specific_rules={"A019"}
+    )
+    assert report.results == []
+
+
