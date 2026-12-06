@@ -102,18 +102,20 @@ class AgentToolReferences(Rule):
         for ts_entry in raw_toolsets if isinstance(raw_toolsets, list) else []:
             if isinstance(ts_entry, dict):
                 toolset_name = ts_entry.get("toolset")
-                allowed_tool_ids = ts_entry.get("toolIds") or ts_entry.get(
-                    "tool_ids"
+                if not isinstance(toolset_name, str) or not toolset_name:
+                    continue
+                raw_ids = get_field(ts_entry, ("toolIds", "tool_ids"))
+                allowed_tool_ids = (
+                    raw_ids if isinstance(raw_ids, list) else None
                 )
-                if toolset_name:
-                    res = get_toolset_tools(
-                        app_root, toolset_name, allowed_tool_ids
-                    )
-                    if res.behavior == ToolsetValidationBehavior.BYPASS:
-                        # Skip operation-level checks for MCP/Connector toolsets
-                        bypass_prefixes.add(f"{toolset_name}_")
-                    else:
-                        known_tools.update(res.tools)
+                res = get_toolset_tools(
+                    app_root, toolset_name, allowed_tool_ids
+                )
+                if res.behavior == ToolsetValidationBehavior.BYPASS:
+                    # Skip operation-level checks for MCP/Connector toolsets
+                    bypass_prefixes.add(f"{toolset_name}_")
+                else:
+                    known_tools.update(res.tools)
 
         known_tools_lower = {t.lower() for t in known_tools}
 

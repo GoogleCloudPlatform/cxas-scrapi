@@ -1349,7 +1349,7 @@ class VoiceLanguageTtsParity(Rule):
                 )
             )
 
-        if len(supported) > 1 and multilingual is False:
+        if len(supported_lower) > 1 and multilingual is False:
             results.append(
                 self.make_result(
                     file=rel,
