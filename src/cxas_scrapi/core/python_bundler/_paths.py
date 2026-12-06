@@ -21,6 +21,12 @@ import stat
 import warnings
 from pathlib import Path
 
+from cxas_scrapi.core.app_tree import (
+    extract_manifest_file_refs,
+    iter_category_manifests,
+    load_manifest_mapping,
+    resolve_visible_manifest_ref,
+)
 from cxas_scrapi.utils.yaml_utils import resolve_confined_path
 
 MAX_BUNDLE_BYTES_PER_FILE = 64 * 1024
@@ -42,6 +48,7 @@ _CALLBACKS_DIR = "callbacks"
 _CALLBACKS_TOKEN = "_callbacks"
 _PYTHON_FUNCTION_DIR = "python_function"
 _PYTHON_CODE_FILE = "python_code.py"
+_MANIFEST_PY_CATEGORIES = (_AGENTS_DIR, "guardrails", _TOOLS_DIR)
 
 
 class PythonBundlerError(Exception):
@@ -237,11 +244,38 @@ def _iter_tool_entrypoints(tools_dir: Path) -> list[Path]:
     return found
 
 
+def _iter_manifest_python_refs(app_dir: Path) -> list[Path]:
+    """Return ``.py`` files referenced by agent/guardrail/tool manifests."""
+    root_res = app_dir.resolve()
+    found: list[Path] = []
+    for category in _MANIFEST_PY_CATEGORIES:
+        for _, manifest in iter_category_manifests(app_dir, category):
+            data = load_manifest_mapping(manifest)
+            if data is None:
+                continue
+            manifest_rel = manifest.relative_to(app_dir)
+            for ref, kind, _ in extract_manifest_file_refs(category, data):
+                if not ref.lower().endswith(".py"):
+                    continue
+                try:
+                    resolved = resolve_visible_manifest_ref(
+                        app_dir, manifest_rel, ref, kind, required=False
+                    )
+                except ValueError as exc:
+                    raise PythonBundlerError(str(exc)) from exc
+                if resolved is not None:
+                    rel = resolved.resolve().relative_to(root_res)
+                    found.append(app_dir / rel)
+    return found
+
+
 def discover_entrypoints(app_dir: Path) -> list[Path]:
-    """Return canonical callback and Python tool entrypoint paths."""
-    candidates = _iter_agent_callbacks(
-        app_dir / _AGENTS_DIR
-    ) + _iter_tool_entrypoints(app_dir / _TOOLS_DIR)
+    """Return callback, guardrail, and Python tool entrypoint paths."""
+    candidates = (
+        _iter_agent_callbacks(app_dir / _AGENTS_DIR)
+        + _iter_tool_entrypoints(app_dir / _TOOLS_DIR)
+        + _iter_manifest_python_refs(app_dir)
+    )
     return list(dict.fromkeys(candidates))
 
 

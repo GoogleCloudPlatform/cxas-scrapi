@@ -1694,6 +1694,53 @@ def test_build_app_bundles_shared_python_inline(tmp_path: Path) -> None:
     )
 
 
+_GUARDRAIL_PY_REL = "guardrails/pii_guard/python_code.py"
+
+
+def _add_python_guardrail(core_dir: Path, code: str) -> None:
+    _write(
+        core_dir / "guardrails/pii_guard/pii_guard.json",
+        {
+            "displayName": "pii_guard",
+            "codeCallback": {
+                "beforeModelCallback": {"pythonCode": _GUARDRAIL_PY_REL}
+            },
+        },
+    )
+    _write(core_dir / _GUARDRAIL_PY_REL, code)
+
+
+@pytest.mark.usefixtures("isolated_python_lib")
+def test_build_app_bundles_python_lib_into_guardrail_callback(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests, _entrypoint = _make_brand_a_workspace(tmp_path)
+    _add_python_guardrail(
+        core_dir,
+        "import python_lib.guards\n"
+        "def run(): return python_lib.guards.check()\n",
+    )
+    rep = _build_profile(
+        core_dir, manifests, tmp_path / "dist", profile="brand_a"
+    )
+    zipped = _zip_read(rep.zip_path, f"agent/{_GUARDRAIL_PY_REL}")
+    assert f"class {BUNDLE_SENTINEL_NAME}:" in zipped
+    assert _exec_bundled_run(zipped) == "@@profile.profile_id@@"
+
+
+def test_build_app_rejects_unresolved_python_lib_import_in_guardrail(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests, _entrypoint = _make_brand_a_workspace(tmp_path)
+    _add_python_guardrail(
+        core_dir, "import python_lib.missing_mod\ndef run(): return 1\n"
+    )
+    with pytest.raises(BuildError, match=r"python_lib\.missing_mod"):
+        _build_profile(
+            core_dir, manifests, tmp_path / "dist", profile="brand_a"
+        )
+
+
 def test_build_app_native_python_env_mode(tmp_path: Path) -> None:
     core_dir, manifests, entrypoint = _make_brand_a_workspace(tmp_path)
     out = tmp_path / "dist_native"
