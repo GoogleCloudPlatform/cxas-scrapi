@@ -22,10 +22,7 @@ import re
 import warnings
 from pathlib import Path
 
-from cxas_scrapi.utils.app_workspace import (
-    LIVE_AUDIO_MODELS,
-    rel_to_project,
-)
+from cxas_scrapi.utils.config_io import rel_to_project
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -34,6 +31,7 @@ from cxas_scrapi.utils.linter import (
     rule,
     safe_ast_parse,
 )
+from cxas_scrapi.utils.voice_detection import LIVE_AUDIO_MODELS
 
 CALLBACK_SIGNATURES = {
     "before_model_callbacks": (

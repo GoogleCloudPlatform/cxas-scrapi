@@ -23,13 +23,13 @@ from typing import Any
 
 import yaml
 
-from cxas_scrapi.utils.app_workspace import (
+from cxas_scrapi.utils.config_io import (
     APP_CONFIG_NAMES,
     DEFAULT_ENV_FILENAME,
-    _find_dir_config,
-    _load_config_dict,
+    YAML_EXTENSIONS,
+    find_dir_config,
     get_field,
-    is_voice_app,
+    load_config_dict,
     parse_config_content,
     rel_to_project,
 )
@@ -50,6 +50,7 @@ from cxas_scrapi.utils.linter import (
     load_structured_config,
     rule,
 )
+from cxas_scrapi.utils.voice_detection import is_voice_app
 
 _AUDIO_CONFIG_KEYS = ("audioProcessingConfig", "audio_processing_config")
 _SYNTHESIZE_SPEECH_KEYS = (
@@ -69,7 +70,7 @@ def _find_agent_config_file(
     agent_dir: Path, root_agent_name: str
 ) -> Path | None:
     """Return ``<dir>.{json,yaml,yml}`` or ``<root>.{json,yaml,yml}``."""
-    return _find_dir_config(agent_dir) or _find_dir_config(
+    return find_dir_config(agent_dir) or find_dir_config(
         agent_dir, root_agent_name
     )
 
@@ -85,7 +86,7 @@ class InvalidJson(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
-        if file_path.suffix.lower() in (".yaml", ".yml"):
+        if file_path.suffix.lower() in YAML_EXTENSIONS:
             try:
                 data = yaml.safe_load(content)
             except (yaml.YAMLError, ValueError) as e:
@@ -222,9 +223,9 @@ def _resolve_agent_dir(agents_dir: Path, agent_ref: str) -> Path | None:
             continue
         if subdir.name.replace(" ", "_").lower() == ref_norm:
             return subdir
-        agent_cfg_path = _find_dir_config(subdir)
+        agent_cfg_path = find_dir_config(subdir)
         if agent_cfg_path is not None:
-            agent_data = _load_config_dict(agent_cfg_path)
+            agent_data = load_config_dict(agent_cfg_path)
             if isinstance(agent_data, dict) and (
                 agent_data.get("displayName") == agent_ref
                 or agent_data.get("display_name") == agent_ref
@@ -307,7 +308,7 @@ class RootAgentMissingEndSession(Rule):
         if agent_cfg_path is None:
             return []
 
-        agent_data = _load_config_dict(agent_cfg_path)
+        agent_data = load_config_dict(agent_cfg_path)
         if agent_data is None:
             return []
 

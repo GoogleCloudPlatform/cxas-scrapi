@@ -20,8 +20,9 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from cxas_scrapi.utils.app_workspace import (
-    _find_dir_config,
+from cxas_scrapi.utils import agent_graph as agent_graph_mod
+from cxas_scrapi.utils.config_io import (
+    find_dir_config,
     resolve_safe_app_file,
 )
 from cxas_scrapi.utils.lint_rules.config import (
@@ -743,7 +744,7 @@ def test_json_yaml_precedence_consistent_across_v001_config_and_discovery(
     )
     (root_dir / "instruction.txt").write_text("Hello.\n", encoding="utf-8")
 
-    assert _find_dir_config(tmp_path, stem="app") == tmp_path / "app.json"
+    assert find_dir_config(tmp_path, stem="app") == tmp_path / "app.json"
     disc = Discovery(tmp_path, tmp_path / "evals")
     assert disc.discover_app_config() == tmp_path / "app.json"
 
@@ -952,17 +953,15 @@ def test_s004_caches_agent_ref_resolver_per_context(tmp_path: Path) -> None:
     )
 
     disc = Discovery(tmp_path, tmp_path / "evals")
-    ctx = build_context(tmp_path, LintConfig(), disc)
     root_yaml = tmp_path / "agents" / "root_agent" / "root_agent.yaml"
     rule = ChildAgentReferences()
 
-    with mock.patch(
-        "cxas_scrapi.utils.app_workspace._discover_agent_entries",
-        wraps=__import__(
-            "cxas_scrapi.utils.app_workspace",
-            fromlist=["_discover_agent_entries"],
-        )._discover_agent_entries,
+    with mock.patch.object(
+        agent_graph_mod,
+        "_discover_agent_entries",
+        wraps=agent_graph_mod._discover_agent_entries,
     ) as spy:
+        ctx = build_context(tmp_path, LintConfig(), disc)
         assert rule.check(root_yaml, root_yaml.read_text("utf-8"), ctx) == []
         assert (
             rule.check(billing_yml, billing_yml.read_text("utf-8"), ctx) == []
@@ -1226,3 +1225,34 @@ def test_v105_v106_tolerate_non_utf8_sibling_tool_python_code(
     # Full run_rules also completes without UnicodeDecodeError
     full_report = LintReport()
     run_rules(build_registry(), cfg, ctx, disc, full_report)
+
+
+def test_a016_counts_yaml_guardrails_with_snake_case_display_name(
+    tmp_path: Path,
+) -> None:
+    """A016 matches attached guardrails declared with snake_case display_name."""
+    attached = [f"Policy Guard {i}" for i in range(11)]
+    app_yaml = tmp_path / "app.yaml"
+    app_yaml.write_text(
+        "display_name: Demo\n"
+        "guardrails:\n" + "".join(f"  - {name}\n" for name in attached),
+        encoding="utf-8",
+    )
+    for i, disp in enumerate(attached):
+        gdir = tmp_path / "guardrails" / f"guard_{i}"
+        gdir.mkdir(parents=True)
+        (gdir / f"guard_{i}.yaml").write_text(
+            f"display_name: {disp}\n"
+            "enabled: true\n"
+            "llm_policy:\n"
+            "  prompt: Be safe.\n",
+            encoding="utf-8",
+        )
+
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, LintConfig(), disc)
+    results = LlmPolicyGuardrailLimit().check(
+        app_yaml, app_yaml.read_text("utf-8"), ctx
+    )
+    assert [r.rule_id for r in results] == ["A016"]
+

@@ -20,7 +20,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
+from lint_test_helpers import (
+    make_lint_context,
+    write_json,
+    write_yaml,
+)
 
 from cxas_scrapi.utils.lint_rules.tools import (
     DataStoreFilterParameterBehavior,
@@ -30,7 +34,6 @@ from cxas_scrapi.utils.lint_rules.tools import (
 from cxas_scrapi.utils.linter import (
     Discovery,
     LintConfig,
-    LintContext,
     LintReport,
     Severity,
     build_registry,
@@ -45,28 +48,11 @@ _CLEAN_AUDIO_CONFIG = {
 }
 
 
-def _context(app_root: Path) -> LintContext:
-    return LintContext(
-        project_root=app_root,
-        app_dir=app_root,
-        evals_dir=app_root / "evals",
-        app_root=app_root,
-    )
-
-
 def _write_tool(
     app_root: Path, name: str, data: dict[str, Any], ext: str = ".json"
 ) -> Path:
-    tool_dir = app_root / "tools" / name
-    tool_dir.mkdir(parents=True, exist_ok=True)
-    path = tool_dir / f"{name}{ext}"
-    text = (
-        json.dumps(data)
-        if ext == ".json"
-        else yaml.safe_dump(data, sort_keys=False)
-    )
-    path.write_text(text, encoding="utf-8")
-    return path
+    path = app_root / "tools" / name / f"{name}{ext}"
+    return write_json(path, data) if ext == ".json" else write_yaml(path, data)
 
 
 def _write_voice_deployment(
@@ -88,7 +74,7 @@ def test_t017_static_filter_passes(tmp_path: Path) -> None:
         tmp_path, "ds_search", {"dataStoreTool": {"filter": "user_id = 1"}}
     )
     rule = DataStoreFilterTemplateSyntax()
-    assert rule.check(path, path.read_text(), _context(tmp_path)) == []
+    assert rule.check(path, path.read_text(), make_lint_context(tmp_path)) == []
 
 
 def test_t017_template_in_tool_filter_flagged(tmp_path: Path) -> None:
@@ -96,7 +82,7 @@ def test_t017_template_in_tool_filter_flagged(tmp_path: Path) -> None:
         tmp_path, "ds_search", {"dataStoreTool": {"filter": "user = {user}"}}
     )
     rule = DataStoreFilterTemplateSyntax()
-    results = rule.check(path, path.read_text(), _context(tmp_path))
+    results = rule.check(path, path.read_text(), make_lint_context(tmp_path))
     assert [r.rule_id for r in results] == ["T017"]
 
 
@@ -111,7 +97,7 @@ def test_t017_template_in_source_filter_flagged(tmp_path: Path) -> None:
         },
     )
     rule = DataStoreFilterTemplateSyntax()
-    results = rule.check(path, path.read_text(), _context(tmp_path))
+    results = rule.check(path, path.read_text(), make_lint_context(tmp_path))
     assert [r.rule_id for r in results] == ["T017"]
 
 
@@ -122,7 +108,7 @@ def test_t017_template_in_engine_source_flagged(tmp_path: Path) -> None:
         {"dataStoreTool": {"engineSource": {"filter": "region = {region}"}}},
     )
     rule = DataStoreFilterTemplateSyntax()
-    results = rule.check(path, path.read_text(), _context(tmp_path))
+    results = rule.check(path, path.read_text(), make_lint_context(tmp_path))
     assert [r.rule_id for r in results] == ["T017"]
 
 
@@ -133,7 +119,7 @@ def test_t017_malformed_or_non_dict_json_does_not_crash(tmp_path: Path) -> None:
     rule = DataStoreFilterTemplateSyntax()
     for raw in ("not-json", "[]", '{"dataStoreTool": null}'):
         path.write_text(raw)
-        assert rule.check(path, raw, _context(tmp_path)) == []
+        assert rule.check(path, raw, make_lint_context(tmp_path)) == []
 
 
 # ── T018 ────────────────────────────────────────────────────────────────
@@ -152,7 +138,7 @@ def test_t018_never_include_passes(tmp_path: Path, behavior: str | int) -> None:
         },
     )
     rule = DataStoreFilterParameterBehavior()
-    assert rule.check(path, path.read_text(), _context(tmp_path)) == []
+    assert rule.check(path, path.read_text(), make_lint_context(tmp_path)) == []
 
 
 @pytest.mark.parametrize("behavior", ["ALWAYS_INCLUDE", 2])
@@ -170,7 +156,7 @@ def test_t018_filtered_tool_with_always_include_errors(
         },
     )
     rule = DataStoreFilterParameterBehavior()
-    results = rule.check(path, path.read_text(), _context(tmp_path))
+    results = rule.check(path, path.read_text(), make_lint_context(tmp_path))
     assert [r.rule_id for r in results] == ["T018"]
     assert results[0].severity == Severity.ERROR
 
@@ -192,7 +178,7 @@ def test_t018_non_connector_unspecified_behavior_passes(
     path = _write_tool(tmp_path, "faq_search", {"dataStoreTool": ds_cfg})
     assert (
         DataStoreFilterParameterBehavior().check(
-            path, path.read_text(), _context(tmp_path)
+            path, path.read_text(), make_lint_context(tmp_path)
         )
         == []
     )
@@ -208,7 +194,7 @@ def test_t018_ds_prefixed_tool_without_static_filter_ignored(
     )
     assert (
         DataStoreFilterParameterBehavior().check(
-            path, path.read_text(), _context(tmp_path)
+            path, path.read_text(), make_lint_context(tmp_path)
         )
         == []
     )
@@ -217,7 +203,7 @@ def test_t018_ds_prefixed_tool_without_static_filter_ignored(
 def test_t018_unfiltered_non_prefixed_tool_ignored(tmp_path: Path) -> None:
     path = _write_tool(tmp_path, "faq_search", {"dataStoreTool": {}})
     rule = DataStoreFilterParameterBehavior()
-    assert rule.check(path, path.read_text(), _context(tmp_path)) == []
+    assert rule.check(path, path.read_text(), make_lint_context(tmp_path)) == []
 
 
 # ── T019 ────────────────────────────────────────────────────────────────
@@ -226,7 +212,7 @@ def test_t018_unfiltered_non_prefixed_tool_ignored(tmp_path: Path) -> None:
 def test_t019_no_voice_deployment_skips(tmp_path: Path) -> None:
     path = _write_tool(tmp_path, "ds_search", {"dataStoreTool": {}})
     rule = DataStoreVoiceModality()
-    assert rule.check(path, path.read_text(), _context(tmp_path)) == []
+    assert rule.check(path, path.read_text(), make_lint_context(tmp_path)) == []
 
 
 @pytest.mark.parametrize(
@@ -243,7 +229,7 @@ def test_t019_voice_deployment_with_clean_audio_config_passes(
         {"dataStoreTool": {"modalityConfigs": [_CLEAN_AUDIO_CONFIG]}},
     )
     rule = DataStoreVoiceModality()
-    assert rule.check(path, path.read_text(), _context(tmp_path)) == []
+    assert rule.check(path, path.read_text(), make_lint_context(tmp_path)) == []
 
 
 def test_t019_dict_modality_configs_passes(tmp_path: Path) -> None:
@@ -254,7 +240,7 @@ def test_t019_dict_modality_configs_passes(tmp_path: Path) -> None:
         {"dataStoreTool": {"modalityConfigs": {"AUDIO": _CLEAN_AUDIO_CONFIG}}},
     )
     rule = DataStoreVoiceModality()
-    assert rule.check(path, path.read_text(), _context(tmp_path)) == []
+    assert rule.check(path, path.read_text(), make_lint_context(tmp_path)) == []
 
 
 def test_t019_empty_deployment_yaml_does_not_crash(tmp_path: Path) -> None:
@@ -267,7 +253,7 @@ def test_t019_empty_deployment_yaml_does_not_crash(tmp_path: Path) -> None:
         tmp_path, "ds_search", {"dataStoreTool": {"filter": "brand = 'a'"}}
     )
     rule = DataStoreVoiceModality()
-    results = rule.check(path, path.read_text(), _context(tmp_path))
+    results = rule.check(path, path.read_text(), make_lint_context(tmp_path))
     assert len(results) == 1
     assert "missing AUDIO" in results[0].message
 
@@ -280,7 +266,7 @@ def test_t019_voice_deployment_missing_audio_config_flagged(
         tmp_path, "ds_search", {"dataStoreTool": {"filter": "brand = 'a'"}}
     )
     rule = DataStoreVoiceModality()
-    results = rule.check(path, path.read_text(), _context(tmp_path))
+    results = rule.check(path, path.read_text(), make_lint_context(tmp_path))
     assert len(results) == 1
     assert "missing AUDIO" in results[0].message
 
@@ -295,7 +281,7 @@ def test_t019_incomplete_audio_config_flags_each_gap(tmp_path: Path) -> None:
     rule = DataStoreVoiceModality()
     messages = [
         r.message
-        for r in rule.check(path, path.read_text(), _context(tmp_path))
+        for r in rule.check(path, path.read_text(), make_lint_context(tmp_path))
     ]
     assert len(messages) == 3
     assert any("snippetsConfig" in m for m in messages)
@@ -321,7 +307,7 @@ def test_rules_registered_and_dispatched(tmp_path: Path) -> None:
             },
         },
     )
-    context = _context(tmp_path)
+    context = make_lint_context(tmp_path)
     context.all_tool_names = {"ds_search"}
     report = LintReport()
     run_rules(
@@ -365,7 +351,7 @@ def test_t017_ces_source_paths_and_yaml_configs(
 ) -> None:
     path = _write_tool(tmp_path, "ds_search", payload, ext=ext)
     res = DataStoreFilterTemplateSyntax().check(
-        path, path.read_text(), _context(tmp_path)
+        path, path.read_text(), make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in res] == ["T017"]
 
@@ -387,7 +373,7 @@ def test_t018_snake_case_and_yaml_never_include_pass(
     )
     assert (
         DataStoreFilterParameterBehavior().check(
-            path, path.read_text(), _context(tmp_path)
+            path, path.read_text(), make_lint_context(tmp_path)
         )
         == []
     )
@@ -419,7 +405,7 @@ def test_t018_connector_datastore_unspecified_warns(
         ds_cfg["filterParameterBehavior"] = behavior
     path = _write_tool(tmp_path, "kb_conn", {"dataStoreTool": ds_cfg})
     res = DataStoreFilterParameterBehavior().check(
-        path, path.read_text(), _context(tmp_path)
+        path, path.read_text(), make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in res] == ["T018"]
     assert res[0].severity == Severity.WARNING
@@ -465,8 +451,8 @@ def test_t018_connector_datastore_never_include_passes_and_engine_source(
         ext=".yaml",
     )
     rule = DataStoreFilterParameterBehavior()
-    assert rule.check(p_ok, p_ok.read_text(), _context(tmp_path)) == []
-    res_warn = rule.check(p_warn, p_warn.read_text(), _context(tmp_path))
+    assert rule.check(p_ok, p_ok.read_text(), make_lint_context(tmp_path)) == []
+    res_warn = rule.check(p_warn, p_warn.read_text(), make_lint_context(tmp_path))
     assert [r.rule_id for r in res_warn] == ["T018"]
     assert res_warn[0].severity == Severity.WARNING
 
@@ -476,7 +462,7 @@ def test_t019_snake_case_int_enum_yaml_and_empty_audio_dict(
 ) -> None:
     _write_voice_deployment(tmp_path)
     rule = DataStoreVoiceModality()
-    ctx = _context(tmp_path)
+    ctx = make_lint_context(tmp_path)
 
     # Snake-case + integer enum modalityType=2 in list and dict forms pass
     snake_ok = _write_tool(
@@ -542,7 +528,7 @@ def test_t019_detects_voice_channels_and_app_audio_config(
     (deps / "voice.yaml").write_text(deployment_yaml, encoding="utf-8")
     tool = _write_tool(tmp_path, "ds_kb", {"dataStoreTool": {}})
     res = DataStoreVoiceModality().check(
-        tool, tool.read_text(), _context(tmp_path)
+        tool, tool.read_text(), make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in res] == ["T019"]
 
@@ -562,7 +548,7 @@ def test_t019_ignores_bare_audio_config_and_detects_voice_model(
     tool = _write_tool(tmp_path, "ds_kb", {"dataStoreTool": {}})
     assert (
         DataStoreVoiceModality().check(
-            tool, tool.read_text(), _context(tmp_path)
+            tool, tool.read_text(), make_lint_context(tmp_path)
         )
         == []
     )
@@ -572,7 +558,7 @@ def test_t019_ignores_bare_audio_config_and_detects_voice_model(
         encoding="utf-8",
     )
     res = DataStoreVoiceModality().check(
-        tool, tool.read_text(), _context(tmp_path)
+        tool, tool.read_text(), make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in res] == ["T019"]
 
@@ -607,7 +593,7 @@ def test_v003_valid_ces_data_store_tool_catches_t017_t018_without_schema_error(
         },
     )
     disc = Discovery(tmp_path, tmp_path / "evals")
-    ctx = _context(tmp_path)
+    ctx = make_lint_context(tmp_path)
     ctx.all_tool_names = {"kb_ces"}
     report = LintReport()
     run_rules(
@@ -639,7 +625,7 @@ def test_t018_top_level_filter_parameter_behavior(
     )
     assert (
         DataStoreFilterParameterBehavior().check(
-            ok_path, ok_path.read_text(encoding="utf-8"), _context(tmp_path)
+            ok_path, ok_path.read_text(encoding="utf-8"), make_lint_context(tmp_path)
         )
         == []
     )
@@ -655,7 +641,7 @@ def test_t018_top_level_filter_parameter_behavior(
         ext=".yaml",
     )
     err_res = DataStoreFilterParameterBehavior().check(
-        err_path, err_path.read_text(encoding="utf-8"), _context(tmp_path)
+        err_path, err_path.read_text(encoding="utf-8"), make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in err_res] == ["T018"]
     assert err_res[0].severity == Severity.ERROR
@@ -689,7 +675,7 @@ def test_t018_empty_connector_config_classified_as_connector(
         },
     )
     res = DataStoreFilterParameterBehavior().check(
-        tool_path, tool_path.read_text(encoding="utf-8"), _context(tmp_path)
+        tool_path, tool_path.read_text(encoding="utf-8"), make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in res] == ["T018"]
     assert res[0].severity == Severity.WARNING
@@ -724,7 +710,7 @@ def test_t017_t018_t019_symlinked_project_root(tmp_path: Path) -> None:
     link_app = tmp_path / "link_app"
     os.symlink(real_app, link_app)
 
-    ctx = _context(link_app)
+    ctx = make_lint_context(link_app)
     content = tool_path.read_text(encoding="utf-8")
     expected_rel = "tools/ds_voice/ds_voice.json"
 
