@@ -23,6 +23,13 @@ from typing import Any
 
 import yaml
 
+from cxas_scrapi.utils.app_workspace import (
+    APP_CONFIG_NAMES,
+    get_field,
+    is_voice_app,
+    parse_config_content,
+    rel_to_project,
+)
 from cxas_scrapi.utils.env_vars import (
     ENV_VAR_PLACEHOLDER,
     collect_tool_and_toolset_env_var_placeholders,
@@ -32,17 +39,12 @@ from cxas_scrapi.utils.env_vars import (
     validate_value_for_schema,
 )
 from cxas_scrapi.utils.linter import (
-    APP_CONFIG_NAMES,
     LintContext,
     LintResult,
     Rule,
     Severity,
     find_agent_config,
-    get_field,
-    is_voice_app,
     load_structured_config,
-    parse_config_content,
-    rel_to_project,
     rule,
 )
 

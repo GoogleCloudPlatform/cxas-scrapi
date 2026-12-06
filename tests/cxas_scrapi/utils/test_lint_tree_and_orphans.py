@@ -23,6 +23,11 @@ from typing import Any
 
 import yaml
 
+from cxas_scrapi.utils.app_workspace import (
+    _MAX_AGENT_CYCLES,
+    _find_cycles,
+    resolve_agent_graph,
+)
 from cxas_scrapi.utils.lint_rules.structure import (
     AgentRefSelfOrOrphan,
     AgentTreeCycle,
@@ -33,16 +38,13 @@ from cxas_scrapi.utils.lint_rules.structure import (
 )
 from cxas_scrapi.utils.lint_rules.tools import ToolDisplayNameUnreferenced
 from cxas_scrapi.utils.linter import (
-    _MAX_AGENT_CYCLES,
     Discovery,
     LintConfig,
     LintContext,
     LintReport,
     Severity,
-    _find_cycles,
     build_context,
     build_registry,
-    resolve_agent_graph,
     run_rules,
 )
 
