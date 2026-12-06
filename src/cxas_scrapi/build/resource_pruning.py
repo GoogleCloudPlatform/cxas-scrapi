@@ -25,7 +25,6 @@ import yaml
 
 from cxas_scrapi.build.config_io import read_config_data
 from cxas_scrapi.build.resource_identity import (
-    RESOURCE_ID_KEYS,
     IdentitySnapshot,
     collect_raw_identity_ids,
     read_entry_identities,
@@ -42,6 +41,17 @@ from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import (
     is_flat_openapi_schema,
     iter_category_manifests,
+)
+from cxas_scrapi.utils.app_layout import (
+    CHILD_AGENT_KEYS,
+    CHILD_AGENT_LIST_KEYS,
+    RESOURCE_ID_KEYS,
+)
+from cxas_scrapi.utils.app_layout import (
+    TOOLSETS_DIRNAME as _TOOLSETS_DIRNAME,
+)
+from cxas_scrapi.utils.app_layout import (
+    TRANSFER_RULE_KEYS as _TRANSFER_RULE_KEYS,
 )
 from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS
 
@@ -61,13 +71,6 @@ __all__ = [
     "prune_resource_dir",
     "validate_entry_agent",
 ]
-
-CHILD_AGENT_KEYS = ("childAgent", "child_agent")
-CHILD_AGENT_LIST_KEYS = ("childAgents", "child_agents")
-_TRANSFER_RULE_KEYS = tuple(
-    zip(("transferRules", "transfer_rules"), CHILD_AGENT_KEYS, strict=True)
-)
-_TOOLSETS_DIRNAME = "toolsets"
 
 
 @dataclass(frozen=True)

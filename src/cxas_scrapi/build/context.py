@@ -19,6 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from cxas_scrapi.utils.app_layout import ENV_JSON_FILENAME
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -34,7 +36,6 @@ if TYPE_CHECKING:
     from cxas_scrapi.core.contracts import PythonLibSummary
 
 ConfigMap: TypeAlias = dict[str, Any]
-ENV_JSON_FILENAME = "environment.json"
 
 __all__ = [
     "ENV_JSON_FILENAME",

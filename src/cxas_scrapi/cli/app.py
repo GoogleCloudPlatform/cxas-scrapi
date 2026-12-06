@@ -57,6 +57,7 @@ from cxas_scrapi.utils.env_vars import (
     resolve_tool_and_toolset_env_vars_in_dir,
 )
 from cxas_scrapi.utils.feature_flags import is_profiles_enabled
+from cxas_scrapi.utils.profile_context import resolve_profile_context_checked
 from cxas_scrapi.utils.yaml_utils import assert_no_symlink_in_path
 
 logger = logging.getLogger(__name__)
@@ -838,10 +839,6 @@ def _configure_lint_profile_context(
         and context.channel is None
     ):
         return
-    from cxas_scrapi.utils.lint_rules.profiles import (  # noqa: PLC0415
-        resolve_profile_context_checked,
-    )
-
     _, _, _, ctx_err = resolve_profile_context_checked(context)
     if not ctx_err:
         return

@@ -134,7 +134,7 @@ class Deployments(Apps):
         return wwc
 
     @classmethod
-    def _validate_noise_suppression_level(
+    def validate_noise_suppression_level(
         cls, noise_suppression_level: str | None
     ) -> str | None:
         """Validates and normalizes noise suppression level."""
@@ -271,7 +271,7 @@ class Deployments(Apps):
 
         if noise_suppression_level:
             channel_profile.noise_suppression_level = (
-                self._validate_noise_suppression_level(noise_suppression_level)
+                self.validate_noise_suppression_level(noise_suppression_level)
             )
 
         if channel_type == self.ChannelType.WEB_UI:
@@ -412,7 +412,7 @@ class Deployments(Apps):
                 noise_level = kwargs.pop("noise_suppression_level")
                 if noise_level:
                     channel_profile.noise_suppression_level = (
-                        self._validate_noise_suppression_level(noise_level)
+                        self.validate_noise_suppression_level(noise_level)
                     )
                 mask_paths.append("channel_profile.noise_suppression_level")
 

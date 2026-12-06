@@ -130,28 +130,35 @@ def load_config_dict(
     return data if isinstance(data, dict) else None
 
 
+def find_resource_manifest(resource_dir: Path) -> Path | None:
+    """Return ``<dir>/<dir>.{json,yaml,yml}`` in ranked precedence order."""
+    if not resource_dir.is_dir():
+        return None
+    matches = [
+        entry
+        for entry in resource_dir.iterdir()
+        if entry.is_file()
+        and entry.stem == resource_dir.name
+        and entry.suffix.lower() in CONFIG_EXTENSIONS
+    ]
+    if not matches:
+        return None
+    return min(
+        matches,
+        key=lambda p: (
+            CONFIG_EXTENSIONS.index(p.suffix.lower()),
+            p.suffix != p.suffix.lower(),
+            p.name,
+        ),
+    )
+
+
 def _find_child_manifest(child: Path) -> tuple[str, Path] | None:
     if child.name.startswith("."):
         return None
     if child.is_dir():
-        matches = [
-            entry
-            for entry in child.iterdir()
-            if entry.is_file()
-            and entry.stem == child.name
-            and entry.suffix.lower() in CONFIG_EXTENSIONS
-        ]
-        if not matches:
-            return None
-        best = min(
-            matches,
-            key=lambda p: (
-                CONFIG_EXTENSIONS.index(p.suffix.lower()),
-                p.suffix != p.suffix.lower(),
-                p.name,
-            ),
-        )
-        return (child.name, best)
+        best = find_resource_manifest(child)
+        return (child.name, best) if best is not None else None
     if (
         child.is_file()
         and child.suffix.lower() in CONFIG_EXTENSIONS

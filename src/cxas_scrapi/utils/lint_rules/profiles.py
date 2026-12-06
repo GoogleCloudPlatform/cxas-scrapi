@@ -29,19 +29,8 @@ from __future__ import annotations
 import math
 import re
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import yaml
-
-from cxas_scrapi.build.manifests import (
-    ChannelCapabilities,
-    ManifestError,
-    Manifests,
-    load_manifests,
-)
-from cxas_scrapi.build.template_engine import matches_resource_ref
 from cxas_scrapi.build.tokens import (
     MODALITY_KIND,
     TAG_RE,
@@ -49,12 +38,21 @@ from cxas_scrapi.build.tokens import (
 )
 from cxas_scrapi.utils.app_layout import (
     AGENTS_DIRNAME,
+    CHILD_AGENT_LIST_KEYS,
     FIELD_MODEL,
+    ROOT_AGENT_KEYS,
     TOOLS_DIRNAME,
+    TRANSFER_RULE_KEYS,
     find_app_config,
     iter_data_store_model_holders,
     iter_guardrail_configs,
     iter_guardrail_model_holders,
+)
+from cxas_scrapi.utils.lint_rules.pruned_refs import (
+    check_pruned_resources,
+    iter_app_text_files,
+    line_of,
+    read_text_safe,
 )
 from cxas_scrapi.utils.linter import (
     CES_PLATFORM_SYSTEM_TOOLS,
@@ -64,60 +62,38 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
+from cxas_scrapi.utils.profile_context import (
+    read_deployment_metadata,
+    resolve_profile_context_checked,
+)
 from cxas_scrapi.utils.yaml_utils import (
-    CONFIG_EXTENSIONS,
+    DISPLAY_NAME_KEYS,
     MODEL_SETTINGS_KEYS,
-    TOOL_NAME_CONTAINERS,
     get_field,
     iter_category_manifests,
     load_config_dict,
-    load_yaml_12,
 )
 
-_TEXT_SUFFIXES = (".txt", ".json", ".yaml", ".yml", ".py")
-# Build metadata written by `cxas build`; never pushed (not an archive root).
-_NON_APP_DIRS = frozenset({"deployments", "evals", "manifests"})
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+    from pathlib import Path
 
-_DISPLAY_NAME_KEYS: tuple[str, str] = ("displayName", "display_name")
-_REF_IDENTITY_KEYS: tuple[str, ...] = (*_DISPLAY_NAME_KEYS, "name")
-_ROOT_AGENT_KEYS: tuple[str, str] = ("rootAgent", "root_agent")
-_CHILD_AGENT_KEYS: tuple[str, str] = ("childAgents", "child_agents")
-_TRANSFER_RULE_KEYS: tuple[tuple[str, str], ...] = (
-    ("transferRules", "childAgent"),
-    ("transfer_rules", "child_agent"),
-)
-_INSTRUCTION_REF_RE = re.compile(
-    r"\{@(AGENT|TOOL)[:\s]+([^}]+?)\s*\}", re.IGNORECASE
-)
+    from cxas_scrapi.build.manifests import ChannelCapabilities
+
 # Model values CES does not treat as a pinned GA model.
 _MODEL_ALIASES: frozenset[str] = frozenset({"default", "latest", "auto"})
 _DEPRECATED_MODEL_RE = re.compile(r"gemini-(?:1\.|2\.0|2\.5)", re.IGNORECASE)
 
-_FlagFn = Callable[[Path, str, int | None], None]
-_ProfileContextResult = tuple[
-    Manifests | None, str | None, str | None, str | None
+__all__ = [
+    "AgentToolCountCap",
+    "BrandTokenLeak",
+    "PinnedGaModels",
+    "PrunedResourcesAbsent",
+    "UnreachableAgent",
+    "UnresolvedBuildTags",
+    "read_deployment_metadata",
+    "resolve_profile_context_checked",
 ]
-
-
-def _iter_app_text_files(app_root: Path) -> Iterator[Path]:
-    for path in sorted(app_root.rglob("*")):
-        if not path.is_file() or path.suffix not in _TEXT_SUFFIXES:
-            continue
-        rel_parts = path.relative_to(app_root).parts
-        if rel_parts and rel_parts[0] in _NON_APP_DIRS:
-            continue
-        if any(
-            part.startswith(".") or part == "__pycache__" for part in rel_parts
-        ):
-            continue
-        yield path
-
-
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return ""
 
 
 def _rel(path: Path, context: LintContext) -> str:
@@ -125,175 +101,6 @@ def _rel(path: Path, context: LintContext) -> str:
         return str(path.relative_to(context.project_root))
     except ValueError:
         return str(path)
-
-
-def _line_of(text: str, index: int) -> int:
-    return text.count("\n", 0, index) + 1
-
-
-def read_deployment_metadata(app_root: Path) -> tuple[str | None, str | None]:
-    for dep in sorted(app_root.glob("deployments/*.yaml")):
-        try:
-            data = load_yaml_12(dep.read_text(encoding="utf-8")) or {}
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        raw_profile = data.get("profileId")
-        raw_channel = data.get("channel")
-        if isinstance(raw_profile, str) and raw_profile.strip():
-            channel = (
-                raw_channel.strip()
-                if isinstance(raw_channel, str) and raw_channel.strip()
-                else None
-            )
-            return raw_profile.strip(), channel
-    return None, None
-
-
-def _load_context_manifests(
-    context: LintContext,
-    app_root: Path,
-    *,
-    has_explicit_target: bool,
-    search_ancestors: bool = False,
-) -> tuple[Manifests | None, str | None]:
-    if context.manifests_dir is not None:
-        manifests_dir = Path(context.manifests_dir)
-        if not manifests_dir.is_dir():
-            return None, f"Manifests directory not found: {manifests_dir}"
-        try:
-            return load_manifests(manifests_dir), None
-        except ManifestError as exc:
-            return (
-                None,
-                f"Failed to load manifests from '{manifests_dir}': {exc}",
-            )
-
-    auto_candidates = [
-        app_root / "manifests",
-        context.project_root / "manifests",
-    ]
-    if search_ancestors:
-        # `cxas build --out dist/ --all` writes dist/<profile>/<channel>/, so
-        # the project's manifests/ normally sits a few levels above the bundle.
-        auto_candidates.extend(
-            parent / "manifests"
-            for parent in app_root.resolve().parents
-            if (parent / "manifests" / "profiles").is_dir()
-        )
-    manifests_dir = next((c for c in auto_candidates if c.is_dir()), None)
-    if manifests_dir is None:
-        err = (
-            "--profile/--channel specified but no manifests directory was "
-            "found (pass --manifests-dir)."
-            if has_explicit_target
-            else None
-        )
-        return None, err
-    try:
-        return load_manifests(manifests_dir), None
-    except ManifestError as exc:
-        err = (
-            f"Failed to load manifests from '{manifests_dir}': {exc}"
-            if has_explicit_target
-            else None
-        )
-        return None, err
-
-
-def _parse_explicit_flag(raw: Any, label: str) -> tuple[str | None, str | None]:
-    if raw is None:
-        return None, None
-    if not isinstance(raw, str) or not raw.strip():
-        return None, f"{label} must be a non-empty string."
-    return raw.strip(), None
-
-
-def _resolve_profile_context_uncached(
-    context: LintContext,
-) -> _ProfileContextResult:
-    explicit_profile, prof_err = _parse_explicit_flag(
-        context.profile_id, "Profile ID"
-    )
-    if prof_err:
-        return None, None, None, prof_err
-    explicit_channel, chan_err = _parse_explicit_flag(
-        context.channel, "Channel"
-    )
-    if chan_err:
-        return None, explicit_profile, None, chan_err
-
-    app_root = context.app_root or context.project_root
-    dep_profile, dep_channel = read_deployment_metadata(app_root)
-    profile = explicit_profile or dep_profile
-    channel = explicit_channel or dep_channel
-
-    manifests, load_err = _load_context_manifests(
-        context,
-        app_root,
-        has_explicit_target=bool(explicit_profile or explicit_channel),
-        search_ancestors=dep_profile is not None,
-    )
-    if manifests is None:
-        return None, profile, channel, load_err
-
-    if not profile:
-        err = (
-            "Could not determine profile ID from deployments/*.yaml "
-            "(pass --profile)."
-            if context.manifests_dir is not None or explicit_channel
-            else None
-        )
-        return None, None, channel, err
-
-    if profile not in manifests.profiles:
-        err = (
-            f"Unknown profile '{profile}'. Known profiles: "
-            f"{sorted(manifests.profiles)}"
-            if explicit_profile or context.manifests_dir is not None
-            else None
-        )
-        return None, profile, channel, err
-
-    if explicit_channel is not None:
-        policy = manifests.policies.get(profile)
-        if policy is None or explicit_channel not in policy.channels:
-            known = sorted(policy.channels) if policy else []
-            return (
-                None,
-                profile,
-                explicit_channel,
-                (
-                    f"Unknown channel '{explicit_channel}' for profile "
-                    f"'{profile}'. Known channels: {known}"
-                ),
-            )
-
-    return manifests, profile, channel, None
-
-
-def resolve_profile_context_checked(
-    context: LintContext,
-) -> _ProfileContextResult:
-    """Resolve and cache ``(manifests, profile_id, channel, error_message)``.
-
-    Explicitly supplied ``--manifests-dir``, ``--profile``, or ``--channel``
-    flags never silently fall back or skip when missing/invalid; they return a
-    non-None ``error_message`` so callers fail loudly.
-    """
-    cache_key = (
-        context.manifests_dir,
-        context.profile_id,
-        context.channel,
-        context.app_root or context.project_root,
-    )
-    cached = context.resolved_profile_context
-    if cached is not None and cached[0] == cache_key:
-        return cached[1]
-    result = _resolve_profile_context_uncached(context)
-    context.resolved_profile_context = (cache_key, result)
-    return result
 
 
 def _parse_positive_int(raw: Any, default: int) -> int:
@@ -366,15 +173,15 @@ class BrandTokenLeak(Rule):
         }
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
-        for path in _iter_app_text_files(app_root):
-            text = _read(path)
+        for path in iter_app_text_files(app_root):
+            text = read_text_safe(path)
             for tok, pat in patterns.items():
                 m = pat.search(text)
                 if m:
                     results.append(
                         self.make_result(
                             file=_rel(path, context),
-                            line=_line_of(text, m.start()),
+                            line=line_of(text, m.start()),
                             message=(
                                 f"Profile '{profile_id}' app contains "
                                 f"forbidden token '{tok}' "
@@ -451,9 +258,10 @@ class UnresolvedBuildTags(Rule):
     ) -> list[LintResult]:
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
-        for path in _iter_app_text_files(app_root):
+        for path in iter_app_text_files(app_root):
             rel_path = _rel(path, context)
-            for line_no, line in enumerate(_read(path).splitlines(), 1):
+            lines = read_text_safe(path).splitlines()
+            for line_no, line in enumerate(lines, 1):
                 for tok in find_dangling_tokens(line):
                     closed = tok.endswith("@@") and len(tok) > 4
                     results.append(
@@ -489,268 +297,6 @@ class UnresolvedBuildTags(Rule):
                         )
                     )
         return results
-
-
-def _match_ref_value(
-    ref: Any, disabled_names: frozenset[str], collection: str
-) -> str | None:
-    if isinstance(ref, str) and matches_resource_ref(
-        ref, disabled_names, collection
-    ):
-        return ref.rsplit("/", 1)[-1]
-    return None
-
-
-def _match_ref_item(
-    ref: Any, disabled_names: frozenset[str], collection: str
-) -> str | None:
-    if not isinstance(ref, dict):
-        return _match_ref_value(ref, disabled_names, collection)
-    for key in _REF_IDENTITY_KEYS:
-        matched = _match_ref_value(ref.get(key), disabled_names, collection)
-        if matched is not None:
-            return matched
-    return None
-
-
-def _resource_entry_candidates(
-    entry_id: str, data: dict[str, Any], kind: str
-) -> list[str]:
-    candidates = [entry_id]
-    for key in _REF_IDENTITY_KEYS:
-        val = data.get(key)
-        if isinstance(val, str):
-            candidates.append(val)
-    if kind == "tool":
-        for container_key in TOOL_NAME_CONTAINERS:
-            sub = data.get(container_key)
-            cname = sub.get("name") if isinstance(sub, dict) else None
-            if isinstance(cname, str):
-                candidates.append(cname)
-    return candidates
-
-
-def _check_pruned_resource_dir(
-    app_root: Path,
-    sub_dir: Path,
-    kind: str,
-    collection: str,
-    profile_id: str,
-    channel: str,
-    disabled_names: frozenset[str],
-    flag: _FlagFn,
-) -> None:
-    manifests = dict(iter_category_manifests(app_root, collection))
-    for entry in sorted(sub_dir.iterdir()):
-        if entry.name.startswith("."):
-            continue
-        if entry.is_dir():
-            entry_id, cfg_path = entry.name, manifests.get(entry.name)
-        elif (
-            entry.is_file()
-            and entry.suffix.lower() in CONFIG_EXTENSIONS
-            and entry.stem
-        ):
-            entry_id, cfg_path = entry.stem, entry
-        else:
-            continue
-        cfg_data = (
-            load_config_dict(cfg_path) or {} if cfg_path is not None else {}
-        )
-        matched = next(
-            (
-                hit
-                for cand in _resource_entry_candidates(entry_id, cfg_data, kind)
-                if (hit := _match_ref_value(cand, disabled_names, collection))
-                is not None
-            ),
-            None,
-        )
-        if matched is not None:
-            flag(
-                entry,
-                f"{kind.title()} '{matched}' is disabled for "
-                f"{profile_id}/{channel} but present.",
-                None,
-            )
-
-
-def _check_pruned_resource_entries(
-    app_root: Path,
-    profile_id: str,
-    channel: str,
-    disabled: dict[str, frozenset[str]],
-    flag: _FlagFn,
-) -> None:
-    for kind, sub in (("agent", AGENTS_DIRNAME), ("tool", TOOLS_DIRNAME)):
-        sub_dir = app_root / sub
-        if sub_dir.is_dir():
-            _check_pruned_resource_dir(
-                app_root,
-                sub_dir,
-                kind,
-                sub,
-                profile_id,
-                channel,
-                disabled[kind],
-                flag,
-            )
-
-
-def _check_pruned_env_section(
-    env_json: Path,
-    section: Any,
-    kind: str,
-    collection: str,
-    disabled_names: frozenset[str],
-    flag: _FlagFn,
-) -> None:
-    if isinstance(section, dict):
-        for res_name in sorted(section):
-            matched = _match_ref_value(res_name, disabled_names, collection)
-            if matched is not None:
-                flag(
-                    env_json,
-                    f"environment.json references disabled {kind} '{matched}'.",
-                    None,
-                )
-    elif isinstance(section, list):
-        for item in section:
-            matched = _match_ref_item(item, disabled_names, collection)
-            if matched is not None:
-                flag(
-                    env_json,
-                    f"environment.json references disabled {kind} '{matched}'.",
-                    None,
-                )
-
-
-def _check_pruned_env_json(
-    app_root: Path, disabled: dict[str, frozenset[str]], flag: _FlagFn
-) -> None:
-    env_json = app_root / "environment.json"
-    if not env_json.is_file():
-        return
-    env_data = load_config_dict(env_json) or {}
-    for kind, section_key in (
-        ("agent", AGENTS_DIRNAME),
-        ("tool", TOOLS_DIRNAME),
-    ):
-        _check_pruned_env_section(
-            env_json,
-            env_data.get(section_key),
-            kind,
-            section_key,
-            disabled[kind],
-            flag,
-        )
-
-
-def _check_pruned_ref_collection(
-    agent_cfg: Path,
-    refs: Any,
-    kind: str,
-    collection: str,
-    disabled_names: frozenset[str],
-    flag: _FlagFn,
-) -> None:
-    if isinstance(refs, list):
-        for ref in refs:
-            matched = _match_ref_item(ref, disabled_names, collection)
-            if matched is not None:
-                flag(
-                    agent_cfg, f"References disabled {kind} '{matched}'.", None
-                )
-    elif isinstance(refs, dict):
-        for key in sorted(refs):
-            matched = _match_ref_value(key, disabled_names, collection)
-            if matched is not None:
-                flag(
-                    agent_cfg, f"References disabled {kind} '{matched}'.", None
-                )
-
-
-def _check_pruned_transfer_rules(
-    agent_cfg: Path,
-    data: dict[str, Any],
-    disabled_agents: frozenset[str],
-    flag: _FlagFn,
-) -> None:
-    for rules_key, child_key in _TRANSFER_RULE_KEYS:
-        rules = data.get(rules_key)
-        if not isinstance(rules, list):
-            continue
-        for item in rules:
-            if not isinstance(item, dict):
-                continue
-            matched = _match_ref_value(
-                item.get(child_key), disabled_agents, AGENTS_DIRNAME
-            )
-            if matched is not None:
-                flag(
-                    agent_cfg,
-                    f"Transfer rule references disabled agent '{matched}'.",
-                    None,
-                )
-
-
-def _check_pruned_config_refs(
-    app_root: Path, disabled: dict[str, frozenset[str]], flag: _FlagFn
-) -> None:
-    app_cfg = find_app_config(app_root)
-    if app_cfg is not None:
-        root_agent = get_field(
-            load_config_dict(app_cfg) or {}, _ROOT_AGENT_KEYS
-        )
-        matched_root = _match_ref_value(
-            root_agent, disabled["agent"], AGENTS_DIRNAME
-        )
-        if matched_root is not None:
-            flag(
-                app_cfg,
-                f"rootAgent references disabled agent '{matched_root}'.",
-                None,
-            )
-    _check_pruned_env_json(app_root, disabled, flag)
-    for _, agent_cfg in iter_category_manifests(app_root, AGENTS_DIRNAME):
-        data = load_config_dict(agent_cfg) or {}
-        _check_pruned_ref_collection(
-            agent_cfg,
-            data.get(TOOLS_DIRNAME),
-            "tool",
-            TOOLS_DIRNAME,
-            disabled["tool"],
-            flag,
-        )
-        _check_pruned_ref_collection(
-            agent_cfg,
-            get_field(data, _CHILD_AGENT_KEYS),
-            "agent",
-            AGENTS_DIRNAME,
-            disabled["agent"],
-            flag,
-        )
-        _check_pruned_transfer_rules(agent_cfg, data, disabled["agent"], flag)
-
-
-def _check_pruned_instruction_refs(
-    app_root: Path, disabled: dict[str, frozenset[str]], flag: _FlagFn
-) -> None:
-    for path in _iter_app_text_files(app_root):
-        if path.suffix != ".txt":
-            continue
-        text = _read(path)
-        for m in _INSTRUCTION_REF_RE.finditer(text):
-            kind = m.group(1).lower()
-            ref_name = m.group(2).strip()
-            collection = AGENTS_DIRNAME if kind == "agent" else TOOLS_DIRNAME
-            matched = _match_ref_value(ref_name, disabled[kind], collection)
-            if matched is not None:
-                flag(
-                    path,
-                    f"Instruction references disabled {kind} '{matched}'.",
-                    _line_of(text, m.start()),
-                )
 
 
 @rule("structure")
@@ -832,11 +378,7 @@ class PrunedResourcesAbsent(Rule):
                 )
             )
 
-        _check_pruned_resource_entries(
-            app_root, profile_id, channel, disabled, _flag
-        )
-        _check_pruned_config_refs(app_root, disabled, _flag)
-        _check_pruned_instruction_refs(app_root, disabled, _flag)
+        check_pruned_resources(app_root, profile_id, channel, disabled, _flag)
         return results
 
 
@@ -952,7 +494,7 @@ def _register_agent_aliases(
     agent_key: str, cfg: Mapping[str, Any], aliases: dict[str, str]
 ) -> None:
     aliases[agent_key] = agent_key
-    disp = get_field(cfg, _DISPLAY_NAME_KEYS)
+    disp = get_field(cfg, DISPLAY_NAME_KEYS)
     if isinstance(disp, str) and disp.strip():
         aliases.setdefault(disp.strip(), agent_key)
     name = cfg.get("name")
@@ -967,7 +509,7 @@ def _register_agent_aliases(
 
 def _collect_transfer_rule_refs(cfg: Mapping[str, Any]) -> list[str]:
     refs: list[str] = []
-    for rules_key, child_key in _TRANSFER_RULE_KEYS:
+    for rules_key, child_key in TRANSFER_RULE_KEYS:
         rules = cfg.get(rules_key)
         if not isinstance(rules, list):
             continue
@@ -982,7 +524,7 @@ def _collect_transfer_rule_refs(cfg: Mapping[str, Any]) -> list[str]:
 
 def _collect_agent_outgoing_refs(cfg: Mapping[str, Any]) -> list[str]:
     refs: list[str] = []
-    children = get_field(cfg, _CHILD_AGENT_KEYS)
+    children = get_field(cfg, CHILD_AGENT_LIST_KEYS)
     if isinstance(children, list):
         refs.extend(
             item.strip()
@@ -1041,7 +583,7 @@ class UnreachableAgent(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         app_data = load_config_dict(file_path, content) or {}
-        root_ref = get_field(app_data, _ROOT_AGENT_KEYS)
+        root_ref = get_field(app_data, ROOT_AGENT_KEYS)
         if not isinstance(root_ref, str) or not root_ref.strip():
             return []
         app_root = context.app_root or file_path.parent

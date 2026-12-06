@@ -516,20 +516,20 @@ def test_build_persona_property() -> None:
 
 
 def test_validate_noise_suppression_level() -> None:
-    assert Deployments._validate_noise_suppression_level(None) is None
-    assert Deployments._validate_noise_suppression_level("low") == "low"
-    assert Deployments._validate_noise_suppression_level("LOW") == "low"
+    assert Deployments.validate_noise_suppression_level(None) is None
+    assert Deployments.validate_noise_suppression_level("low") == "low"
+    assert Deployments.validate_noise_suppression_level("LOW") == "low"
     assert (
-        Deployments._validate_noise_suppression_level("moderate") == "moderate"
+        Deployments.validate_noise_suppression_level("moderate") == "moderate"
     )
-    assert Deployments._validate_noise_suppression_level("High") == "high"
+    assert Deployments.validate_noise_suppression_level("High") == "high"
     assert (
-        Deployments._validate_noise_suppression_level("very_high")
+        Deployments.validate_noise_suppression_level("very_high")
         == "very_high"
     )
 
     with pytest.raises(ValueError, match="Invalid noise_suppression_level"):
-        Deployments._validate_noise_suppression_level("invalid_level")
+        Deployments.validate_noise_suppression_level("invalid_level")
 
 
 @patch("cxas_scrapi.core.apps.AgentServiceClient")

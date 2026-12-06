@@ -302,13 +302,7 @@ class _ChannelProfileSpec(BaseModel):
             return None
         if not isinstance(v, str) or not v.strip():
             raise ValueError("noiseSuppressionLevel must be a non-empty string")
-        norm = v.strip().lower()
-        if norm not in Deployments.VALID_NOISE_SUPPRESSION_LEVELS:
-            raise ValueError(
-                f"invalid noiseSuppressionLevel {v!r}; expected one of "
-                f"{list(Deployments.VALID_NOISE_SUPPRESSION_LEVELS)}"
-            )
-        return norm
+        return Deployments.validate_noise_suppression_level(v.strip())
 
     @field_validator("persona_property", mode="before")
     @classmethod

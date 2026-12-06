@@ -36,6 +36,7 @@ from cxas_scrapi.core.app_tree import (
     resolve_visible_manifest_ref,
 )
 from cxas_scrapi.core.contracts import PythonLibSummary
+from cxas_scrapi.utils.app_layout import AGENTS_DIRNAME, TOOLS_DIRNAME
 from cxas_scrapi.utils.python_ast import RuntimeImport, collect_runtime_imports
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ BUNDLE_START_MARKER = (
 )
 BUNDLE_END_MARKER = "# <<< CXAS BUNDLE"
 ENTRYPOINT_FILENAME = "python_code.py"
-ENTRYPOINT_ROOTS = ("agents", "guardrails", "tools")
+ENTRYPOINT_ROOTS = (AGENTS_DIRNAME, "guardrails", TOOLS_DIRNAME)
 
 _INSTALLER = "_cxas_install_bundle"
 _MODULES = "_modules"

@@ -20,14 +20,11 @@ from cxas_scrapi.core.app_tree import (
     is_flat_openapi_schema,
     iter_flat_config_files,
 )
-from cxas_scrapi.utils.lint_context import (
-    configured_model,
-    find_app_root,
-    find_resource_config_file,
-)
+from cxas_scrapi.utils.lint_context import configured_model, find_app_root
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
+    find_resource_manifest,
     load_config_dict,
 )
 
@@ -119,7 +116,7 @@ class Discovery:
                 if inst.exists():
                     result[d.name] = inst
                 else:
-                    cfg_file = find_resource_config_file(d)
+                    cfg_file = find_resource_manifest(d)
                     if cfg_file is not None:
                         result[d.name] = cfg_file
         return result
@@ -129,7 +126,7 @@ class Discovery:
         code = tool_dir / "python_function" / "python_code.py"
         if code.exists():
             return code
-        cfg = find_resource_config_file(tool_dir)
+        cfg = find_resource_manifest(tool_dir)
         if cfg is not None:
             return cfg
         for ext in CONFIG_EXTENSIONS:
@@ -233,7 +230,7 @@ class Discovery:
                     and d.name not in self.limit_agents
                 ):
                     continue
-                cfg_file = find_resource_config_file(d)
+                cfg_file = find_resource_manifest(d)
                 if cfg_file is not None:
                     result[d.name] = cfg_file
         return result
