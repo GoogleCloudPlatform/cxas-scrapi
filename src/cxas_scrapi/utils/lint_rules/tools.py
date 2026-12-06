@@ -29,20 +29,12 @@ from urllib.parse import urlparse
 
 import yaml
 
-from cxas_scrapi.utils.env_vars import (
-    collect_tool_and_toolset_env_var_placeholders,
-)
-from cxas_scrapi.utils.linter import (
+from cxas_scrapi.utils.app_workspace import (
     CONFIG_EXTENSIONS,
     DEFAULT_ENV_FILENAME,
-    ENV_VAR_PLACEHOLDER,
     FIELD_DISPLAY_NAME,
     AgentGraph,
     AppWorkspace,
-    LintContext,
-    LintResult,
-    Rule,
-    Severity,
     _load_config_dict,
     extract_resource_ref_candidates,
     get_field,
@@ -50,6 +42,16 @@ from cxas_scrapi.utils.linter import (
     match_local_resources,
     parse_config_content,
     rel_to_project,
+)
+from cxas_scrapi.utils.env_vars import (
+    ENV_VAR_PLACEHOLDER,
+    collect_tool_and_toolset_env_var_placeholders,
+)
+from cxas_scrapi.utils.linter import (
+    LintContext,
+    LintResult,
+    Rule,
+    Severity,
     rule,
     safe_ast_parse,
 )
@@ -466,25 +468,6 @@ def _any_py_in_dirs_references_tools(
     )
 
 
-def _tool_candidate_names_for_dir(tool_dir: Path) -> set[str]:
-    """Collect directory name, displayName, and CES resource IDs for a tool."""
-    cands = {tool_dir.name}
-    cfg, _, _ = _load_tool_config_any(
-        tool_dir / "python_function" / "python_code.py"
-    )
-    if not isinstance(cfg, dict):
-        return cands
-    disp = cfg.get("displayName") or cfg.get("display_name")
-    if isinstance(disp, str) and disp.strip():
-        cands.add(disp.strip())
-    raw_name = cfg.get("name")
-    if isinstance(raw_name, str) and raw_name.strip():
-        clean = raw_name.strip()
-        cands.update(extract_resource_ref_candidates(clean, "tools"))
-        cands.add(clean.rsplit("/", 1)[-1])
-    return cands
-
-
 def _tool_referenced_in_agents(
     app_root: Path,
     candidate_names: set[str],
@@ -506,13 +489,13 @@ def _tool_referenced_in_agents(
 
 
 def _tool_referenced_in_other_tools(
-    app_root: Path,
+    workspace: AppWorkspace,
     candidate_names: set[str],
     own_tool_dir: Path,
     graph: AgentGraph | None,
     filter_reachable: bool,
 ) -> bool:
-    tools_dir = app_root / "tools"
+    tools_dir = workspace.app_root / "tools"
     if tools_dir.is_symlink() or not tools_dir.is_dir():
         return False
     agent_tool_map = (
@@ -521,17 +504,23 @@ def _tool_referenced_in_other_tools(
         else {}
     )
     eligible_dirs: list[Path] = []
-    for other_dir in sorted(tools_dir.iterdir()):
+    for res in workspace.local_resources("tools"):
+        other_dir = (
+            res.report_path
+            if res.report_path.is_dir()
+            else res.report_path.parent
+        )
         if (
-            other_dir.is_symlink()
+            other_dir in (tools_dir, own_tool_dir)
+            or other_dir.is_symlink()
             or not other_dir.is_dir()
-            or other_dir == own_tool_dir
         ):
             continue
         if filter_reachable and graph is not None:
-            other_cands = _tool_candidate_names_for_dir(other_dir)
             attaching = [
-                a for a, refs in agent_tool_map.items() if other_cands & refs
+                a
+                for a, refs in agent_tool_map.items()
+                if res.identifiers & refs
             ]
             if attaching and not any(a in graph.reachable for a in attaching):
                 continue
@@ -600,7 +589,7 @@ def _is_tool_referenced_in_code_or_guardrails(
             app_root, candidate_names, graph, filter_reachable
         )
         or _tool_referenced_in_other_tools(
-            app_root, candidate_names, own_tool_dir, graph, filter_reachable
+            workspace, candidate_names, own_tool_dir, graph, filter_reachable
         )
         or _tool_referenced_in_guardrails(
             workspace, candidate_names, graph, filter_reachable
