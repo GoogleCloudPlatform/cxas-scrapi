@@ -22,17 +22,20 @@ from pathlib import Path
 import cxas_scrapi
 
 # Frozen pre-existing cross-module private imports from baseline commit 5278cea8.
-# Do NOT add new files here; export public symbols instead.
-_LEGACY_PRIVATE_IMPORT_ALLOWLIST: frozenset[str] = frozenset(
+# Do NOT add new entries here; export public symbols instead.
+_LEGACY_PRIVATE_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
     {
-        "cli/versions_cli.py",
-        "cli/hot_patch_cli.py",
-        "evals/simulation_evals.py",
-        "evals/shadow_evals.py",
-        "evals/runner.py",
-        "migration/instruction_lint.py",
-        "utils/lint_rules/runtime_traps.py",
-        "utils/env_vars.py",
+        ("cli/hot_patch_cli.py", "_AppScopedAdapter"),
+        ("cli/versions_cli.py", "_resolve_app_args"),
+        ("evals/runner.py", "_load_sim_test_cases"),
+        ("evals/shadow_evals.py", "_DEFAULT_EVAL_MODEL"),
+        ("evals/shadow_evals.py", "_DEFAULT_SIM_USER_MODEL"),
+        ("evals/shadow_evals.py", "_FIRST_UTTERANCE"),
+        ("evals/shadow_evals.py", "_MAX_TURNS"),
+        ("evals/simulation_evals.py", "_parse_pass_fail"),
+        ("migration/instruction_lint.py", "_RULE_REGISTRY"),
+        ("utils/env_vars.py", "_RESOURCE_DESCRIPTORS"),
+        ("utils/lint_rules/runtime_traps.py", "_resolve_cb_type"),
     }
 )
 
@@ -52,6 +55,7 @@ def _private_imports_in_file(py_path: Path, rel: str) -> list[str]:
             for alias in node.names
             if alias.name.startswith("_")
             and not (alias.name.startswith("__") and alias.name.endswith("__"))
+            and (rel, alias.name) not in _LEGACY_PRIVATE_IMPORT_ALLOWLIST
         )
     return violations
 
@@ -62,8 +66,8 @@ def test_no_new_cross_module_private_imports_in_src() -> None:
     violations = [
         v
         for py_path in sorted(src_root.rglob("*.py"))
-        if (rel := py_path.relative_to(src_root).as_posix())
-        not in _LEGACY_PRIVATE_IMPORT_ALLOWLIST
-        for v in _private_imports_in_file(py_path, rel)
+        for v in _private_imports_in_file(
+            py_path, py_path.relative_to(src_root).as_posix()
+        )
     ]
     assert violations == []

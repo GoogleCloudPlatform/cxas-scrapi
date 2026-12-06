@@ -23,6 +23,7 @@ from typing import Any
 import yaml
 
 from cxas_scrapi.utils.yaml_utils import (
+    TOOL_NAME_CONTAINERS,
     YAML_EXTENSIONS,
     iter_category_manifests,
 )
@@ -527,37 +528,6 @@ def preserve_env_var_placeholders_on_pull(
 
 _TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
 
-_TOOL_NAME_CONTAINERS: tuple[str, ...] = (
-    "openApiTool",
-    "open_api_tool",
-    "connectorTool",
-    "connector_tool",
-    "mcpTool",
-    "mcp_tool",
-    "dataStoreTool",
-    "data_store_tool",
-    "fileSearchTool",
-    "file_search_tool",
-    "remoteAgentTool",
-    "remote_agent_tool",
-    "applicationIntegrationTool",
-    "application_integration_tool",
-    "enterpriseAgentTool",
-    "enterprise_agent_tool",
-    "googleSearchTool",
-    "google_search_tool",
-    "pythonFunction",
-    "python_function",
-    "clientFunction",
-    "client_function",
-    "widgetTool",
-    "widget_tool",
-    "agentTool",
-    "agent_tool",
-    "systemTool",
-    "system_tool",
-)
-
 _EXACT_PATH_VALIDATORS: dict[tuple[str, ...], tuple[re.Pattern[str], str]] = {
     ("connector_toolset", "connection"): (
         CONNECTION_NAME_RE,
@@ -731,7 +701,7 @@ def _get_resource_candidate_keys(
             keys.append(val.strip())
 
     if category == "tools":
-        for container_key in _TOOL_NAME_CONTAINERS:
+        for container_key in TOOL_NAME_CONTAINERS:
             sub = data.get(container_key)
             if isinstance(sub, dict):
                 sub_name = sub.get("name")

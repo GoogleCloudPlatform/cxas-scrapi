@@ -19,7 +19,6 @@ from __future__ import annotations
 import ast
 import copy
 import json
-import operator
 import pickle
 from pathlib import Path
 from typing import Any
@@ -33,10 +32,6 @@ from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     BuildManifest,
     MemberSpec,
-    ProvenanceEntry,
-    ProvenanceKind,
-    PrunedResources,
-    SourceInfo,
 )
 
 
@@ -47,34 +42,6 @@ def test_build_manifest_golden_fixture_round_trip(tmp_path: Path) -> None:
             channel="VOICE_TELEPHONY",
             environment="prod",
         ),
-        source=SourceInfo(git_sha="a" * 40, dirty=False),
-        inputs={
-            "core/app.json": "1" * 64,
-            "manifests/profiles/brand_a/identity.yaml": "2" * 64,
-        },
-        outputs={
-            "app.json": "3" * 64,
-            "tools/t1/code.py": "4" * 64,
-        },
-        pruned=PrunedResources(agents=("agent_x",), tools=("tool_y",)),
-        tokens={"@@profile.display_name@@": "Brand A"},
-        brand_variables={"brand.display_name": "Brand A"},
-        provenance={
-            "app.json": (
-                ProvenanceEntry(
-                    locator="variableDeclarations",
-                    source_path="manifests/profiles/brand_a/identity.yaml",
-                    kind=ProvenanceKind.GENERATED,
-                ),
-            ),
-            "tools/t1/code.py": (
-                ProvenanceEntry(
-                    locator="*",
-                    source_path="core/tools/t1/code.py",
-                    kind=ProvenanceKind.VERBATIM,
-                ),
-            ),
-        },
     )
 
     out_path = tmp_path / BUILD_MANIFEST_FILENAME
@@ -88,48 +55,16 @@ def test_build_manifest_golden_fixture_round_trip(tmp_path: Path) -> None:
             "channel": "VOICE_TELEPHONY",
             "environment": "prod",
         },
-        "source": {"git_sha": "a" * 40, "dirty": False},
-        "inputs": {
-            "core/app.json": "1" * 64,
-            "manifests/profiles/brand_a/identity.yaml": "2" * 64,
-        },
-        "outputs": {
-            "app.json": "3" * 64,
-            "tools/t1/code.py": "4" * 64,
-        },
-        "pruned": {"agents": ["agent_x"], "tools": ["tool_y"]},
-        "tokens": {"@@profile.display_name@@": "Brand A"},
-        "brand_variables": {"brand.display_name": "Brand A"},
-        "provenance": {
-            "app.json": [
-                {
-                    "locator": "variableDeclarations",
-                    "source_path": "manifests/profiles/brand_a/identity.yaml",
-                    "kind": "generated",
-                }
-            ],
-            "tools/t1/code.py": [
-                {
-                    "locator": "*",
-                    "source_path": "core/tools/t1/code.py",
-                    "kind": "verbatim",
-                }
-            ],
-        },
     }
 
     # Unknown future keys and compatible minor versions must load cleanly.
     raw["schema_version"] = "1.7"
     raw["future_extension"] = {"v": 2}
-    raw["source"]["future_field"] = True
-    raw["pruned"]["future_kind"] = []
     out_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
 
     loaded = BuildManifest.load_json(out_path)
     assert loaded.schema_version == "1.7"
     assert loaded.member == manifest.member
-    assert loaded.inputs == manifest.inputs
-    assert loaded.provenance == manifest.provenance
 
 
 def test_artifact_descriptor_round_trip_with_and_without_member(
@@ -140,7 +75,6 @@ def test_artifact_descriptor_round_trip_with_and_without_member(
             profile_id="brand_a", channel="WEB", environment="staging"
         ),
         zip_sha256="f" * 64,
-        build_manifest_sha256="e" * 64,
     )
     path = tmp_path / "brand_a_web.artifact.json"
     desc.save_json(path)
@@ -153,7 +87,6 @@ def test_artifact_descriptor_round_trip_with_and_without_member(
             "environment": "staging",
         },
         "zip_sha256": "f" * 64,
-        "build_manifest_sha256": "e" * 64,
     }
 
     raw["schema_version"] = "1.7"
@@ -213,108 +146,15 @@ def test_schema_version_rejects_missing_or_unsupported_major(
         ArtifactDescriptor.from_dict(desc_data)
 
 
-def test_build_manifest_collections_are_immutable() -> None:
-    raw_inputs = {"core/app.json": "1" * 64}
-    raw_tokens: dict[str, Any] = {
-        "nested": {"k": "v", "items": ["a", {"deep": 1}]},
-    }
-    raw_brand_vars: dict[str, Any] = {"region": {"codes": ["US", "NO"]}}
-    manifest = BuildManifest(
-        member=MemberSpec(
-            profile_id="brand_a", channel="WEB", environment="prod"
-        ),
-        inputs=raw_inputs,
-        outputs={"app.json": "2" * 64},
-        pruned=PrunedResources(agents=("a1",), tools=("t1",)),
-        tokens=raw_tokens,
-        brand_variables=raw_brand_vars,
-        provenance={
-            "app.json": (
-                ProvenanceEntry(
-                    locator="*",
-                    source_path="core/app.json",
-                    kind=ProvenanceKind.VERBATIM,
-                ),
-            )
-        },
-    )
-
-    # Mutating caller-supplied dicts/lists cannot affect the manifest.
-    raw_inputs["extra"] = "3" * 64
-    raw_tokens["nested"]["k"] = "mutated"
-    raw_tokens["nested"]["items"].append("x")
-    raw_brand_vars["region"]["codes"].append("DE")
-    assert "extra" not in manifest.inputs
-    assert manifest.tokens["nested"]["k"] == "v"
-    assert manifest.tokens["nested"]["items"] == ("a", {"deep": 1})
-    assert manifest.brand_variables["region"]["codes"] == ("US", "NO")
-
-    # Direct mutation attempts on every mapping field raise TypeError.
-    with pytest.raises(TypeError):
-        operator.setitem(manifest.inputs, "x", "y")
-    with pytest.raises(TypeError):
-        operator.setitem(manifest.outputs, "x", "y")
-    with pytest.raises(TypeError):
-        operator.setitem(manifest.tokens, "a", 1)
-    with pytest.raises(TypeError):
-        operator.setitem(manifest.tokens["nested"], "k", "y")
-    with pytest.raises(TypeError):
-        operator.setitem(manifest.tokens["nested"]["items"][1], "deep", 2)
-    with pytest.raises(TypeError):
-        operator.setitem(manifest.brand_variables, "x", "y")
-    with pytest.raises(TypeError):
-        operator.setitem(manifest.provenance, "x", ())
-
-    # to_dict() unfreezes cleanly to JSON-serializable plain dicts/lists.
-    serialized = manifest.to_dict()
-    assert isinstance(serialized["tokens"]["nested"], dict)
-    assert isinstance(serialized["tokens"]["nested"]["items"], list)
-    assert isinstance(serialized["brand_variables"]["region"]["codes"], list)
-    assert BuildManifest.from_dict(json.loads(manifest.to_json())) == manifest
-
-
-def test_pruned_resources_normalizes_order_on_init() -> None:
-    unsorted = PrunedResources(agents=("b", "a"), tools=("y", "x"))
-    canonical = PrunedResources(agents=("a", "b"), tools=("x", "y"))
-    assert unsorted == canonical
-    assert unsorted.agents == ("a", "b")
-    assert unsorted.tools == ("x", "y")
-
-    manifest = BuildManifest(
-        member=MemberSpec(
-            profile_id="brand_a", channel="WEB", environment="prod"
-        ),
-        pruned=PrunedResources(agents=("b", "a"), tools=("y", "x")),
-    )
-    assert BuildManifest.from_dict(json.loads(manifest.to_json())) == manifest
-
-
 def test_build_manifest_supports_deepcopy_pickle_and_hash() -> None:
     manifest = BuildManifest(
         member=MemberSpec(
             profile_id="brand_a", channel="WEB", environment="prod"
         ),
-        source=SourceInfo(git_sha="a" * 40, dirty=False),
-        inputs={"core/app.json": "1" * 64},
-        outputs={"app.json": "2" * 64},
-        pruned=PrunedResources(agents=("b", "a"), tools=("y", "x")),
-        tokens={"nested": {"k": "v", "items": ["a", {"deep": 1}]}},
-        brand_variables={"region": {"codes": ["US", "NO"]}},
-        provenance={
-            "app.json": (
-                ProvenanceEntry(
-                    locator="*",
-                    source_path="core/app.json",
-                    kind=ProvenanceKind.VERBATIM,
-                ),
-            )
-        },
     )
 
     copied = copy.deepcopy(manifest)
     assert copied == manifest
-    with pytest.raises(TypeError):
-        operator.setitem(copied.tokens["nested"], "x", 1)
     assert hash(manifest) == hash(copied)
     assert manifest in {manifest}
     assert copied in {manifest}
@@ -323,25 +163,6 @@ def test_build_manifest_supports_deepcopy_pickle_and_hash() -> None:
         restored = pickle.loads(pickle.dumps(manifest, protocol=proto))
         assert restored == manifest
         assert hash(restored) == hash(manifest)
-
-
-def test_provenance_entry_rejects_invalid_kind() -> None:
-    for kind in ProvenanceKind:
-        entry = ProvenanceEntry(
-            locator="*", source_path="core/a.txt", kind=kind
-        )
-        assert entry.kind is kind
-        assert entry.to_dict()["kind"] == kind.value
-        assert ProvenanceEntry.from_dict(entry.to_dict()) == entry
-
-    with pytest.raises(ValueError, match="not_a_real_kind"):
-        ProvenanceEntry.from_dict(
-            {
-                "locator": "*",
-                "source_path": "core/a.txt",
-                "kind": "not_a_real_kind",
-            }
-        )
 
 
 def _internal_import_names(node: ast.AST) -> list[str]:

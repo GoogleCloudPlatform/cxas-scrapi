@@ -29,6 +29,36 @@ YAML_EXTENSIONS: tuple[str, ...] = (".yaml", ".yml")
 APP_CONFIG_FILENAMES: tuple[str, ...] = tuple(
     f"app{ext}" for ext in CONFIG_EXTENSIONS
 )
+TOOL_NAME_CONTAINERS: tuple[str, ...] = (
+    "openApiTool",
+    "open_api_tool",
+    "connectorTool",
+    "connector_tool",
+    "mcpTool",
+    "mcp_tool",
+    "dataStoreTool",
+    "data_store_tool",
+    "fileSearchTool",
+    "file_search_tool",
+    "remoteAgentTool",
+    "remote_agent_tool",
+    "applicationIntegrationTool",
+    "application_integration_tool",
+    "enterpriseAgentTool",
+    "enterprise_agent_tool",
+    "googleSearchTool",
+    "google_search_tool",
+    "pythonFunction",
+    "python_function",
+    "clientFunction",
+    "client_function",
+    "widgetTool",
+    "widget_tool",
+    "agentTool",
+    "agent_tool",
+    "systemTool",
+    "system_tool",
+)
 
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 
@@ -45,14 +75,10 @@ def load_yaml_12(text: str, *, unique_keys: bool = False) -> Any:
     return yaml.load(text, Loader=loader)
 
 
-def load_config_text(
-    path: Path | str, text: str, *, yaml12: bool = False
-) -> Any:
-    """Parse ``text`` as YAML for ``.yaml``/``.yml`` paths, else JSON."""
+def load_config_text(path: Path | str, text: str) -> Any:
+    """Parse ``text`` as YAML 1.2 for ``.yaml``/``.yml`` paths, else JSON."""
     if Path(path).suffix.lower() in YAML_EXTENSIONS:
-        if yaml12:
-            return load_yaml_12(text)
-        return yaml.load(text, Loader=yaml.SafeLoader)
+        return load_yaml_12(text)
     return json.loads(text)
 
 

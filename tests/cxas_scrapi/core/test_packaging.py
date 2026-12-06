@@ -88,17 +88,17 @@ def test_package_app_archive_roots_and_env_file(tmp_path: Path) -> None:
     names = _zip_names(zip_path)
     assert names == sorted(names)
     assert {
-        "app.json",
-        "pythonEnvFiles/requirements.txt",
-        ".github/workflows/ci.yaml",
-        "tools/t1/t1.json",
-        "environment.json",
+        "agent/app.json",
+        "agent/pythonEnvFiles/requirements.txt",
+        "agent/.github/workflows/ci.yaml",
+        "agent/tools/t1/t1.json",
+        "agent/environment.json",
     }.issubset(names)
-    assert json.loads(_zip_text(zip_path, "environment.json")) == {
+    assert json.loads(_zip_text(zip_path, "agent/environment.json")) == {
         "region": "us"
     }
-    assert "README.md" not in names
-    assert "deployments/web.yaml" not in names
+    assert "agent/README.md" not in names
+    assert "agent/deployments/web.yaml" not in names
     assert not any("__pycache__" in n or ".DS_Store" in n for n in names)
 
 
@@ -113,11 +113,7 @@ def test_package_app_archive_is_byte_deterministic(tmp_path: Path) -> None:
         )
         for p in (app / "app.json", app / "agents/a1/instruction.txt"):
             os.utime(p, (mtime, mtime))
-        zips.append(
-            package_app_archive(
-                app, tmp_path / f"z{idx}.zip", wrapper_dir="agent"
-            )
-        )
+        zips.append(package_app_archive(app, tmp_path / f"z{idx}.zip"))
     assert zips[0].read_bytes() == zips[1].read_bytes()
     assert {"agent/app.json", "agent/agents/a1/instruction.txt"}.issubset(
         _zip_names(zips[0])
@@ -160,12 +156,8 @@ def test_package_resolves_app_env_vars_and_booleans(
     with pytest.raises(ValueError, match=r"environment\.json was not found"):
         package_app_archive(app_dir, tmp_path / "missing_env.zip")
 
-    resolved: list[str] = []
-    zip_path = package_app_archive(
-        app_dir, tmp_path / "out.zip", env_file, resolved_env_vars=resolved
-    )
-    assert resolved == ["api_host"]
-    staged = json.loads(_zip_text(zip_path, "app.json"))
+    zip_path = package_app_archive(app_dir, tmp_path / "out.zip", env_file)
+    staged = json.loads(_zip_text(zip_path, "agent/app.json"))
     assert (
         staged["variableDeclarations"][0]["schema"]["default"]
         == "api.example.com"
@@ -182,11 +174,6 @@ def test_package_fails_fast_on_bad_inputs(tmp_path: Path) -> None:
         package_app_archive(
             app_dir, tmp_path / "out.zip", tmp_path / "missing_env.json"
         )
-    for bad_wrapper in ("../../escape", "/etc/evil", "a/../b", r"a\b"):
-        with pytest.raises(ValueError, match=r"(?i)wrapper|path|invalid"):
-            package_app_archive(
-                app_dir, tmp_path / "out.zip", wrapper_dir=bad_wrapper
-            )
 
     no_manifest = tmp_path / "no_manifest_app"
     (no_manifest / "agents/root").mkdir(parents=True)
@@ -246,14 +233,17 @@ def test_package_allows_confined_in_app_symlinks_and_symlinked_env_file(
     env_link.symlink_to(data_link / real_env.name)
 
     out_zip = package_app_archive(app_dir, tmp_path / "linked.zip", env_link)
-    assert _zip_text(out_zip, "agents/a1/instruction.txt") == shared_inst
-    assert _zip_text(out_zip, "agents/linked_dir/sub/prompt.txt") == shared_sub
+    assert _zip_text(out_zip, "agent/agents/a1/instruction.txt") == shared_inst
     assert (
-        _zip_text(out_zip, "agents/linked_dir_copy/sub/prompt.txt")
+        _zip_text(out_zip, "agent/agents/linked_dir/sub/prompt.txt")
         == shared_sub
     )
-    assert _zip_text(out_zip, "schemas/link.yaml") == shared_schema
-    tool = json.loads(_zip_text(out_zip, "tools/api/api.json"))
+    assert (
+        _zip_text(out_zip, "agent/agents/linked_dir_copy/sub/prompt.txt")
+        == shared_sub
+    )
+    assert _zip_text(out_zip, "agent/schemas/link.yaml") == shared_schema
+    tool = json.loads(_zip_text(out_zip, "agent/tools/api/api.json"))
     assert tool["openApiTool"]["url"] == "https://api.prod.example.com"
 
 
@@ -373,27 +363,19 @@ def test_package_resolves_tools_toolsets_and_rejects_external_schema(
         },
     )
 
-    resolved_tools: list[str] = []
-    zip_path = package_app_archive(
-        app_dir,
-        tmp_path / "tools.zip",
-        env_file,
-        resolved_tool_env_vars=resolved_tools,
-    )
-    assert resolved_tools == [
-        "crm_api.openApiTool.url",
-        "erp_conn.connectorToolset.connection",
-    ]
-    assert "tools/shared.yaml" in _zip_names(zip_path)
-    tool = json.loads(_zip_text(zip_path, "tools/crm_api/crm_api.json"))
+    zip_path = package_app_archive(app_dir, tmp_path / "tools.zip", env_file)
+    assert "agent/tools/shared.yaml" in _zip_names(zip_path)
+    tool = json.loads(_zip_text(zip_path, "agent/tools/crm_api/crm_api.json"))
     assert tool["openApiTool"]["url"] == "https://crm.prod.example.com"
     # Push parity (R1): `$env_var` inside a referenced OpenAPI schema is
     # only rewritten when the manifest's own `url` is not a placeholder;
     # the schema is staged verbatim otherwise (same as `cxas push`).
-    assert _zip_text(zip_path, "tools/crm_api/openapi.yaml") == (
+    assert _zip_text(zip_path, "agent/tools/crm_api/openapi.yaml") == (
         _SCHEMA_WITH_ENV_URL
     )
-    ts = json.loads(_zip_text(zip_path, "toolsets/erp_conn/erp_conn.json"))
+    ts = json.loads(
+        _zip_text(zip_path, "agent/toolsets/erp_conn/erp_conn.json")
+    )
     assert ts["connectorToolset"]["connection"] == _ERP_CONNECTION
 
     # External OpenAPI schema reference outside app_dir is rejected
@@ -463,7 +445,7 @@ def test_package_rejects_output_zip_aliases_and_stages_confined_schema(
     # Confined outside-root schema is staged verbatim (push parity R1) and
     # a top-level non-root zip inside app_dir is allowed.
     wrapped = package_app_archive(
-        app_dir, app_dir / "profile_1_web.zip", env_file, wrapper_dir="agent"
+        app_dir, app_dir / "profile_1_web.zip", env_file
     )
     assert _zip_text(wrapped, "agent/schemas/search.yaml") == (
         _SCHEMA_WITH_ENV_URL
@@ -499,19 +481,11 @@ def test_package_stages_openapi_schema_ref_forms(
         },
         env=_tools_env(orders="https://orders.prod.example.com"),
     )
-    resolved_tools: list[str] = []
-    out_zip = package_app_archive(
-        app_dir,
-        tmp_path / "out.zip",
-        env_file,
-        resolved_tool_env_vars=resolved_tools,
-    )
-    staged = _zip_text(out_zip, archive_path)
+    out_zip = package_app_archive(app_dir, tmp_path / "out.zip", env_file)
+    staged = _zip_text(out_zip, f"agent/{archive_path}")
     assert ("https://orders.prod.example.com" in staged) is resolved
     assert ("$env_var" not in staged) is resolved
     assert (app_dir / archive_path).read_text("utf-8") == _SCHEMA_WITH_ENV_URL
-    if not resolved:
-        assert resolved_tools == []
 
 
 def test_package_app_archive_ignores_non_manifest_openapi_schema_refs(
@@ -530,12 +504,12 @@ def test_package_app_archive_ignores_non_manifest_openapi_schema_refs(
         },
     )
     names = _zip_names(package_app_archive(app_dir, tmp_path / "a.zip"))
-    assert "samples/old.yaml" not in names
-    assert "tools/my_tool/example-request.json" in names
+    assert "agent/samples/old.yaml" not in names
+    assert "agent/tools/my_tool/example-request.json" in names
 
     # Absent target referenced only by a non-manifest file must not fail
     (app_dir / "samples/old.yaml").unlink()
-    assert "samples/old.yaml" not in _zip_names(
+    assert "agent/samples/old.yaml" not in _zip_names(
         package_app_archive(app_dir, tmp_path / "b.zip")
     )
 
@@ -554,7 +528,7 @@ def test_package_app_archive_stages_yaml12_unquoted_extensionless_schema(
         },
     )
     out_zip = package_app_archive(app_dir, tmp_path / "yaml12_no.zip")
-    assert _zip_text(out_zip, "NO") == schema_body
+    assert _zip_text(out_zip, "agent/NO") == schema_body
 
     (app_dir / "NO").unlink()
     missing_zip = tmp_path / "yaml12_no_missing.zip"
@@ -583,54 +557,17 @@ def test_package_yaml_unquoted_no_verbatim_vs_env_var_rewrite(
     out_zip = package_app_archive(app_dir, tmp_path / "yaml_no.zip", env_file)
 
     # Files without `$env_var` stay byte-verbatim in the ZIP (`country: NO`).
-    assert _zip_text(out_zip, "tools/static_no/static_no.yaml") == verbatim_yaml
+    assert (
+        _zip_text(out_zip, "agent/tools/static_no/static_no.yaml")
+        == verbatim_yaml
+    )
 
     # Manifests with `$env_var` are rewritten by the shared `utils/env_vars`
     # YAML 1.1 resolver (matching `cxas push`, where unquoted `NO` becomes
     # `false`). Threading YAML 1.2 into `utils/env_vars` is a separate follow-up.
-    rewritten = _zip_text(out_zip, "tools/env_no/env_no.yaml")
+    rewritten = _zip_text(out_zip, "agent/tools/env_no/env_no.yaml")
     assert "https://no.prod.example.com" in rewritten
     assert "country: false" in rewritten
-
-
-def test_package_app_archive_resolve_env_false_skips_resolution(
-    tmp_path: Path,
-) -> None:
-    app_dir, env_file = _make_app(
-        tmp_path,
-        app_cfg={
-            "variableDeclarations": [
-                {"name": "api_host", "schema": {"default": "$env_var"}}
-            ],
-        },
-        files={"tools/orders/orders.json": _tool("orders", url="$env_var")},
-        env={
-            "app": {
-                "variableDeclarations": [
-                    {"name": "api_host", "schema": {"default": "https://a"}}
-                ]
-            },
-            **_tools_env(orders="https://orders.prod.example.com"),
-        },
-    )
-    resolved_app: list[str] = []
-    resolved_tools: list[str] = []
-    out_zip = package_app_archive(
-        app_dir,
-        tmp_path / "skip_resolve.zip",
-        env_file,
-        resolve_env=False,
-        resolved_env_vars=resolved_app,
-        resolved_tool_env_vars=resolved_tools,
-    )
-    assert resolved_app == []
-    assert resolved_tools == []
-    app_data = json.loads(_zip_text(out_zip, "app.json"))
-    tool_data = json.loads(_zip_text(out_zip, "tools/orders/orders.json"))
-    assert (
-        app_data["variableDeclarations"][0]["schema"]["default"] == "$env_var"
-    )
-    assert tool_data["openApiTool"]["url"] == "$env_var"
 
 
 @pytest.mark.parametrize(
@@ -650,7 +587,7 @@ def test_package_rejects_malformed_or_non_object_env_file(
 
     out_zip = tmp_path / "out.zip"
     with pytest.raises(ValueError, match=r"(?i)environment\.json|json|object"):
-        package_app_archive(app_dir, out_zip, env_file, wrapper_dir="agent")
+        package_app_archive(app_dir, out_zip, env_file)
     assert not out_zip.exists()
 
 
@@ -826,7 +763,7 @@ def test_package_flat_openapi_schema_matches_push_semantics(
     )
     flat_zip = tmp_path / "flat.zip"
     with pytest.raises(ValueError, match=r"Tool 'api'.*environment\.json"):
-        package_app_archive(app_dir, flat_zip, env_file, wrapper_dir="agent")
+        package_app_archive(app_dir, flat_zip, env_file)
     assert not flat_zip.exists()
 
 
@@ -841,8 +778,6 @@ def test_package_includes_build_manifest_and_writes_artifact_descriptor(
                 "channel": "WEB",
                 "environment": "prod",
             },
-            "inputs": {},
-            "outputs": {},
         }
     )
     app_dir, _ = _make_app(
@@ -854,7 +789,7 @@ def test_package_includes_build_manifest_and_writes_artifact_descriptor(
         },
     )
     out_zip = package_app_archive(
-        app_dir, tmp_path / "dist/brand_alpha_web.zip", wrapper_dir="agent"
+        app_dir, tmp_path / "dist/brand_alpha_web.zip"
     )
     names = _zip_names(out_zip)
     assert f"agent/{BUILD_MANIFEST_FILENAME}" in names
@@ -867,10 +802,6 @@ def test_package_includes_build_manifest_and_writes_artifact_descriptor(
         out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
     )
     assert loaded.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
-    assert (
-        loaded.build_manifest_sha256
-        == hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
-    )
     assert loaded.member == MemberSpec(
         profile_id="brand_alpha", channel="WEB", environment="prod"
     )
@@ -887,7 +818,6 @@ def test_package_without_build_manifest_omits_descriptor_member(
         plain_desc.zip_sha256
         == hashlib.sha256(plain_zip.read_bytes()).hexdigest()
     )
-    assert plain_desc.build_manifest_sha256 == ""
     assert plain_desc.member is None
     assert "member" not in json.loads(plain_desc_path.read_text("utf-8"))
 
@@ -907,27 +837,8 @@ def test_package_without_build_manifest_omits_descriptor_member(
                 },
             }
         ),
-        json.dumps(
-            {
-                "schema_version": "1.0",
-                "member": {
-                    "profile_id": "brand_alpha",
-                    "channel": "WEB",
-                    "environment": "prod",
-                },
-                "provenance": {
-                    "app.json": [
-                        {
-                            "locator": "*",
-                            "source_path": "core/app.json",
-                            "kind": "not_a_real_kind",
-                        }
-                    ]
-                },
-            }
-        ),
     ],
-    ids=["corrupt_json", "missing_member", "unsupported_major", "bad_kind"],
+    ids=["corrupt_json", "missing_member", "unsupported_major"],
 )
 def test_package_rejects_corrupt_or_invalid_build_manifest(
     tmp_path: Path, bad_manifest: str
@@ -1026,23 +937,17 @@ def test_package_env_var_openapi_schema_staged_resolved_and_protected(
     assert schema_file.read_text("utf-8") == _SCHEMA_WITH_ENV_URL
     assert not schema_file.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).exists()
 
-    resolved_tools: list[str] = []
     out_zip = package_app_archive(
-        app_dir,
-        tmp_path / "env_schema.zip",
-        env_file,
-        resolved_tool_env_vars=resolved_tools,
+        app_dir, tmp_path / "env_schema.zip", env_file
     )
-    staged_schema = _zip_text(out_zip, "schemas/api.yaml")
-    staged_tool = json.loads(_zip_text(out_zip, "tools/orders/orders.json"))
+    staged_schema = _zip_text(out_zip, "agent/schemas/api.yaml")
+    staged_tool = json.loads(
+        _zip_text(out_zip, "agent/tools/orders/orders.json")
+    )
     assert staged_tool["openApiTool"]["openApiSchema"] == "schemas/api.yaml"
     assert "https://orders.prod.example.com" in staged_schema
     assert "$env_var" not in staged_schema
     assert schema_file.read_text("utf-8") == _SCHEMA_WITH_ENV_URL
-    assert {
-        "orders.openApiTool.openApiSchema",
-        "orders.openApiTool.url",
-    } <= set(resolved_tools)
 
 
 def test_package_rejects_descriptor_colliding_with_env_or_manifest_ref(
@@ -1293,10 +1198,16 @@ def test_package_stages_space_containing_refs_and_guards_inline_or_unsafe(
         },
     )
     out_zip = package_app_archive(app_dir, tmp_path / "spaces.zip")
-    assert _zip_text(out_zip, "prompts/Global Guide.md") == "# Global Guide\n"
-    assert _zip_text(out_zip, "prompts/Brand Guide.txt") == "Speak politely.\n"
     assert (
-        _zip_text(out_zip, "callbacks/my hook.py")
+        _zip_text(out_zip, "agent/prompts/Global Guide.md")
+        == "# Global Guide\n"
+    )
+    assert (
+        _zip_text(out_zip, "agent/prompts/Brand Guide.txt")
+        == "Speak politely.\n"
+    )
+    assert (
+        _zip_text(out_zip, "agent/callbacks/my hook.py")
         == "def hook(ctx):\n    return None\n"
     )
 
@@ -1306,7 +1217,7 @@ def test_package_stages_space_containing_refs_and_guards_inline_or_unsafe(
         "inline_global_app",
         app_cfg={"globalInstruction": "Read the notes.txt"},
     )
-    assert "app.json" in _zip_names(
+    assert "agent/app.json" in _zip_names(
         package_app_archive(inline_app, tmp_path / "inline_global.zip")
     )
 
@@ -1399,7 +1310,7 @@ def test_package_build_manifest_single_read_immune_to_concurrent_mutation(
     assert mutated
     assert manifest_path.read_text("utf-8") == manifest_v2
     with zipfile.ZipFile(out_zip, "r") as zf:
-        zip_manifest_bytes = zf.read(BUILD_MANIFEST_FILENAME)
+        zip_manifest_bytes = zf.read(f"agent/{BUILD_MANIFEST_FILENAME}")
     assert zip_manifest_bytes == manifest_v1.encode("utf-8")
 
     desc = ArtifactDescriptor.load_json(
@@ -1407,10 +1318,6 @@ def test_package_build_manifest_single_read_immune_to_concurrent_mutation(
     )
     assert desc.member == MemberSpec(
         profile_id="brand_alpha", channel="WEB", environment="prod"
-    )
-    assert (
-        desc.build_manifest_sha256
-        == hashlib.sha256(zip_manifest_bytes).hexdigest()
     )
     assert desc.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
 
@@ -1473,28 +1380,24 @@ def test_package_resolves_env_vars_from_readonly_input_files(
     for path in ro_paths:
         path.chmod(0o444)
     try:
-        resolved_app: list[str] = []
-        resolved_tools: list[str] = []
         out_zip = package_app_archive(
             app_dir,
             tmp_path / "dist/readonly.zip",
             env_file,
-            resolved_env_vars=resolved_app,
-            resolved_tool_env_vars=resolved_tools,
         )
     finally:
         for path in ro_paths:
             path.chmod(0o644)
 
-    assert resolved_app == ["api_host"]
-    assert resolved_tools == ["orders.openApiTool.url"]
-    staged_app = json.loads(_zip_text(out_zip, "app.json"))
+    staged_app = json.loads(_zip_text(out_zip, "agent/app.json"))
     assert (
         staged_app["variableDeclarations"][0]["schema"]["default"]
         == "api.readonly.example.com"
     )
     assert staged_app["languageSettings"]["enableMultilingualSupport"] is True
-    staged_tool = json.loads(_zip_text(out_zip, "tools/orders/orders.json"))
+    staged_tool = json.loads(
+        _zip_text(out_zip, "agent/tools/orders/orders.json")
+    )
     assert staged_tool["openApiTool"]["url"] == (
         "https://orders.readonly.example.com"
     )
@@ -1540,9 +1443,9 @@ def test_package_allows_inline_single_line_python_code_ending_with_extension(
         },
     )
     out_zip = package_app_archive(app_dir, tmp_path / "inline_py.zip")
-    assert "agents/root/root.json" in _zip_names(out_zip)
-    assert "tools/py_fn/py_fn.json" in _zip_names(out_zip)
-    assert "guardrails/g1/g1.json" in _zip_names(out_zip)
+    assert "agent/agents/root/root.json" in _zip_names(out_zip)
+    assert "agent/tools/py_fn/py_fn.json" in _zip_names(out_zip)
+    assert "agent/guardrails/g1/g1.json" in _zip_names(out_zip)
 
 
 @pytest.mark.parametrize(
@@ -1569,8 +1472,8 @@ def test_package_allows_inline_instruction_prose_mentioning_paths(
         },
     )
     out_zip = package_app_archive(app_dir, tmp_path / "inline_prose.zip")
-    assert "app.json" in _zip_names(out_zip)
-    assert "agents/root/root.json" in _zip_names(out_zip)
+    assert "agent/app.json" in _zip_names(out_zip)
+    assert "agent/agents/root/root.json" in _zip_names(out_zip)
 
 
 def test_package_resolves_app_yml_env_vars_and_booleans(
@@ -1613,15 +1516,8 @@ def test_package_resolves_app_yml_env_vars_and_booleans(
     with pytest.raises(ValueError, match=r"environment\.json was not found"):
         package_app_archive(app_dir, tmp_path / "missing_yml_env.zip")
 
-    resolved: list[str] = []
-    out_zip = package_app_archive(
-        app_dir,
-        tmp_path / "yml_env.zip",
-        env_file,
-        resolved_env_vars=resolved,
-    )
-    assert resolved == ["api_host"]
-    staged_yml = _zip_text(out_zip, "app.yml")
+    out_zip = package_app_archive(app_dir, tmp_path / "yml_env.zip", env_file)
+    staged_yml = _zip_text(out_zip, "agent/app.yml")
     assert "api.yml.example.com" in staged_yml
     assert "$env_var" not in staged_yml
 
@@ -1633,25 +1529,6 @@ def test_package_resolves_app_yml_env_vars_and_booleans(
     )
     with pytest.raises(ValueError, match=r"Unresolved boolean '\$env_var'"):
         package_app_archive(bool_only_dir, tmp_path / "yml_bool_fail.zip")
-
-
-@pytest.mark.parametrize(
-    "bad_wrapper",
-    ["agent\x00evil", "agent\nevil", "agent\revil", "   "],
-    ids=["nul_byte", "newline", "carriage_return", "whitespace_only"],
-)
-def test_package_rejects_control_chars_and_blank_wrapper_dir(
-    tmp_path: Path, bad_wrapper: str
-) -> None:
-    app_dir, _ = _make_app(
-        tmp_path,
-        "bad_wrapper_app",
-        files={"agents/a1/instruction.txt": "Hello\n"},
-    )
-    out_zip = tmp_path / "bad_wrapper.zip"
-    with pytest.raises(ValueError, match=r"(?i)wrapper|invalid"):
-        package_app_archive(app_dir, out_zip, wrapper_dir=bad_wrapper)
-    assert not out_zip.exists()
 
 
 def test_package_double_failure_preserves_backup_and_reports_path(
@@ -1740,8 +1617,8 @@ def test_package_allows_inline_dot_slash_prose_ending_in_extension(
         },
     )
     out_zip = package_app_archive(app_dir, tmp_path / "dot_slash_prose.zip")
-    assert "app.json" in _zip_names(out_zip)
-    assert "agents/root/root.json" in _zip_names(out_zip)
+    assert "agent/app.json" in _zip_names(out_zip)
+    assert "agent/agents/root/root.json" in _zip_names(out_zip)
 
 
 def _make_member_manifest(profile_id: str, channel: str) -> str:
@@ -1753,8 +1630,6 @@ def _make_member_manifest(profile_id: str, channel: str) -> str:
                 "channel": channel,
                 "environment": "prod",
             },
-            "inputs": {},
-            "outputs": {},
         }
     )
 
@@ -1770,10 +1645,7 @@ def _assert_zip_and_descriptor_consistent(out_zip: Path) -> None:
     desc = ArtifactDescriptor.load_json(desc_path)
     assert desc.zip_sha256 == hashlib.sha256(zip_bytes).hexdigest()
     with zipfile.ZipFile(out_zip, "r") as zf:
-        manifest_bytes = zf.read(BUILD_MANIFEST_FILENAME)
-    assert (
-        desc.build_manifest_sha256 == hashlib.sha256(manifest_bytes).hexdigest()
-    )
+        manifest_bytes = zf.read(f"agent/{BUILD_MANIFEST_FILENAME}")
     manifest_data = json.loads(manifest_bytes.decode("utf-8"))
     assert desc.member is not None
     assert desc.member.to_dict() == manifest_data["member"]
@@ -1888,7 +1760,10 @@ def test_package_repackaging_readonly_outputs_preserves_0444_mode(
         package_app_archive(app_dir, out_zip)
         assert stat.S_IMODE(out_zip.stat().st_mode) == 0o444
         assert stat.S_IMODE(desc_path.stat().st_mode) == 0o444
-        assert _zip_text(out_zip, "agents/a1/instruction.txt") == "Hello v2\n"
+        assert (
+            _zip_text(out_zip, "agent/agents/a1/instruction.txt")
+            == "Hello v2\n"
+        )
         desc = ArtifactDescriptor.load_json(desc_path)
         assert (
             desc.zip_sha256 == hashlib.sha256(out_zip.read_bytes()).hexdigest()
@@ -1926,7 +1801,7 @@ def test_package_treats_valid_python_statements_as_inline_code(
         },
     )
     out_zip = package_app_archive(app_dir, tmp_path / "ast_inline.zip")
-    assert "agents/root/root.json" in _zip_names(out_zip)
+    assert "agent/agents/root/root.json" in _zip_names(out_zip)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
@@ -2037,7 +1912,7 @@ def test_package_stages_special_char_and_versioned_callback_paths(
     out_zip = package_app_archive(app_dir, tmp_path / "special_ver_cb.zip")
     names = set(_zip_names(out_zip))
     for path_ref in callback_paths:
-        assert path_ref in names
+        assert f"agent/{path_ref}" in names
 
 
 @pytest.mark.parametrize(
@@ -2094,7 +1969,7 @@ def test_package_treats_spaced_subtraction_expr_as_inline_python_code(
         },
     )
     out_zip = package_app_archive(app_dir, tmp_path / "spaced_sub.zip")
-    assert "agents/root/root.json" in _zip_names(out_zip)
+    assert "agent/agents/root/root.json" in _zip_names(out_zip)
 
 
 def test_package_stages_callback_with_hash(tmp_path: Path) -> None:
@@ -2113,7 +1988,7 @@ def test_package_stages_callback_with_hash(tmp_path: Path) -> None:
         },
     )
     archive = package_app_archive(app_dir, tmp_path / "hash_cb.zip")
-    assert cb_path in _zip_names(archive)
+    assert f"agent/{cb_path}" in _zip_names(archive)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
@@ -2164,8 +2039,8 @@ def test_package_handles_enametoolong_for_optional_and_required_refs(
     )
     out_zip = package_app_archive(app_dir, tmp_path / "long_inline.zip")
     names = _zip_names(out_zip)
-    assert "app.json" in names
-    assert "agents/root/root.json" in names
+    assert "agent/app.json" in names
+    assert "agent/agents/root/root.json" in names
 
     # Required refs exceeding NAME_MAX still fail fast (OSError/ValueError).
     long_cb_app, _ = _make_app(
@@ -2234,7 +2109,7 @@ def test_package_stages_refs_from_mixed_case_agent_manifests(
         files={manifest_rel: manifest_body, ref_rel: ref_body},
     )
     out_zip = package_app_archive(app_dir, tmp_path / "mixed_agent.zip")
-    assert _zip_text(out_zip, ref_rel) == ref_body
+    assert _zip_text(out_zip, f"agent/{ref_rel}") == ref_body
 
 
 def test_package_resolves_env_vars_and_stages_schema_for_mixed_case_yaml_tools(
@@ -2260,27 +2135,19 @@ def test_package_resolves_env_vars_and_stages_schema_for_mixed_case_yaml_tools(
             flat_api="https://flat.prod.example.com",
         ),
     )
-    resolved_tools: list[str] = []
     out_zip = package_app_archive(
-        app_dir,
-        tmp_path / "mixed_tools.zip",
-        env_file,
-        resolved_tool_env_vars=resolved_tools,
+        app_dir, tmp_path / "mixed_tools.zip", env_file
     )
-    assert resolved_tools == [
-        "api.openApiTool.url",
-        "flat_api.openApiTool.url",
-    ]
-    assert _zip_text(out_zip, "schemas/api.yaml") == schema_body
+    assert _zip_text(out_zip, "agent/schemas/api.yaml") == schema_body
 
-    api_raw = _zip_text(out_zip, "tools/api/api.YaMl")
+    api_raw = _zip_text(out_zip, "agent/tools/api/api.YaMl")
     assert not api_raw.lstrip().startswith("{")
     assert (
         yaml.safe_load(api_raw)["openApiTool"]["url"]
         == "https://api.prod.example.com"
     )
 
-    flat_raw = _zip_text(out_zip, "tools/flat_api.YaMl")
+    flat_raw = _zip_text(out_zip, "agent/tools/flat_api.YaMl")
     assert not flat_raw.lstrip().startswith("{")
     assert (
         yaml.safe_load(flat_raw)["openApiTool"]["url"]
@@ -2336,5 +2203,5 @@ def test_package_resolves_bool_env_var_in_mixed_case_tool_yaml(
         package_app_archive(app_dir, tmp_path / "missing_bool_env.zip")
 
     out_zip = package_app_archive(app_dir, tmp_path / "bool_ok.zip", env_file)
-    staged = yaml.safe_load(_zip_text(out_zip, "tools/x/x.YAML"))
+    staged = yaml.safe_load(_zip_text(out_zip, "agent/tools/x/x.YAML"))
     assert staged["openApiTool"]["ignoreUnknownFields"] is True

@@ -37,6 +37,7 @@ from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
+    TOOL_NAME_CONTAINERS,
     iter_category_manifests,
     load_config_text,
     resolve_confined_path,
@@ -45,7 +46,6 @@ from cxas_scrapi.utils.yaml_utils import (
 __all__ = [
     "TOOL_NAME_CONTAINERS",
     "extract_manifest_file_refs",
-    "extract_openapi_schema_file_ref",
     "is_hidden_app_rel_path",
     "is_openapi_schema_document",
     "is_openapi_schema_file",
@@ -84,37 +84,6 @@ _RESOURCE_MANIFEST_KEYS: frozenset[str] = frozenset(
         for proto_field in oneof.fields
         for name in (proto_field.name, proto_field.camelcase_name)
     }
-)
-
-TOOL_NAME_CONTAINERS: tuple[str, ...] = (
-    "openApiTool",
-    "open_api_tool",
-    "connectorTool",
-    "connector_tool",
-    "mcpTool",
-    "mcp_tool",
-    "dataStoreTool",
-    "data_store_tool",
-    "fileSearchTool",
-    "file_search_tool",
-    "remoteAgentTool",
-    "remote_agent_tool",
-    "applicationIntegrationTool",
-    "application_integration_tool",
-    "enterpriseAgentTool",
-    "enterprise_agent_tool",
-    "googleSearchTool",
-    "google_search_tool",
-    "pythonFunction",
-    "python_function",
-    "clientFunction",
-    "client_function",
-    "widgetTool",
-    "widget_tool",
-    "agentTool",
-    "agent_tool",
-    "systemTool",
-    "system_tool",
 )
 
 _OPENAPI_SECTIONS: tuple[str, ...] = (
@@ -194,10 +163,8 @@ def _normalize_manifest_rel(manifest_rel_dir: Path, ref: str) -> str | None:
 
 
 def _resolve_manifest_rel_norm(
-    root: Path, manifest_dir: Path | None, ref: str
+    root: Path, manifest_dir: Path, ref: str
 ) -> str | None:
-    if manifest_dir is None:
-        return None
     with contextlib.suppress(ValueError):
         return _normalize_manifest_rel(manifest_dir.relative_to(root), ref)
     return None
@@ -218,12 +185,11 @@ def _try_resolve_existing(
 def resolve_confined_manifest_ref(
     root: Path,
     ref: str,
-    manifest_dir: Path | None = None,
+    manifest_dir: Path,
     *,
     label: str = "",
     kind: str = "file",
     required: bool = False,
-    reject_escape: bool = False,
 ) -> Path | None:
     """Resolve a manifest file ref app-root-first, then manifest-relative.
 
@@ -244,7 +210,7 @@ def resolve_confined_manifest_ref(
             root, manifest_norm, label, ignore_name_too_long=not required
         ):
             return found
-    elif reject_escape and not is_direct:
+    elif not is_direct:
         ctx = f" in '{label}'" if label else ""
         raise ValueError(
             f"Referenced {kind} '{ref}'{ctx} escapes app directory."
@@ -278,7 +244,7 @@ def _extract_openapi_from_section(oa: dict[str, Any]) -> str | None:
     return None
 
 
-def extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
+def _extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
     """Extract a file-path OpenAPI schema ref from a tool/toolset mapping."""
     for oa_key in _OPENAPI_SECTIONS:
         oa = data.get(oa_key)
@@ -387,7 +353,7 @@ def _extract_guardrail_refs(
 
 def _extract_tool_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
     refs: list[tuple[str, str, bool]] = []
-    openapi_ref = extract_openapi_schema_file_ref(data)
+    openapi_ref = _extract_openapi_schema_file_ref(data)
     if openapi_ref is not None:
         refs.append((openapi_ref, "OpenAPI schema", True))
     py_fn = data.get("pythonFunction") or data.get("python_function")
@@ -397,7 +363,7 @@ def _extract_tool_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
 
 
 def _extract_toolset_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
-    openapi_ref = extract_openapi_schema_file_ref(data)
+    openapi_ref = _extract_openapi_schema_file_ref(data)
     return (
         [(openapi_ref, "OpenAPI schema", True)]
         if openapi_ref is not None
@@ -437,14 +403,12 @@ def is_openapi_schema_document(data: Any) -> bool:
     )
 
 
-def is_openapi_schema_file(path: Path, *, yaml12: bool = False) -> bool:
+def is_openapi_schema_file(path: Path) -> bool:
     """``is_openapi_schema_document`` for a file; unreadable or unparsable
     files are not treated as schema documents.
     """
     try:
-        data = load_config_text(
-            path, path.read_text(encoding="utf-8"), yaml12=yaml12
-        )
+        data = load_config_text(path, path.read_text(encoding="utf-8"))
     except _CONFIG_IO_ERRORS:
         return False
     return is_openapi_schema_document(data)
@@ -490,7 +454,6 @@ def resolve_visible_manifest_ref(
         label=rel_label,
         kind=kind,
         required=required,
-        reject_escape=True,
     )
     if resolved is None:
         return None
@@ -544,9 +507,7 @@ def load_manifest_mapping(path: Path) -> dict[str, Any] | None:
     try:
         # Read-only inspection uses YAML 1.2 boolean rules so unquoted values
         # like `openApiSchema: NO` are discovered as strings, not `False`.
-        data = load_config_text(
-            path, path.read_text(encoding="utf-8"), yaml12=True
-        )
+        data = load_config_text(path, path.read_text(encoding="utf-8"))
     except _CONFIG_IO_ERRORS:
         return None
     return data if isinstance(data, dict) else None

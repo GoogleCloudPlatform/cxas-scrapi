@@ -89,6 +89,7 @@ _ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS) | {
     BUILD_MANIFEST_FILENAME.lower()
 }
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+_ARCHIVE_WRAPPER_DIR = PurePosixPath("agent")
 _DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.EOPNOTSUPP)
 
 
@@ -98,7 +99,6 @@ class _StagedInputs:
     dirs: list[Path] = field(default_factory=list)
     schemas: list[Path] = field(default_factory=list)
     member: MemberSpec | None = None
-    build_manifest_sha256: str = ""
 
 
 def _reject_symlink(path: Path, label: str) -> None:
@@ -111,20 +111,6 @@ def _is_same_path(a: Path, b: Path) -> bool:
         return os.path.samefile(a, b)
     except OSError:
         return False
-
-
-def _validate_wrapper_dir(wrapper_dir: str) -> PurePosixPath:
-    posix = PurePosixPath(wrapper_dir)
-    if (
-        not wrapper_dir.strip()
-        or not wrapper_dir.isprintable()
-        or "\\" in wrapper_dir
-        or posix.is_absolute()
-        or not posix.parts
-        or any(p in {"", ".", ".."} or ":" in p for p in posix.parts)
-    ):
-        raise ValueError(f"Invalid wrapper_dir '{wrapper_dir}'.")
-    return posix
 
 
 def _stage_tree_file(
@@ -265,7 +251,6 @@ def _stage_build_manifest(
     if manifest_target != manifest_src:
         staged.files.append(manifest_target)
     staged.member = manifest.member
-    staged.build_manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
 
 def _stage_archive_dir(
@@ -356,11 +341,7 @@ def _validate_staged_env_file(temp_dir: Path) -> None:
         )
 
 
-def _resolve_staged_env(
-    temp_dir: Path,
-    resolved_env_vars: list[str] | None,
-    resolved_tool_env_vars: list[str] | None = None,
-) -> None:
+def _resolve_staged_env(temp_dir: Path) -> None:
     app_yml, app_yaml = temp_dir / "app.yml", temp_dir / "app.yaml"
     # env_vars.py and tracing/app_config.py only look up app.json / app.yaml.
     alias_yml = (
@@ -371,9 +352,7 @@ def _resolve_staged_env(
     if alias_yml:
         app_yml.rename(app_yaml)
     try:
-        resolved = resolve_app_env_variables_in_dir(temp_dir)
-        if resolved_env_vars is not None:
-            resolved_env_vars.extend(resolved)
+        resolve_app_env_variables_in_dir(temp_dir)
         resolve_env_booleans_in_dir(str(temp_dir))
         if has_bool_env_var_placeholders(str(temp_dir)):
             raise ValueError(
@@ -383,9 +362,7 @@ def _resolve_staged_env(
     finally:
         if alias_yml and app_yaml.exists():
             app_yaml.rename(app_yml)
-    resolved_tools = resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
-    if resolved_tool_env_vars is not None:
-        resolved_tool_env_vars.extend(resolved_tools)
+    resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
 
 
 def _umask_file_mode(parent_dir: Path) -> int:
@@ -512,11 +489,9 @@ def _rollback_after_publish_error(
         _cleanup_paths(tmp_zip, tmp_desc)
 
 
-def _stage_zip_file(
-    tmp_zip: Path, temp_dir: Path, prefix: PurePosixPath | None
-) -> str:
+def _stage_zip_file(tmp_zip: Path, temp_dir: Path) -> str:
     entries = sorted(
-        ((prefix / rel if prefix else rel).as_posix(), p)
+        ((_ARCHIVE_WRAPPER_DIR / rel).as_posix(), p)
         for p in temp_dir.rglob("*")
         if p.is_file()
         for rel in (PurePosixPath(p.relative_to(temp_dir).as_posix()),)
@@ -556,7 +531,6 @@ def _publish_zip_and_descriptor(
     output_zip: Path,
     desc_path: Path,
     temp_dir: Path,
-    prefix: PurePosixPath | None,
     staged: _StagedInputs,
 ) -> None:
     with _artifact_publish_lock(output_zip):
@@ -566,11 +540,10 @@ def _publish_zip_and_descriptor(
         backup_zip: Path | None = None
         zip_replaced = False
         try:
-            zip_sha256 = _stage_zip_file(tmp_zip, temp_dir, prefix)
+            zip_sha256 = _stage_zip_file(tmp_zip, temp_dir)
             descriptor = ArtifactDescriptor(
                 member=staged.member,
                 zip_sha256=zip_sha256,
-                build_manifest_sha256=staged.build_manifest_sha256,
             )
             tmp_desc = _create_sibling_temp(desc_path)
             tmp_desc.write_text(descriptor.to_json(), encoding="utf-8")
@@ -599,27 +572,17 @@ def _stage_and_resolve(
     desc_path: Path,
     temp_dir: Path,
     resolved_env_file: Path | None,
-    *,
-    resolve_env: bool,
-    resolved_env_vars: list[str] | None,
-    resolved_tool_env_vars: list[str] | None,
 ) -> _StagedInputs:
     staged = _stage_archive_dir(resolved_app_dir, temp_dir, resolved_env_file)
     _stage_manifest_references(resolved_app_dir, temp_dir, staged)
     _validate_output_targets(output_zip, desc_path, resolved_app_dir, staged)
     _validate_staged_env_file(temp_dir)
-    if resolve_env:
-        _resolve_staged_env(temp_dir, resolved_env_vars, resolved_tool_env_vars)
-        if _stage_manifest_references(resolved_app_dir, temp_dir, staged):
-            _validate_output_targets(
-                output_zip, desc_path, resolved_app_dir, staged
-            )
-            extra = resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
-            if resolved_tool_env_vars is not None:
-                seen = set(resolved_tool_env_vars)
-                resolved_tool_env_vars.extend(
-                    label for label in extra if label not in seen
-                )
+    _resolve_staged_env(temp_dir)
+    if _stage_manifest_references(resolved_app_dir, temp_dir, staged):
+        _validate_output_targets(
+            output_zip, desc_path, resolved_app_dir, staged
+        )
+        resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
     return staged
 
 
@@ -638,19 +601,14 @@ def package_app_archive(
     app_dir: Path,
     output_zip: Path,
     env_file: Path | None = None,
-    *,
-    wrapper_dir: str | None = None,
-    resolve_env: bool = True,
-    resolved_env_vars: list[str] | None = None,
-    resolved_tool_env_vars: list[str] | None = None,
 ) -> Path:
-    """Create a deterministic ZIP archive and sibling ``.artifact.json``.
+    """Create a deterministic ZIP archive under ``agent/`` with descriptor.
 
-    Files without ``$env_var`` placeholders are copied into the archive
-    byte-verbatim. When ``resolve_env`` is True, manifests containing
-    ``$env_var`` placeholders are rewritten via the existing
-    ``cxas_scrapi.utils.env_vars`` and boolean YAML 1.1 resolvers
-    (matching ``cxas push``).
+    Writes a sibling ``.artifact.json`` alongside ``output_zip``. Files without
+    ``$env_var`` placeholders are copied into the archive byte-verbatim.
+    Manifests containing ``$env_var`` placeholders are rewritten via
+    ``cxas_scrapi.utils.env_vars`` and boolean YAML 1.1 resolvers (matching
+    ``cxas push``).
     """
     raw_output_zip = Path(output_zip)
     _reject_symlink(raw_output_zip, "output_zip")
@@ -664,9 +622,6 @@ def package_app_archive(
             f"'{desc_path}'."
         )
     resolved_env_file = _resolve_input_env_file(env_file)
-    prefix = (
-        _validate_wrapper_dir(wrapper_dir) if wrapper_dir is not None else None
-    )
     with tempfile.TemporaryDirectory() as tmp:
         temp_dir = Path(tmp)
         staged = _stage_and_resolve(
@@ -675,11 +630,6 @@ def package_app_archive(
             desc_path,
             temp_dir,
             resolved_env_file,
-            resolve_env=resolve_env,
-            resolved_env_vars=resolved_env_vars,
-            resolved_tool_env_vars=resolved_tool_env_vars,
         )
-        _publish_zip_and_descriptor(
-            output_zip, desc_path, temp_dir, prefix, staged
-        )
+        _publish_zip_and_descriptor(output_zip, desc_path, temp_dir, staged)
     return output_zip
