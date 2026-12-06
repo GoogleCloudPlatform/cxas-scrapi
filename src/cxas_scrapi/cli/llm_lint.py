@@ -20,10 +20,12 @@ import os
 import sys
 from pathlib import Path
 
-import yaml
-
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
 from cxas_scrapi.utils.gemini import GeminiGenerate
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    load_config_dict,
+)
 
 
 def discover_agent_callbacks(agent_dir: Path) -> list[tuple[str, Path]]:
@@ -96,20 +98,6 @@ def extract_dynamic_instructions(file_path: Path) -> dict[str, str]:
     return dynamic_instructions
 
 
-def _load_structured_file(path: Path) -> dict | None:
-    """Load a JSON or YAML file as a dictionary, or return None on error."""
-    try:
-        raw = path.read_text(encoding="utf-8")
-        data = (
-            yaml.safe_load(raw)
-            if path.suffix in (".yaml", ".yml")
-            else json.loads(raw)
-        )
-        return data if isinstance(data, dict) else None
-    except (json.JSONDecodeError, yaml.YAMLError, OSError):
-        return None
-
-
 def _resolve_child_agent_label(agents_dir: Path, child_ref: str) -> str:
     """Return child agent identifier with its displayName when it differs."""
     candidates = [agents_dir / child_ref]
@@ -122,7 +110,7 @@ def _resolve_child_agent_label(agents_dir: Path, child_ref: str) -> str:
             cfg_path = child_dir / f"{child_dir.name}{ext}"
             if not cfg_path.exists():
                 continue
-            cfg = _load_structured_file(cfg_path)
+            cfg = load_config_dict(cfg_path)
             if not cfg:
                 continue
             display_name = cfg.get("displayName") or cfg.get("display_name")
@@ -168,7 +156,7 @@ def build_agent_config_context(agent_dir: Path) -> str:
         None,
     )
     if agent_cfg_path is not None:
-        agent_data = _load_structured_file(agent_cfg_path)
+        agent_data = load_config_dict(agent_cfg_path)
         if agent_data is not None:
             tools = agent_data.get("tools")
             if isinstance(tools, list):
@@ -194,13 +182,13 @@ def build_agent_config_context(agent_dir: Path) -> str:
         app_cfg_path = next(
             (
                 p
-                for name in ("app.json", "app.yaml")
+                for name in APP_CONFIG_FILENAMES
                 if (p := current_dir / name).exists()
             ),
             None,
         )
         if app_cfg_path is not None:
-            app_data = _load_structured_file(app_cfg_path)
+            app_data = load_config_dict(app_cfg_path)
             if app_data is not None:
                 var_decls = (
                     app_data.get("variableDeclarations")
@@ -351,8 +339,7 @@ def llm_lint(args: argparse.Namespace) -> None:
             global_instruction_file = p
             break
         if (
-            (current_dir / "app.json").exists()
-            or (current_dir / "app.yaml").exists()
+            any((current_dir / name).exists() for name in APP_CONFIG_FILENAMES)
             or (current_dir / "gecx-config.json").exists()
         ):
             # Stop walking up once we hit app root markers

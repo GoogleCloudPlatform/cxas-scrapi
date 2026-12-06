@@ -36,7 +36,14 @@ from cxas_scrapi.utils.linter import (
     LintResult,
     Rule,
     Severity,
+    as_list,
     rule,
+)
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    CONFIG_EXTENSIONS,
+    load_config_dict,
+    load_config_text,
 )
 
 
@@ -52,7 +59,7 @@ class InvalidJson(Rule):
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
         try:
-            json.loads(content)
+            load_config_text(file_path, content)
         except json.JSONDecodeError as e:
             return [
                 self.make_result(
@@ -60,6 +67,8 @@ class InvalidJson(Rule):
                     message=f"Invalid JSON: {e}",
                 )
             ]
+        except yaml.YAMLError as e:
+            return [self.make_result(file=rel, message=f"Invalid YAML: {e}")]
         return []
 
 
@@ -74,21 +83,21 @@ class MissingRequiredFields(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (
+            file_path.name not in APP_CONFIG_FILENAMES
+            or (data := load_config_dict(file_path, content)) is None
+        ):
             return []
 
         results = []
-        if file_path.name == "app.json":
-            for field_name in ["name", "displayName"]:
-                if field_name not in data:
-                    results.append(
-                        self.make_result(
-                            file=rel,
-                            message=f"Missing required field: '{field_name}'",
-                        )
+        for field_name in ["name", "displayName"]:
+            if field_name not in data:
+                results.append(
+                    self.make_result(
+                        file=rel,
+                        message=f"Missing required field: '{field_name}'",
                     )
+                )
         return results
 
 
@@ -104,17 +113,15 @@ class AgentToolNotExists(Rule):
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
 
-        if file_path.name == "app.json":
+        if file_path.name in APP_CONFIG_FILENAMES:
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := load_config_dict(file_path, content)) is None:
             return []
 
         results = []
-        for tool in data.get("tools", []):
-            if tool not in context.all_known_tools:
+        for tool in as_list(data.get("tools")):
+            if isinstance(tool, str) and tool not in context.all_known_tools:
                 results.append(
                     self.make_result(
                         file=rel,
@@ -142,6 +149,21 @@ _NON_LLM_AGENT_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _agent_dir_display_name(subdir: Path) -> str | None:
+    """Return ``displayName`` from an agent subdir manifest, if readable."""
+    for ext in CONFIG_EXTENSIONS:
+        agent_cfg = subdir / f"{subdir.name}{ext}"
+        if not agent_cfg.is_file():
+            continue
+        try:
+            agent_data = load_config_dict(agent_cfg, agent_cfg.read_text())
+        except (OSError, UnicodeDecodeError):
+            return None
+        disp = agent_data.get("displayName") if agent_data else None
+        return disp if isinstance(disp, str) else None
+    return None
+
+
 def _resolve_agent_dir(agents_dir: Path, agent_ref: str) -> Path | None:
     """Resolve an agent reference to its directory under ``agents/``.
 
@@ -163,19 +185,11 @@ def _resolve_agent_dir(agents_dir: Path, agent_ref: str) -> Path | None:
     for subdir in sorted(agents_dir.iterdir()):
         if not subdir.is_dir():
             continue
-        if subdir.name.replace(" ", "_").lower() == ref_norm:
+        if (
+            subdir.name.replace(" ", "_").lower() == ref_norm
+            or _agent_dir_display_name(subdir) == agent_ref
+        ):
             return subdir
-        agent_json = subdir / f"{subdir.name}.json"
-        if agent_json.exists():
-            try:
-                agent_data = json.loads(agent_json.read_text())
-            except (json.JSONDecodeError, OSError):
-                continue
-            if (
-                isinstance(agent_data, dict)
-                and agent_data.get("displayName") == agent_ref
-            ):
-                return subdir
 
     return None
 
@@ -192,15 +206,12 @@ class AgentMissingInstruction(Rule):
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
 
-        if file_path.name == "app.json":
+        if file_path.name in APP_CONFIG_FILENAMES:
             return []
 
-        try:
-            data = json.loads(content)
-            if isinstance(data, dict) and (_NON_LLM_AGENT_KEYS & data.keys()):
-                return []
-        except json.JSONDecodeError:
-            pass
+        data = load_config_dict(file_path, content)
+        if data is not None and (_NON_LLM_AGENT_KEYS & data.keys()):
+            return []
 
         agent_dir = file_path.parent
         instruction = agent_dir / "instruction.txt"
@@ -223,6 +234,23 @@ class AgentMissingInstruction(Rule):
         return []
 
 
+def _load_agent_manifest(
+    agent_dir: Path, root_agent_name: str, context: LintContext
+) -> dict[str, Any] | None:
+    """Load an agent manifest via catalog, falling back to root name."""
+    agent_data, _ = context.get_resource_config("agents", agent_dir)
+    if agent_data is not None:
+        return agent_data
+    for ext in CONFIG_EXTENSIONS:
+        candidate = agent_dir / f"{root_agent_name}{ext}"
+        if candidate.is_file():
+            try:
+                return load_config_dict(candidate, candidate.read_text())
+            except (OSError, UnicodeDecodeError):
+                return None
+    return None
+
+
 @rule("config")
 class RootAgentMissingEndSession(Rule):
     id = "A005"
@@ -238,9 +266,7 @@ class RootAgentMissingEndSession(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := load_config_dict(file_path, content)) is None:
             return []
 
         root_agent_name = data.get("rootAgent")
@@ -253,18 +279,11 @@ class RootAgentMissingEndSession(Rule):
         if not agent_dir:
             return []
 
-        agent_json = agent_dir / f"{agent_dir.name}.json"
-        if not agent_json.exists():
-            agent_json = agent_dir / f"{root_agent_name}.json"
-        if not agent_json.exists():
+        agent_data = _load_agent_manifest(agent_dir, root_agent_name, context)
+        if agent_data is None:
             return []
 
-        try:
-            agent_data = json.loads(agent_json.read_text())
-        except (json.JSONDecodeError, OSError):
-            return []
-
-        tools = agent_data.get("tools", [])
+        tools = as_list(agent_data.get("tools"))
         if "end_session" not in tools:
             return [
                 self.make_result(
@@ -308,9 +327,7 @@ class AppRootAgentValidation(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := load_config_dict(file_path, content)) is None:
             return []
 
         results = []
@@ -378,11 +395,11 @@ class AppRootAgentValidation(Rule):
             )
             return results
 
-        # 5. Check if <rootAgent>.json exists
-        agent_json = agent_dir / f"{agent_dir.name}.json"
-        if (
-            not agent_json.exists()
-            and not (agent_dir / f"{root_agent_name}.json").exists()
+        # 5. Check if <rootAgent>.{json,yaml,yml} exists
+        if not any(
+            (agent_dir / f"{stem}{ext}").exists()
+            for stem in (agent_dir.name, root_agent_name)
+            for ext in CONFIG_EXTENSIONS
         ):
             results.append(
                 self.make_result(
@@ -523,9 +540,7 @@ class CompositeAudioProfile(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := load_config_dict(file_path, content)) is None:
             return []
 
         results = []
@@ -669,9 +684,7 @@ class CompositeAccentSpecification(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := load_config_dict(file_path, content)) is None:
             return []
 
         audio_cfg = (
@@ -743,9 +756,7 @@ class CompositeMultilangCoverage(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := load_config_dict(file_path, content)) is None:
             return []
 
         lang_settings = (
@@ -896,9 +907,7 @@ class CompositeSamplingTemperature(Rule):
         if file_path.name != "app.json":
             return []
 
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+        if (data := load_config_dict(file_path, content)) is None:
             return []
 
         model_settings = (
@@ -958,15 +967,12 @@ class AppVariableDefaultsAndEnvVars(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
 
         rel = _rel_or_str(file_path, context.project_root)
         try:
-            if file_path.suffix == ".yaml":
-                data = yaml.safe_load(content)
-            else:
-                data = json.loads(content)
+            data = load_config_text(file_path, content)
         except (json.JSONDecodeError, yaml.YAMLError):
             return []
 
@@ -1173,7 +1179,7 @@ class ToolAndToolsetEnvVars(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
 
         app_root = file_path.parent

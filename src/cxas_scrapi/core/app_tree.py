@@ -47,6 +47,8 @@ from cxas_scrapi.utils.yaml_utils import (
 __all__ = [
     "TOOL_NAME_CONTAINERS",
     "extract_manifest_file_refs",
+    "extract_openapi_schema_file_ref",
+    "is_file_path_ref",
     "is_hidden_app_rel_path",
     "is_openapi_schema_document",
     "is_openapi_schema_file",
@@ -245,7 +247,7 @@ def _extract_openapi_from_section(oa: dict[str, Any]) -> str | None:
     return None
 
 
-def _extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
+def extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
     """Extract a file-path OpenAPI schema ref from a tool/toolset mapping."""
     for oa_key in _OPENAPI_SECTIONS:
         oa = data.get(oa_key)
@@ -297,7 +299,8 @@ def _is_inline_python_statement(code: str) -> bool:
             return True
 
 
-def _is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
+def is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
+    """Return True if ``value`` looks like a manifest file path reference."""
     cleaned = parse_openapi_schema_file_ref(value)
     if cleaned is None or cleaned != value:
         return False
@@ -312,20 +315,20 @@ def _callback_python_code(cb: Any) -> tuple[str, str, bool] | None:
     if not isinstance(cb, dict):
         return None
     code = cb.get("pythonCode") or cb.get("python_code")
-    if not _is_file_path_ref(code, is_code=True):
+    if not is_file_path_ref(code, is_code=True):
         return None
     return (code, "pythonCode file", not _is_inline_python_statement(code))
 
 
 def _extract_app_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
     val = data.get("globalInstruction") or data.get("global_instruction")
-    return [(val, "file", False)] if _is_file_path_ref(val) else []
+    return [(val, "file", False)] if is_file_path_ref(val) else []
 
 
 def _extract_agent_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
     refs: list[tuple[str, str, bool]] = []
     inst = data.get("instruction")
-    if _is_file_path_ref(inst):
+    if is_file_path_ref(inst):
         refs.append((inst, "file", False))
     for cb_key in _CALLBACK_LIST_KEYS:
         cb_list = data.get(cb_key)
@@ -354,7 +357,7 @@ def _extract_guardrail_refs(
 
 def _extract_tool_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
     refs: list[tuple[str, str, bool]] = []
-    openapi_ref = _extract_openapi_schema_file_ref(data)
+    openapi_ref = extract_openapi_schema_file_ref(data)
     if openapi_ref is not None:
         refs.append((openapi_ref, "OpenAPI schema", True))
     py_fn = data.get("pythonFunction") or data.get("python_function")
@@ -364,7 +367,7 @@ def _extract_tool_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
 
 
 def _extract_toolset_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
-    openapi_ref = _extract_openapi_schema_file_ref(data)
+    openapi_ref = extract_openapi_schema_file_ref(data)
     return (
         [(openapi_ref, "OpenAPI schema", True)]
         if openapi_ref is not None

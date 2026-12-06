@@ -31,7 +31,6 @@ from cxas_scrapi.utils.lint_rules.variables import (
     ToolVariableDeclared,
     ToolVariableSingleWriter,
     ToolVariableTypeMatch,
-    _clear_schema_cache,
     _clear_writer_cache,
     _collect_state_accesses,
 )
@@ -74,7 +73,6 @@ _VAR_APP_JSON = """\
 def var_context(tmp_path: typing.Any) -> LintContext:
     """LintContext with an app.json containing variableDeclarations."""
     (tmp_path / "app.json").write_text(_VAR_APP_JSON)
-    _clear_schema_cache()
     return LintContext(
         project_root=tmp_path,
         app_dir=tmp_path,
@@ -193,7 +191,6 @@ def test_load_var_schema_snake_case_app_yaml(tmp_path: typing.Any) -> None:
         "    schema:\n"
         "      type: STRING\n"
     )
-    _clear_schema_cache()
     ctx = LintContext(
         project_root=tmp_path,
         app_dir=tmp_path,
@@ -230,7 +227,6 @@ def test_load_var_schema_skips_malformed_non_dict_entries_without_crashing(
     (tmp_path / "app.json").write_text(
         '{"name": "test-app", "variableDeclarations": ["malformed_str", {"name": "typed_str", "schema": {"type": "STRING"}}]}'
     )
-    _clear_schema_cache()
     ctx = LintContext(
         project_root=tmp_path,
         app_dir=tmp_path,
@@ -305,7 +301,6 @@ def test_v100_recognizes_session_builtin_and_predefined_variables(
     (tmp_path / "app.json").write_text(
         '{"name": "test-app", "variableDeclarations": [{"name": "flat_str", "schema": {"type": "STRING"}}], "predefinedVariableDeclarations": [{"name": "channel", "schema": {"type": "STRING"}}]}'
     )
-    _clear_schema_cache()
     ctx = LintContext(
         project_root=tmp_path,
         app_dir=tmp_path,
@@ -382,7 +377,6 @@ def test_predefined_only_app_runs_v100_through_v104(
         '"properties": {"tier": {"type": "STRING"}}}}'
         "]}"
     )
-    _clear_schema_cache()
     ctx = LintContext(
         project_root=tmp_path,
         app_dir=tmp_path,
@@ -484,7 +478,6 @@ def _writer_app(
         code = tmp_path / "tools" / name / "python_function" / "python_code.py"
         code.parent.mkdir(parents=True, exist_ok=True)
         code.write_text(body)
-    _clear_schema_cache()
     _clear_writer_cache()
     return LintContext(
         project_root=tmp_path,

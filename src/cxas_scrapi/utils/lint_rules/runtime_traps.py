@@ -31,12 +31,9 @@ Catches silent CES platform traps documented in Chapters 3-7 and Appendix A:
 """
 
 import ast
-import json
 import re
 import warnings
 from pathlib import Path
-
-import yaml
 
 from cxas_scrapi.utils.lint_rules.callbacks import _resolve_cb_type
 from cxas_scrapi.utils.linter import (
@@ -45,6 +42,11 @@ from cxas_scrapi.utils.linter import (
     Rule,
     Severity,
     rule,
+)
+from cxas_scrapi.utils.python_ast import is_type_checking_guard
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    load_config_dict,
 )
 
 VARIABLE_COUNT_WARNING_LIMIT = 95
@@ -737,16 +739,6 @@ class CallbackLlmResponseTraps(Rule):
 # ── Sandbox Typing & Blocked Imports (C019 across callbacks & tools) ─────
 
 
-def _is_type_checking_guard(test: ast.expr) -> bool:
-    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-        return True
-    return (
-        isinstance(test, ast.Attribute)
-        and test.attr == "TYPE_CHECKING"
-        and isinstance(test.value, ast.Name)
-    )
-
-
 def _check_sandbox_typing_and_imports(
     rule_obj: Rule, rel: str, content: str
 ) -> list[LintResult]:
@@ -762,7 +754,7 @@ def _check_sandbox_typing_and_imports(
     def _walk_runtime(nodes: list[ast.stmt]) -> None:
         nonlocal has_future_annotations, uses_thread_pool
         for stmt in nodes:
-            if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
+            if isinstance(stmt, ast.If) and is_type_checking_guard(stmt.test):
                 continue
             if isinstance(stmt, ast.Import):
                 for alias in stmt.names:
@@ -1028,18 +1020,6 @@ class CesJinjaSubsetSyntax(Rule):
 # ── App Config Rules (A014, A015, A016) ──────────────────────────────────
 
 
-def _load_structured(file_path: Path, content: str) -> dict | None:
-    try:
-        data = (
-            json.loads(content)
-            if file_path.suffix == ".json"
-            else (yaml.safe_load(content) or {})
-        )
-    except Exception:
-        return None
-    return data if isinstance(data, dict) else None
-
-
 @rule("config")
 class AsyncToolMissingInactivityTimeout(Rule):
     id = "A014"
@@ -1053,33 +1033,23 @@ class AsyncToolMissingInactivityTimeout(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
-        data = _load_structured(file_path, content)
+        data = load_config_dict(file_path, content, empty_yaml_is_dict=True)
         if data is None:
             return []
 
-        tools_root = file_path.parent / "tools"
-        if not tools_root.is_dir():
-            return []
-
-        async_tools: list[str] = []
-        for tool_dir in sorted(tools_root.iterdir()):
-            if not tool_dir.is_dir():
-                continue
-            for suffix in (".json", ".yaml"):
-                cfg_path = tool_dir / f"{tool_dir.name}{suffix}"
-                if not cfg_path.is_file():
-                    continue
-                cfg = _load_structured(cfg_path, cfg_path.read_text())
-                if not cfg:
-                    continue
-                exec_type = str(
-                    cfg.get("executionType") or cfg.get("execution_type") or ""
-                ).upper()
-                if exec_type == "ASYNCHRONOUS":
-                    async_tools.append(tool_dir.name)
-                    break
+        async_tools = [
+            tool_name
+            for tool_name, (_cfg_path, cfg) in sorted(
+                context.get_category_manifests("tools", file_path).items()
+            )
+            if cfg
+            and str(
+                cfg.get("executionType") or cfg.get("execution_type") or ""
+            ).upper()
+            == "ASYNCHRONOUS"
+        ]
 
         if not async_tools:
             return []
@@ -1129,9 +1099,9 @@ class VariableCountLimit(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
-        data = _load_structured(file_path, content)
+        data = load_config_dict(file_path, content, empty_yaml_is_dict=True)
         if data is None:
             return []
 
@@ -1172,14 +1142,10 @@ class LlmPolicyGuardrailLimit(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.name not in ("app.json", "app.yaml"):
+        if file_path.name not in APP_CONFIG_FILENAMES:
             return []
-        data = _load_structured(file_path, content)
+        data = load_config_dict(file_path, content, empty_yaml_is_dict=True)
         if data is None:
-            return []
-
-        guardrails_dir = file_path.parent / "guardrails"
-        if not guardrails_dir.is_dir():
             return []
 
         attached_refs = data.get("guardrails")
@@ -1190,24 +1156,18 @@ class LlmPolicyGuardrailLimit(Rule):
         )
 
         llm_policy_names: list[str] = []
-        for gdir in sorted(guardrails_dir.iterdir()):
-            if not gdir.is_dir():
+        for gname, (_gpath, gcfg) in sorted(
+            context.get_category_manifests("guardrails", file_path).items()
+        ):
+            if not gcfg or gcfg.get("enabled") is False:
                 continue
-            for suffix in (".json", ".yaml"):
-                gfile = gdir / f"{gdir.name}{suffix}"
-                if not gfile.is_file():
-                    continue
-                gcfg = _load_structured(gfile, gfile.read_text())
-                if not gcfg or gcfg.get("enabled") is False:
-                    continue
-                disp = str(gcfg.get("displayName") or gdir.name)
-                if attached_set is not None and not (
-                    gdir.name in attached_set or disp in attached_set
-                ):
-                    continue
-                if "llmPolicy" in gcfg or "llm_policy" in gcfg:
-                    llm_policy_names.append(gdir.name)
-                break
+            disp = str(gcfg.get("displayName") or gname)
+            if attached_set is not None and not (
+                gname in attached_set or disp in attached_set
+            ):
+                continue
+            if "llmPolicy" in gcfg or "llm_policy" in gcfg:
+                llm_policy_names.append(gname)
 
         if len(llm_policy_names) <= LLM_POLICY_GUARDRAIL_LIMIT:
             return []
@@ -1260,14 +1220,9 @@ class GuardrailRe2QuantifierSpacing(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         guardrail_dir = file_path if file_path.is_dir() else file_path.parent
-        target_file: Path | None = None
-        gcfg: dict | None = None
-        for suffix in (".json", ".yaml"):
-            candidate = guardrail_dir / f"{guardrail_dir.name}{suffix}"
-            if candidate.is_file():
-                target_file = candidate
-                gcfg = _load_structured(candidate, candidate.read_text())
-                break
+        gcfg, target_file = context.get_resource_config(
+            "guardrails", guardrail_dir
+        )
         if gcfg is None or target_file is None:
             return []
 

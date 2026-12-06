@@ -19,7 +19,11 @@ from pathlib import Path
 
 from cxas_scrapi.utils.lint_rules.structure import (
     AgentResourceReferences,
-    AppGuardrailReferences,
+    AgentToolReferences,
+    AppResourceReferences,
+    CallbackFileReferences,
+    ChildAgentReferences,
+    StrictAgentPathLayout,
     ToolFileReferences,
     ToolsetFileReferences,
 )
@@ -68,7 +72,7 @@ def test_s009_app_guardrail_and_global_instruction_valid(
     )
     app_json.write_text(content)
 
-    results = AppGuardrailReferences().check(
+    results = AppResourceReferences().check(
         app_json, content, _make_context(tmp_path)
     )
     assert results == []
@@ -76,7 +80,7 @@ def test_s009_app_guardrail_and_global_instruction_valid(
     # Null guardrails should not raise TypeError
     null_content = json.dumps({"displayName": "My App", "guardrails": None})
     assert (
-        AppGuardrailReferences().check(
+        AppResourceReferences().check(
             app_json, null_content, _make_context(tmp_path)
         )
         == []
@@ -98,7 +102,7 @@ def test_s009_app_missing_guardrail_and_global_instruction(
     )
     app_json.write_text(content)
 
-    results = AppGuardrailReferences().check(
+    results = AppResourceReferences().check(
         app_json, content, _make_context(tmp_path)
     )
     assert len(results) == 2
@@ -265,3 +269,208 @@ def test_structure_category_dispatches_s010_to_s013(tmp_path: Path) -> None:
     )
     rule_ids = {r.rule_id for r in report.results}
     assert "S010" in rule_ids
+
+
+def test_yaml_agent_null_list_keys_do_not_crash_structure_rules(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    agent_yaml = agent_dir / "root_agent.yaml"
+    agent_yaml.write_text(
+        "displayName: Root Agent\n"
+        "instruction: agents/root_agent/instruction.txt\n"
+        "tools:\n"
+        "toolsets:\n"
+        "childAgents:\n"
+        "guardrails:\n"
+        "beforeAgentCallbacks:\n",
+        encoding="utf-8",
+    )
+    instruction = agent_dir / "instruction.txt"
+    instruction.write_text("Greet the caller.\n", encoding="utf-8")
+
+    ctx = _make_context(tmp_path)
+    yaml_content = agent_yaml.read_text(encoding="utf-8")
+    inst_content = instruction.read_text(encoding="utf-8")
+
+    assert AgentToolReferences().check(instruction, inst_content, ctx) == []
+    assert CallbackFileReferences().check(agent_yaml, yaml_content, ctx) == []
+    assert ChildAgentReferences().check(agent_yaml, yaml_content, ctx) == []
+    assert StrictAgentPathLayout().check(agent_yaml, yaml_content, ctx) == []
+    assert AgentResourceReferences().check(agent_yaml, yaml_content, ctx) == []
+
+
+def test_app_resource_references_ignores_non_list_guardrails(
+    tmp_path: Path,
+) -> None:
+    app_yaml = tmp_path / "app.yaml"
+    app_yaml.write_text(
+        "displayName: Demo\nguardrails: 456\n", encoding="utf-8"
+    )
+    ctx = _make_context(tmp_path)
+    assert (
+        AppResourceReferences().check(
+            app_yaml, app_yaml.read_text(encoding="utf-8"), ctx
+        )
+        == []
+    )
+
+
+def test_child_agent_references_ignores_non_string_entries(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    agent_yaml = agent_dir / "root_agent.yaml"
+    agent_yaml.write_text(
+        "displayName: Root Agent\nchildAgents:\n  - {bad: entry}\n",
+        encoding="utf-8",
+    )
+    ctx = _make_context(tmp_path)
+    assert (
+        ChildAgentReferences().check(
+            agent_yaml, agent_yaml.read_text(encoding="utf-8"), ctx
+        )
+        == []
+    )
+
+
+def _write_flat_schema_layout(app_root: Path) -> None:
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root_agent"})
+    )
+    agent_dir = app_root / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "instruction": "agents/root_agent/instruction.txt",
+                "tools": ["search", "other"],
+            }
+        )
+    )
+    (agent_dir / "instruction.txt").write_text("Help the user.\n")
+    (app_root / "tools" / "search").mkdir(parents=True)
+    (app_root / "tools" / "api.yaml").write_text(
+        "openapi: 3.0.0\ninfo:\n  title: Shared\npaths: {}\n"
+    )
+    (app_root / "tools" / "search" / "search.json").write_text(
+        json.dumps(
+            {
+                "displayName": "search",
+                "openApiTool": {
+                    "url": "https://search.example.com",
+                    "openApiSchema": "tools/api.yaml",
+                },
+            }
+        )
+    )
+    (app_root / "tools" / "other.yaml").write_text(
+        "displayName: other\nopenApiTool:\n  url: https://o.example.com\n"
+    )
+    (app_root / "toolsets").mkdir()
+    (app_root / "toolsets" / "crm.json").write_text(
+        json.dumps({"swagger": "2.0", "info": {"title": "CRM"}, "paths": {}})
+    )
+
+
+def test_s020_flags_flat_openapi_schema_in_resource_dirs_via_run_rules(
+    tmp_path: Path,
+) -> None:
+    _write_flat_schema_layout(tmp_path)
+    registry = build_registry()
+    config = LintConfig()
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    context = build_context(tmp_path, config, discovery)
+    report = LintReport()
+
+    run_rules(registry, config, context, discovery, report)
+
+    s020 = sorted(
+        (Path(r.file).name, r.message, r.fix_suggestion)
+        for r in report.results
+        if r.rule_id == "S020"
+    )
+    assert [name for name, _, _ in s020] == ["api.yaml", "crm.json"]
+    for _, message, fix in s020:
+        assert "OpenAPI schema" in message
+        assert (
+            "schemas/" if "'tools/" in message else "toolsets/<toolset_name>/"
+        ) in fix
+        assert "openApiSchema" in fix
+    api_rules = {
+        r.rule_id for r in report.results if Path(r.file).name == "api.yaml"
+    }
+    assert api_rules == {"S020"}
+    assert not any(
+        r.rule_id == "S020" and Path(r.file).name == "other.yaml"
+        for r in report.results
+    )
+
+
+def _run_structure_rules(app_root: Path) -> LintReport:
+    registry = build_registry()
+    config = LintConfig()
+    discovery = Discovery(app_root, app_root / "evals")
+    context = build_context(app_root, config, discovery)
+    report = LintReport()
+    run_rules(registry, config, context, discovery, report)
+    return report
+
+
+def test_s020_fix_for_toolset_schema_points_inside_toolset_dir(
+    tmp_path: Path,
+) -> None:
+    """S013 requires toolset schemas under ``toolsets/<name>/``; the S020
+    fix for a flat ``toolsets/`` schema must not steer users to ``schemas/``,
+    which S013 rejects."""
+    (tmp_path / "app.json").write_text(json.dumps({"displayName": "App"}))
+    toolset_dir = tmp_path / "toolsets" / "orders"
+    toolset_dir.mkdir(parents=True)
+    (tmp_path / "toolsets" / "api.yaml").write_text(
+        "openapi: 3.0.0\ninfo:\n  title: Orders\npaths: {}\n"
+    )
+    (toolset_dir / "orders.json").write_text(
+        json.dumps(
+            {
+                "displayName": "orders",
+                "openApiToolset": {
+                    "url": "https://orders.example.com",
+                    "openApiSchema": "toolsets/api.yaml",
+                },
+            }
+        )
+    )
+
+    report = _run_structure_rules(tmp_path)
+
+    s013 = [r for r in report.results if r.rule_id == "S013"]
+    s020 = [r for r in report.results if r.rule_id == "S020"]
+    assert len(s013) == 1
+    assert len(s020) == 1
+    assert "toolsets/orders/" in s013[0].message
+    assert "toolsets/orders/" in (s020[0].fix_suggestion or "")
+    assert "schemas/" not in (s020[0].fix_suggestion or "")
+
+
+def test_s020_ignores_non_config_extensions_in_tools_dir(
+    tmp_path: Path,
+) -> None:
+    """Files that are not ``.json``/``.yaml``/``.yml`` are never resources
+    (``iter_category_manifests``, ``Discovery``, build pruning all skip them),
+    so S020 must not flag them."""
+    (tmp_path / "app.json").write_text(json.dumps({"displayName": "App"}))
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "api.yaml.bak").write_text(json.dumps({"openapi": "3.0.0"}))
+    (tools / "openapi.txt").write_text(json.dumps({"swagger": "2.0"}))
+    (tools / "get_order").mkdir()
+    (tools / "get_order" / "get_order.json").write_text(
+        json.dumps({"displayName": "get_order"})
+    )
+
+    report = _run_structure_rules(tmp_path)
+
+    assert [r.file for r in report.results if r.rule_id == "S020"] == []

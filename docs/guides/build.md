@@ -254,3 +254,7 @@ embedding one, for apps that ship `python_lib/` through CES `pythonEnvFiles`.
 The `pythonEnvFiles/` directory is maintained by hand (the generator was
 intentionally removed), and the build fails when an entrypoint imports
 `python_lib` but no `pythonEnvFiles/` directory exists.
+
+The matching `C025` (`shared-python-bundle-integrity`) lint rule re-checks
+built apps for missing, stale, or malformed bundle blocks and is gated behind
+`CXAS_EXPERIMENTAL_PROFILES=1`.
