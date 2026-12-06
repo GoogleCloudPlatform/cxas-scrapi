@@ -331,7 +331,10 @@ def test_gated_behind_experimental_profiles_flag(
     assert "not valid Python" in rep.results[0].message
 
 
-def test_sample_support_agent_clean_with_c025_registered() -> None:
+def test_sample_support_agent_clean_with_c025_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
     repo_root = Path(__file__).resolve().parents[3]
     template_root = (
         repo_root

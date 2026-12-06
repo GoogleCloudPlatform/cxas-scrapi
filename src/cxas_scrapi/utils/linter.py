@@ -39,6 +39,7 @@ import yaml
 
 from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 from cxas_scrapi.utils.lint_context import (
+    CES_PLATFORM_SYSTEM_TOOLS,
     RESOURCE_CATEGORIES,
     LintContext,
     ToolsetResolution,
@@ -56,6 +57,7 @@ from cxas_scrapi.utils.lint_discovery import Discovery
 from cxas_scrapi.utils.yaml_utils import load_config_dict
 
 __all__ = [
+    "CES_PLATFORM_SYSTEM_TOOLS",
     "SINGLE_RESOURCE_RULES",
     "Discovery",
     "LintConfig",
@@ -310,9 +312,18 @@ def rule(
     return decorator
 
 
+def _is_rule_active(rule_obj: Rule) -> bool:
+    """Return True when a rule is active under current feature flags."""
+    return not rule_obj.experimental or is_profiles_enabled()
+
+
 def get_registered_rules() -> dict[str, list[Rule]]:
-    """Return all auto-registered rules, keyed by category."""
-    return dict(_RULE_REGISTRY)
+    """Return all active auto-registered rules, keyed by category."""
+    return {
+        cat: active
+        for cat, rules in _RULE_REGISTRY.items()
+        if (active := [r for r in rules if _is_rule_active(r)])
+    }
 
 
 def reset_registry() -> None:
@@ -345,12 +356,18 @@ class RuleRegistry:
 
     def get(self, rule_id: str) -> Rule | None:
         for (rid, _cat), r in self._rules.items():
-            if rid == rule_id:
+            if rid == rule_id and _is_rule_active(r):
                 return r
         return None
 
     def all_rules(self) -> list[Rule]:
-        return sorted(self._rules.values(), key=lambda r: (r.id, r.category))
+        return [
+            r
+            for r in sorted(
+                self._rules.values(), key=lambda r: (r.id, r.category)
+            )
+            if _is_rule_active(r)
+        ]
 
     def rules_for_category(self, category: str) -> list[Rule]:
         return [r for r in self.all_rules() if r.category == category]
@@ -384,8 +401,6 @@ class RuleRegistry:
             rules = [r for r in self.all_rules() if r.models]
         else:
             rules = self.all_rules()
-        if not is_profiles_enabled():
-            rules = [r for r in rules if not r.experimental]
 
         for r in rules:
             if r.category != current_cat:
@@ -500,6 +515,9 @@ def build_registry() -> RuleRegistry:
     """
     import cxas_scrapi.utils.lint_rules  # noqa: F401,PLC0415
 
+    if is_profiles_enabled():
+        import cxas_scrapi.utils.lint_rules.polymorphic  # noqa: F401,PLC0415
+
     registry = RuleRegistry()
     for _category, rules in get_registered_rules().items():
         registry.register_all(rules)
@@ -607,7 +625,7 @@ def _should_run(
     specific_rules: set[str] | None,
     model_only: bool,
 ) -> bool:
-    if rule_obj.experimental and not is_profiles_enabled():
+    if not _is_rule_active(rule_obj):
         return False
     if specific_rules and rule_obj.id not in specific_rules:
         return False

@@ -47,6 +47,7 @@ from cxas_scrapi.utils.yaml_utils import (
 )
 
 __all__ = [
+    "CES_PLATFORM_SYSTEM_TOOLS",
     "RESOURCE_CATEGORIES",
     "LintContext",
     "ToolsetResolution",
@@ -69,6 +70,12 @@ RESOURCE_CATEGORIES: tuple[str, ...] = (
     "tools",
     "toolsets",
     "guardrails",
+)
+# CES built-in system tools: referenced by name in an agent's ``tools`` list,
+# with no ``tools/<name>/`` directory in the export (CES exports them the same
+# way). Single source of truth for lint's known-tool checks (A005, S002, P004).
+CES_PLATFORM_SYSTEM_TOOLS: frozenset[str] = frozenset(
+    {"end_session", "customize_response"}
 )
 _VAR_DECL_KEYS = ("variableDeclarations", "variable_declarations")
 _PREDEFINED_VAR_DECL_KEYS = (
@@ -373,7 +380,7 @@ class LintContext:
     all_tool_names: set = field(default_factory=set)
     all_tool_dirs: dict = field(default_factory=dict)
     platform_tools: set = field(
-        default_factory=lambda: {"end_session", "customize_response"}
+        default_factory=lambda: set(CES_PLATFORM_SYSTEM_TOOLS)
     )
     options: dict = field(default_factory=dict)
     bypass_tool_prefixes: set = field(default_factory=set)
@@ -385,6 +392,17 @@ class LintContext:
     app_config: dict[str, typing.Any] | None = None
     variable_schema: dict[str, dict[str, typing.Any]] | None = None
     resource_manifests: dict[str, ManifestMap] = field(default_factory=dict)
+    # Profile-Based Build context for polymorphic rules (P001-P005). Profile and
+    # channel default to the built bundle's deployments/*.yaml written by
+    # `cxas build`; manifests_dir points at the build manifests root.
+    manifests_dir: Path | None = None
+    profile_id: str | None = None
+    channel: str | None = None
+    # Cached (cache_key, resolved_tuple) populated once by polymorphic context
+    # resolution so CLI preflight, P001, and P004 do not re-parse manifests.
+    resolved_profile_context: tuple[typing.Any, typing.Any] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def all_known_tools(self) -> set:
