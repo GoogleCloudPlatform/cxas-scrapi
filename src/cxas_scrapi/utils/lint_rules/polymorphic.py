@@ -18,7 +18,8 @@ These rules validate apps built by ``cxas build --core-dir/--manifests-dir``.
 P001 and P004 use build profile context: profile and channel are read from the
 bundle's ``deployments/*.yaml`` (emitted by ``cxas build``) unless given via
 ``cxas lint --profile/--channel``; manifests come from ``--manifests-dir``, or
-``<app>/manifests`` / ``<project>/manifests`` when present. Without profile
+``<app>/manifests`` / ``<project>/manifests`` / the nearest ancestor
+``manifests/`` of a built bundle when present. Without profile
 context (and when no explicit ``--manifests-dir`` / ``--profile`` /
 ``--channel`` was supplied), those two rules are skipped cleanly.
 """
@@ -225,6 +226,7 @@ def _load_context_manifests(
     app_root: Path,
     *,
     has_explicit_target: bool,
+    search_ancestors: bool = False,
 ) -> tuple[Manifests | None, str | None]:
     if context.manifests_dir is not None:
         manifests_dir = Path(context.manifests_dir)
@@ -238,10 +240,18 @@ def _load_context_manifests(
                 f"Failed to load manifests from '{manifests_dir}': {exc}",
             )
 
-    auto_candidates = (
+    auto_candidates = [
         app_root / "manifests",
         context.project_root / "manifests",
-    )
+    ]
+    if search_ancestors:
+        # `cxas build --out dist/ --all` writes dist/<profile>/<channel>/, so
+        # the project's manifests/ normally sits a few levels above the bundle.
+        auto_candidates.extend(
+            parent / "manifests"
+            for parent in app_root.resolve().parents
+            if (parent / "manifests" / "profiles").is_dir()
+        )
     manifests_dir = next((c for c in auto_candidates if c.is_dir()), None)
     if manifests_dir is None:
         err = (
@@ -293,6 +303,7 @@ def _resolve_profile_context_uncached(
         context,
         app_root,
         has_explicit_target=bool(explicit_profile or explicit_channel),
+        search_ancestors=dep_profile is not None,
     )
     if manifests is None:
         return None, profile, channel, load_err
