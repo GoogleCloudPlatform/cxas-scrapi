@@ -16,20 +16,18 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
-import yaml
-
-from cxas_scrapi.utils.app_workspace import (
-    discover_deployment_files,
-    is_voice_app,
+from lint_test_helpers import (
+    make_lint_context,
+    write_json,
+    write_yaml,
 )
+
 from cxas_scrapi.utils.env_vars import (
     collect_tool_and_toolset_env_var_placeholders,
     resolve_tool_and_toolset_env_vars_in_dir,
@@ -43,41 +41,16 @@ from cxas_scrapi.utils.lint_rules.tools import (
 from cxas_scrapi.utils.linter import (
     Discovery,
     LintConfig,
-    LintContext,
     LintReport,
     Severity,
     build_context,
     build_registry,
     run_rules,
 )
-
-
-def _write_json(path: Path, data: dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return path
-
-
-def _write_yaml(path: Path, data: dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-    return path
-
-
-def _ctx(
-    app_root: Path,
-    *,
-    options: dict[str, Any] | None = None,
-    env_file: Path | None = None,
-) -> LintContext:
-    return LintContext(
-        project_root=app_root,
-        app_dir=app_root,
-        evals_dir=app_root / "evals",
-        app_root=app_root,
-        options=options or {},
-        env_file=env_file,
-    )
+from cxas_scrapi.utils.voice_detection import (
+    discover_deployment_files,
+    is_voice_app,
+)
 
 
 def _run_specific(
@@ -103,15 +76,15 @@ def test_discover_deployment_files_finds_yml_and_skips_symlinks(
     outside = tmp_path / "outside.yml"
     outside.write_text("channel: VOICE_TELEPHONY\n", encoding="utf-8")
     app = tmp_path / "app"
-    _write_json(app / "app.json", {"displayName": "app", "rootAgent": "root"})
-    _write_yaml(
+    write_json(app / "app.json", {"displayName": "app", "rootAgent": "root"})
+    write_yaml(
         app / "deployments" / "web.yml",
         {"channel": "WEB"},
     )
     os.symlink(outside, app / "deployments" / "escape.yml")
 
-    ctx = _ctx(app)
-    found = discover_deployment_files(app, ctx)
+    ctx = make_lint_context(app)
+    found = discover_deployment_files(app)
     assert found == [app / "deployments" / "web.yml"]
     assert is_voice_app(ctx) is False
 
@@ -122,10 +95,10 @@ def test_discover_deployment_files_finds_yml_and_skips_symlinks(
 def test_t020_dangling_env_entries_and_valid_resource_matches(
     tmp_path: Path,
 ) -> None:
-    app_json = _write_json(
+    app_json = write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "billing_api" / "billing_api.json",
         {
             "displayName": "Billing API",
@@ -135,7 +108,7 @@ def test_t020_dangling_env_entries_and_valid_resource_matches(
             },
         },
     )
-    _write_yaml(
+    write_yaml(
         tmp_path / "toolsets" / "crm_ts" / "crm_ts.yaml",
         {
             "displayName": "CRM Toolset",
@@ -145,7 +118,7 @@ def test_t020_dangling_env_entries_and_valid_resource_matches(
 
     # 1. Missing default environment.json while $env_var placeholders exist -> 1 WARNING
     missing_env_res = ToolToolsetEnvVarParity().check(
-        app_json, "", _ctx(tmp_path)
+        app_json, "", make_lint_context(tmp_path)
     )
     assert len(missing_env_res) == 1
     assert missing_env_res[0].severity == Severity.WARNING
@@ -153,7 +126,7 @@ def test_t020_dangling_env_entries_and_valid_resource_matches(
     assert "2 placeholder(s)" in missing_env_res[0].message
 
     # 2. Dangling tool & toolset keys emit WARNINGs on environment.json
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {
             "tools": {
@@ -174,7 +147,7 @@ def test_t020_dangling_env_entries_and_valid_resource_matches(
     assert any("stale_ts" in r.message for r in rep.results)
 
     # 3. Valid matches by dir name, displayName, and CES resource path -> 0 findings
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {
             "tools": {
@@ -199,14 +172,14 @@ def test_t020_dangling_env_entries_and_valid_resource_matches(
 def test_t020_env_file_override_and_corrupt_env_ignored_cleanly(
     tmp_path: Path,
 ) -> None:
-    app_json = _write_json(
+    app_json = write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "api_tool" / "api_tool.json",
         {"displayName": "api_tool", "openApiTool": {"url": "$env_var"}},
     )
-    custom_env = _write_json(
+    custom_env = write_json(
         tmp_path / "custom_env.json",
         {
             "tools": {
@@ -216,7 +189,7 @@ def test_t020_env_file_override_and_corrupt_env_ignored_cleanly(
         },
     )
     res = ToolToolsetEnvVarParity().check(
-        app_json, "", _ctx(tmp_path, env_file=custom_env)
+        app_json, "", make_lint_context(tmp_path, env_file=custom_env)
     )
     assert len(res) == 1
     assert res[0].severity == Severity.WARNING
@@ -225,11 +198,18 @@ def test_t020_env_file_override_and_corrupt_env_ignored_cleanly(
 
     # Corrupt JSON and non-dict environment.json are ignored cleanly
     (tmp_path / "environment.json").write_text("{bad json", encoding="utf-8")
-    assert ToolToolsetEnvVarParity().check(app_json, "", _ctx(tmp_path)) == []
+    assert (
+        ToolToolsetEnvVarParity().check(
+            app_json, "", make_lint_context(tmp_path)
+        )
+        == []
+    )
     (tmp_path / "list_env.json").write_text("[]", encoding="utf-8")
     assert (
         ToolToolsetEnvVarParity().check(
-            app_json, "", _ctx(tmp_path, env_file=tmp_path / "list_env.json")
+            app_json,
+            "",
+            make_lint_context(tmp_path, env_file=tmp_path / "list_env.json"),
         )
         == []
     )
@@ -239,10 +219,10 @@ def test_a018_and_t020_complement_without_duplicate_errors(
     tmp_path: Path,
 ) -> None:
     """A018 flags missing $env_var keys (ERROR); T020 flags stale keys (WARNING)."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "active_api" / "active_api.json",
         {
             "displayName": "active_api",
@@ -252,7 +232,7 @@ def test_a018_and_t020_complement_without_duplicate_errors(
             },
         },
     )
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {
             "tools": {
@@ -278,7 +258,7 @@ def test_t020_yaml_env_file_mixed_non_string_keys_no_crash(
     tmp_path: Path,
 ) -> None:
     """T020 must not raise TypeError sorting mixed YAML env keys."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
     env_yaml = tmp_path / "env.yaml"
@@ -299,10 +279,10 @@ def test_t020_accepts_tool_subobject_name_keys_like_a018(
     tmp_path: Path,
 ) -> None:
     """T020 must match tool sub-object .name keys accepted by A018."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "api_v1" / "api_v1.json",
         {
             "openApiTool": {
@@ -312,7 +292,7 @@ def test_t020_accepts_tool_subobject_name_keys_like_a018(
             },
         },
     )
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {
             "tools": {
@@ -330,14 +310,14 @@ def test_a018_discovers_default_location_openapi_schema_placeholder(
     tmp_path: Path,
 ) -> None:
     """A018 detects $env_var in default open_api_tool/open_api_schema.yaml."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "a" / "a.json",
         {"displayName": "a", "openApiTool": {}},
     )
-    _write_yaml(
+    write_yaml(
         tmp_path / "tools" / "a" / "open_api_tool" / "open_api_schema.yaml",
         {
             "openapi": "3.0.0",
@@ -349,7 +329,7 @@ def test_a018_discovers_default_location_openapi_schema_placeholder(
             },
         },
     )
-    _write_json(tmp_path / "environment.json", {})
+    write_json(tmp_path / "environment.json", {})
     rep = _run_specific(tmp_path, {"A018"})
     assert len(rep.results) == 1
     assert rep.results[0].rule_id == "A018"
@@ -362,10 +342,10 @@ def test_env_vars_keeps_and_resolves_both_manifest_url_and_schema_placeholders(
     """When both a.json openApiTool.url and open_api_schema.yaml use $env_var,
     both placeholders are kept and rewritten without leaving $env_var behind.
     """
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    tool_json = _write_json(
+    tool_json = write_json(
         tmp_path / "tools" / "a" / "a.json",
         {
             "displayName": "a",
@@ -375,7 +355,7 @@ def test_env_vars_keeps_and_resolves_both_manifest_url_and_schema_placeholders(
             },
         },
     )
-    schema_yaml = _write_yaml(
+    schema_yaml = write_yaml(
         tmp_path / "tools" / "a" / "open_api_tool" / "open_api_schema.yaml",
         {
             "openapi": "3.0.0",
@@ -387,7 +367,7 @@ def test_env_vars_keeps_and_resolves_both_manifest_url_and_schema_placeholders(
             },
         },
     )
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {"tools": {"a": {"openApiTool": {"url": "https://prod.example.com"}}}},
     )
@@ -411,10 +391,10 @@ def test_env_vars_explicit_schema_blocks_stale_default_schema_fallback(
     """When openApiSchema is explicitly set without $env_var, stale default
     open_api_schema.yaml with $env_var must be ignored and left untouched.
     """
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "a" / "a.json",
         {
             "displayName": "a",
@@ -423,7 +403,7 @@ def test_env_vars_explicit_schema_blocks_stale_default_schema_fallback(
             },
         },
     )
-    _write_yaml(
+    write_yaml(
         tmp_path / "tools" / "a" / "open_api_tool" / "current.yaml",
         {
             "openapi": "3.0.0",
@@ -435,7 +415,7 @@ def test_env_vars_explicit_schema_blocks_stale_default_schema_fallback(
             },
         },
     )
-    stale_schema = _write_yaml(
+    stale_schema = write_yaml(
         tmp_path / "tools" / "a" / "open_api_tool" / "open_api_schema.yaml",
         {
             "openapi": "3.0.0",
@@ -446,7 +426,7 @@ def test_env_vars_explicit_schema_blocks_stale_default_schema_fallback(
         },
     )
     stale_before = stale_schema.read_text(encoding="utf-8")
-    _write_json(tmp_path / "environment.json", {})
+    write_json(tmp_path / "environment.json", {})
 
     assert collect_tool_and_toolset_env_var_placeholders(tmp_path) == []
     assert _run_specific(tmp_path, {"A018"}).results == []
@@ -458,10 +438,10 @@ def test_shared_openapi_schema_conflicting_urls_rejected_before_writes(
     tmp_path: Path,
 ) -> None:
     """Conflicting URLs on a shared OpenAPI schema fail A018 and abort writes."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    shared = _write_yaml(
+    shared = write_yaml(
         tmp_path / "schemas" / "shared.yaml",
         {
             "openapi": "3.0.0",
@@ -473,7 +453,7 @@ def test_shared_openapi_schema_conflicting_urls_rejected_before_writes(
             },
         },
     )
-    tool_a = _write_json(
+    tool_a = write_json(
         tmp_path / "tools" / "tool_a" / "tool_a.json",
         {
             "displayName": "tool_a",
@@ -483,7 +463,7 @@ def test_shared_openapi_schema_conflicting_urls_rejected_before_writes(
             },
         },
     )
-    tool_b = _write_json(
+    tool_b = write_json(
         tmp_path / "tools" / "tool_b" / "tool_b.json",
         {
             "displayName": "tool_b",
@@ -493,7 +473,7 @@ def test_shared_openapi_schema_conflicting_urls_rejected_before_writes(
             },
         },
     )
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {
             "tools": {
@@ -524,10 +504,10 @@ def test_shared_openapi_schema_identical_urls_resolved_cleanly(
     tmp_path: Path,
 ) -> None:
     """Identical URLs on a shared OpenAPI schema pass A018 and resolve cleanly."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    shared = _write_yaml(
+    shared = write_yaml(
         tmp_path / "schemas" / "shared.yaml",
         {
             "openapi": "3.0.0",
@@ -539,7 +519,7 @@ def test_shared_openapi_schema_identical_urls_resolved_cleanly(
             },
         },
     )
-    tool_a = _write_json(
+    tool_a = write_json(
         tmp_path / "tools" / "tool_a" / "tool_a.json",
         {
             "displayName": "tool_a",
@@ -549,7 +529,7 @@ def test_shared_openapi_schema_identical_urls_resolved_cleanly(
             },
         },
     )
-    tool_b = _write_json(
+    tool_b = write_json(
         tmp_path / "tools" / "tool_b" / "tool_b.json",
         {
             "displayName": "tool_b",
@@ -559,7 +539,7 @@ def test_shared_openapi_schema_identical_urls_resolved_cleanly(
             },
         },
     )
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {
             "tools": {
@@ -581,17 +561,17 @@ def test_a018_snake_case_manifest_and_default_schema_emits_single_error(
     tmp_path: Path,
 ) -> None:
     """Snake-case open_api_tool.url + default open_api_schema.yaml emits 1 A018 error."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_yaml(
+    write_yaml(
         tmp_path / "tools" / "a" / "a.yaml",
         {
             "display_name": "a",
             "open_api_tool": {"url": "$env_var"},
         },
     )
-    _write_yaml(
+    write_yaml(
         tmp_path / "tools" / "a" / "open_api_tool" / "open_api_schema.yaml",
         {
             "openapi": "3.0.0",
@@ -603,7 +583,7 @@ def test_a018_snake_case_manifest_and_default_schema_emits_single_error(
             },
         },
     )
-    _write_json(tmp_path / "environment.json", {})
+    write_json(tmp_path / "environment.json", {})
 
     rep = _run_specific(tmp_path, {"A018"})
     assert len(rep.results) == 1
@@ -615,18 +595,18 @@ def test_t020_missing_default_env_warns_once_and_missing_env_file_no_duplicate(
     tmp_path: Path,
 ) -> None:
     """Missing environment.json warns once; missing --env-file is A018-only."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "t1" / "t1.json",
         {"displayName": "t1", "openApiTool": {"url": "$env_var"}},
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "t2" / "t2.json",
         {"displayName": "t2", "openApiTool": {"url": "$env_var"}},
     )
-    _write_json(
+    write_json(
         tmp_path / "toolsets" / "ts1" / "ts1.json",
         {"displayName": "ts1", "openApiToolset": {"url": "$env_var"}},
     )
@@ -659,10 +639,10 @@ def test_t020_case_sensitive_matching_aligned_with_a018(
     tmp_path: Path,
 ) -> None:
     """Mismatched casing triggers A018 ERROR (missing) and T020 WARNING (unused)."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "tools" / "GetStock" / "GetStock.json",
         {
             "displayName": "GetStock",
@@ -672,7 +652,7 @@ def test_t020_case_sensitive_matching_aligned_with_a018(
             },
         },
     )
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {
             "tools": {
@@ -699,10 +679,10 @@ def test_t020_case_sensitive_matching_aligned_with_a018(
 
 
 def test_t021_openapi_schema_valid_and_invalid_cases(tmp_path: Path) -> None:
-    app_json = _write_json(tmp_path / "app.json", {"displayName": "app"})
+    app_json = write_json(tmp_path / "app.json", {"displayName": "app"})
 
     # Valid tool schema with $env_var and template URL
-    _write_yaml(
+    write_yaml(
         tmp_path
         / "tools"
         / "good_api"
@@ -720,7 +700,10 @@ def test_t021_openapi_schema_valid_and_invalid_cases(tmp_path: Path) -> None:
             },
         },
     )
-    assert OpenApiSchemaValidity().check(app_json, "", _ctx(tmp_path)) == []
+    assert (
+        OpenApiSchemaValidity().check(app_json, "", make_lint_context(tmp_path))
+        == []
+    )
 
     # Invalid YAML syntax
     bad_yaml = (
@@ -734,7 +717,7 @@ def test_t021_openapi_schema_valid_and_invalid_cases(tmp_path: Path) -> None:
     bad_yaml.write_text("paths: [\n  unclosed", encoding="utf-8")
 
     # Empty paths + invalid server URLs in toolset schema
-    _write_yaml(
+    write_yaml(
         tmp_path
         / "toolsets"
         / "bad_ts"
@@ -769,7 +752,9 @@ def test_t021_openapi_schema_valid_and_invalid_cases(tmp_path: Path) -> None:
     sym_dir.mkdir(parents=True)
     os.symlink(outside, sym_dir / "open_api_schema.yaml")
 
-    results = OpenApiSchemaValidity().check(app_json, "", _ctx(tmp_path))
+    results = OpenApiSchemaValidity().check(
+        app_json, "", make_lint_context(tmp_path)
+    )
     files = {r.file for r in results}
     assert "tools/bad_yaml/open_api_tool/open_api_schema.yaml" in files
     assert "tools/bad_utf8/open_api_tool/open_api_schema.yaml" in files
@@ -791,7 +776,7 @@ def test_a019_language_settings_and_voice_tts_parity(tmp_path: Path) -> None:
     # 1. defaultLanguageCode not in supportedLanguageCodes -> ERROR
     # 2. multiple supported languages with enableMultilingualSupport: false -> WARNING
     # 3. voice app missing TTS entry for de-DE (case-insensitive en-us passes) -> WARNING
-    app_yaml = _write_yaml(
+    app_yaml = write_yaml(
         tmp_path / "app.yaml",
         {
             "name": "voice_app",
@@ -820,7 +805,7 @@ def test_a019_language_settings_and_voice_tts_parity(tmp_path: Path) -> None:
     assert not any("Voice app language 'en-US'" in w.message for w in warnings)
 
     # Clean voice YAML app -> 0 findings
-    _write_yaml(
+    write_yaml(
         app_yaml,
         {
             "name": "voice_app",
@@ -841,7 +826,7 @@ def test_a019_language_settings_and_voice_tts_parity(tmp_path: Path) -> None:
     )
     assert (
         VoiceLanguageTtsParity().check(
-            app_yaml, app_yaml.read_text("utf-8"), _ctx(tmp_path)
+            app_yaml, app_yaml.read_text("utf-8"), make_lint_context(tmp_path)
         )
         == []
     )
@@ -851,10 +836,10 @@ def test_a019_language_settings_and_voice_tts_parity(tmp_path: Path) -> None:
 
 
 def test_s018_self_transfer_and_orphaned_agent_target(tmp_path: Path) -> None:
-    app_json = _write_json(
+    app_json = write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root_agent"}
     )
-    _write_json(
+    write_json(
         tmp_path / "agents" / "root_agent" / "root_agent.json",
         {
             "displayName": "Root Desk",
@@ -868,19 +853,21 @@ def test_s018_self_transfer_and_orphaned_agent_target(tmp_path: Path) -> None:
         "Legacy fallback: {@AGENT: Orphan Helper}.\n",
         encoding="utf-8",
     )
-    _write_json(
+    write_json(
         tmp_path / "agents" / "billing" / "billing.json",
         {"displayName": "Billing"},
     )
     (tmp_path / "agents" / "billing" / "instruction.txt").write_text(
         "Return to {@AGENT: root_agent}.\n", encoding="utf-8"
     )
-    _write_json(
+    write_json(
         tmp_path / "agents" / "orphan_agent" / "orphan_agent.json",
         {"displayName": "Orphan Helper"},
     )
 
-    results = AgentRefSelfOrOrphan().check(app_json, "", _ctx(tmp_path))
+    results = AgentRefSelfOrOrphan().check(
+        app_json, "", make_lint_context(tmp_path)
+    )
     assert len(results) == 2
     assert all(
         r.rule_id == "S018" and r.severity == Severity.WARNING for r in results
@@ -956,7 +943,7 @@ def test_self_steering_sample_agent_zero_new_rule_findings() -> None:
 def test_category_dispatch_and_cxaslint_severity_overrides(
     tmp_path: Path,
 ) -> None:
-    _write_json(
+    write_json(
         tmp_path / "app.json",
         {
             "displayName": "app",
@@ -967,13 +954,13 @@ def test_category_dispatch_and_cxaslint_severity_overrides(
             },
         },
     )
-    _write_json(
+    write_json(
         tmp_path / "agents" / "root" / "root.json", {"displayName": "root"}
     )
     (tmp_path / "agents" / "root" / "instruction.txt").write_text(
         "Loop {@AGENT: root}.\n", encoding="utf-8"
     )
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {"tools": {"stale_api": {"url": "https://old.example.com"}}},
     )
@@ -1005,12 +992,12 @@ def test_category_dispatch_and_cxaslint_severity_overrides(
 def test_t021_uppercase_scheme_path_traversal_and_malformed_shapes(
     tmp_path: Path,
 ) -> None:
-    outside = _write_yaml(tmp_path / "outside.yaml", {"bad": True})
+    outside = write_yaml(tmp_path / "outside.yaml", {"bad": True})
     app = tmp_path / "app"
-    app_json = _write_json(app / "app.json", {"displayName": "app"})
+    app_json = write_json(app / "app.json", {"displayName": "app"})
 
     # Uppercase HTTPS:// accepted (RFC 3986)
-    _write_yaml(
+    write_yaml(
         app / "tools" / "upper" / "open_api_tool" / "open_api_schema.yaml",
         {
             "openapi": "3.0.0",
@@ -1019,29 +1006,32 @@ def test_t021_uppercase_scheme_path_traversal_and_malformed_shapes(
         },
     )
     # Path traversal openApiSchema ref must be ignored safely
-    _write_json(
+    write_json(
         app / "tools" / "escape" / "escape.json",
         {"openApiTool": {"openApiSchema": f"../{outside.name}"}},
     )
-    assert OpenApiSchemaValidity().check(app_json, "", _ctx(app)) == []
+    assert (
+        OpenApiSchemaValidity().check(app_json, "", make_lint_context(app))
+        == []
+    )
 
     # Non-mapping YAML, non-list servers, non-dict server item, malformed IPv6
     (app / "tools" / "list_doc" / "open_api_tool").mkdir(parents=True)
     (
         app / "tools" / "list_doc" / "open_api_tool" / "open_api_schema.yaml"
     ).write_text("- not-a-mapping\n", encoding="utf-8")
-    _write_yaml(
+    write_yaml(
         app / "tools" / "bad_srv" / "open_api_tool" / "open_api_schema.yaml",
         {"servers": "not-a-list", "paths": {"/x": {"get": {}}}},
     )
-    _write_yaml(
+    write_yaml(
         app / "tools" / "bad_item" / "open_api_tool" / "open_api_schema.yaml",
         {
             "servers": ["str-item", {"url": "https://[::1"}],
             "paths": {"/x": {"get": {}}},
         },
     )
-    res = OpenApiSchemaValidity().check(app_json, "", _ctx(app))
+    res = OpenApiSchemaValidity().check(app_json, "", make_lint_context(app))
     assert len(res) == 4
 
 
@@ -1050,7 +1040,7 @@ def test_a019_voice_missing_audio_empty_tts_and_digital_override(
 ) -> None:
     # Voice deployment omitting audioProcessingConfig uses platform defaults (0 warnings)
     app_a = tmp_path / "no_audio"
-    cfg_a = _write_json(
+    cfg_a = write_json(
         app_a / "app.json",
         {
             "displayName": "a",
@@ -1061,17 +1051,19 @@ def test_a019_voice_missing_audio_empty_tts_and_digital_override(
             },
         },
     )
-    _write_yaml(
+    write_yaml(
         app_a / "deployments" / "voice.yaml", {"channel": "VOICE_TELEPHONY"}
     )
     assert (
-        VoiceLanguageTtsParity().check(cfg_a, cfg_a.read_text(), _ctx(app_a))
+        VoiceLanguageTtsParity().check(
+            cfg_a, cfg_a.read_text(), make_lint_context(app_a)
+        )
         == []
     )
 
     # Null / empty {} TTS entries when audioProcessingConfig is present still warn
     app_b = tmp_path / "empty_tts"
-    cfg_b = _write_json(
+    cfg_b = write_json(
         app_b / "app.json",
         {
             "displayName": "b",
@@ -1085,22 +1077,24 @@ def test_a019_voice_missing_audio_empty_tts_and_digital_override(
             },
         },
     )
-    _write_yaml(
+    write_yaml(
         app_b / "deployments" / "voice.yml", {"channel": "VOICE_TELEPHONY"}
     )
     assert (
         len(
             VoiceLanguageTtsParity().check(
-                cfg_b, cfg_b.read_text(), _ctx(app_b)
+                cfg_b, cfg_b.read_text(), make_lint_context(app_b)
             )
         )
         == 2
     )
 
     # Digital deployment overrides retained audioProcessingConfig -> 0 warnings
-    _write_yaml(app_b / "deployments" / "voice.yml", {"channel": "WEB"})
+    write_yaml(app_b / "deployments" / "voice.yml", {"channel": "WEB"})
     assert (
-        VoiceLanguageTtsParity().check(cfg_b, cfg_b.read_text(), _ctx(app_b))
+        VoiceLanguageTtsParity().check(
+            cfg_b, cfg_b.read_text(), make_lint_context(app_b)
+        )
         == []
     )
 
@@ -1108,10 +1102,10 @@ def test_a019_voice_missing_audio_empty_tts_and_digital_override(
 def test_s018_inline_instruction_and_traversal_fallback(tmp_path: Path) -> None:
     (tmp_path / "secret.txt").write_text("{@AGENT: root}\n", encoding="utf-8")
     app = tmp_path / "app"
-    app_json = _write_json(
+    app_json = write_json(
         app / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         app / "agents" / "root" / "root.json",
         {
             "displayName": "root",
@@ -1119,11 +1113,11 @@ def test_s018_inline_instruction_and_traversal_fallback(tmp_path: Path) -> None:
             "childAgents": ["sub"],
         },
     )
-    _write_json(
+    write_json(
         app / "agents" / "sub" / "sub.json",
         {"displayName": "sub", "instruction": "../secret.txt"},
     )
-    res = AgentRefSelfOrOrphan().check(app_json, "", _ctx(app))
+    res = AgentRefSelfOrOrphan().check(app_json, "", make_lint_context(app))
     assert len(res) == 1
     assert res[0].rule_id == "S018"
     assert res[0].file == "agents/root/root.json"
@@ -1132,13 +1126,13 @@ def test_s018_inline_instruction_and_traversal_fallback(tmp_path: Path) -> None:
 
 def test_ignore_and_per_file_override_on_t020_and_t021(tmp_path: Path) -> None:
     """ignore/per_file work cleanly on environment.json (T020) and tools/** (T021)."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "agents" / "root" / "root.json", {"displayName": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "environment.json",
         {"tools": {"stale_api": {"url": "https://old.example.com"}}},
     )
@@ -1190,7 +1184,7 @@ def test_ignore_and_per_file_override_on_t020_and_t021(tmp_path: Path) -> None:
 
 def test_a019_default_language_case_insensitive_bcp47(tmp_path: Path) -> None:
     """defaultLanguageCode matching in supportedLanguageCodes is case-insensitive."""
-    app_json = _write_json(
+    app_json = write_json(
         tmp_path / "app.json",
         {
             "displayName": "app",
@@ -1202,7 +1196,9 @@ def test_a019_default_language_case_insensitive_bcp47(tmp_path: Path) -> None:
     )
     assert (
         VoiceLanguageTtsParity().check(
-            app_json, app_json.read_text(encoding="utf-8"), _ctx(tmp_path)
+            app_json,
+            app_json.read_text(encoding="utf-8"),
+            make_lint_context(tmp_path),
         )
         == []
     )
@@ -1245,11 +1241,11 @@ def test_cli_list_rules_exit_codes_and_sample_template(tmp_path: Path) -> None:
 
     # Cycle ERROR exits 1
     cyc = tmp_path / "cyc"
-    _write_json(
+    write_json(
         cyc / "app.json",
         {"name": "cyc", "displayName": "cyc", "rootAgent": "a"},
     )
-    _write_json(
+    write_json(
         cyc / "agents" / "a" / "a.json",
         {
             "displayName": "a",
@@ -1265,12 +1261,12 @@ def test_cli_list_rules_exit_codes_and_sample_template(tmp_path: Path) -> None:
 
     # Orphan WARNING-only exits 0
     orph = tmp_path / "orph"
-    _write_json(
+    write_json(
         orph / "app.json",
         {"name": "orph", "displayName": "orph", "rootAgent": "root"},
     )
     for name in ("root", "orphan"):
-        _write_json(
+        write_json(
             orph / "agents" / name / f"{name}.json",
             {
                 "displayName": name,
@@ -1304,10 +1300,10 @@ def test_t021_shared_openapi_schema_across_multiple_tools(
     tmp_path: Path,
 ) -> None:
     """Shared OpenAPI schema reports T021 once even when referenced by 2 tools."""
-    app_json = _write_json(
+    app_json = write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    shared_schema = _write_yaml(
+    shared_schema = write_yaml(
         tmp_path / "schemas" / "shared.yml",
         {
             "openapi": "3.0.0",
@@ -1316,7 +1312,7 @@ def test_t021_shared_openapi_schema_across_multiple_tools(
         },
     )
     for name in ("tool_a", "tool_b"):
-        _write_json(
+        write_json(
             tmp_path / "tools" / name / f"{name}.json",
             {
                 "displayName": name,
@@ -1326,7 +1322,9 @@ def test_t021_shared_openapi_schema_across_multiple_tools(
             },
         )
 
-    t021_res = OpenApiSchemaValidity().check(app_json, "", _ctx(tmp_path))
+    t021_res = OpenApiSchemaValidity().check(
+        app_json, "", make_lint_context(tmp_path)
+    )
     assert len(t021_res) == 1
     assert t021_res[0].file == "schemas/shared.yml"
 
@@ -1335,14 +1333,14 @@ def test_per_file_override_reenables_globally_off_cross_file_rule(
     tmp_path: Path,
 ) -> None:
     """per_file can re-enable an app_config rule globally disabled via rules."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "agents" / "root" / "root.json", {"displayName": "root"}
     )
     for subdir in ("critical", "other"):
-        _write_yaml(
+        write_yaml(
             tmp_path
             / "tools"
             / subdir
@@ -1373,14 +1371,14 @@ def test_app_target_ignore_and_per_file_on_app_json_do_not_suppress_other_paths(
     tmp_path: Path,
 ) -> None:
     """ignore/per_file on app.json must not suppress target='app' findings on tools/**."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
-    _write_json(
+    write_json(
         tmp_path / "agents" / "root" / "root.json", {"displayName": "root"}
     )
     for subdir in ("critical", "other"):
-        _write_yaml(
+        write_yaml(
             tmp_path
             / "tools"
             / subdir
@@ -1432,11 +1430,11 @@ def test_per_file_override_reenables_globally_off_non_target_cross_file_rule(
     tmp_path: Path,
 ) -> None:
     """per_file can re-enable non-target cross-file rules like I012."""
-    _write_json(
+    write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "foo"}
     )
     for name in ("foo", "bar"):
-        _write_json(
+        write_json(
             tmp_path / "agents" / name / f"{name}.json",
             {
                 "displayName": name,

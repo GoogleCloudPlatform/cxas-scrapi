@@ -18,10 +18,13 @@
 import json
 import sys
 import typing
+from pathlib import Path
 
 import pytest
 
 from cxas_scrapi.utils.linter import (
+    _REGISTERED_IDS,
+    _RULE_REGISTRY,
     Discovery,
     LintConfig,
     LintContext,
@@ -1219,9 +1222,6 @@ def test_lint_context_workspace_is_lazy_and_cached(
     tmp_path: typing.Any,
 ) -> None:
     """AppWorkspace performs no eager I/O on construction and caches scans."""
-    from pathlib import Path  # noqa: PLC0415
-    from unittest.mock import patch  # noqa: PLC0415
-
     # Dummy context with Path("/") must not touch disk on construction
     dummy = LintContext(
         project_root=Path("/"),
@@ -1232,9 +1232,8 @@ def test_lint_context_workspace_is_lazy_and_cached(
 
     _make_app(tmp_path, agents=["root_agent"], tools=["get_balance"])
     (tmp_path / "guardrails" / "safety").mkdir(parents=True)
-    (tmp_path / "guardrails" / "safety" / "safety.json").write_text(
-        json.dumps({"displayName": "safety"})
-    )
+    safety_json = tmp_path / "guardrails" / "safety" / "safety.json"
+    safety_json.write_text(json.dumps({"displayName": "safety"}))
 
     ctx = LintContext(
         project_root=tmp_path,
@@ -1242,45 +1241,26 @@ def test_lint_context_workspace_is_lazy_and_cached(
         evals_dir=tmp_path / "evals",
         app_root=tmp_path,
     )
-    ws = ctx.workspace
-    assert ws is not None
+    ws = ctx.get_workspace()
     assert ctx.get_workspace(tmp_path / "app.json") is ws
-    assert ctx.workspace_for(tmp_path) is ws
+    assert ctx.get_workspace(tmp_path) is ws
 
-    with patch(
-        "cxas_scrapi.utils.app_workspace._discover_agent_entries",
-        wraps=__import__(
-            "cxas_scrapi.utils.app_workspace",
-            fromlist=["_discover_agent_entries"],
-        )._discover_agent_entries,
-    ) as spy_agents:
-        g1 = ws.agent_graph
-        g2 = ws.agent_graph
-        assert g1 is g2
-        assert spy_agents.call_count == 1
+    g1 = ws.agent_graph
+    g2 = ws.agent_graph
+    assert g1 is g2
+    assert "root_agent" in g1.agent_dirs
 
-    with patch(
-        "cxas_scrapi.utils.app_workspace.discover_local_resources",
-        wraps=__import__(
-            "cxas_scrapi.utils.app_workspace",
-            fromlist=["discover_local_resources"],
-        ).discover_local_resources,
-    ) as spy_res:
-        r1 = ws.local_resources("guardrails")
-        r2 = ws.local_resources("guardrails")
-        assert r1 is r2
-        assert spy_res.call_count == 1
+    r1 = ws.local_resources("guardrails")
+    safety_json.unlink()
+    r2 = ws.local_resources("guardrails")
+    assert r1 is r2
+    assert len(r2) == 1
 
 
 def test_app_target_dispatch_runs_once_with_app_root(
     tmp_path: typing.Any,
 ) -> None:
     """target='app' invokes check(app_root, '', context) once and skips when missing."""
-    from cxas_scrapi.utils.linter import (  # noqa: PLC0415
-        _REGISTERED_IDS,
-        _RULE_REGISTRY,
-    )
-
     seen_calls: list[tuple[typing.Any, str]] = []
 
     @rule("structure")

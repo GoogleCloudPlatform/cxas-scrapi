@@ -20,32 +20,26 @@ from typing import Any
 
 import pytest
 import yaml
+from lint_test_helpers import (
+    make_lint_context,
+    write_json,
+)
 
 from cxas_scrapi.utils.lint_rules.structure import GuardrailJinjaSyntax
 from cxas_scrapi.utils.linter import (
     Discovery,
     LintConfig,
-    LintContext,
     LintReport,
     build_registry,
     run_rules,
 )
 
 
-def _context(app_root: Path) -> LintContext:
-    return LintContext(
-        project_root=app_root,
-        app_dir=app_root,
-        evals_dir=app_root / "evals",
-        app_root=app_root,
-    )
-
-
 def _write_guardrail(app_root: Path, policy_key: str, prompt: str) -> Path:
     gr_dir = app_root / "guardrails" / "safety"
-    gr_dir.mkdir(parents=True, exist_ok=True)
-    (gr_dir / "safety.json").write_text(
-        json.dumps({"displayName": "safety", policy_key: {"prompt": prompt}})
+    write_json(
+        gr_dir / "safety.json",
+        {"displayName": "safety", policy_key: {"prompt": prompt}},
     )
     return gr_dir
 
@@ -58,7 +52,10 @@ def test_s019_non_jinja_placeholders_pass(
     tmp_path: Path, policy_key: str, prompt: str
 ) -> None:
     gr_dir = _write_guardrail(tmp_path, policy_key, prompt)
-    assert GuardrailJinjaSyntax().check(gr_dir, "", _context(tmp_path)) == []
+    assert (
+        GuardrailJinjaSyntax().check(gr_dir, "", make_lint_context(tmp_path))
+        == []
+    )
 
 
 @pytest.mark.parametrize(
@@ -69,7 +66,9 @@ def test_s019_jinja_tokens_flagged(
     tmp_path: Path, policy_key: str, prompt: str
 ) -> None:
     gr_dir = _write_guardrail(tmp_path, policy_key, prompt)
-    results = GuardrailJinjaSyntax().check(gr_dir, "", _context(tmp_path))
+    results = GuardrailJinjaSyntax().check(
+        gr_dir, "", make_lint_context(tmp_path)
+    )
     assert [r.rule_id for r in results] == ["S019"]
     assert results[0].file == "guardrails/safety/safety.json"
 
@@ -80,7 +79,10 @@ def test_s019_guardrail_without_llm_policy_ignored(tmp_path: Path) -> None:
     (gr_dir / "filter.json").write_text(
         json.dumps({"contentFilter": {"bannedContents": ["{{x}}"]}})
     )
-    assert GuardrailJinjaSyntax().check(gr_dir, "", _context(tmp_path)) == []
+    assert (
+        GuardrailJinjaSyntax().check(gr_dir, "", make_lint_context(tmp_path))
+        == []
+    )
 
 
 def test_s019_null_policy_or_non_dict_json_does_not_crash(
@@ -92,7 +94,10 @@ def test_s019_null_policy_or_non_dict_json_does_not_crash(
     for raw in ("[]", '{"llmPolicy": null}', '{"llm_policy": {"prompt": 123}}'):
         gr_file.write_text(raw)
         assert (
-            GuardrailJinjaSyntax().check(gr_dir, "", _context(tmp_path)) == []
+            GuardrailJinjaSyntax().check(
+                gr_dir, "", make_lint_context(tmp_path)
+            )
+            == []
         )
 
 
@@ -103,7 +108,7 @@ def test_s019_dispatched_via_registry(tmp_path: Path) -> None:
     run_rules(
         build_registry(),
         LintConfig(),
-        _context(tmp_path),
+        make_lint_context(tmp_path),
         Discovery(tmp_path, tmp_path / "evals"),
         report,
         specific_rules={"S019"},
@@ -119,7 +124,7 @@ def test_s019_flags_for_loops_and_jinja_comments(
     tmp_path: Path, prompt: str
 ) -> None:
     gr_dir = _write_guardrail(tmp_path, "llmPolicy", prompt)
-    res = GuardrailJinjaSyntax().check(gr_dir, "", _context(tmp_path))
+    res = GuardrailJinjaSyntax().check(gr_dir, "", make_lint_context(tmp_path))
     assert [r.rule_id for r in res] == ["S019"]
 
 
@@ -148,7 +153,7 @@ def test_s019_detects_jinja_in_custom_policy_and_yaml_guardrails(
         else yaml.safe_dump(payload, sort_keys=False)
     )
     cfg.write_text(text, encoding="utf-8")
-    res = GuardrailJinjaSyntax().check(gr_dir, "", _context(tmp_path))
+    res = GuardrailJinjaSyntax().check(gr_dir, "", make_lint_context(tmp_path))
     assert [r.rule_id for r in res] == ["S019"]
     assert res[0].file == f"guardrails/sec/sec{ext}"
 
@@ -168,7 +173,7 @@ def test_s019_flat_guardrail_files_dispatched_via_run_rules(
     run_rules(
         build_registry(),
         LintConfig(),
-        _context(tmp_path),
+        make_lint_context(tmp_path),
         Discovery(tmp_path, tmp_path / "evals"),
         report,
         specific_rules={"S019"},
@@ -184,7 +189,9 @@ def test_s019_accepts_app_root_directly_and_ignores_app_json_suppression(
     (tmp_path / "app.json").write_text(json.dumps({"displayName": "app"}))
     _write_guardrail(tmp_path, "llmPolicy", "Hello {{ name }}!")
 
-    direct = GuardrailJinjaSyntax().check(tmp_path, "", _context(tmp_path))
+    direct = GuardrailJinjaSyntax().check(
+        tmp_path, "", make_lint_context(tmp_path)
+    )
     assert [r.rule_id for r in direct] == ["S019"]
     assert direct[0].file == "guardrails/safety/safety.json"
 
@@ -192,7 +199,7 @@ def test_s019_accepts_app_root_directly_and_ignores_app_json_suppression(
     run_rules(
         build_registry(),
         LintConfig(ignore=["app.json"]),
-        _context(tmp_path),
+        make_lint_context(tmp_path),
         Discovery(tmp_path, tmp_path / "evals"),
         report,
         specific_rules={"S019"},

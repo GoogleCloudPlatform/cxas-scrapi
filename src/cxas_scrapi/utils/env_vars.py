@@ -22,6 +22,12 @@ from typing import Any
 
 import yaml
 
+from cxas_scrapi.utils.config_io import (
+    APP_CONFIG_NAMES,
+    CONFIG_EXTENSIONS,
+    YAML_EXTENSIONS,
+)
+
 ENV_VAR_PLACEHOLDER = "$env_var"
 CONNECTION_NAME_RE = re.compile(
     r"^projects/[^/\s]+/locations/[^/\s]+/connections/[^/\s]+$"
@@ -233,22 +239,22 @@ def extract_env_variable_defaults(
 
 
 def _find_app_config_file(app_dir: Path) -> Path | None:
-    for name in ("app.json", "app.yaml"):
+    for name in APP_CONFIG_NAMES:
         candidate = app_dir / name
-        if candidate.is_file():
+        if candidate.is_file() and not candidate.is_symlink():
             return candidate
     return None
 
 
 def _load_config_file(path: Path) -> Any:
     text = path.read_text(encoding="utf-8")
-    if path.suffix in (".yaml", ".yml"):
+    if path.suffix.lower() in YAML_EXTENSIONS:
         return yaml.safe_load(text)
     return json.loads(text)
 
 
 def _write_config_file(path: Path, data: dict[str, Any]) -> None:
-    if path.suffix in (".yaml", ".yml"):
+    if path.suffix.lower() in YAML_EXTENSIONS:
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     else:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -273,7 +279,7 @@ def collect_env_var_declaration_names(app_dir: str | Path) -> set[str]:
         return set()
     try:
         app_data = _load_config_file(app_cfg)
-    except (json.JSONDecodeError, yaml.YAMLError, OSError):
+    except (ValueError, yaml.YAMLError, OSError):
         return set()
     if not isinstance(app_data, dict):
         return set()
@@ -314,7 +320,7 @@ def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
     if app_cfg is not None:
         try:
             app_data = _load_config_file(app_cfg)
-        except (json.JSONDecodeError, yaml.YAMLError) as e:
+        except (ValueError, yaml.YAMLError) as e:
             raise ValueError(f"Invalid {app_cfg.name}: {e}") from e
         if isinstance(app_data, dict):
             decls = _get_variable_declarations_list(app_data)
@@ -336,7 +342,7 @@ def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
         if env_path.is_file():
             try:
                 raw_env = json.loads(env_path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+            except (ValueError, OSError):
                 return []
             if isinstance(raw_env, dict) and (
                 "variableDeclarations" in raw_env
@@ -421,7 +427,7 @@ def preserve_env_var_placeholders_on_pull(
 
     try:
         app_data = _load_config_file(app_cfg)
-    except (json.JSONDecodeError, yaml.YAMLError, OSError):
+    except (ValueError, yaml.YAMLError, OSError):
         return []
     if not isinstance(app_data, dict):
         return []
@@ -470,7 +476,7 @@ def preserve_env_var_placeholders_on_pull(
                 loaded = json.loads(env_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     env_data = loaded
-            except (json.JSONDecodeError, OSError):
+            except (ValueError, OSError):
                 env_data = {}
 
         app_section = env_data.get("app")
@@ -522,7 +528,7 @@ def preserve_env_var_placeholders_on_pull(
 
 _TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
 
-_TOOL_NAME_CONTAINERS: tuple[str, ...] = (
+TOOL_NAME_CONTAINERS: tuple[str, ...] = (
     "openApiTool",
     "open_api_tool",
     "connectorTool",
@@ -720,19 +726,21 @@ def _iter_category_manifests(
 ) -> list[tuple[str, Path]]:
     """Yield ``(entry_stem, manifest_path)`` under ``<app_dir>/<category>``."""
     cat_dir = app_dir / category
-    if not cat_dir.is_dir():
+    if cat_dir.is_symlink() or not cat_dir.is_dir():
         return []
     manifests: list[tuple[str, Path]] = []
     for child in sorted(cat_dir.iterdir()):
+        if child.is_symlink():
+            continue
         if child.is_dir():
-            for ext in (".json", ".yaml", ".yml"):
+            for ext in CONFIG_EXTENSIONS:
                 candidate = child / f"{child.name}{ext}"
-                if candidate.is_file():
+                if candidate.is_file() and not candidate.is_symlink():
                     manifests.append((child.name, candidate))
                     break
         elif (
             child.is_file()
-            and child.suffix in (".json", ".yaml", ".yml")
+            and child.suffix.lower() in CONFIG_EXTENSIONS
             and child.stem
         ):
             manifests.append((child.stem, child))
@@ -750,7 +758,7 @@ def _get_resource_candidate_keys(
             keys.append(val.strip())
 
     if category == "tools":
-        for container_key in _TOOL_NAME_CONTAINERS:
+        for container_key in TOOL_NAME_CONTAINERS:
             sub = data.get(container_key)
             if isinstance(sub, dict):
                 sub_name = sub.get("name")
@@ -878,7 +886,7 @@ def _detect_default_openapi_schema_placeholder(
         (k for k in oa_candidates if isinstance(data.get(k), dict)),
         oa_candidates[0],
     )
-    for ext in (".yaml", ".yml"):
+    for ext in YAML_EXTENSIONS:
         # Reuse the hardened reader so symlinks at any path component (e.g. a
         # symlinked ``open_api_tool/`` dir) and out-of-root resolutions are
         # rejected before the file is read or later rewritten.
@@ -1448,7 +1456,7 @@ def preserve_tool_and_toolset_env_vars_on_pull(
             loaded = json.loads(env_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 env_data = loaded
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             env_data = {}
 
     # Group prior placeholders by category -> set of normalized keys
@@ -1476,7 +1484,7 @@ def preserve_tool_and_toolset_env_vars_on_pull(
         for entry, mpath in _iter_category_manifests(root, category):
             try:
                 data = _load_config_file(mpath)
-            except (json.JSONDecodeError, yaml.YAMLError, OSError):
+            except (ValueError, yaml.YAMLError, OSError):
                 continue
             if not isinstance(data, dict):
                 continue
