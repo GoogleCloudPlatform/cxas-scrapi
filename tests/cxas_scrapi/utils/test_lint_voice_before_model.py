@@ -274,7 +274,10 @@ def test_is_voice_app_channel_profile_and_voice_model_precedence(
         ' "defaultChannelProfile": {"channelType": "TELEPHONY"}}',
         encoding="utf-8",
     )
-    assert is_voice_app(make_lint_context(ch_voice, model="gemini-2.5-flash")) is True
+    assert (
+        is_voice_app(make_lint_context(ch_voice, model="gemini-2.5-flash"))
+        is True
+    )
 
     # Non-voice defaultChannelProfile overrides voice model
     ch_web = tmp_path / "ch_web"
@@ -284,7 +287,10 @@ def test_is_voice_app_channel_profile_and_voice_model_precedence(
         ' "defaultChannelProfile": {"channelType": "WEB_UI"}}',
         encoding="utf-8",
     )
-    assert is_voice_app(make_lint_context(ch_web, model="gemini-composite-v1")) is False
+    assert (
+        is_voice_app(make_lint_context(ch_web, model="gemini-composite-v1"))
+        is False
+    )
 
     # Voice model in app.yml triggers is_voice_app even without deployments
     yml_app = tmp_path / "yml_app"
@@ -461,7 +467,9 @@ def test_c024_allows_live_voice_tool_exclusions(
     """hide_tool() and config.excluded_tools/excludedTools are supported."""
     cb_file = _callback(tmp_path, code=code)
     assert (
-        VoiceBeforeModelToolMutation().check(cb_file, code, make_lint_context(tmp_path))
+        VoiceBeforeModelToolMutation().check(
+            cb_file, code, make_lint_context(tmp_path)
+        )
         == []
     )
 
@@ -597,7 +605,8 @@ def test_is_voice_app_modality_precedence_and_audiocodes(
         encoding="utf-8",
     )
     assert (
-        is_voice_app(make_lint_context(web_chat, model="gemini-composite-v1")) is False
+        is_voice_app(make_lint_context(web_chat, model="gemini-composite-v1"))
+        is False
     )
 
     # defaultChannelProfile.modality: CHAT_AND_VOICE -> True even with WEB_UI
