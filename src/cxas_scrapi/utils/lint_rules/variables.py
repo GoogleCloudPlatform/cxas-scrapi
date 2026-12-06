@@ -27,8 +27,9 @@ from pathlib import Path
 
 import yaml
 
-from cxas_scrapi.utils.app_workspace import (
+from cxas_scrapi.utils.config_io import (
     APP_CONFIG_NAMES,
+    YAML_EXTENSIONS,
     get_field,
 )
 from cxas_scrapi.utils.linter import (
@@ -111,7 +112,7 @@ def _load_var_schema(context: LintContext) -> dict:
     key = str(app_root)
     if key in _SCHEMA_CACHE:
         return _SCHEMA_CACHE[key]
-    _, raw_cfg = context.workspace_for(app_root).app_config
+    _, raw_cfg = context.get_workspace(app_root).app_config
     cfg = raw_cfg or {}
     decls = [
         *(
@@ -637,7 +638,7 @@ class EvalVariableDeclared(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.suffix not in (".yaml", ".yml"):
+        if file_path.suffix.lower() not in YAML_EXTENSIONS:
             return []
         schema = _load_var_schema(context)
         if not schema:
@@ -1208,7 +1209,7 @@ def _tools_run_in_parallel(context: LintContext) -> bool:
     app_root = _resolve_app_root(context)
     if app_root is None:
         return False
-    _, raw_cfg = context.workspace_for(app_root).app_config
+    _, raw_cfg = context.get_workspace(app_root).app_config
     mode = get_field(raw_cfg or {}, _TOOL_EXECUTION_MODE_KEYS) or "PARALLEL"
     return str(mode).upper() != "SEQUENTIAL"
 

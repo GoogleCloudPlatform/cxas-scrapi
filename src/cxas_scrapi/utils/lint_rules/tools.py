@@ -29,18 +29,20 @@ from urllib.parse import urlparse
 
 import yaml
 
+from cxas_scrapi.utils.agent_graph import AgentGraph
 from cxas_scrapi.utils.app_workspace import (
+    AppWorkspace,
+    extract_resource_ref_candidates,
+    match_local_resources,
+)
+from cxas_scrapi.utils.config_io import (
     CONFIG_EXTENSIONS,
     DEFAULT_ENV_FILENAME,
     FIELD_DISPLAY_NAME,
-    AgentGraph,
-    AppWorkspace,
-    _find_dir_config,
-    _load_config_dict,
-    extract_resource_ref_candidates,
+    YAML_EXTENSIONS,
+    find_dir_config,
     get_field,
-    is_voice_app,
-    match_local_resources,
+    load_config_dict,
     parse_config_content,
     rel_to_project,
     resolve_safe_app_file,
@@ -57,6 +59,7 @@ from cxas_scrapi.utils.linter import (
     rule,
     safe_ast_parse,
 )
+from cxas_scrapi.utils.voice_detection import is_voice_app
 
 FUNC_DEF_RE = re.compile(r"def\s+(\w+)\s*\(([^)]*)\)")
 
@@ -106,7 +109,7 @@ def _resolve_tool_config_path(file_path: Path) -> Path | None:
     """Resolve the tool config (.json/.yaml/.yml) path for a tool file."""
     if file_path.suffix.lower() in CONFIG_EXTENSIONS:
         return file_path
-    return _find_dir_config(file_path.parent.parent)
+    return find_dir_config(file_path.parent.parent)
 
 
 def _load_tool_config(file_path: Path) -> tuple[dict | None, Path | None]:
@@ -118,7 +121,7 @@ def _load_tool_config(file_path: Path) -> tuple[dict | None, Path | None]:
     cfg_path = _resolve_tool_config_path(file_path)
     if cfg_path is None:
         return None, None
-    return _load_config_dict(cfg_path), cfg_path
+    return load_config_dict(cfg_path), cfg_path
 
 
 @rule("tools")
@@ -415,14 +418,14 @@ def _load_tool_config_any(
     """Load tool JSON/YAML config and return ``(cfg, cfg_path, app_root)``."""
     if file_path.suffix.lower() in CONFIG_EXTENSIONS:
         tool_dir = file_path.parent
-        return _load_config_dict(file_path), file_path, tool_dir.parent.parent
+        return load_config_dict(file_path), file_path, tool_dir.parent.parent
 
     tool_dir = file_path.parent.parent
     app_root = tool_dir.parent.parent
     for ext in CONFIG_EXTENSIONS:
         candidate = tool_dir / f"{tool_dir.name}{ext}"
         if candidate.is_file() and not candidate.is_symlink():
-            return _load_config_dict(candidate), candidate, app_root
+            return load_config_dict(candidate), candidate, app_root
     return None, tool_dir / f"{tool_dir.name}.json", app_root
 
 
@@ -566,7 +569,7 @@ def _tool_referenced_in_guardrails(
         workspace, guardrails_dir, graph, filter_reachable
     )
     return any(
-        (gr_data := _load_config_dict(gr_path)) is not None
+        (gr_data := load_config_dict(gr_path)) is not None
         and _guardrail_invokes_tool(gr_data, candidate_names)
         for gr_path in gr_files
     )
@@ -610,9 +613,7 @@ class ToolDisplayNameUnreferenced(Rule):
         if not tool_config or cfg_path is None or app_root is None:
             return []
 
-        raw_display = tool_config.get("displayName") or tool_config.get(
-            "display_name"
-        )
+        raw_display = get_field(tool_config, FIELD_DISPLAY_NAME)
         if not isinstance(raw_display, str) or not raw_display.strip():
             return []
         display_name = raw_display.strip()
@@ -621,14 +622,17 @@ class ToolDisplayNameUnreferenced(Rule):
         if not agents_dir.exists():
             return []
 
-        candidate_names: set[str] = {display_name, cfg_path.parent.name}
-        raw_name = tool_config.get("name")
-        if isinstance(raw_name, str) and raw_name.strip():
-            clean_name = raw_name.strip()
-            candidate_names.add(clean_name)
-            candidate_names.add(clean_name.rsplit("/", 1)[-1])
-
-        ws = context.workspace_for(app_root)
+        ws = context.get_workspace(cfg_path)
+        tool_key = cfg_path.parent.name
+        matched_res = next(
+            (r for r in ws.local_resources("tools") if r.key == tool_key),
+            None,
+        )
+        candidate_names: set[str] = (
+            set(matched_res.identifiers)
+            if matched_res is not None
+            else {display_name, tool_key}
+        )
         graph = ws.agent_graph
         attaching_agents = [
             agent_name
@@ -1039,7 +1043,7 @@ class ToolConfigInvalid(Rule):
             return []
 
         rel = str(cfg_path.relative_to(context.project_root))
-        is_yaml = cfg_path.suffix.lower() in (".yaml", ".yml")
+        is_yaml = cfg_path.suffix.lower() in YAML_EXTENSIONS
         fmt_label = "YAML" if is_yaml else "JSON"
 
         try:
@@ -1629,7 +1633,7 @@ class ToolToolsetEnvVarParity(Rule):
                 )
             ]
 
-        env_data = _load_config_dict(env_path)
+        env_data = load_config_dict(env_path)
         if env_data is None:
             return []
         return self._check_dangling_entries(ws, env_data, env_rel)
