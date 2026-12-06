@@ -378,6 +378,21 @@ def test_governed_lock_requires_lock_policy_in_manifest(
     assert client.calls == []
 
 
+def test_governed_push_creates_requested_app_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path = _make_governed_archive(tmp_path, lock_policy={"locked": True})
+    client = _LockRecordingClient(locked=False)
+
+    def missing(app_name: str) -> Any:
+        raise google_exceptions.NotFound(app_name)
+
+    monkeypatch.setattr(client, "get_app", missing)
+    assert _push_archive(zip_path, client) == _APP_NAME
+    assert client.locked
+    assert client.uploaded_zips == [zip_path.read_bytes()]
+
+
 def test_push_without_governed_lock_never_touches_lock_state(
     tmp_path: Path,
 ) -> None:

@@ -113,7 +113,12 @@ def unlock_live_app_for_import(
     """Clear a live governed lock so import can proceed; return relock target."""
     if not target_app_name:
         return None
-    if not apps_client.get_app(target_app_name).locked:
+    try:
+        target = apps_client.get_app(target_app_name)
+    except google_exceptions.NotFound:
+        # ImportApp creates the requested app ID on the first deployment.
+        return None
+    if not target.locked:
         return None
     reason = (
         "unlocking it for import (it will be re-locked afterwards)..."
