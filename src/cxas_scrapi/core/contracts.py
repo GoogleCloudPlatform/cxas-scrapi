@@ -28,10 +28,11 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
 
@@ -109,6 +110,13 @@ _CONTRACT_MAJOR_VERSION = CONTRACT_SCHEMA_VERSION.split(".", 1)[0]
 ARTIFACT_DESCRIPTOR_SUFFIX = ".artifact.json"
 BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
 BUILD_MARKER_FILE = ".cxas-build-output"
+MANIFEST_LOCK_POLICY_KEY = "lock_policy"
+# Key inside ``BuildManifest.lock_policy`` holding the governed-lock boolean.
+MANIFEST_LOCKED_KEY = "locked"
+_OPTIONAL_BUILD_MANIFEST_MAPS: tuple[str, ...] = (
+    "model_pins",
+    MANIFEST_LOCK_POLICY_KEY,
+)
 
 
 def artifact_descriptor_path(zip_path: Path | str) -> Path:
@@ -180,6 +188,22 @@ class MemberSpec:
         )
 
 
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, (dict, MappingProxyType)):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return value
+
+
+def _unfreeze_value(value: Any) -> Any:
+    if isinstance(value, (dict, MappingProxyType)):
+        return {k: _unfreeze_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unfreeze_value(item) for item in value]
+    return value
+
+
 @dataclass(frozen=True)
 class PythonLibSummary:
     """How ``python_lib/`` was bundled (``BuildManifest.python_lib``).
@@ -226,17 +250,27 @@ class BuildManifest(_JsonContract):
     """Deterministic manifest emitted by ``cxas build`` into each member dir."""
 
     member: MemberSpec
+    model_pins: Mapping[str, Any] | None = None
+    lock_policy: Mapping[str, Any] | None = None
     python_lib: PythonLibSummary | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         _validate_schema_version(self.schema_version, context="Build manifest")
+        for opt_field in _OPTIONAL_BUILD_MANIFEST_MAPS:
+            val = getattr(self, opt_field)
+            if val is not None:
+                object.__setattr__(self, opt_field, _freeze_value(val))
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "member": self.member.to_dict(),
         }
+        for opt_field in _OPTIONAL_BUILD_MANIFEST_MAPS:
+            val = getattr(self, opt_field)
+            if val is not None:
+                payload[opt_field] = _unfreeze_value(val)
         if self.python_lib is not None:
             payload["python_lib"] = self.python_lib.to_dict()
         return payload
@@ -245,6 +279,12 @@ class BuildManifest(_JsonContract):
     def from_dict(cls, data: Any) -> BuildManifest:
         if not isinstance(data, dict):
             raise ValueError("Build manifest root must be a JSON object.")
+        optional_maps: dict[str, dict[str, Any] | None] = {}
+        for opt_field in _OPTIONAL_BUILD_MANIFEST_MAPS:
+            raw_val = data.get(opt_field)
+            if raw_val is not None and not isinstance(raw_val, dict):
+                raise ValueError(f"Expected object for '{opt_field}'.")
+            optional_maps[opt_field] = raw_val
         raw_python_lib = data.get("python_lib")
         return cls(
             schema_version=_validate_schema_version(
@@ -256,6 +296,7 @@ class BuildManifest(_JsonContract):
                 if raw_python_lib is None
                 else PythonLibSummary.from_dict(raw_python_lib)
             ),
+            **optional_maps,
         )
 
 

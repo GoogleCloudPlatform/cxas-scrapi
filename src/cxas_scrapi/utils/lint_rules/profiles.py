@@ -47,6 +47,17 @@ from cxas_scrapi.build.tokens import (
     TAG_RE,
     find_dangling_tokens,
 )
+from cxas_scrapi.utils.app_layout import (
+    AGENTS_DIRNAME,
+    FIELD_MODEL,
+    MODEL_SETTINGS_KEYS,
+    TOOLS_DIRNAME,
+    find_app_config,
+    get_field,
+    iter_data_store_model_holders,
+    iter_guardrail_configs,
+    iter_guardrail_model_holders,
+)
 from cxas_scrapi.utils.linter import (
     CES_PLATFORM_SYSTEM_TOOLS,
     LintContext,
@@ -56,7 +67,6 @@ from cxas_scrapi.utils.linter import (
     rule,
 )
 from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
     TOOL_NAME_CONTAINERS,
     iter_category_manifests,
@@ -76,29 +86,6 @@ _TRANSFER_RULE_KEYS: tuple[tuple[str, str], ...] = (
     ("transferRules", "childAgent"),
     ("transfer_rules", "child_agent"),
 )
-_MODEL_SETTINGS_KEYS: tuple[str, str] = ("modelSettings", "model_settings")
-_LLM_POLICY_KEYS: tuple[str, str] = ("llmPolicy", "llm_policy")
-_LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
-    "llmPromptSecurity",
-    "llm_prompt_security",
-)
-_CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
-_DATA_STORE_TOOL_KEYS: tuple[str, str] = ("dataStoreTool", "data_store_tool")
-_MODALITY_CONFIGS_KEYS: tuple[str, str] = (
-    "modalityConfigs",
-    "modality_configs",
-)
-_MODALITY_TYPE_KEYS: tuple[str, str] = ("modalityType", "modality_type")
-_REWRITER_CONFIG_KEYS: tuple[str, str] = ("rewriterConfig", "rewriter_config")
-_SUMMARIZATION_CONFIG_KEYS: tuple[str, str] = (
-    "summarizationConfig",
-    "summarization_config",
-)
-_FIELD_MODEL: str = "model"
-_FIELD_DISABLED: str = "disabled"
-_FIELD_TOOLS: str = "tools"
-_FIELD_AGENTS: str = "agents"
-
 _INSTRUCTION_REF_RE = re.compile(
     r"\{@(AGENT|TOOL)[:\s]+([^}]+?)\s*\}", re.IGNORECASE
 )
@@ -110,13 +97,6 @@ _FlagFn = Callable[[Path, str, int | None], None]
 _ProfileContextResult = tuple[
     Manifests | None, str | None, str | None, str | None
 ]
-
-
-def _get_field(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
-    for key in keys:
-        if key in mapping:
-            return mapping[key]
-    return None
 
 
 def _iter_app_text_files(app_root: Path) -> Iterator[Path]:
@@ -138,57 +118,6 @@ def _read(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return ""
-
-
-def _find_app_config(app_root: Path) -> Path | None:
-    for name in APP_CONFIG_FILENAMES:
-        candidate = app_root / name
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _find_resource_config(res_dir: Path) -> Path | None:
-    """Find ``<res_dir>/<res_dir.name>.{json,yaml,yml}`` (preferring JSON)."""
-    for suffix in CONFIG_EXTENSIONS:
-        candidate = res_dir / f"{res_dir.name}{suffix}"
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _is_flat_config(entry: Path) -> bool:
-    return (
-        entry.is_file()
-        and entry.suffix.lower() in CONFIG_EXTENSIONS
-        and bool(entry.stem)
-    )
-
-
-def _iter_guardrail_configs(app_root: Path) -> Iterator[Path]:
-    """Yield guardrail config files under ``app_root/guardrails/``."""
-    base = app_root / "guardrails"
-    if not base.is_dir():
-        return
-    for entry in sorted(base.iterdir()):
-        if entry.name.startswith("."):
-            continue
-        if _is_flat_config(entry):
-            yield entry
-            continue
-        if not entry.is_dir():
-            continue
-        preferred = _find_resource_config(entry)
-        if preferred is not None:
-            yield preferred
-            continue
-        for path in sorted(entry.iterdir()):
-            if (
-                not path.name.startswith(".")
-                and path.is_file()
-                and path.suffix.lower() in CONFIG_EXTENSIONS
-            ):
-                yield path
 
 
 def _rel(path: Path, context: LintContext) -> str:
@@ -486,9 +415,9 @@ class AgentToolCountCap(Rule):
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
         for agent_name, agent_cfg in iter_category_manifests(
-            app_root, _FIELD_AGENTS
+            app_root, AGENTS_DIRNAME
         ):
-            tools = (load_config_dict(agent_cfg) or {}).get(_FIELD_TOOLS)
+            tools = (load_config_dict(agent_cfg) or {}).get(TOOLS_DIRNAME)
             if isinstance(tools, list) and len(tools) > max_tools:
                 results.append(
                     self.make_result(
@@ -602,6 +531,7 @@ def _resource_entry_candidates(
 
 
 def _check_pruned_resource_dir(
+    app_root: Path,
     sub_dir: Path,
     kind: str,
     collection: str,
@@ -610,12 +540,17 @@ def _check_pruned_resource_dir(
     disabled_names: frozenset[str],
     flag: _FlagFn,
 ) -> None:
+    manifests = dict(iter_category_manifests(app_root, collection))
     for entry in sorted(sub_dir.iterdir()):
         if entry.name.startswith("."):
             continue
         if entry.is_dir():
-            entry_id, cfg_path = entry.name, _find_resource_config(entry)
-        elif _is_flat_config(entry):
+            entry_id, cfg_path = entry.name, manifests.get(entry.name)
+        elif (
+            entry.is_file()
+            and entry.suffix.lower() in CONFIG_EXTENSIONS
+            and entry.stem
+        ):
             entry_id, cfg_path = entry.stem, entry
         else:
             continue
@@ -647,11 +582,18 @@ def _check_pruned_resource_entries(
     disabled: dict[str, frozenset[str]],
     flag: _FlagFn,
 ) -> None:
-    for kind, sub in (("agent", _FIELD_AGENTS), ("tool", _FIELD_TOOLS)):
+    for kind, sub in (("agent", AGENTS_DIRNAME), ("tool", TOOLS_DIRNAME)):
         sub_dir = app_root / sub
         if sub_dir.is_dir():
             _check_pruned_resource_dir(
-                sub_dir, kind, sub, profile_id, channel, disabled[kind], flag
+                app_root,
+                sub_dir,
+                kind,
+                sub,
+                profile_id,
+                channel,
+                disabled[kind],
+                flag,
             )
 
 
@@ -690,7 +632,10 @@ def _check_pruned_env_json(
     if not env_json.is_file():
         return
     env_data = load_config_dict(env_json) or {}
-    for kind, section_key in (("agent", _FIELD_AGENTS), ("tool", _FIELD_TOOLS)):
+    for kind, section_key in (
+        ("agent", AGENTS_DIRNAME),
+        ("tool", TOOLS_DIRNAME),
+    ):
         _check_pruned_env_section(
             env_json,
             env_data.get(section_key),
@@ -739,7 +684,7 @@ def _check_pruned_transfer_rules(
             if not isinstance(item, dict):
                 continue
             matched = _match_ref_value(
-                item.get(child_key), disabled_agents, _FIELD_AGENTS
+                item.get(child_key), disabled_agents, AGENTS_DIRNAME
             )
             if matched is not None:
                 flag(
@@ -752,13 +697,13 @@ def _check_pruned_transfer_rules(
 def _check_pruned_config_refs(
     app_root: Path, disabled: dict[str, frozenset[str]], flag: _FlagFn
 ) -> None:
-    app_cfg = _find_app_config(app_root)
+    app_cfg = find_app_config(app_root)
     if app_cfg is not None:
-        root_agent = _get_field(
+        root_agent = get_field(
             load_config_dict(app_cfg) or {}, _ROOT_AGENT_KEYS
         )
         matched_root = _match_ref_value(
-            root_agent, disabled["agent"], _FIELD_AGENTS
+            root_agent, disabled["agent"], AGENTS_DIRNAME
         )
         if matched_root is not None:
             flag(
@@ -767,21 +712,21 @@ def _check_pruned_config_refs(
                 None,
             )
     _check_pruned_env_json(app_root, disabled, flag)
-    for _, agent_cfg in iter_category_manifests(app_root, _FIELD_AGENTS):
+    for _, agent_cfg in iter_category_manifests(app_root, AGENTS_DIRNAME):
         data = load_config_dict(agent_cfg) or {}
         _check_pruned_ref_collection(
             agent_cfg,
-            data.get(_FIELD_TOOLS),
+            data.get(TOOLS_DIRNAME),
             "tool",
-            _FIELD_TOOLS,
+            TOOLS_DIRNAME,
             disabled["tool"],
             flag,
         )
         _check_pruned_ref_collection(
             agent_cfg,
-            _get_field(data, _CHILD_AGENT_KEYS),
+            get_field(data, _CHILD_AGENT_KEYS),
             "agent",
-            _FIELD_AGENTS,
+            AGENTS_DIRNAME,
             disabled["agent"],
             flag,
         )
@@ -798,7 +743,7 @@ def _check_pruned_instruction_refs(
         for m in _INSTRUCTION_REF_RE.finditer(text):
             kind = m.group(1).lower()
             ref_name = m.group(2).strip()
-            collection = _FIELD_AGENTS if kind == "agent" else _FIELD_TOOLS
+            collection = AGENTS_DIRNAME if kind == "agent" else TOOLS_DIRNAME
             matched = _match_ref_value(ref_name, disabled[kind], collection)
             if matched is not None:
                 flag(
@@ -895,88 +840,48 @@ class PrunedResourcesAbsent(Rule):
         return results
 
 
-def _extract_model_value(holder: Any) -> Any:
+def _extract_model_values(holder: Any) -> Iterator[Any]:
     if not isinstance(holder, dict):
-        return None
-    ms = _get_field(holder, _MODEL_SETTINGS_KEYS)
-    if not isinstance(ms, dict):
-        return None
-    return ms.get(_FIELD_MODEL)
+        return
+    for key in MODEL_SETTINGS_KEYS:
+        ms = holder.get(key)
+        if isinstance(ms, dict) and FIELD_MODEL in ms:
+            yield ms[FIELD_MODEL]
 
 
 def _iter_guardrail_model_slots(
     app_root: Path,
 ) -> Iterator[tuple[Path, str, Any]]:
-    for gr_cfg in _iter_guardrail_configs(app_root):
-        data = load_config_dict(gr_cfg) or {}
-        llm_policy = _get_field(data, _LLM_POLICY_KEYS)
-        if isinstance(llm_policy, dict):
-            yield (
-                gr_cfg,
-                "guardrail llmPolicy",
-                _extract_model_value(llm_policy),
-            )
-        sec = _get_field(data, _LLM_PROMPT_SECURITY_KEYS)
-        custom = (
-            _get_field(sec, _CUSTOM_POLICY_KEYS)
-            if isinstance(sec, dict)
-            else None
-        )
-        if isinstance(custom, dict):
-            yield (
-                gr_cfg,
-                "guardrail llmPromptSecurity.customPolicy",
-                _extract_model_value(custom),
-            )
-
-
-def _iter_modality_config_slots(
-    tool_cfg: Path, cfg: Any
-) -> Iterator[tuple[Path, str, Any]]:
-    if not isinstance(cfg, dict):
-        return
-    modality = _get_field(cfg, _MODALITY_TYPE_KEYS) or "?"
-    for key_pair in (_REWRITER_CONFIG_KEYS, _SUMMARIZATION_CONFIG_KEYS):
-        sub = _get_field(cfg, key_pair)
-        if isinstance(sub, dict) and sub.get(_FIELD_DISABLED) is not True:
-            yield (
-                tool_cfg,
-                f"data store {modality} {key_pair[0]}",
-                _extract_model_value(sub),
-            )
+    for gr_cfg in iter_guardrail_configs(app_root):
+        for slot, holder in iter_guardrail_model_holders(
+            load_config_dict(gr_cfg) or {}
+        ):
+            for model in _extract_model_values(holder):
+                yield gr_cfg, slot, model
 
 
 def _iter_data_store_model_slots(
     app_root: Path,
 ) -> Iterator[tuple[Path, str, Any]]:
-    for _, tool_cfg in iter_category_manifests(app_root, _FIELD_TOOLS):
-        ds = _get_field(load_config_dict(tool_cfg) or {}, _DATA_STORE_TOOL_KEYS)
-        if not isinstance(ds, dict):
-            continue
-        modality_configs = _get_field(ds, _MODALITY_CONFIGS_KEYS)
-        if not isinstance(modality_configs, list):
-            continue
-        for cfg in modality_configs:
-            yield from _iter_modality_config_slots(tool_cfg, cfg)
+    for _, tool_cfg in iter_category_manifests(app_root, TOOLS_DIRNAME):
+        for slot, holder in iter_data_store_model_holders(
+            load_config_dict(tool_cfg) or {}
+        ):
+            for model in _extract_model_values(holder):
+                yield tool_cfg, slot, model
 
 
 def _model_slots(app_root: Path) -> Iterator[tuple[Path, str, Any]]:
     """Yields (file, slot, model_value) for CES-applied slots."""
-    app_cfg = _find_app_config(app_root)
+    app_cfg = find_app_config(app_root)
     if app_cfg is not None:
-        yield (
-            app_cfg,
-            "app modelSettings",
-            _extract_model_value(load_config_dict(app_cfg) or {}),
-        )
+        for model in _extract_model_values(load_config_dict(app_cfg) or {}):
+            yield app_cfg, "app modelSettings", model
     for agent_name, agent_cfg in iter_category_manifests(
-        app_root, _FIELD_AGENTS
+        app_root, AGENTS_DIRNAME
     ):
-        yield (
-            agent_cfg,
-            f"agent '{agent_name}' modelSettings",
-            _extract_model_value(load_config_dict(agent_cfg) or {}),
-        )
+        for model in _extract_model_values(load_config_dict(agent_cfg) or {}):
+            yield agent_cfg, f"agent '{agent_name}' modelSettings", model
     yield from _iter_guardrail_model_slots(app_root)
     yield from _iter_data_store_model_slots(app_root)
 
@@ -1047,7 +952,7 @@ def _register_agent_aliases(
     agent_key: str, cfg: Mapping[str, Any], aliases: dict[str, str]
 ) -> None:
     aliases[agent_key] = agent_key
-    disp = _get_field(cfg, _DISPLAY_NAME_KEYS)
+    disp = get_field(cfg, _DISPLAY_NAME_KEYS)
     if isinstance(disp, str) and disp.strip():
         aliases.setdefault(disp.strip(), agent_key)
     name = cfg.get("name")
@@ -1077,7 +982,7 @@ def _collect_transfer_rule_refs(cfg: Mapping[str, Any]) -> list[str]:
 
 def _collect_agent_outgoing_refs(cfg: Mapping[str, Any]) -> list[str]:
     refs: list[str] = []
-    children = _get_field(cfg, _CHILD_AGENT_KEYS)
+    children = get_field(cfg, _CHILD_AGENT_KEYS)
     if isinstance(children, list):
         refs.extend(
             item.strip()
@@ -1136,7 +1041,7 @@ class UnreachableAgent(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         app_data = load_config_dict(file_path, content) or {}
-        root_ref = _get_field(app_data, _ROOT_AGENT_KEYS)
+        root_ref = get_field(app_data, _ROOT_AGENT_KEYS)
         if not isinstance(root_ref, str) or not root_ref.strip():
             return []
         app_root = context.app_root or file_path.parent

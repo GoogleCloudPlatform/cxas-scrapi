@@ -41,6 +41,7 @@ from cxas_scrapi.core.app_tree import (
 )
 from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
+from cxas_scrapi.utils.app_layout import get_field
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES, DISPLAY_NAME_KEYS
 
@@ -96,10 +97,6 @@ def is_in_archive_roots(rel_path: Path) -> bool:
     )
 
 
-def _get_mapping_field(mapping: dict[str, Any], keys: tuple[str, ...]) -> Any:
-    return next((mapping[key] for key in keys if key in mapping), None)
-
-
 def _load_env_json_map(root_res: Path) -> dict[str, Any]:
     env_path = root_res / ENV_JSON_FILENAME
     if not env_path.is_file():
@@ -136,11 +133,10 @@ def _extract_env_openapi_schema_ref(
     if category not in _CATEGORY_OPENAPI_SECTIONS:
         return None
     section_keys = _CATEGORY_OPENAPI_SECTIONS[category]
-    section = _get_mapping_field(data, section_keys)
+    section = get_field(data, section_keys)
     if (
         not isinstance(section, dict)
-        or _get_mapping_field(section, _OPENAPI_SCHEMA_KEYS)
-        != ENV_VAR_PLACEHOLDER
+        or get_field(section, _OPENAPI_SCHEMA_KEYS) != ENV_VAR_PLACEHOLDER
     ):
         return None
     cat_env = env_data.get(category)
@@ -156,11 +152,11 @@ def _extract_env_openapi_schema_ref(
     )
     if not isinstance(spec, dict):
         return None
-    env_sec = _get_mapping_field(spec, section_keys)
+    env_sec = get_field(spec, section_keys)
     if not isinstance(env_sec, dict):
         return None
     return parse_openapi_schema_file_ref(
-        _get_mapping_field(env_sec, _OPENAPI_SCHEMA_KEYS)
+        get_field(env_sec, _OPENAPI_SCHEMA_KEYS)
     )
 
 
