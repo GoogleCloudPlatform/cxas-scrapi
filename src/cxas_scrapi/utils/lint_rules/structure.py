@@ -27,20 +27,24 @@ from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
+from cxas_scrapi.utils.agent_graph import (
+    AgentGraph,
+    extract_dict_agent_refs,
+)
 from cxas_scrapi.utils.app_workspace import (
+    LocalResource,
+    ToolsetValidationBehavior,
+    extract_resource_ref_candidates,
+    get_toolset_tools,
+    match_local_resources,
+)
+from cxas_scrapi.utils.config_io import (
     APP_CONFIG_NAMES,
     CONFIG_EXTENSIONS,
     FIELD_CHILD_AGENTS,
-    AgentGraph,
-    LocalResource,
-    ToolsetValidationBehavior,
-    _extract_dict_agent_refs,
-    _load_config_dict,
-    extract_resource_ref_candidates,
     get_field,
-    get_toolset_tools,
+    load_config_dict,
     load_dir_config,
-    match_local_resources,
     normalize_path,
     parse_config_content,
     rel_to_project,
@@ -228,7 +232,7 @@ def _extract_child_agent_candidates(
 ) -> tuple[set[str], str]:
     """Return ``(lookup_candidates, display_label)`` for a childAgents entry."""
     if isinstance(child_entry, dict):
-        raws = _extract_dict_agent_refs(child_entry)
+        raws = extract_dict_agent_refs(child_entry)
         cands = {
             c
             for raw in raws
@@ -1323,7 +1327,7 @@ class GuardrailJinjaSyntax(Rule):
     ) -> list[LintResult]:
         results: list[LintResult] = []
         for cfg_path in _iter_guardrail_config_paths(file_path, context):
-            data = _load_config_dict(cfg_path)
+            data = load_config_dict(cfg_path)
             if data is None:
                 continue
 

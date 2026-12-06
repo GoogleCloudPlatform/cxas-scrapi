@@ -37,11 +37,13 @@ from pathlib import Path
 
 import yaml
 
-from cxas_scrapi.utils.app_workspace import (
+from cxas_scrapi.utils.config_io import (
     APP_CONFIG_NAMES,
-    _find_dir_config,
-    _iter_subdirs,
-    _load_config_dict,
+    FIELD_DISPLAY_NAME,
+    find_dir_config,
+    get_field,
+    iter_subdirs,
+    load_config_dict,
 )
 from cxas_scrapi.utils.lint_rules.callbacks import _resolve_cb_type
 from cxas_scrapi.utils.linter import (
@@ -1040,9 +1042,9 @@ def _load_structured(file_path: Path, content: str) -> dict | None:
 def _collect_async_tools(tools_root: Path) -> list[str]:
     """Return sorted tool dir names declaring executionType ASYNCHRONOUS."""
     async_tools: list[str] = []
-    for tool_dir in _iter_subdirs(tools_root):
-        cfg_path = _find_dir_config(tool_dir)
-        cfg = _load_config_dict(cfg_path) if cfg_path is not None else None
+    for tool_dir in iter_subdirs(tools_root):
+        cfg_path = find_dir_config(tool_dir)
+        cfg = load_config_dict(cfg_path) if cfg_path is not None else None
         if not cfg:
             continue
         exec_type = str(
@@ -1159,12 +1161,12 @@ def _collect_enabled_llm_policy_guardrails(
 ) -> list[str]:
     """Return names of enabled attached llmPolicy guardrails."""
     names: list[str] = []
-    for gdir in _iter_subdirs(guardrails_dir):
-        gfile = _find_dir_config(gdir)
-        gcfg = _load_config_dict(gfile) if gfile is not None else None
+    for gdir in iter_subdirs(guardrails_dir):
+        gfile = find_dir_config(gdir)
+        gcfg = load_config_dict(gfile) if gfile is not None else None
         if not gcfg or gcfg.get("enabled") is False:
             continue
-        disp = str(gcfg.get("displayName") or gdir.name)
+        disp = str(get_field(gcfg, FIELD_DISPLAY_NAME) or gdir.name)
         if attached_set is not None and not (
             gdir.name in attached_set or disp in attached_set
         ):
@@ -1250,9 +1252,9 @@ class GuardrailRe2QuantifierSpacing(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         guardrail_dir = file_path if file_path.is_dir() else file_path.parent
-        target_file = _find_dir_config(guardrail_dir)
+        target_file = find_dir_config(guardrail_dir)
         gcfg = (
-            _load_config_dict(target_file) if target_file is not None else None
+            load_config_dict(target_file) if target_file is not None else None
         )
         if gcfg is None or target_file is None:
             return []

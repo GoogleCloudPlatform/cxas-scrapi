@@ -37,19 +37,19 @@ from pathlib import Path
 import yaml
 
 from cxas_scrapi.utils.app_workspace import (
-    APP_CONFIG_NAMES,
-    CONFIG_EXTENSIONS,
-    FIELD_CHILD_AGENTS,
-    FIELD_DISPLAY_NAME,
-    FIELD_MODEL_SETTINGS,
     AppWorkspace,
     ToolsetValidationBehavior,
-    _build_agent_ref_resolver,
-    _find_dir_config,
-    _iter_subdirs,
-    _load_config_dict,
-    get_field,
     get_toolset_tools,
+)
+from cxas_scrapi.utils.config_io import (
+    APP_CONFIG_NAMES,
+    CONFIG_EXTENSIONS,
+    FIELD_MODEL_SETTINGS,
+    YAML_EXTENSIONS,
+    find_dir_config,
+    get_field,
+    iter_subdirs,
+    load_config_dict,
     normalize_path,
     rel_to_project,
     resolve_app_root,
@@ -331,35 +331,19 @@ class LintContext:
         default_factory=dict, init=False, repr=False, compare=False
     )
 
-    @property
-    def workspace(self) -> AppWorkspace | None:
-        """Lazily return the cached ``AppWorkspace`` for this context."""
-        root = self.app_root or self.app_dir
-        if root is None:
-            return None
-        return self.workspace_for(root)
-
-    def workspace_for(self, app_root: Path) -> AppWorkspace:
-        """Return a cached ``AppWorkspace`` for ``app_root``.
-
-        The cache key is the resolved path so equivalent relative, absolute,
-        and ``..``-containing spellings share one workspace.
-        """
-        key = normalize_path(app_root)
-        ws = self._workspace_cache.get(key)
-        if ws is None:
-            ws = AppWorkspace(app_root)
-            self._workspace_cache[key] = ws
-        return ws
-
-    def get_workspace(self, fallback_path: Path | None = None) -> AppWorkspace:
+    def get_workspace(self, path: Path | None = None) -> AppWorkspace:
         """Resolve an app root and return its cached ``AppWorkspace``."""
         root = (
-            resolve_app_root(fallback_path, self)
-            if fallback_path is not None
+            resolve_app_root(path, self)
+            if path is not None
             else (self.app_root or self.app_dir)
         )
-        return self.workspace_for(root)
+        key = normalize_path(root)
+        ws = self._workspace_cache.get(key)
+        if ws is None:
+            ws = AppWorkspace(root)
+            self._workspace_cache[key] = ws
+        return ws
 
     @property
     def all_known_tools(self) -> set:
@@ -651,7 +635,7 @@ class Discovery:
             return []
         return [
             d
-            for d in _iter_subdirs(self.app_root / "agents")
+            for d in iter_subdirs(self.app_root / "agents")
             if self.limit_agents is None or d.name in self.limit_agents
         ]
 
@@ -660,7 +644,7 @@ class Discovery:
         result = {}
         for d in self._iter_agent_dirs():
             inst = d / "instruction.txt"
-            target = inst if inst.exists() else _find_dir_config(d)
+            target = inst if inst.exists() else find_dir_config(d)
             if target is not None:
                 result[d.name] = target
         return result
@@ -670,7 +654,7 @@ class Discovery:
         if not self.app_root:
             return {}
         result = {}
-        for d in _iter_subdirs(self.app_root / "tools"):
+        for d in iter_subdirs(self.app_root / "tools"):
             if self.limit_tools is not None and d.name not in self.limit_tools:
                 continue
             py_fn_dir = d / "python_function"
@@ -682,7 +666,7 @@ class Discovery:
             ):
                 result[d.name] = code
                 continue
-            dir_cfg = _find_dir_config(d)
+            dir_cfg = find_dir_config(d)
             if dir_cfg is not None:
                 result[d.name] = dir_cfg
                 continue
@@ -722,9 +706,9 @@ class Discovery:
 
         for agent_dir in self._iter_agent_dirs():
             for cb_type in cb_types:
-                for cb in _iter_subdirs(agent_dir / cb_type):
+                for cb in iter_subdirs(agent_dir / cb_type):
                     _add_cb(agent_dir.name, cb_type, cb)
-            for d in _iter_subdirs(agent_dir):
+            for d in iter_subdirs(agent_dir):
                 for cb_type in cb_types:
                     if d.name.startswith(f"{cb_type}_"):
                         _add_cb(agent_dir.name, cb_type, d)
@@ -738,8 +722,8 @@ class Discovery:
             return result
         for yaml_path in sorted(
             p
-            for pat in ("*.yaml", "*.yml")
-            for p in self.evals_dir.rglob(pat)
+            for ext in YAML_EXTENSIONS
+            for p in self.evals_dir.rglob(f"*{ext}")
             if not p.is_symlink()
         ):
             rel = str(yaml_path.relative_to(self.evals_dir))
@@ -761,38 +745,23 @@ class Discovery:
         app_cfg = self.discover_app_config()
         if not app_cfg:
             return None
-        data = _load_config_dict(app_cfg)
-        if not data:
-            return None
-        model_settings = get_field(data, FIELD_MODEL_SETTINGS)
-        if isinstance(model_settings, dict):
-            model = model_settings.get("model")
-            if isinstance(model, str):
-                return model
-        return None
+        return _extract_model_name(load_config_dict(app_cfg))
 
     def discover_agent_configs(self) -> dict[str, Path]:
         """Return ``{agent_name: config_path}`` for all agent configs."""
         result = {}
         for d in self._iter_agent_dirs():
-            cfg_file = _find_dir_config(d)
+            cfg_file = find_dir_config(d)
             if cfg_file is not None:
                 result[d.name] = cfg_file
         return result
 
     def discover_agent_models(self) -> dict[str, str]:
         """Return ``{agent_name: model}`` for agents with ``modelSettings``."""
-        configs = self.discover_agent_configs()
         result = {}
-        for name, path in configs.items():
-            data = _load_config_dict(path)
-            if not data:
-                continue
-            model_settings = get_field(data, FIELD_MODEL_SETTINGS)
-            if not isinstance(model_settings, dict):
-                continue
-            model = model_settings.get("model")
-            if isinstance(model, str) and model:
+        for name, path in self.discover_agent_configs().items():
+            model = _extract_model_name(load_config_dict(path))
+            if model:
                 result[name] = model
         return result
 
@@ -854,40 +823,15 @@ def build_registry() -> RuleRegistry:
     return registry
 
 
-def _build_agent_parent_and_display_maps(
-    known_agent_names: set[str],
-    agent_configs: dict[str, Path],
-    discovery: Discovery,
-) -> tuple[dict[str, set[str]], set[str]]:
-    """Load agent configs and return ``(agent_to_parents, display_names)``."""
-    loaded_configs: dict[str, dict[str, typing.Any]] = {}
-    for agent_name, config_path in agent_configs.items():
-        loaded = _load_config_dict(config_path)
-        if loaded is not None:
-            loaded_configs[agent_name] = loaded
-
-    resolve_agent_ref = _build_agent_ref_resolver(
-        known_agent_names, loaded_configs
-    )
-    agent_to_parents: dict[str, set[str]] = defaultdict(set)
-    for parent_name, agent_config in loaded_configs.items():
-        child_agents = get_field(agent_config, FIELD_CHILD_AGENTS)
-        if not isinstance(child_agents, list):
-            continue
-        for child_ref in child_agents:
-            child_name = resolve_agent_ref(child_ref)
-            if child_name:
-                agent_to_parents[child_name].add(parent_name)
-
-    display_names = {
-        discovery.dir_name_to_display(name) for name in known_agent_names
-    }
-    for agent_config in loaded_configs.values():
-        disp = get_field(agent_config, FIELD_DISPLAY_NAME)
-        if isinstance(disp, str) and disp.strip():
-            display_names.add(disp.strip())
-
-    return agent_to_parents, display_names
+def _extract_model_name(data: dict[str, typing.Any] | None) -> str | None:
+    """Return non-empty ``modelSettings.model`` from a parsed config dict."""
+    if not isinstance(data, dict):
+        return None
+    model_settings = get_field(data, FIELD_MODEL_SETTINGS)
+    if not isinstance(model_settings, dict):
+        return None
+    model = model_settings.get("model")
+    return model if isinstance(model, str) and model else None
 
 
 def build_context(
@@ -914,20 +858,48 @@ def build_context(
             elif res.tools:
                 all_tool_names.update(res.tools)
 
-    agent_configs = discovery.discover_agent_configs()
-    known_agent_names = set(agents.keys()) | set(agent_configs.keys())
-    agent_to_parents, all_agent_display_names = (
-        _build_agent_parent_and_display_maps(
-            known_agent_names, agent_configs, discovery
-        )
-    )
+    ws: AppWorkspace | None = AppWorkspace(app_root) if app_root else None
+    agent_to_parents: dict[str, set[str]] = defaultdict(set)
+    agent_models: dict[str, str] = {}
+    app_model: str | None = None
 
-    resolved_model = (
-        model_override or config.model or discovery.discover_app_model()
-    )
-    agent_models = discovery.discover_agent_models()
+    if ws is not None:
+        graph = ws.agent_graph
+        limit = discovery.limit_agents
+        known_agent_names = set(agents.keys()) | {
+            name
+            for name in graph.agent_config_paths
+            if limit is None or name in limit
+        }
+        for parent_name, children in graph.adjacency.items():
+            if limit is not None and parent_name not in limit:
+                continue
+            for child_name in children:
+                agent_to_parents[child_name].add(parent_name)
+        all_agent_display_names = {
+            discovery.dir_name_to_display(name) for name in known_agent_names
+        } | {
+            disp
+            for name, disp in graph.agent_display_names.items()
+            if limit is None or name in limit
+        }
+        _, app_cfg = ws.app_config
+        app_model = _extract_model_name(app_cfg)
+        agent_models = {
+            name: model
+            for name, cfg in graph.agent_configs.items()
+            if (limit is None or name in limit)
+            and (model := _extract_model_name(cfg))
+        }
+    else:
+        known_agent_names = set(agents.keys())
+        all_agent_display_names = {
+            discovery.dir_name_to_display(name) for name in known_agent_names
+        }
 
-    return LintContext(
+    resolved_model = model_override or config.model or app_model
+
+    ctx = LintContext(
         project_root=project_root,
         app_dir=discovery.app_dir,
         evals_dir=project_root / config.evals_dir,
@@ -943,6 +915,9 @@ def build_context(
         env_file=env_file,
         agent_to_parents=agent_to_parents,
     )
+    if ws is not None and app_root is not None:
+        ctx._workspace_cache[normalize_path(app_root)] = ws
+    return ctx
 
 
 def _normalize_result_file(

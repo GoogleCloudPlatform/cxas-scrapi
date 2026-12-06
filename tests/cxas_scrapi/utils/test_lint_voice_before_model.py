@@ -18,8 +18,8 @@ import os
 from pathlib import Path
 
 import pytest
+from lint_test_helpers import make_lint_context
 
-from cxas_scrapi.utils.app_workspace import LIVE_AUDIO_MODELS, is_voice_app
 from cxas_scrapi.utils.lint_rules.callbacks import VoiceBeforeModelToolMutation
 from cxas_scrapi.utils.lint_rules.config import VoiceLanguageTtsParity
 from cxas_scrapi.utils.lint_rules.tools import DataStoreVoiceModality
@@ -32,22 +32,13 @@ from cxas_scrapi.utils.linter import (
     build_registry,
     run_rules,
 )
+from cxas_scrapi.utils.voice_detection import LIVE_AUDIO_MODELS, is_voice_app
 
 _MUTATING = (
     "def before_model_callback(cb, req):\n"
     "    req.contents.append('x')\n"
     "    req.config = 1\n"
 )
-
-
-def _context(app_root: Path, *, model: str | None = None) -> LintContext:
-    return LintContext(
-        project_root=app_root,
-        app_dir=app_root,
-        evals_dir=app_root / "evals",
-        app_root=app_root,
-        model=model,
-    )
 
 
 def _callback(
@@ -72,7 +63,7 @@ def test_c024_flags_each_mutation_in_before_model_callback(
     assert not rule.is_applicable_for_model("gemini-2.5-flash")
 
     cb_file = _callback(tmp_path)
-    res = rule.check(cb_file, _MUTATING, _context(tmp_path))
+    res = rule.check(cb_file, _MUTATING, make_lint_context(tmp_path))
     assert [r.rule_id for r in res] == ["C024", "C024"]
     assert [r.line for r in res] == [2, 3]
 
@@ -85,7 +76,7 @@ def test_c024_flags_async_and_collection_mutators(tmp_path: Path) -> None:
     )
     cb_file = _callback(tmp_path, code=code)
     res = VoiceBeforeModelToolMutation().check(
-        cb_file, code, _context(tmp_path)
+        cb_file, code, make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in res] == ["C024", "C024"]
     assert [r.line for r in res] == [2, 3]
@@ -138,7 +129,7 @@ def test_c024_ignores_other_callback_types(tmp_path: Path) -> None:
     cb_file = _callback(tmp_path, folder="before_tool_callbacks")
     assert (
         VoiceBeforeModelToolMutation().check(
-            cb_file, _MUTATING, _context(tmp_path)
+            cb_file, _MUTATING, make_lint_context(tmp_path)
         )
         == []
     )
@@ -155,7 +146,7 @@ def test_c024_flags_flat_ces_before_model_callback_dir(tmp_path: Path) -> None:
     cb_file.parent.mkdir(parents=True)
     cb_file.write_text(_MUTATING)
     res = VoiceBeforeModelToolMutation().check(
-        cb_file, _MUTATING, _context(tmp_path)
+        cb_file, _MUTATING, make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in res] == ["C024", "C024"]
 
@@ -172,7 +163,7 @@ def test_is_voice_app_voice_telephony_deployment_fires_t019(
         "  channelType: GOOGLE_TELEPHONY_PLATFORM\n",
         encoding="utf-8",
     )
-    ctx = _context(tmp_path)
+    ctx = make_lint_context(tmp_path)
     assert is_voice_app(ctx) is True
 
     tool_file = tmp_path / "tools" / "ds_kb" / "ds_kb.json"
@@ -197,7 +188,7 @@ def test_is_voice_app_checks_channel_profile_even_when_channel_is_non_voice(
         "  channelType: GOOGLE_TELEPHONY_PLATFORM\n",
         encoding="utf-8",
     )
-    assert is_voice_app(_context(tmp_path)) is True
+    assert is_voice_app(make_lint_context(tmp_path)) is True
 
 
 def test_is_voice_app_web_deployment_overrides_voice_model(
@@ -215,7 +206,7 @@ def test_is_voice_app_web_deployment_overrides_voice_model(
         "channel: WEB\nchannelProfile:\n  channelType: WEB_UI\n",
         encoding="utf-8",
     )
-    ctx = _context(tmp_path, model="gemini-composite-v1")
+    ctx = make_lint_context(tmp_path, model="gemini-composite-v1")
     assert is_voice_app(ctx) is False
 
     tool_file = tmp_path / "tools" / "ds_kb" / "ds_kb.json"
@@ -283,7 +274,7 @@ def test_is_voice_app_channel_profile_and_voice_model_precedence(
         ' "defaultChannelProfile": {"channelType": "TELEPHONY"}}',
         encoding="utf-8",
     )
-    assert is_voice_app(_context(ch_voice, model="gemini-2.5-flash")) is True
+    assert is_voice_app(make_lint_context(ch_voice, model="gemini-2.5-flash")) is True
 
     # Non-voice defaultChannelProfile overrides voice model
     ch_web = tmp_path / "ch_web"
@@ -293,7 +284,7 @@ def test_is_voice_app_channel_profile_and_voice_model_precedence(
         ' "defaultChannelProfile": {"channelType": "WEB_UI"}}',
         encoding="utf-8",
     )
-    assert is_voice_app(_context(ch_web, model="gemini-composite-v1")) is False
+    assert is_voice_app(make_lint_context(ch_web, model="gemini-composite-v1")) is False
 
     # Voice model in app.yml triggers is_voice_app even without deployments
     yml_app = tmp_path / "yml_app"
@@ -302,7 +293,7 @@ def test_is_voice_app_channel_profile_and_voice_model_precedence(
         "modelSettings:\n  model: gemini-composite-v1\n",
         encoding="utf-8",
     )
-    assert is_voice_app(_context(yml_app)) is True
+    assert is_voice_app(make_lint_context(yml_app)) is True
 
 
 def test_is_voice_app_ignores_non_utf8_deployment_and_app_files(
@@ -312,24 +303,24 @@ def test_is_voice_app_ignores_non_utf8_deployment_and_app_files(
     deps = tmp_path / "deployments"
     deps.mkdir()
     (deps / "00_corrupt.yaml").write_bytes(b"\xff\xfe\x00invalid")
-    assert is_voice_app(_context(tmp_path)) is False
+    assert is_voice_app(make_lint_context(tmp_path)) is False
 
     # A valid voice deployment next to a corrupt non-UTF-8 file is still detected.
     (deps / "01_voice.yaml").write_text(
         "channel: VOICE_TELEPHONY\n", encoding="utf-8"
     )
-    assert is_voice_app(_context(tmp_path)) is True
+    assert is_voice_app(make_lint_context(tmp_path)) is True
 
     # Non-UTF-8 app.json / app.yaml files do not crash is_voice_app.
     bad_json_app = tmp_path / "bad_json_app"
     bad_json_app.mkdir()
     (bad_json_app / "app.json").write_bytes(b"\xff\xfe\x00invalid")
-    assert is_voice_app(_context(bad_json_app)) is False
+    assert is_voice_app(make_lint_context(bad_json_app)) is False
 
     bad_yaml_app = tmp_path / "bad_yaml_app"
     bad_yaml_app.mkdir()
     (bad_yaml_app / "app.yaml").write_bytes(b"\xff\xfe\x00invalid")
-    assert is_voice_app(_context(bad_yaml_app)) is False
+    assert is_voice_app(make_lint_context(bad_yaml_app)) is False
 
 
 def test_run_rules_ignores_non_utf8_deployment_file_without_crashing(
@@ -353,7 +344,7 @@ def test_run_rules_ignores_non_utf8_deployment_file_without_crashing(
     run_rules(
         build_registry(),
         LintConfig(),
-        _context(tmp_path),
+        make_lint_context(tmp_path),
         Discovery(tmp_path, tmp_path / "evals"),
         report,
     )
@@ -418,7 +409,7 @@ def test_c024_ast_edge_cases_and_alias_safety(
     (tmp_path / "app.json").write_text('{"audioProcessingConfig": {"x": 1}}')
     cb_file = _callback(tmp_path, code=code)
     res = VoiceBeforeModelToolMutation().check(
-        cb_file, code, _context(tmp_path)
+        cb_file, code, make_lint_context(tmp_path)
     )
     assert len(res) == expected_count
     assert all(r.rule_id == "C024" for r in res)
@@ -470,7 +461,7 @@ def test_c024_allows_live_voice_tool_exclusions(
     """hide_tool() and config.excluded_tools/excludedTools are supported."""
     cb_file = _callback(tmp_path, code=code)
     assert (
-        VoiceBeforeModelToolMutation().check(cb_file, code, _context(tmp_path))
+        VoiceBeforeModelToolMutation().check(cb_file, code, make_lint_context(tmp_path))
         == []
     )
 
@@ -527,7 +518,7 @@ def test_c024_still_flags_non_exclusion_mutations(
     """Non-exclusion mutations to llm_request remain flagged on live voice."""
     cb_file = _callback(tmp_path, code=code)
     res = VoiceBeforeModelToolMutation().check(
-        cb_file, code, _context(tmp_path)
+        cb_file, code, make_lint_context(tmp_path)
     )
     assert [r.rule_id for r in res] == ["C024"] * len(expected_lines)
     assert [r.line for r in res] == expected_lines
@@ -543,7 +534,7 @@ def test_c024_ignores_non_before_model_callbacks(
     cb_file = _callback(tmp_path, folder=folder)
     assert (
         VoiceBeforeModelToolMutation().check(
-            cb_file, _MUTATING, _context(tmp_path)
+            cb_file, _MUTATING, make_lint_context(tmp_path)
         )
         == []
     )
@@ -559,7 +550,7 @@ def test_is_voice_app_skips_symlinked_deployments_dir(tmp_path: Path) -> None:
     app.mkdir()
     (app / "app.json").write_text('{"displayName": "web"}', encoding="utf-8")
     os.symlink(outside, app / "deployments")
-    assert is_voice_app(_context(app)) is False
+    assert is_voice_app(make_lint_context(app)) is False
 
 
 def test_is_voice_app_detects_agent_level_voice_model(
@@ -593,7 +584,7 @@ def test_is_voice_app_modality_precedence_and_audiocodes(
         "channelProfile:\n  channelType: WEB_UI\n  modality: VOICE_ONLY\n",
         encoding="utf-8",
     )
-    assert is_voice_app(_context(web_voice)) is True
+    assert is_voice_app(make_lint_context(web_voice)) is True
 
     # WEB_UI deployment with modality: CHAT_ONLY -> False (even with voice model)
     web_chat = tmp_path / "web_chat"
@@ -606,7 +597,7 @@ def test_is_voice_app_modality_precedence_and_audiocodes(
         encoding="utf-8",
     )
     assert (
-        is_voice_app(_context(web_chat, model="gemini-composite-v1")) is False
+        is_voice_app(make_lint_context(web_chat, model="gemini-composite-v1")) is False
     )
 
     # defaultChannelProfile.modality: CHAT_AND_VOICE -> True even with WEB_UI
@@ -617,7 +608,7 @@ def test_is_voice_app_modality_precedence_and_audiocodes(
         ' "modality": "CHAT_AND_VOICE"}}',
         encoding="utf-8",
     )
-    assert is_voice_app(_context(app_mod)) is True
+    assert is_voice_app(make_lint_context(app_mod)) is True
 
     # defaultChannelProfile.webWidgetConfig.modality: CHAT_VOICE_AND_VIDEO -> True
     ww_mod = tmp_path / "ww_mod"
@@ -627,7 +618,7 @@ def test_is_voice_app_modality_precedence_and_audiocodes(
         ' "webWidgetConfig": {"modality": "CHAT_VOICE_AND_VIDEO"}}}',
         encoding="utf-8",
     )
-    assert is_voice_app(_context(ww_mod)) is True
+    assert is_voice_app(make_lint_context(ww_mod)) is True
 
     # AUDIOCODES channelType -> True
     ac = tmp_path / "audiocodes"
@@ -636,7 +627,7 @@ def test_is_voice_app_modality_precedence_and_audiocodes(
         '{"defaultChannelProfile": {"channelType": "AUDIOCODES"}}',
         encoding="utf-8",
     )
-    assert is_voice_app(_context(ac)) is True
+    assert is_voice_app(make_lint_context(ac)) is True
 
 
 def test_is_voice_app_does_not_leak_deployments_from_project_root(

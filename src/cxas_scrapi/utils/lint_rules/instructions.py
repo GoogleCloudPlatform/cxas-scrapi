@@ -22,9 +22,9 @@ import contextlib
 import re
 from pathlib import Path
 
-from cxas_scrapi.utils.app_workspace import (
-    _find_dir_config,
-    _load_config_dict,
+from cxas_scrapi.utils.config_io import (
+    find_dir_config,
+    load_config_dict,
 )
 from cxas_scrapi.utils.linter import (
     LintContext,
@@ -40,10 +40,10 @@ TOOL_REF_PATTERN = re.compile(r"\{@TOOL:\s*([^}]+)\}")
 
 def _load_agent_config(file_path: Path) -> dict | None:
     """Load the agent JSON/YAML config adjacent to an instruction file."""
-    cfg_path = _find_dir_config(file_path.parent)
+    cfg_path = find_dir_config(file_path.parent)
     if cfg_path is None:
         return None
-    return _load_config_dict(cfg_path)
+    return load_config_dict(cfg_path)
 
 
 def _extract_tool_refs(content: str) -> set[str]:
@@ -500,7 +500,7 @@ class UnusedToolInConfig(Rule):
                 file_path.parent, app_root, unused
             )
 
-        agent_cfg_path = _find_dir_config(file_path.parent) or (
+        agent_cfg_path = find_dir_config(file_path.parent) or (
             file_path.parent / f"{file_path.parent.name}.json"
         )
         agent_json_rel = str(agent_cfg_path.relative_to(context.project_root))

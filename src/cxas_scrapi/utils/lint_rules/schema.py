@@ -31,7 +31,7 @@ import yaml
 from google.cloud.ces_v1beta import types
 from google.protobuf import json_format
 
-from cxas_scrapi.utils.app_workspace import CONFIG_EXTENSIONS
+from cxas_scrapi.utils.config_io import CONFIG_EXTENSIONS
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,

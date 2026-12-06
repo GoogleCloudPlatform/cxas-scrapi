@@ -27,10 +27,8 @@ import ast
 import re
 from pathlib import Path
 
-from cxas_scrapi.utils.app_workspace import (
+from cxas_scrapi.utils.config_io import (
     APP_CONFIG_NAMES,
-    COMPOSITE_V2_MODELS,
-    LIVE_AUDIO_MODELS,
     parse_config_content,
 )
 from cxas_scrapi.utils.linter import (
@@ -40,6 +38,10 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
     safe_ast_parse,
+)
+from cxas_scrapi.utils.voice_detection import (
+    COMPOSITE_V2_MODELS,
+    LIVE_AUDIO_MODELS,
 )
 
 SPEAKING_STYLE_WORD_LIMIT = 25
