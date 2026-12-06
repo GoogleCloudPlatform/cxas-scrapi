@@ -116,16 +116,17 @@ class TokenRenderer:
         env: str,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Return ``(replacements, env_templates)`` for a build target."""
+        pv = p.profile_variables
         reps: dict[str, str] = {
             "@@profile.profile_id@@": p.profile_id,
             "@@profile.display_name@@": p.display_name,
-            "@@profile.assistant_title@@": p.assistant_title or "",
-            "@@profile.legal_entity@@": p.legal_entity or "",
-            "@@profile.tone_guidelines@@": p.tone_guidelines or "",
+            "@@profile.assistant_title@@": pv.assistant_title or "",
+            "@@profile.legal_entity@@": pv.legal_entity or "",
+            "@@profile.tone_guidelines@@": pv.tone_guidelines or "",
             "@@build.channel@@": channel,
             "@@build.environment@@": env,
-            **{f"@@profile.lexicon.{k}@@": v for k, v in p.lexicon.items()},
-            **{f"@@profile.urls.{k}@@": v for k, v in p.urls.items()},
+            **{f"@@profile.lexicon.{k}@@": v for k, v in pv.lexicon.items()},
+            **{f"@@profile.urls.{k}@@": v for k, v in pv.urls.items()},
             **{f"@@routing.{k}@@": v for k, v in pol.api_routing.items()},
         }
         tv = {
@@ -266,19 +267,20 @@ def validate_modalities(content: str, path: Path) -> None:
 
 def build_identity_block(manifests: Manifests, profile_id: str) -> str:
     p, pol = manifests.profile(profile_id), manifests.policy(profile_id)
+    pv = p.profile_variables
     lines = [
         f"# Profile: {p.display_name}",
         *(
             f"{lbl}: {val}"
             for lbl, val in (
-                ("Title", p.assistant_title),
-                ("Legal Entity", p.legal_entity),
-                ("Tone", p.tone_guidelines),
+                ("Title", pv.assistant_title),
+                ("Legal Entity", pv.legal_entity),
+                ("Tone", pv.tone_guidelines),
             )
             if val
         ),
     ]
-    for title, mapping in (("Lexicon", p.lexicon), ("URLs", p.urls)):
+    for title, mapping in (("Lexicon", pv.lexicon), ("URLs", pv.urls)):
         if mapping:
             lines.append(f"{title}:")
             lines.extend(f"  - {k}: {v}" for k, v in sorted(mapping.items()))
@@ -286,7 +288,7 @@ def build_identity_block(manifests: Manifests, profile_id: str) -> str:
         lines.extend(
             f"[{country}-{lang}] {bk}: {bv}"
             for country in sorted(pol.supported_countries)
-            for lang in sorted(p.languages)
+            for lang in sorted(p.settings.languages)
             for bk, bv in sorted(
                 (cat.blocks_for(profile_id, country, lang) or {}).items()
             )

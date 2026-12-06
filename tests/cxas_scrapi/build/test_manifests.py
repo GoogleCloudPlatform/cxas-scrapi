@@ -61,7 +61,10 @@ def test_load_manifests_happy_path_and_template_shorthand(
     _write(tmp_path / "locales/content_blocks.yaml", blk)
     m = load_manifests(tmp_path)
     p = m.profile("profile_1")
-    assert (p.display_name, p.languages) == ("Profile One", ["en", "fr"])
+    assert (p.display_name, p.settings.languages) == (
+        "Profile One",
+        ["en", "fr"],
+    )
     assert m.env("prod").templates["gcp_project"] == "example-prod-from-root"
     assert m.content_blocks is not None
     assert m.content_blocks.blocks_for("profile_1", "US", "en") == {
@@ -96,8 +99,31 @@ _VAL_ERRS = [
     ("min", _ID1, ":\n  - [unclosed", "invalid YAML"),
     ("min", _PROD, "environment: prod\ntemplates: 123\n", r"prod\.yaml"),
     ("min", _ID1, f'{_P1}display_name: "   "\n', _B),
-    ("min", _ID1, f'{_D1}tts_voices:\n  en: {{voice: "   "}}\n', _B),
-    ("min", _ID1, f"{_D1}languages: [en, en]\n", _D),
+    (
+        "min",
+        _ID1,
+        f'{_D1}settings:\n  tts_voices:\n    en: {{voice: "   "}}\n',
+        _B,
+    ),
+    ("min", _ID1, f"{_D1}settings:\n  languages: [en, en]\n", _D),
+    (
+        "min",
+        _ID1,
+        f"{_D1}profile_variables:\n  lexicon:\n    bad-key: Val\n",
+        r"lexicon key 'bad-key'",
+    ),
+    (
+        "min",
+        _ID1,
+        f"{_D1}profile_variables:\n  urls:\n    bad.key: https://example.com\n",
+        r"urls key 'bad\.key'",
+    ),
+    (
+        "min",
+        _ID1,
+        f'{_D1}profile_variables:\n  lexicon:\n    "": Val\n',
+        r"lexicon key ''",
+    ),
     (
         "min",
         _POL1,
@@ -136,7 +162,7 @@ def test_manifests_lookup_errors(tmp_path: Path) -> None:
 def test_yaml12_preserves_unquoted_country_no_and_booleans(
     tmp_path: Path,
 ) -> None:
-    id_y = "profile_id: nordic_profile\ndisplay_name: Nordic\nlanguages: [en, no]\n"
+    id_y = "profile_id: nordic_profile\ndisplay_name: Nordic\nsettings:\n  languages: [en, no]\n"
     pol_y = "profile_id: nordic_profile\nsupported_countries: [NO, US]\nchannels:\n  WEB:\n    deeplink_widgets: true\n  API:\n    deeplink_widgets: false\n"
     env_y = "environment: prod\noverrides:\n  enabled: true\n  disabled: false\n  country_code: NO\n"
     _write(tmp_path / "profiles/nordic_profile/identity.yaml", id_y)
@@ -148,7 +174,7 @@ def test_yaml12_preserves_unquoted_country_no_and_booleans(
         m.policy("nordic_profile"),
         m.env("prod"),
     )
-    assert (p.languages, p.tts_voices) == (["en", "no"], {})
+    assert (p.settings.languages, p.settings.tts_voices) == (["en", "no"], {})
     assert pol.supported_countries == ["NO", "US"]
     assert pol.channels["WEB"].deeplink_widgets is True
     assert pol.channels["API"].deeplink_widgets is False

@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import zipfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -41,7 +41,10 @@ def _load_manifest(out_dir: Path) -> BuildManifest:
 _P2 = "Profile Two"
 _LK = "tools/lookup/lookup.json"
 _APP = {"displayName": "@@profile.display_name@@", "rootAgent": "default_agent"}
-_P2R = {"display_name": "Rival Brand", "legal_entity": "Rival LLC"}
+_P2R = {
+    "display_name": "Rival Brand",
+    "profile_variables": {"legal_entity": "Rival LLC"},
+}
 _P2M = {"display_name": "Müller Bank"}
 _LEAK_CASES = [
     ({}, "agents/greeting/instruction.txt", "Contact Profile Two.\n", _P2),
@@ -61,7 +64,7 @@ _LEAK_CASES = [
 @pytest.mark.parametrize(("p2_patch", "rel", "body", "leaked"), _LEAK_CASES)
 def test_cross_profile_identity_leak_detected_across_all_outputs(
     tmp_path: Path,
-    p2_patch: dict[str, str],
+    p2_patch: dict[str, Any],
     rel: str,
     body: str | dict[str, str],
     leaked: str,
@@ -83,13 +86,18 @@ def test_cross_profile_leak_scan_allows_prefix_brands_and_skips_binaries(
     ws = make_build_workspace(tmp_path)
     p1 = {
         "display_name": "Acme Plus",
-        "legal_entity": "Acme Corp UK",
-        "urls": {"support": "https://acme.example.com/uk"},
+        "profile_variables": {
+            "legal_entity": "Acme Corp UK",
+            "lexicon": {"account": "Checking Account"},
+            "urls": {"support": "https://acme.example.com/uk"},
+        },
     }
     p2 = {
         "display_name": "Acme",
-        "legal_entity": "Acme Corp",
-        "urls": {"support": "https://acme.example.com"},
+        "profile_variables": {
+            "legal_entity": "Acme Corp",
+            "urls": {"support": "https://acme.example.com"},
+        },
     }
     ws.edit_m("profiles/profile_1/identity.yaml", lambda d: d.update(p1))
     ws.edit_m("profiles/profile_2/identity.yaml", lambda d: d.update(p2))

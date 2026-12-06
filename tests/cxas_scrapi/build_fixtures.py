@@ -131,9 +131,9 @@ def make_build_workspace(tmp_path: Path) -> BuildWorkspace:
     }.items():
         ws.w(rel, body)
     for rel, body in {
-        "profiles/profile_1/identity.yaml": "profile_id: profile_1\ndisplay_name: Profile One\nassistant_title: Profile One Assistant\nlegal_entity: Profile One Corp\ntone_guidelines: Helpful and concise.\nlexicon:\n  account: Checking Account\nurls:\n  support: https://support.profile1.example.com\ntts_voices:\n  en:\n    voice: en-US-Standard-A\n    speaking_rate: 1.0\n  es:\n    voice: es-ES-Standard-A\n    speaking_rate: 1.1\n",
+        "profiles/profile_1/identity.yaml": "profile_id: profile_1\ndisplay_name: Profile One\nprofile_variables:\n  assistant_title: Profile One Assistant\n  legal_entity: Profile One Corp\n  tone_guidelines: Helpful and concise.\n  lexicon:\n    account: Checking Account\n  urls:\n    support: https://support.profile1.example.com\nsettings:\n  tts_voices:\n    en:\n      voice: en-US-Standard-A\n      speaking_rate: 1.0\n    es:\n      voice: es-ES-Standard-A\n      speaking_rate: 1.1\n",
         "profiles/profile_1/channel_policy.yaml": "profile_id: profile_1\nsupported_countries: ['US']\napi_routing:\n  core_api: https://core.profile1.example.com\nchannels:\n  VOICE_TELEPHONY:\n    entry_agent: custom_entry\n    supported_modalities: ['AUDIO']\n  DIGITAL_APP:\n    supported_modalities: ['TEXT']\n    deeplink_widgets: true\n",
-        "profiles/profile_2/identity.yaml": "profile_id: profile_2\ndisplay_name: Profile Two\nlexicon:\n  account: Savings Account\nurls:\n  support: https://support.profile2.example.com\n",
+        "profiles/profile_2/identity.yaml": "profile_id: profile_2\ndisplay_name: Profile Two\nprofile_variables:\n  lexicon:\n    account: Savings Account\n  urls:\n    support: https://support.profile2.example.com\n",
         "profiles/profile_2/channel_policy.yaml": "profile_id: profile_2\napi_routing:\n  core_api: https://core.profile2.example.com\nchannels:\n  DIGITAL_APP:\n    supported_modalities: ['TEXT']\n",
         "locales/content_blocks.yaml": "blocks:\n  profile_1:\n    US:\n      en:\n        disclosure: Regulated disclosure.\n",
     }.items():
@@ -147,7 +147,7 @@ def make_build_workspace(tmp_path: Path) -> BuildWorkspace:
 def write_minimal_profile(root: Path, profile_id: str = "profile_1") -> Path:
     """Write minimal ``identity.yaml`` and ``channel_policy.yaml`` for a profile."""
     profile_dir = root / "profiles" / profile_id
-    id_y = f"profile_id: {profile_id}\ndisplay_name: Profile One\ntts_voices:\n  en:\n    voice: en-US-Standard-A\n    speaking_rate: 1.0\n  fr:\n    voice: fr-FR-Standard-A\n"
+    id_y = f"profile_id: {profile_id}\ndisplay_name: Profile One\nsettings:\n  tts_voices:\n    en:\n      voice: en-US-Standard-A\n      speaking_rate: 1.0\n    fr:\n      voice: fr-FR-Standard-A\n"
     pol_y = f"profile_id: {profile_id}\nsupported_countries: ['US', 'CA']\nchannels:\n  WEB:\n    supported_modalities: ['TEXT']\n  API:\n    supported_modalities: ['TEXT']\n"
     write_file(profile_dir / "identity.yaml", id_y)
     write_file(profile_dir / "channel_policy.yaml", pol_y)

@@ -211,20 +211,21 @@ def _validate_final_root_agent(
 
 def _apply_profile_sections(data: ConfigMap, profile: ProfileIdentity) -> bool:
     updated = False
-    if profile.tts_voices:
+    settings = profile.settings
+    if settings.tts_voices:
         audio_cfg = _ensure_dict_section(data, _KEY_AUDIO_PROCESSING_CONFIG)
         audio_cfg[_KEY_SYNTHESIZE_SPEECH_CONFIGS] = {
             lang: {"voice": tts.voice, "speakingRate": tts.speaking_rate}
-            for lang, tts in profile.tts_voices.items()
+            for lang, tts in settings.tts_voices.items()
         }
         updated = True
-    if profile.languages:
+    if settings.languages:
         lang_cfg = _ensure_dict_section(data, _KEY_LANGUAGE_SETTINGS)
         lang_cfg.update(
             {
-                "defaultLanguageCode": profile.languages[0],
-                "supportedLanguageCodes": profile.languages,
-                "enableMultilingualSupport": len(profile.languages) > 1,
+                "defaultLanguageCode": settings.languages[0],
+                "supportedLanguageCodes": settings.languages,
+                "enableMultilingualSupport": len(settings.languages) > 1,
             }
         )
         updated = True
