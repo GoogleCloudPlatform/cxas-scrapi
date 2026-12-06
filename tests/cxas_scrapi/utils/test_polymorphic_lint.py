@@ -331,8 +331,36 @@ def test_p001_brand_token_leak_sister_and_forbidden(tmp_path: Path) -> None:
     assert "LegacyBrand" in msgs
 
     # Without manifests context, P001 is skipped cleanly.
+    manifests_dir.rename(tmp_path / "unrelated_name")
     report_no_ctx = collect_lint_report(out_dir)
     assert not [r for r in report_no_ctx.results if r.rule_id == "P001"]
+
+
+def test_p001_p004_find_project_manifests_above_built_bundle(
+    tmp_path: Path,
+) -> None:
+    """`cxas build --out dist/` then `cxas lint --app-dir dist/<p>/<ch>` must
+    run P001/P004 without --manifests-dir (the bundle names its profile)."""
+    core_dir, manifests_dir = _make_poly_workspace(tmp_path)
+    out_dir = tmp_path / "dist" / "brand_1" / "voice_telephony"
+    build_app(
+        core_dir, manifests_dir, "brand_1", "VOICE_TELEPHONY", "prod", out_dir
+    )
+    instr = out_dir / "agents" / "root_agent" / "instruction.txt"
+    instr.write_text(
+        instr.read_text("utf-8") + "Transfer to Beta Bank.\n",
+        encoding="utf-8",
+    )
+    agent_cfg = out_dir / "agents" / "root_agent" / "root_agent.json"
+    agent = json.loads(agent_cfg.read_text("utf-8"))
+    agent["tools"].append("disabled_tool")
+    agent_cfg.write_text(json.dumps(agent), encoding="utf-8")
+
+    report = collect_lint_report(out_dir)
+    p001 = [r for r in report.results if r.rule_id == "P001"]
+    p004 = [r for r in report.results if r.rule_id == "P004"]
+    assert any("Beta Bank" in r.message for r in p001)
+    assert any("disabled_tool" in r.message for r in p004)
 
 
 def test_p002_agent_tool_count_cap(tmp_path: Path) -> None:
