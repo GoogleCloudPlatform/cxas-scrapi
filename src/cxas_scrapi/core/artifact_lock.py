@@ -31,12 +31,17 @@ try:
 except ImportError:
     _fcntl = None
 
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _NO_LOCK_BACKEND_MSG = (
-    "OS file locking requires POSIX fcntl, which is unavailable on this "
-    "platform."
+    "OS file locking requires POSIX fcntl or Windows msvcrt, which are "
+    "unavailable on this platform."
 )
 _DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.EOPNOTSUPP)
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -44,11 +49,20 @@ _THREAD_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 
 
 def _flock_ex(fd: int) -> None:
-    _fcntl.flock(fd, _fcntl.LOCK_EX)
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        return
+    # Windows msvcrt.LK_LOCK retries for up to ~10s under contention.
+    os.lseek(fd, 0, os.SEEK_SET)
+    _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
 
 
 def _flock_un(fd: int) -> None:
-    _fcntl.flock(fd, _fcntl.LOCK_UN)
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
 
 
 @contextlib.contextmanager
@@ -97,6 +111,12 @@ def _posix_dir_lock(parent: Path, fallback_paths: list[Path]) -> Iterator[None]:
         if not parent.is_dir():
             parent.mkdir(parents=True, exist_ok=True)
         with contextlib.ExitStack() as stack:
+            if _fcntl is None:
+                # Windows cannot lock directories; use sibling lock files.
+                for path in fallback_paths:
+                    stack.enter_context(_sibling_lock(path))
+                yield
+                return
             try:
                 stack.enter_context(
                     _os_fd_lock(
@@ -150,11 +170,13 @@ def artifact_lock(
     depending on ``TMPDIR``; if directory locking fails with ``EBADF`` or
     ``EOPNOTSUPP`` (for example on NFS/SMB), falls back to locking sibling
     ``.<name>.lock`` files opened with ``O_NOFOLLOW`` and mode ``0o600``.
+    Without ``fcntl`` (Windows), those sibling lock files are locked with
+    ``msvcrt.locking`` instead.
     Symlink targets are resolved before lock acquisition, and locks are
     acquired in sorted canonical order. Must not be nested.
     """
     if not paths:
         raise ValueError("artifact_lock requires at least one path.")
-    if os.name != "posix" or _fcntl is None:
+    if _fcntl is None and _msvcrt is None:
         raise RuntimeError(_NO_LOCK_BACKEND_MSG)
     return _lock_artifacts(tuple(Path(p) for p in paths))

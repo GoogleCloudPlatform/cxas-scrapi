@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 import zipfile
 from pathlib import Path
 
@@ -27,6 +28,7 @@ import pytest
 
 from cxas_scrapi.cli.build_cli import app_build, app_package
 from cxas_scrapi.cli.main import get_parser, main
+from cxas_scrapi.core import artifact_lock as artifact_lock_mod
 from cxas_scrapi.utils.feature_flags import (
     ENV_EXPERIMENTAL_PROFILES,
     is_profiles_enabled,
@@ -528,3 +530,47 @@ def test_cli_build_rejects_empty_or_whitespace_required_flags(
     assert "non-empty" in err
     assert list(work_dir.iterdir()) == []
     assert not (tmp_path / "out").exists()
+
+
+def test_cli_build_and_package_use_windows_lock_backend(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without fcntl (Windows), build/package lock via msvcrt sibling files."""
+    fcntl = pytest.importorskip("fcntl")
+
+    def _locking(fd: int, mode: int, nbytes: int) -> None:
+        assert nbytes == 1
+        fcntl.flock(fd, fcntl.LOCK_EX if mode == 1 else fcntl.LOCK_UN)
+
+    fake_msvcrt = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=_locking)
+    monkeypatch.setattr(artifact_lock_mod, "_fcntl", None)
+    monkeypatch.setattr(
+        artifact_lock_mod, "_msvcrt", fake_msvcrt, raising=False
+    )
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    core, manifests = _setup_cli_workspace(tmp_path)
+
+    out_dir = tmp_path / "win_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _build_argv(
+            core,
+            manifests,
+            out_dir,
+            "--zip",
+            profile="profile_1",
+            channel="WEB",
+        ),
+    )
+    main()
+    assert "Built profile_1 WEB" in capsys.readouterr().out
+    assert (out_dir / "app.json").is_file()
+
+    zip_path = tmp_path / "win_packaged.zip"
+    monkeypatch.setattr(sys, "argv", _pkg_argv(out_dir, zip_path, prog=True))
+    main()
+    assert zip_path.is_file()
+    assert (tmp_path / "win_packaged.artifact.json").is_file()
