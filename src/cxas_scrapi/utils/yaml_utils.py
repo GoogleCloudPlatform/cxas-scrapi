@@ -76,6 +76,12 @@ _NON_FILE_URL_SCHEME_RE = re.compile(
     re.IGNORECASE,
 )
 ENV_VAR_PLACEHOLDER = "$env_var"
+_CONFIG_DICT_ERRORS = (
+    OSError,
+    UnicodeDecodeError,
+    json.JSONDecodeError,
+    yaml.YAMLError,
+)
 
 
 def is_escaping_path_ref(ref: str) -> bool:
@@ -124,6 +130,27 @@ def load_config_text(path: Path | str, text: str) -> Any:
     if Path(path).suffix.lower() in YAML_EXTENSIONS:
         return load_yaml_12(text)
     return json.loads(text)
+
+
+def load_config_dict(
+    path: Path,
+    text: str | None = None,
+    *,
+    empty_yaml_is_dict: bool = False,
+) -> dict[str, Any] | None:
+    """Load a JSON/YAML config file (or pre-read ``text``) as a dict."""
+    try:
+        raw = path.read_text(encoding="utf-8") if text is None else text
+        data = load_config_text(path, raw)
+    except _CONFIG_DICT_ERRORS:
+        return None
+    if (
+        empty_yaml_is_dict
+        and data is None
+        and path.suffix.lower() in YAML_EXTENSIONS
+    ):
+        return {}
+    return data if isinstance(data, dict) else None
 
 
 def _find_child_manifest(child: Path) -> tuple[str, Path] | None:

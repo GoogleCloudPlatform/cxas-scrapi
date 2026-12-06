@@ -2599,10 +2599,7 @@ _VAR_APP_JSON = """\
 @pytest.fixture
 def var_context(tmp_path: typing.Any) -> typing.Any:
     """LintContext with an app.json containing variableDeclarations."""
-    from cxas_scrapi.utils.lint_rules.variables import _clear_schema_cache  # noqa: PLC0415,I001
-
     (tmp_path / "app.json").write_text(_VAR_APP_JSON)
-    _clear_schema_cache()
     return LintContext(
         project_root=tmp_path,
         app_dir=tmp_path,

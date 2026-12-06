@@ -300,3 +300,7 @@ and the build fails when an entrypoint imports `python_lib` but no
 Without a `python_lib/` directory, only entrypoints that mention `python_lib` are
 checked: imports must resolve from the block already embedded in the entrypoint,
 or, with `--native-python-env`, are left to `pythonEnvFiles/`.
+
+The matching `C025` (`shared-python-bundle-integrity`) lint rule re-checks
+built apps for missing, stale, or malformed bundle blocks and is gated behind
+`CXAS_EXPERIMENTAL_PROFILES=1`.
