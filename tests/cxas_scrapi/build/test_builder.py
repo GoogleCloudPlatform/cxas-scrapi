@@ -980,24 +980,26 @@ def test_undeclared_brand_variable_in_python_raises_build_error(
     _fail(ws, expected_var, "out_undeclared_brand")
 
 
-_A_PRUNE, _T_PRUNE = ["pruned_agent_display"], ["secret_tool_disabled"]
-_PRUNE_PATCHES = [
-    {"disabled_agents": _A_PRUNE},
-    {"disabled_tools": _T_PRUNE},
-    {"disabled_agents": _A_PRUNE, "disabled_tools": _T_PRUNE},
+_UNMATCHED_PATCHES = [
+    {"disabled_agents": ["nonexistent_agent"]},
+    {"disabled_tools": ["nonexistent_tool"]},
+    {
+        "disabled_agents": ["nonexistent_agent"],
+        "disabled_tools": ["nonexistent_tool"],
+    },
 ]
 
 
-@pytest.mark.parametrize("patch", _PRUNE_PATCHES)
-def test_disabled_agents_or_tools_fail_closed(
+@pytest.mark.parametrize("patch", _UNMATCHED_PATCHES)
+def test_unmatched_disabled_agents_or_tools_fail_closed_atomically(
     tmp_path: Path, patch: dict[str, list[str]]
 ) -> None:
     ws = _ws(tmp_path)
     ws.edit_m(_POL1, lambda d: d["channels"]["VOICE_TELEPHONY"].update(patch))
     o1, o2 = tmp_path / "fail_closed", tmp_path / "all_fail"
-    with pytest.raises(BuildError, match="pruning support"):
+    with pytest.raises(BuildError, match="unmatched"):
         ws.build(o1, ch="VOICE_TELEPHONY")
-    with pytest.raises(BuildError, match="pruning support"):
+    with pytest.raises(BuildError, match="unmatched"):
         build_all(ws.core, ws.manifests, o2, "prod")
     assert not o1.exists()
     assert not o2.exists()
