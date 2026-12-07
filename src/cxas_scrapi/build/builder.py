@@ -68,7 +68,6 @@ from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.core.python_bundler import (
-    PYTHON_LIB_DIR,
     PythonBundlerError,
     bundle_python_lib,
 )
@@ -234,13 +233,10 @@ def _run_staging_build(
         )
     except PythonBundlerError as exc:
         raise BuildError(f"Shared Python bundling failed: {exc}") from exc
-    ctx.python_lib = (
-        dict(report.to_dict()) if report.python_lib_present else None
-    )
+    ctx.python_lib = report.summary() if report.python_lib_present else None
     # ``python_lib/`` ships inside bundled entrypoints, so validate it too.
-    python_lib_files = sorted((ctx.staging_dir / PYTHON_LIB_DIR).rglob("*.py"))
     validate_final_app_configs(
-        ctx, extra_files=[*extra_files, *python_lib_files]
+        ctx, extra_files=[*extra_files, *report.python_lib_files]
     )
     slug = write_deployment_manifest(ctx)
     (ctx.staging_dir / BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")

@@ -56,7 +56,7 @@ def _run_all_builds(args: argparse.Namespace) -> None:
         out_root=args.out,
         environment=args.env,
         package_zip=args.zip,
-        native_python_env=getattr(args, "native_python_env", False),
+        native_python_env=args.native_python_env,
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports]))
@@ -82,7 +82,7 @@ def _run_single_build(args: argparse.Namespace) -> None:
         environment=args.env,
         out_dir=args.out,
         package_zip=args.zip,
-        native_python_env=getattr(args, "native_python_env", False),
+        native_python_env=args.native_python_env,
     )
     if args.json:
         print(report.model_dump_json())

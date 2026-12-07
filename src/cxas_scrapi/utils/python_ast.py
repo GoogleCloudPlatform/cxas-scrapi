@@ -141,17 +141,15 @@ class _RuntimeImportVisitor(ast.NodeVisitor):
         )
 
 
-def collect_runtime_imports(
-    source_or_tree: str | ast.AST,
-) -> list[RuntimeImport]:
-    """Collect runtime imports from ``source_or_tree``, skipping type guards."""
-    if isinstance(source_or_tree, str):
-        try:
-            tree: ast.AST = ast.parse(source_or_tree.removeprefix("\ufeff"))
-        except (SyntaxError, ValueError):
-            return []
-    else:
-        tree = source_or_tree
+def collect_runtime_imports(source: str) -> list[RuntimeImport]:
+    """Collect runtime imports from ``source``, skipping type guards.
+
+    Returns ``[]`` for unparsable source.
+    """
+    try:
+        tree = ast.parse(source.removeprefix("\ufeff"))
+    except (SyntaxError, ValueError):
+        return []
     visitor = _RuntimeImportVisitor()
     visitor.visit(tree)
     return visitor.imports
@@ -160,5 +158,4 @@ def collect_runtime_imports(
 __all__ = [
     "RuntimeImport",
     "collect_runtime_imports",
-    "is_type_checking_guard",
 ]

@@ -38,6 +38,7 @@ from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
     TOOL_NAME_CONTAINERS,
+    ConfinedPathError,
     iter_category_manifests,
     load_config_text,
     resolve_confined_path,
@@ -180,13 +181,8 @@ def _try_resolve_existing(
         if ignore_name_too_long and exc.errno == errno.ENAMETOOLONG:
             return None
         raise
-    except ValueError as exc:
-        cause = exc.__cause__
-        if (
-            ignore_name_too_long
-            and isinstance(cause, OSError)
-            and cause.errno == errno.ENAMETOOLONG
-        ):
+    except ConfinedPathError as exc:
+        if ignore_name_too_long and exc.errno == errno.ENAMETOOLONG:
             return None
         raise
 

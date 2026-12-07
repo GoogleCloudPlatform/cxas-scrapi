@@ -28,11 +28,10 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterator
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
 
@@ -125,6 +124,13 @@ def _require_str(mapping: dict[str, Any], key: str, *, context: str) -> str:
     return val
 
 
+def _require_bool(mapping: dict[str, Any], key: str, *, context: str) -> bool:
+    val = mapping.get(key)
+    if not isinstance(val, bool):
+        raise ValueError(f"{context} requires a boolean '{key}'.")
+    return val
+
+
 def _nullable_str(mapping: dict[str, Any], key: str) -> str | None:
     val = mapping.get(key)
     if val is None:
@@ -174,20 +180,45 @@ class MemberSpec:
         )
 
 
-def _freeze_value(value: Any) -> Any:
-    if isinstance(value, (dict, MappingProxyType)):
-        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_value(item) for item in value)
-    return value
+@dataclass(frozen=True)
+class PythonLibSummary:
+    """How ``python_lib/`` was bundled (``BuildManifest.python_lib``).
 
+    ``entrypoints`` maps app-relative entrypoint paths to embedded bundle
+    bytes, sorted by path.
+    """
 
-def _unfreeze_value(value: Any) -> Any:
-    if isinstance(value, (dict, MappingProxyType)):
-        return {k: _unfreeze_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_unfreeze_value(item) for item in value]
-    return value
+    present: bool
+    native_python_env: bool
+    entrypoints: tuple[tuple[str, int], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "present": self.present,
+            "native_python_env": self.native_python_env,
+            "entrypoints": dict(self.entrypoints),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> PythonLibSummary:
+        if not isinstance(data, dict):
+            raise ValueError("Expected object for 'python_lib'.")
+        entrypoints = data.get("entrypoints", {})
+        if not isinstance(entrypoints, dict) or not all(
+            isinstance(k, str) and isinstance(v, int)
+            for k, v in entrypoints.items()
+        ):
+            raise ValueError(
+                "Expected object of integer byte counts for "
+                "'python_lib.entrypoints'."
+            )
+        return cls(
+            present=_require_bool(data, "present", context="python_lib"),
+            native_python_env=_require_bool(
+                data, "native_python_env", context="python_lib"
+            ),
+            entrypoints=tuple(sorted(entrypoints.items())),
+        )
 
 
 @dataclass(frozen=True)
@@ -195,15 +226,11 @@ class BuildManifest(_JsonContract):
     """Deterministic manifest emitted by ``cxas build`` into each member dir."""
 
     member: MemberSpec
-    python_lib: Mapping[str, Any] | None = None
+    python_lib: PythonLibSummary | None = None
     schema_version: str = CONTRACT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         _validate_schema_version(self.schema_version, context="Build manifest")
-        if self.python_lib is not None:
-            object.__setattr__(
-                self, "python_lib", _freeze_value(self.python_lib)
-            )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -211,7 +238,7 @@ class BuildManifest(_JsonContract):
             "member": self.member.to_dict(),
         }
         if self.python_lib is not None:
-            payload["python_lib"] = _unfreeze_value(self.python_lib)
+            payload["python_lib"] = self.python_lib.to_dict()
         return payload
 
     @classmethod
@@ -219,14 +246,16 @@ class BuildManifest(_JsonContract):
         if not isinstance(data, dict):
             raise ValueError("Build manifest root must be a JSON object.")
         raw_python_lib = data.get("python_lib")
-        if raw_python_lib is not None and not isinstance(raw_python_lib, dict):
-            raise ValueError("Expected object for 'python_lib'.")
         return cls(
             schema_version=_validate_schema_version(
                 data.get("schema_version"), context="Build manifest"
             ),
             member=MemberSpec.from_dict(data.get("member")),
-            python_lib=raw_python_lib,
+            python_lib=(
+                None
+                if raw_python_lib is None
+                else PythonLibSummary.from_dict(raw_python_lib)
+            ),
         )
 
 

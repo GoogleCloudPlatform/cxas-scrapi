@@ -22,11 +22,12 @@ as a self-installing block between :data:`BUNDLE_START_MARKER` and
 from __future__ import annotations
 
 import ast
+import io
 import os
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from cxas_scrapi.core.app_tree import (
     extract_manifest_file_refs,
@@ -34,6 +35,7 @@ from cxas_scrapi.core.app_tree import (
     load_manifest_mapping,
     resolve_visible_manifest_ref,
 )
+from cxas_scrapi.core.contracts import PythonLibSummary
 from cxas_scrapi.utils.python_ast import RuntimeImport, collect_runtime_imports
 
 if TYPE_CHECKING:
@@ -51,7 +53,9 @@ ENTRYPOINT_ROOTS = ("agents", "guardrails", "tools")
 _INSTALLER = "_cxas_install_bundle"
 _MODULES = "_modules"
 # Lazy, stdlib-only meta-path finder: bundled packages keep real import
-# semantics; re-running the same block replaces its previous finder.
+# semantics; re-running the same block replaces its previous finder. The
+# origin deliberately has no ``<...>`` so ``linecache`` falls back to
+# ``get_source`` and tracebacks show bundled lines.
 _BUNDLE_TEMPLATE = f"""\
 {BUNDLE_START_MARKER}
 def {_INSTALLER}():
@@ -63,7 +67,7 @@ def {_INSTALLER}():
         def find_spec(self, name, path=None, target=None):
             if name in {_MODULES}:
                 return importlib.util.spec_from_loader(
-                    name, self, origin="<cxas-bundle:" + name + ">",
+                    name, self, origin="cxas-bundle:" + name,
                     is_package={_MODULES}[name][1])
         def create_module(self, spec):
             return None
@@ -72,6 +76,8 @@ def {_INSTALLER}():
             code = compile({_MODULES}[module.__name__][0], module.__file__,
                            "exec", dont_inherit=True)
             exec(code, module.__dict__)
+        def get_source(self, name):
+            return {_MODULES}[name][0]
     _finder = _Finder()
     _finder._cxas_bundle = frozenset({_MODULES})
     sys.meta_path[:] = [
@@ -95,7 +101,7 @@ class SharedBundleInspection:
     """Marker-based view of the bundle block embedded in one entrypoint."""
 
     has_bundle: bool = False
-    bundled_modules: dict[str, str] = field(default_factory=dict)
+    bundled_modules: ModuleTable = field(default_factory=dict)
     error: str | None = None
 
 
@@ -147,11 +153,17 @@ def _walk_py_files(root: Path) -> list[Path]:
     return found
 
 
-def load_python_lib_modules(python_lib: Path) -> ModuleTable:
-    """Read and syntax-check ``python_lib/`` (every directory is a package)."""
+def load_python_lib_modules(
+    python_lib: Path,
+) -> tuple[ModuleTable, list[Path]]:
+    """Read and syntax-check ``python_lib/`` (every directory is a package).
+
+    Returns the module table and the sorted ``.py`` files it was built from.
+    """
     _reject_symlink(python_lib)
+    files = _walk_py_files(python_lib)
     modules: ModuleTable = {PYTHON_LIB_DIR: ("", True)}
-    for path in _walk_py_files(python_lib):
+    for path in files:
         *dirs, stem = path.relative_to(python_lib).with_suffix("").parts
         pkg = [PYTHON_LIB_DIR, *dirs]
         if not all(part.isidentifier() for part in [*dirs, stem]):
@@ -162,7 +174,7 @@ def load_python_lib_modules(python_lib: Path) -> ModuleTable:
         _compile_check(src, path, "Shared module")
         is_pkg = stem == "__init__"
         modules[".".join(pkg if is_pkg else [*pkg, stem])] = (src, is_pkg)
-    return modules
+    return modules, files
 
 
 def _import_targets(
@@ -177,7 +189,12 @@ def _import_targets(
         return []
     else:
         parts = owner.split(".")[: None if modules[owner][1] else -1]
-        parts = parts[: max(0, len(parts) - imp.level + 1)]
+        if imp.level > len(parts):
+            raise PythonBundlerError(
+                f"Relative import in {owner} (line {imp.lineno}) escapes "
+                f"{PYTHON_LIB_DIR}"
+            )
+        parts = parts[: len(parts) - imp.level + 1]
         base = ".".join([*parts, imp.module] if imp.module else parts)
     if imp.imported_name == "*":
         return [base]
@@ -234,6 +251,15 @@ def render_bundle(names: list[str], modules: ModuleTable) -> str:
     return _BUNDLE_TEMPLATE.replace("{modules}", body)
 
 
+def _split_lines(content: str) -> list[str]:
+    """Split on Python line terminators only (``\\n``, ``\\r\\n``, ``\\r``).
+
+    ``str.splitlines`` also breaks on ``\\x0c``, ``\\u2028`` etc., which the
+    tokenizer does not, so its indices would drift from ``ast`` line numbers.
+    """
+    return io.StringIO(content, newline="").readlines()
+
+
 def _find_block(lines: list[str]) -> tuple[int, int] | None:
     starts = [
         i for i, ln in enumerate(lines) if ln.strip() == BUNDLE_START_MARKER
@@ -248,7 +274,7 @@ def _find_block(lines: list[str]) -> tuple[int, int] | None:
 
 def strip_bundle(content: str) -> str:
     """Remove an existing bundle block from ``content`` (no-op if absent)."""
-    lines = content.splitlines(keepends=True)
+    lines = _split_lines(content)
     span = _find_block(lines)
     if span is None:
         return content
@@ -276,17 +302,29 @@ def _insertion_index(tree: ast.Module, n_lines: int) -> int:
 def insert_bundle(content: str, block: str) -> str:
     """Return ``content`` with ``block`` spliced in after the module header."""
     newline = "\r\n" if "\r\n" in content else "\n"
-    lines = content.splitlines(keepends=True)
+    lines = _split_lines(content)
     at = _insertion_index(ast.parse(content), len(lines))
     if at and not lines[at - 1].endswith(("\n", "\r")):
         lines[at - 1] += newline
-    return "".join([*lines[:at], block.replace("\n", newline), *lines[at:]])
+    result = "".join([*lines[:at], block.replace("\n", newline), *lines[at:]])
+    # Backstop: the installer must be a top-level def right after the marker.
+    installer_lineno = at + 2
+    if not any(
+        isinstance(stmt, ast.FunctionDef)
+        and stmt.name == _INSTALLER
+        and stmt.lineno == installer_lineno
+        for stmt in ast.parse(result).body
+    ):
+        raise PythonBundlerError(
+            "Bundle block was not inserted as a top-level statement"
+        )
+    return result
 
 
 def inspect_shared_bundle(path: Path) -> SharedBundleInspection:
     """Report bundle presence and bundled module sources for ``path``."""
     try:
-        lines = _read_text(path, "Entrypoint").splitlines(keepends=True)
+        lines = _split_lines(_read_text(path, "Entrypoint"))
         span = _find_block(lines)
     except PythonBundlerError as exc:
         return SharedBundleInspection(error=str(exc))
@@ -299,8 +337,9 @@ def inspect_shared_bundle(path: Path) -> SharedBundleInspection:
             if isinstance(n, ast.Assign)
             and getattr(n.targets[0], "id", None) == _MODULES
         )
-        modules = {
-            str(k): str(src) for k, (src, _) in ast.literal_eval(table).items()
+        modules: ModuleTable = {
+            str(k): (str(src), bool(is_pkg))
+            for k, (src, is_pkg) in ast.literal_eval(table).items()
         }
     except (SyntaxError, ValueError, TypeError, StopIteration) as exc:
         msg = f"Malformed CXAS bundle block in {path}: {exc}"
@@ -373,14 +412,15 @@ class PythonBundleReport:
     python_lib_present: bool
     native_python_env: bool
     bundled_bytes: dict[str, int] = field(default_factory=dict)
+    python_lib_files: tuple[Path, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
-        """JSON-serializable payload for ``BuildManifest.python_lib``."""
-        return {
-            "present": self.python_lib_present,
-            "native_python_env": self.native_python_env,
-            "entrypoints": dict(sorted(self.bundled_bytes.items())),
-        }
+    def summary(self) -> PythonLibSummary:
+        """The ``BuildManifest.python_lib`` record for this outcome."""
+        return PythonLibSummary(
+            present=self.python_lib_present,
+            native_python_env=self.native_python_env,
+            entrypoints=tuple(sorted(self.bundled_bytes.items())),
+        )
 
 
 def bundle_python_lib(
@@ -395,10 +435,10 @@ def bundle_python_lib(
     python_lib = app_dir / PYTHON_LIB_DIR
     if not python_lib.is_dir():
         return PythonBundleReport(False, native_python_env)
-    modules = load_python_lib_modules(python_lib)
+    modules, files = load_python_lib_modules(python_lib)
     bundled: dict[str, int] = {}
     for ep in discover_entrypoints(app_dir):
         size = bundle_entrypoint(ep, modules, strip_only=native_python_env)
         if size:
             bundled[ep.relative_to(app_dir).as_posix()] = size
-    return PythonBundleReport(True, native_python_env, bundled)
+    return PythonBundleReport(True, native_python_env, bundled, tuple(files))

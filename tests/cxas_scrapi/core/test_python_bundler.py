@@ -16,15 +16,18 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import linecache
 import os
 import shutil
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from cxas_scrapi.core.contracts import PythonLibSummary
 from cxas_scrapi.core.python_bundler import (
     BUNDLE_END_MARKER,
     BUNDLE_START_MARKER,
@@ -95,11 +98,8 @@ def _run_isolated(script: Path) -> str:
 def test_absent_python_lib_is_noop(tmp_path: Path) -> None:
     app = _write(tmp_path / "app", {CB_REL: "import json\n"})
     report = bundle_python_lib(app)
-    assert report.to_dict() == {
-        "present": False,
-        "native_python_env": False,
-        "entrypoints": {},
-    }
+    assert report.summary() == PythonLibSummary(False, False, ())
+    assert report.python_lib_files == ()
     assert (app / CB_REL).read_text() == "import json\n"
 
 
@@ -107,11 +107,12 @@ def test_bundle_closure_block_layout_and_report(tmp_path: Path) -> None:
     app = _app(tmp_path)
     report = bundle_python_lib(app)
     text = (app / CB_REL).read_text()
-    assert report.to_dict() == {
-        "present": True,
-        "native_python_env": False,
-        "entrypoints": {CB_REL: len(_block(text).encode()) + 1},
-    }
+    assert report.summary() == PythonLibSummary(
+        True, False, ((CB_REL, len(_block(text).encode()) + 1),)
+    )
+    assert sorted(
+        p.relative_to(app).as_posix() for p in report.python_lib_files
+    ) == sorted(PLIB)
     # Header (docstring + __future__) stays above the block.
     assert text.index("from __future__") < text.index(BUNDLE_START_MARKER)
     assert text.index(BUNDLE_END_MARKER) < text.index("import python_lib")
@@ -124,9 +125,13 @@ def test_bundle_closure_block_layout_and_report(tmp_path: Path) -> None:
         "python_lib.sub",
         "python_lib.sub.leaf",
     ]
-    assert (
-        insp.bundled_modules["python_lib.common"]
-        == PLIB["python_lib/common.py"]
+    assert insp.bundled_modules["python_lib.common"] == (
+        PLIB["python_lib/common.py"],
+        False,
+    )
+    assert insp.bundled_modules["python_lib.sub"] == (
+        PLIB["python_lib/sub/__init__.py"],
+        True,
     )
     assert "unused" not in text
 
@@ -153,9 +158,9 @@ def test_rebundle_is_idempotent_and_replaces_stale_block(
     assert second.count(BUNDLE_START_MARKER) == 1
     assert "return 7" in second
     assert "return 42" not in second
-    ns: dict[str, object] = {}
+    ns: dict[str, Any] = {}
     exec(second, ns)
-    assert ns["before_model_callback"](None, None) == (7, "leaf")  # type: ignore[operator]
+    assert ns["before_model_callback"](None, None) == (7, "leaf")
 
 
 def test_native_python_env_strips_block_and_still_validates(
@@ -164,11 +169,7 @@ def test_native_python_env_strips_block_and_still_validates(
     app = _app(tmp_path)
     bundle_python_lib(app)
     report = bundle_python_lib(app, native_python_env=True)
-    assert report.to_dict() == {
-        "present": True,
-        "native_python_env": True,
-        "entrypoints": {},
-    }
+    assert report.summary() == PythonLibSummary(True, True, ())
     assert (app / CB_REL).read_text() == EP_SRC
     (app / CB_REL).write_text("import python_lib.missing\n")
     with pytest.raises(PythonBundlerError, match=r"python_lib\.missing"):
@@ -346,4 +347,60 @@ def test_statement_on_header_line_rejected(tmp_path: Path) -> None:
         "from __future__ import annotations; import python_lib.common\n",
     )
     with pytest.raises(PythonBundlerError, match="header line"):
+        bundle_python_lib(app)
+
+
+@pytest.mark.parametrize("separator", ["\x0c", "\u2028", "\x85", "\x1c"])
+@pytest.mark.usefixtures("isolated_python_lib")
+def test_non_python_line_breaks_in_docstring_do_not_shift_block(
+    tmp_path: Path, separator: str
+) -> None:
+    # ``str.splitlines`` breaks on these, the Python tokenizer does not.
+    src = (
+        f'"""Doc{separator}page two."""\n'
+        "import python_lib.common\n"
+        "def run(): return python_lib.common.x()\n"
+    )
+    app = _app(tmp_path, src)
+    bundle_python_lib(app)
+    text = (app / CB_REL).read_text()
+    tree = ast.parse(text)
+    assert BUNDLE_START_MARKER not in (ast.get_docstring(tree) or "")
+    assert text.index(BUNDLE_END_MARKER) < text.index("import python_lib")
+    ns: dict[str, Any] = {}
+    exec(text, ns)
+    assert ns["run"]() == 42
+    assert inspect_shared_bundle(app / CB_REL).bundled_modules.keys() == {
+        "python_lib",
+        "python_lib.common",
+    }
+
+
+@pytest.mark.usefixtures("isolated_python_lib")
+def test_bundled_loader_exposes_source_for_tracebacks(tmp_path: Path) -> None:
+    app = _app(
+        tmp_path,
+        "import python_lib.common\ndef run(): return python_lib.common.x()\n",
+    )
+    bundle_python_lib(app)
+    ns: dict[str, Any] = {}
+    exec((app / CB_REL).read_text(), ns)
+    ns["run"]()
+    mod = sys.modules["python_lib.common"]
+    assert (
+        mod.__loader__.get_source("python_lib.common")
+        == PLIB["python_lib/common.py"]
+    )
+    assert linecache.getlines(mod.__file__, mod.__dict__) == [
+        "def x(): return 42\n"
+    ]
+
+
+def test_relative_import_escaping_python_lib_rejected(tmp_path: Path) -> None:
+    app = _app(
+        tmp_path,
+        "import python_lib.guards\n",
+        **{"python_lib/guards.py": "from ..outside import y\n"},
+    )
+    with pytest.raises(PythonBundlerError, match=r"escapes python_lib"):
         bundle_python_lib(app)

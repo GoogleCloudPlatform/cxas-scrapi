@@ -16,12 +16,16 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
 import pytest
 
-from cxas_scrapi.utils.yaml_utils import resolve_confined_path
+from cxas_scrapi.utils.yaml_utils import (
+    ConfinedPathError,
+    resolve_confined_path,
+)
 
 
 def test_resolve_confined_path_accepts_normal_subpath(tmp_path: Path) -> None:
@@ -91,3 +95,16 @@ def test_resolve_confined_path_rejects_root_symlink_loop_and_long_segment(
     root.mkdir()
     with pytest.raises(ValueError, match=r"could not be resolved|escapes"):
         resolve_confined_path(root, "a" * 300, label="manifest")
+
+
+def test_resolve_confined_path_reports_errno_for_long_segment(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "app"
+    root.mkdir()
+    with pytest.raises(ConfinedPathError) as info:
+        resolve_confined_path(root, "a" * 300, label="manifest")
+    assert info.value.errno == errno.ENAMETOOLONG
+    with pytest.raises(ConfinedPathError) as info:
+        resolve_confined_path(root, "../x.py", label="manifest")
+    assert info.value.errno is None

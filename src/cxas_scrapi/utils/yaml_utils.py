@@ -129,18 +129,31 @@ def iter_category_manifests(
     return manifests
 
 
+class ConfinedPathError(ValueError):
+    """``raw_rel`` cannot be safely resolved inside its app root.
+
+    ``errno`` carries the underlying OS error code when one caused the
+    failure (for example ``ENAMETOOLONG``), else ``None``.
+    """
+
+    def __init__(self, message: str, *, errno: int | None = None) -> None:
+        super().__init__(message)
+        self.errno = errno
+
+
 def _check_confined_symlink(
     path: Path, resolved_root: Path, raw_rel: str, ctx: str
 ) -> Path:
     try:
         target = path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
-        raise ValueError(
+        raise ConfinedPathError(
             f"Invalid symlink in referenced path '{raw_rel}'{ctx} "
-            "(broken or loop)."
+            "(broken or loop).",
+            errno=getattr(exc, "errno", None),
         ) from exc
     if not target.is_relative_to(resolved_root):
-        raise ValueError(
+        raise ConfinedPathError(
             f"Symlink in referenced path '{raw_rel}'{ctx} "
             "escapes app directory."
         )
@@ -163,19 +176,24 @@ def _parse_confined_rel_parts(raw_rel: str, ctx: str) -> tuple[str, ...]:
     normalized = raw_rel.replace("\\", "/")
     posix = PurePosixPath(normalized)
     if _is_unsafe_relative_path(raw_rel, posix):
-        raise ValueError(
+        raise ConfinedPathError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
     return tuple(part for part in posix.parts if part not in ("", "."))
+
+
+def _unresolvable(raw_rel: str, ctx: str, exc: Exception) -> ConfinedPathError:
+    return ConfinedPathError(
+        f"Referenced path '{raw_rel}'{ctx} could not be resolved: {exc}",
+        errno=getattr(exc, "errno", None),
+    )
 
 
 def _resolve_or_raise(path: Path, raw_rel: str, ctx: str) -> Path:
     try:
         return path.resolve()
     except (OSError, RuntimeError) as exc:
-        raise ValueError(
-            f"Referenced path '{raw_rel}'{ctx} could not be resolved: {exc}"
-        ) from exc
+        raise _unresolvable(raw_rel, ctx, exc) from exc
 
 
 def _is_symlink_or_raise(path: Path, raw_rel: str, ctx: str) -> bool:
@@ -184,23 +202,7 @@ def _is_symlink_or_raise(path: Path, raw_rel: str, ctx: str) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as exc:
-        raise ValueError(
-            f"Referenced path '{raw_rel}'{ctx} could not be resolved: {exc}"
-        ) from exc
-
-
-def _resolve_root_or_raise(root: Path, raw_rel: str, ctx: str) -> Path:
-    resolved = _resolve_or_raise(root, raw_rel, ctx)
-    try:
-        resolved.stat()
-    except OSError as exc:
-        if not isinstance(exc, FileNotFoundError) or _is_symlink_or_raise(
-            root, raw_rel, ctx
-        ):
-            raise ValueError(
-                f"Referenced path '{raw_rel}'{ctx} could not be resolved: {exc}"
-            ) from exc
-    return resolved
+        raise _unresolvable(raw_rel, ctx, exc) from exc
 
 
 def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
@@ -208,10 +210,19 @@ def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
 
     Allows symlinks whose fully resolved targets stay inside ``root`` and
     rejects broken symlinks, symlink loops, and symlinks escaping ``root``.
+    Raises :class:`ConfinedPathError` (a ``ValueError``).
     """
     ctx = f" in '{label}'" if label else ""
     parts = _parse_confined_rel_parts(raw_rel, ctx)
-    resolved_root = _resolve_root_or_raise(root, raw_rel, ctx)
+    resolved_root = _resolve_or_raise(root, raw_rel, ctx)
+    try:
+        resolved_root.stat()
+    except OSError as exc:
+        # A missing root is tolerated unless it is a broken/looping symlink.
+        if not isinstance(exc, FileNotFoundError) or _is_symlink_or_raise(
+            root, raw_rel, ctx
+        ):
+            raise _unresolvable(raw_rel, ctx, exc) from exc
     cur = resolved_root
     for part in parts:
         cur = cur / part
@@ -219,7 +230,7 @@ def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
             _check_confined_symlink(cur, resolved_root, raw_rel, ctx)
     resolved = _resolve_or_raise(cur, raw_rel, ctx)
     if not resolved.is_relative_to(resolved_root):
-        raise ValueError(
+        raise ConfinedPathError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
     return cur

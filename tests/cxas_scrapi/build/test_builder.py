@@ -1796,9 +1796,9 @@ def test_build_bundles_python_lib_into_zip_entrypoint_and_executes(
     manifest = BuildManifest.load_json(out_web / BUILD_MANIFEST_FILENAME)
     assert manifest.python_lib is not None
     assert (
-        manifest.python_lib["present"],
-        manifest.python_lib["native_python_env"],
-        list(manifest.python_lib["entrypoints"]),
+        manifest.python_lib.present,
+        manifest.python_lib.native_python_env,
+        [rel for rel, _ in manifest.python_lib.entrypoints],
     ) == (True, False, [_CB_1_REL])
 
 

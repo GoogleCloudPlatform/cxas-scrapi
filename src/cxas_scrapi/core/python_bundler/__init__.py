@@ -23,10 +23,7 @@ from cxas_scrapi.core.python_bundler._bundler import (
     PythonBundlerError,
     SharedBundleInspection,
     bundle_python_lib,
-    discover_entrypoints,
     inspect_shared_bundle,
-    is_python_lib_module,
-    load_python_lib_modules,
 )
 
 __all__ = [
@@ -38,8 +35,5 @@ __all__ = [
     "PythonBundlerError",
     "SharedBundleInspection",
     "bundle_python_lib",
-    "discover_entrypoints",
     "inspect_shared_bundle",
-    "is_python_lib_module",
-    "load_python_lib_modules",
 ]
