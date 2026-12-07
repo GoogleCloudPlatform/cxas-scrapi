@@ -666,6 +666,124 @@ def test_parser_deployments_create_invalid_choices() -> None:
         main_cli.main()
 
 
+def test_parser_deployments_create_with_telephony_options() -> None:
+    """Test parser handling for GTP telephony provisioning flags."""
+    test_args = [
+        "cxas",
+        "deployments",
+        "create",
+        "--app-name",
+        "projects/p/locations/us-central1/apps/a",
+        "--deployment-id",
+        "dep_gtp",
+        "--version-id",
+        "v1",
+        "--channel-type",
+        "GOOGLE_TELEPHONY_PLATFORM",
+        "--phone-number-type",
+        "pstn",
+        "--country-code",
+        "1",
+        "--telephony-region",
+        "us-central1",
+    ]
+    with (
+        mock.patch.object(sys, "argv", test_args),
+        mock.patch("cxas_scrapi.cli.main.deployments_create") as mock_create,
+    ):
+        main_cli.main()
+        mock_create.assert_called_once()
+        parsed_args = mock_create.call_args[0][0]
+        assert parsed_args.channel_type == "GOOGLE_TELEPHONY_PLATFORM"
+        assert parsed_args.phone_number_type == "PSTN"
+        assert parsed_args.country_code == 1
+        assert parsed_args.telephony_region == "us-central1"
+
+
+def test_parser_deployments_create_invalid_phone_number_type() -> None:
+    """Test parser rejects invalid --phone-number-type values."""
+    test_args = [
+        "cxas",
+        "deployments",
+        "create",
+        "--app-name",
+        "projects/p/locations/l/apps/a",
+        "--deployment-id",
+        "dep_gtp",
+        "--version-id",
+        "v1",
+        "--phone-number-type",
+        "INVALID",
+    ]
+    with (
+        mock.patch.object(sys, "argv", test_args),
+        pytest.raises(SystemExit),
+    ):
+        main_cli.main()
+
+
+@mock.patch("cxas_scrapi.core.deployments.Deployments")
+def test_deployments_create_forwards_telephony_and_prints_phone_number(
+    mock_deps_cls: typing.Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Test deployments_create forwards telephony options and prints number."""
+    mock_instance = mock_deps_cls.return_value
+    mock_dep = mock.MagicMock(
+        name="projects/p/locations/us-central1/apps/a/deployments/dep_gtp"
+    )
+    mock_dep.name = (
+        "projects/p/locations/us-central1/apps/a/deployments/dep_gtp"
+    )
+    mock_instance.create_deployment.return_value = mock_dep
+    mock_deps_cls.extract_phone_number.return_value = {
+        "name": "projects/p/locations/us-central1/phoneNumbers/pn1",
+        "phone_number": "+15551234567",
+        "conversation_profile": (
+            "projects/p/locations/us-central1/conversationProfiles/cp1"
+        ),
+    }
+
+    args = argparse.Namespace(
+        app_name="projects/p/locations/us-central1/apps/a",
+        deployment_id="dep_gtp",
+        version="v1",
+        version_id=None,
+        display_name="GTP Dep",
+        channel_type="GOOGLE_TELEPHONY_PLATFORM",
+        traffic_split=None,
+        persona_property=None,
+        noise_suppression_level=None,
+        phone_number_type="PSTN",
+        country_code=1,
+        telephony_region="us-central1",
+    )
+    main_cli.deployments_create(args)
+
+    mock_instance.create_deployment.assert_called_once_with(
+        deployment_id="dep_gtp",
+        display_name="GTP Dep",
+        app_version="v1",
+        channel_type="GOOGLE_TELEPHONY_PLATFORM",
+        traffic_split=None,
+        persona_property=None,
+        noise_suppression_level=None,
+        phone_number_type="PSTN",
+        country_code=1,
+        telephony_region="us-central1",
+    )
+    out = capsys.readouterr().out
+    assert "Provisioned phone number: +15551234567" in out
+    assert (
+        "Phone number resource: "
+        "projects/p/locations/us-central1/phoneNumbers/pn1"
+    ) in out
+    assert (
+        "Conversation profile: "
+        "projects/p/locations/us-central1/conversationProfiles/cp1"
+    ) in out
+
+
 def test_parser_deployments_update_with_channel_settings() -> None:
     """Test parser handling for deployments update options."""
     test_args = [

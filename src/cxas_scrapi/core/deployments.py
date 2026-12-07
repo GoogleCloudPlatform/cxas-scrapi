@@ -15,15 +15,18 @@
 
 """Core Deployments class for CXAS Scrapi."""
 
+import contextlib
+import os
 import typing
 from enum import Enum
 from typing import Any
 
+from google.auth.transport.requests import AuthorizedSession
 from google.cloud.ces_v1beta import types
-from google.protobuf import field_mask_pb2
+from google.protobuf import field_mask_pb2, json_format
 
 from cxas_scrapi.core.apps import Apps
-from cxas_scrapi.core.common import Common
+from cxas_scrapi.core.common import DEFAULT_API_ENDPOINT, Common
 from cxas_scrapi.core.versions import Versions
 
 
@@ -52,6 +55,10 @@ class Deployments(Apps):
     class Persona(Enum):
         CONCISE = "CONCISE"
         CHATTY = "CHATTY"
+
+    class PhoneNumberType(Enum):
+        PSTN = "PSTN"
+        VIRTUAL = "VIRTUAL"
 
     VALID_NOISE_SUPPRESSION_LEVELS = (
         "low",
@@ -171,6 +178,223 @@ class Deployments(Apps):
             persona=persona_property.value
         )
 
+    @classmethod
+    def _normalize_google_telephony_config(
+        cls,
+        google_telephony_config: dict[str, Any] | Any | None = None,
+        phone_number_type: PhoneNumberType | str | None = None,
+        country_code: int | None = None,
+        telephony_region: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Validates and normalizes GoogleTelephonyConfig parameters."""
+        has_flat = any(
+            v is not None
+            for v in (phone_number_type, country_code, telephony_region)
+        )
+        if google_telephony_config is not None and has_flat:
+            raise ValueError(
+                "Pass either google_telephony_config or individual telephony "
+                "arguments (phone_number_type, country_code, "
+                "telephony_region), not both."
+            )
+
+        if google_telephony_config is not None:
+            if isinstance(google_telephony_config, dict):
+                raw_type = google_telephony_config.get(
+                    "phone_number_type",
+                    google_telephony_config.get("phoneNumberType"),
+                )
+                raw_cc = google_telephony_config.get(
+                    "country_code",
+                    google_telephony_config.get("countryCode"),
+                )
+                raw_region = google_telephony_config.get("region")
+            else:
+                raw_type = getattr(
+                    google_telephony_config, "phone_number_type", None
+                )
+                raw_cc = getattr(google_telephony_config, "country_code", None)
+                raw_region = getattr(google_telephony_config, "region", None)
+        elif has_flat:
+            raw_type = phone_number_type
+            raw_cc = country_code
+            raw_region = telephony_region
+        else:
+            return None
+
+        if raw_type is None or raw_type == "":
+            raise ValueError(
+                "phone_number_type (PSTN or VIRTUAL) is required when "
+                "configuring google_telephony_config."
+            )
+
+        if isinstance(raw_type, cls.PhoneNumberType):
+            norm_type = raw_type.value
+        elif hasattr(raw_type, "name") and isinstance(raw_type.name, str):
+            norm_type = raw_type.name.upper()
+        elif isinstance(raw_type, str):
+            norm_type = raw_type.strip().upper()
+        else:
+            norm_type = str(raw_type).upper()
+
+        valid_types = [t.value for t in cls.PhoneNumberType]
+        if norm_type not in valid_types:
+            raise ValueError(
+                f"Invalid phone_number_type: {raw_type!r}. "
+                f"Valid types: {valid_types}"
+            )
+
+        normalized: dict[str, Any] = {"phone_number_type": norm_type}
+
+        if raw_cc is not None:
+            if isinstance(raw_cc, bool) or not isinstance(raw_cc, int):
+                raise ValueError("country_code must be a non-negative integer.")
+            if raw_cc < 0:
+                raise ValueError("country_code must be a non-negative integer.")
+            normalized["country_code"] = raw_cc
+
+        if raw_region is not None:
+            region_str = str(raw_region).strip()
+            if region_str:
+                normalized["region"] = region_str
+
+        return normalized
+
+    @staticmethod
+    def extract_phone_number(deployment: Any) -> dict[str, str] | None:
+        """Extracts provisioned phone number details from a deployment.
+
+        Supports both native ``google-cloud-ces`` proto responses and
+        REST-fallback responses created on older ``google-cloud-ces`` versions.
+        """
+        cp = getattr(deployment, "channel_profile", None)
+        gtc = getattr(cp, "google_telephony_config", None) if cp else None
+        pn = getattr(gtc, "phone_number", None) if gtc else None
+        if pn is not None:
+            name = getattr(pn, "name", "") or ""
+            number = getattr(pn, "phone_number", "") or ""
+            conv_profile = getattr(pn, "conversation_profile", "") or ""
+            if any((name, number, conv_profile)):
+                return {
+                    "name": name,
+                    "phone_number": number,
+                    "conversation_profile": conv_profile,
+                }
+
+        raw_gtc = getattr(deployment, "_google_telephony_config", None)
+        if isinstance(raw_gtc, dict):
+            raw_pn = raw_gtc.get("phoneNumber") or raw_gtc.get("phone_number")
+            if isinstance(raw_pn, dict):
+                name = raw_pn.get("name", "") or ""
+                number = (
+                    raw_pn.get("phoneNumber")
+                    or raw_pn.get("phone_number")
+                    or ""
+                )
+                conv_profile = (
+                    raw_pn.get("conversationProfile")
+                    or raw_pn.get("conversation_profile")
+                    or ""
+                )
+                if any((name, number, conv_profile)):
+                    return {
+                        "name": name,
+                        "phone_number": number,
+                        "conversation_profile": conv_profile,
+                    }
+
+        return None
+
+    def _get_rest_session(self) -> AuthorizedSession:
+        """Returns an authorized requests Session for REST calls."""
+        session = AuthorizedSession(self.creds)
+        if (
+            os.environ.get("GOOGLE_API_USE_CLIENT_CERTIFICATE", "").lower()
+            == "true"
+        ):
+            with contextlib.suppress(Exception):
+                session.configure_mtls_channel()
+        return session
+
+    def _get_rest_base_url(self) -> str:
+        """Returns base REST URL respecting client_options or default."""
+        if isinstance(self.client_options, dict):
+            endpoint = (
+                self.client_options.get("api_endpoint") or DEFAULT_API_ENDPOINT
+            )
+        else:
+            endpoint = (
+                getattr(self.client_options, "api_endpoint", None)
+                or DEFAULT_API_ENDPOINT
+            )
+        if (
+            os.environ.get("GOOGLE_API_USE_CLIENT_CERTIFICATE", "").lower()
+            == "true"
+            and endpoint == "ces.googleapis.com"
+        ):
+            endpoint = "ces.mtls.googleapis.com"
+        if not endpoint.startswith(("http://", "https://")):
+            endpoint = f"https://{endpoint}"
+        return endpoint.rstrip("/")
+
+    def _get_rest_headers(self) -> dict[str, str]:
+        """Standard headers for CES REST requests."""
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": getattr(self, "user_agent", "cxas-scrapi"),
+        }
+        if getattr(self, "project_id", None):
+            headers["X-Goog-User-Project"] = self.project_id
+        return headers
+
+    def _create_deployment_with_telephony_rest(
+        self,
+        deployment_id: str,
+        deployment: types.Deployment,
+        gtc_dict: dict[str, Any],
+    ) -> types.Deployment:
+        """Creates a deployment via v1beta REST with googleTelephonyConfig.
+
+        Used as a fallback when the installed ``google-cloud-ces`` package does
+        not yet include ``ChannelProfile.GoogleTelephonyConfig``.
+        """
+        payload = json_format.MessageToDict(
+            deployment._pb, preserving_proto_field_name=False
+        )
+        gtc_payload: dict[str, Any] = {
+            "phoneNumberType": gtc_dict["phone_number_type"],
+        }
+        if "country_code" in gtc_dict:
+            gtc_payload["countryCode"] = gtc_dict["country_code"]
+        if "region" in gtc_dict:
+            gtc_payload["region"] = gtc_dict["region"]
+
+        channel_profile = payload.setdefault("channelProfile", {})
+        channel_profile["googleTelephonyConfig"] = gtc_payload
+
+        session = self._get_rest_session()
+        base_url = self._get_rest_base_url()
+        url = f"{base_url}/v1beta/{self.app_name}/deployments"
+        response = session.post(
+            url,
+            params={"deploymentId": deployment_id},
+            headers=self._get_rest_headers(),
+            json=payload,
+        )
+        response.raise_for_status()
+        resp_json = response.json()
+
+        result = types.Deployment()
+        json_format.ParseDict(
+            resp_json, result._pb, ignore_unknown_fields=True
+        )
+        raw_gtc = resp_json.get("channelProfile", {}).get(
+            "googleTelephonyConfig"
+        )
+        if isinstance(raw_gtc, dict):
+            object.__setattr__(result, "_google_telephony_config", raw_gtc)
+        return result
+
     def list_deployments(self) -> list[types.Deployment]:
         """Lists deployments within a specific app."""
         request = types.ListDeploymentsRequest(parent=self.app_name)
@@ -220,6 +444,10 @@ class Deployments(Apps):
         | None = None,
         noise_suppression_level: str | None = None,
         traffic_split: dict[str, int] | None = None,
+        google_telephony_config: dict[str, Any] | Any | None = None,
+        phone_number_type: PhoneNumberType | str | None = None,
+        country_code: int | None = None,
+        telephony_region: str | None = None,
     ) -> types.Deployment:
         """Creates a new deployment with specified configuration.
 
@@ -239,9 +467,21 @@ class Deployments(Apps):
             noise_suppression_level: Noise suppression level (low, moderate,
                 high, very_high).
             traffic_split: Traffic split configuration between versions.
+            google_telephony_config: Optional dict or GoogleTelephonyConfig
+                proto for GOOGLE_TELEPHONY_PLATFORM atomic PSTN/Virtual number
+                provisioning. Mutually exclusive with ``phone_number_type``,
+                ``country_code``, and ``telephony_region``.
+            phone_number_type: Phone number type to provision (``PSTN`` or
+                ``VIRTUAL``; ``GOOGLE_TELEPHONY_PLATFORM`` only).
+            country_code: ITU country calling code for PSTN numbers (e.g.
+                ``1`` for US; defaults to ``1`` on the backend).
+            telephony_region: GCP region for telephony resources (e.g.
+                ``europe-west1``; defaults to the deployment location).
 
         Note: `modality`, `theme`, and `web_widget_title` are only applicable
-        when `channel_type` is `ChannelType.WEB_UI`.
+        when `channel_type` is `ChannelType.WEB_UI`. Telephony provisioning
+        options are only applicable when `channel_type` is
+        `ChannelType.GOOGLE_TELEPHONY_PLATFORM`.
         """
 
         if app_version and not app_version.startswith("projects/"):
@@ -254,6 +494,21 @@ class Deployments(Apps):
         # Convert string to enum if needed
         if isinstance(channel_type, str):
             channel_type = self.ChannelType[channel_type.upper()]
+
+        gtc_dict = self._normalize_google_telephony_config(
+            google_telephony_config=google_telephony_config,
+            phone_number_type=phone_number_type,
+            country_code=country_code,
+            telephony_region=telephony_region,
+        )
+        if (
+            gtc_dict is not None
+            and channel_type != self.ChannelType.GOOGLE_TELEPHONY_PLATFORM
+        ):
+            raise ValueError(
+                "google_telephony_config is only supported when channel_type "
+                "is GOOGLE_TELEPHONY_PLATFORM."
+            )
 
         channel_profile = types.ChannelProfile()
 
@@ -285,6 +540,24 @@ class Deployments(Apps):
             wwc = self._build_web_widget_config(wwc_kwargs)
             if wwc:
                 channel_profile.web_widget_config = wwc
+
+        use_telephony_rest_fallback = False
+        if gtc_dict is not None:
+            if hasattr(types.ChannelProfile, "GoogleTelephonyConfig"):
+                gtc_cls = types.ChannelProfile.GoogleTelephonyConfig
+                gtc_kwargs: dict[str, Any] = {
+                    "phone_number_type": getattr(
+                        gtc_cls.PhoneNumberType,
+                        gtc_dict["phone_number_type"],
+                    ),
+                }
+                if "country_code" in gtc_dict:
+                    gtc_kwargs["country_code"] = gtc_dict["country_code"]
+                if "region" in gtc_dict:
+                    gtc_kwargs["region"] = gtc_dict["region"]
+                channel_profile.google_telephony_config = gtc_cls(**gtc_kwargs)
+            else:
+                use_telephony_rest_fallback = True
 
         deployment.channel_profile = channel_profile
 
@@ -327,6 +600,13 @@ class Deployments(Apps):
                     "not available in the current API schema."
                 )
 
+        if use_telephony_rest_fallback and gtc_dict is not None:
+            return self._create_deployment_with_telephony_rest(
+                deployment_id=deployment_id,
+                deployment=deployment,
+                gtc_dict=gtc_dict,
+            )
+
         request = types.CreateDeploymentRequest(
             parent=self.app_name,
             deployment_id=deployment_id,
@@ -358,6 +638,19 @@ class Deployments(Apps):
                     moderate, high, very_high).
                 - traffic_split: Traffic split configuration between versions.
         """
+        immutable_telephony_fields = (
+            "google_telephony_config",
+            "phone_number_type",
+            "country_code",
+            "telephony_region",
+        )
+        for field in immutable_telephony_fields:
+            if kwargs.pop(field, None) is not None:
+                raise ValueError(
+                    "channel_profile.google_telephony_config is immutable and "
+                    "cannot be modified on an existing deployment."
+                )
+
         deployment = types.Deployment(
             name=f"{self.app_name}/deployments/{deployment_id}"
         )
