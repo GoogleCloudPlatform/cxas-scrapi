@@ -30,7 +30,7 @@ import yaml
 from cxas_scrapi.core import gitops
 from cxas_scrapi.core.github import init_github_action
 from cxas_scrapi.core.gitops import scaffold_gitops_repo
-from cxas_scrapi.utils.profiles import load_profile, validate_profile
+from cxas_scrapi.utils.targets import load_profile, validate_profile
 
 if TYPE_CHECKING:
     from pathlib import Path
