@@ -182,42 +182,19 @@ def mock_webbrowser(monkeypatch: typing.Any) -> None:
     )
 
 
-def _python_lib_module_names() -> tuple[str, ...]:
-    return tuple(
-        mod
-        for mod in sys.modules
-        if mod == "python_lib" or mod.startswith("python_lib.")
-    )
-
-
-def _strip_cxas_finders(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        sys,
-        "meta_path",
-        [
-            finder
-            for finder in sys.meta_path
-            if not getattr(finder, "_cxas_meta_finder", False)
-        ],
-    )
+def _purge_python_lib() -> None:
+    for mod in [m for m in sys.modules if m.split(".")[0] == "python_lib"]:
+        del sys.modules[mod]
+    sys.meta_path[:] = [
+        f for f in sys.meta_path if not hasattr(f, "_cxas_bundle")
+    ]
 
 
 @pytest.fixture
-def isolated_python_lib(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[Callable[[], None]]:
-    """Purge ``python_lib`` modules and ``_CXAS_SHARED_BUNDLE`` finders."""
-    for mod in _python_lib_module_names():
-        monkeypatch.delitem(sys.modules, mod, raising=False)
-    _strip_cxas_finders(monkeypatch)
-
-    def _purge() -> None:
-        for mod in _python_lib_module_names():
-            sys.modules.pop(mod, None)
-        _strip_cxas_finders(monkeypatch)
-
+def isolated_python_lib() -> Iterator[Callable[[], None]]:
+    """Purge ``python_lib`` modules and CXAS bundle finders around a test."""
+    _purge_python_lib()
     try:
-        yield _purge
+        yield _purge_python_lib
     finally:
-        for mod in _python_lib_module_names():
-            sys.modules.pop(mod, None)
+        _purge_python_lib()

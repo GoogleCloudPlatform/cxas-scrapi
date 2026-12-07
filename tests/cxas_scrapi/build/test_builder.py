@@ -48,7 +48,7 @@ from cxas_scrapi.core.contracts import (
     BuildManifest,
 )
 from cxas_scrapi.core.python_bundler import (
-    BUNDLE_SENTINEL_NAME,
+    BUNDLE_START_MARKER,
     PythonBundlerError,
 )
 from cxas_scrapi.utils.linter import (
@@ -1687,11 +1687,9 @@ def test_build_app_bundles_shared_python_inline(tmp_path: Path) -> None:
     core_dir, manifests, _entrypoint = _make_brand_a_workspace(tmp_path)
     out = tmp_path / "dist_bundled"
     rep = _build_profile(core_dir, manifests, out, profile="brand_a")
-    assert f"class {BUNDLE_SENTINEL_NAME}:" in _rt(out / _CB_1_REL)
+    assert BUNDLE_START_MARKER in _rt(out / _CB_1_REL)
     _assert_no_python_lib_in_zip(rep.zip_path)
-    assert f"class {BUNDLE_SENTINEL_NAME}:" in _zip_read(
-        rep.zip_path, f"agent/{_CB_1_REL}"
-    )
+    assert BUNDLE_START_MARKER in _zip_read(rep.zip_path, f"agent/{_CB_1_REL}")
 
 
 _GUARDRAIL_PY_REL = "guardrails/pii_guard/python_code.py"
@@ -1724,7 +1722,7 @@ def test_build_app_bundles_python_lib_into_guardrail_callback(
         core_dir, manifests, tmp_path / "dist", profile="brand_a"
     )
     zipped = _zip_read(rep.zip_path, f"agent/{_GUARDRAIL_PY_REL}")
-    assert f"class {BUNDLE_SENTINEL_NAME}:" in zipped
+    assert BUNDLE_START_MARKER in zipped
     assert _exec_bundled_run(zipped) == "@@profile.profile_id@@"
 
 
@@ -1748,9 +1746,8 @@ def test_build_app_native_python_env_mode(tmp_path: Path) -> None:
         core_dir, manifests, out, profile="brand_a", native_python_env=True
     )
     assert _rt(out / _CB_1_REL) == entrypoint
-    assert (out / "pythonEnvFiles" / "pythonEnvFiles.yaml").is_file()
-    names = _assert_no_python_lib_in_zip(rep.zip_path)
-    assert "agent/pythonEnvFiles/pythonEnvFiles.yaml" in names
+    assert not (out / "pythonEnvFiles").exists()
+    _assert_no_python_lib_in_zip(rep.zip_path)
     assert _zip_read(rep.zip_path, f"agent/{_CB_1_REL}") == entrypoint
 
 
@@ -1786,8 +1783,8 @@ def test_build_bundles_python_lib_into_zip_entrypoint_and_executes(
     )
     _assert_no_python_lib_in_zip(rep_web.zip_path)
     web_cb = _zip_read(rep_web.zip_path, f"agent/{_CB_1_REL}")
-    assert f"class {BUNDLE_SENTINEL_NAME}:" in web_cb
-    assert "python_lib/web_only.py" in web_cb
+    assert BUNDLE_START_MARKER in web_cb
+    assert "'python_lib.web_only'" in web_cb
     assert _exec_bundled_run(web_cb) == (
         "rich_card",
         f"Welcome to {PYTHON_LIB_BRAND_NAME}, Alice!",
@@ -1862,14 +1859,12 @@ def test_cli_build_native_python_env_zip_e2e(tmp_path: Path) -> None:
         core, manifests, out_native, "--native-python-env", "--zip"
     )
     assert r_build.returncode == 0, r_build.stderr
-    assert (out_native / "pythonEnvFiles" / "pythonEnvFiles.yaml").is_file()
-    assert BUNDLE_SENTINEL_NAME not in _rt(out_native / _CB_1_REL)
+    assert BUNDLE_START_MARKER not in _rt(out_native / _CB_1_REL)
 
     zips = list(out_native.glob("*.zip"))
     assert len(zips) == 1
-    names = _assert_no_python_lib_in_zip(zips[0])
-    assert "agent/pythonEnvFiles/pythonEnvFiles.yaml" in names
-    assert BUNDLE_SENTINEL_NAME not in _zip_read(zips[0], f"agent/{_CB_1_REL}")
+    _assert_no_python_lib_in_zip(zips[0])
+    assert BUNDLE_START_MARKER not in _zip_read(zips[0], f"agent/{_CB_1_REL}")
 
 
 def test_build_app_rejects_symlinks_in_core_python_lib(tmp_path: Path) -> None:
@@ -1914,28 +1909,6 @@ def test_build_app_rejects_invalid_python_lib_sources(
         _build_profile(
             core, manifests, tmp_path / "dist", native_python_env=native_env
         )
-
-
-def test_build_app_preserves_custom_python_env_entries(tmp_path: Path) -> None:
-    core, manifests = _make_python_lib_build_workspace(tmp_path / "ws_custom")
-    _write(core / "pythonEnvFiles/content/custom.py", "CUSTOM = True\n")
-    _write(
-        core / "pythonEnvFiles/pythonEnvFiles.yaml",
-        "pythonEnvFiles:\n"
-        "- name: python-lib-branding\n  filePath: content/custom.py\n",
-    )
-
-    out_dir = tmp_path / "dist_custom"
-    _build_profile(core, manifests, out_dir)
-    manifest = yaml.safe_load(
-        _rt(out_dir / "pythonEnvFiles" / "pythonEnvFiles.yaml")
-    )
-    by_path = {e["filePath"]: e for e in manifest["pythonEnvFiles"]}
-    assert by_path["content/custom.py"]["name"] == "python-lib-branding"
-    assert (
-        by_path["content/python_lib/branding.py"]["name"]
-        != "python-lib-branding"
-    )
 
 
 def test_build_app_rejects_cross_profile_leak_in_python_lib(
