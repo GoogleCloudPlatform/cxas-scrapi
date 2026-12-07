@@ -2939,7 +2939,7 @@ def get_parser() -> argparse.ArgumentParser:
             "--manifests-dir",
             default=None,
             help=(
-                "Profile-Based Build manifests directory used by polymorphic "
+                "Profile-Based Build manifests directory used by profile lint "
                 "rules P001/P004 (profile/channel come from deployments/*.yaml "
                 "or --profile/--channel)."
             ),
@@ -2947,12 +2947,12 @@ def get_parser() -> argparse.ArgumentParser:
         parser_lint.add_argument(
             "--profile",
             default=None,
-            help="Profile ID override for polymorphic lint rules.",
+            help="Profile ID override for profile lint rules.",
         )
         parser_lint.add_argument(
             "--channel",
             default=None,
-            help="Channel override for polymorphic lint rules.",
+            help="Channel override for profile lint rules.",
         )
     parser_lint.add_argument(
         "--env-file",

@@ -392,13 +392,13 @@ class LintContext:
     app_config: dict[str, typing.Any] | None = None
     variable_schema: dict[str, dict[str, typing.Any]] | None = None
     resource_manifests: dict[str, ManifestMap] = field(default_factory=dict)
-    # Profile-Based Build context for polymorphic rules (P001-P005). Profile and
-    # channel default to the built bundle's deployments/*.yaml written by
+    # Profile-Based Build context for profile lint rules (P001-P005). Profile
+    # and channel default to the built bundle's deployments/*.yaml written by
     # `cxas build`; manifests_dir points at the build manifests root.
     manifests_dir: Path | None = None
     profile_id: str | None = None
     channel: str | None = None
-    # Cached (cache_key, resolved_tuple) populated once by polymorphic context
+    # Cached (cache_key, resolved_tuple) populated once by profile context
     # resolution so CLI preflight, P001, and P004 do not re-parse manifests.
     resolved_profile_context: tuple[typing.Any, typing.Any] | None = field(
         default=None, repr=False, compare=False

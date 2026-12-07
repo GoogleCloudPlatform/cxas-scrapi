@@ -516,7 +516,7 @@ def build_registry() -> RuleRegistry:
     import cxas_scrapi.utils.lint_rules  # noqa: F401,PLC0415
 
     if is_profiles_enabled():
-        import cxas_scrapi.utils.lint_rules.polymorphic  # noqa: F401,PLC0415
+        import cxas_scrapi.utils.lint_rules.profiles  # noqa: F401,PLC0415
 
     registry = RuleRegistry()
     for _category, rules in get_registered_rules().items():

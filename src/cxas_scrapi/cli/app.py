@@ -776,7 +776,7 @@ def _configure_lint_profile_context(
         and context.channel is None
     ):
         return
-    from cxas_scrapi.utils.lint_rules.polymorphic import (  # noqa: PLC0415
+    from cxas_scrapi.utils.lint_rules.profiles import (  # noqa: PLC0415
         resolve_profile_context_checked,
     )
 
