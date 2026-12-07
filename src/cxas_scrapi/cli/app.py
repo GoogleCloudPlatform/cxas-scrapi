@@ -40,13 +40,13 @@ from cxas_scrapi.utils.env_vars import (
     resolve_tool_and_toolset_env_vars_in_dir,
 )
 from cxas_scrapi.utils.targets import (
-    ProfileError,
-    ResolvedProfile,
+    ResolvedTarget,
+    TargetError,
     apply_app_overrides_in_dir,
-    guard_env_profile_target_conflict,
+    guard_env_target_conflict,
     guard_protected_mutation,
-    load_profile,
-    print_profile_warnings,
+    load_target,
+    print_target_warnings,
     render_app_config_diff,
     render_gecx_config_diff,
     restore_overridden_app_values,
@@ -163,15 +163,15 @@ def _handle_import_result(result: Any, success_verb: str) -> str | None:
 
 def app_pull(args: argparse.Namespace) -> None:
     """Handles the 'pull' command."""
-    profile: ResolvedProfile | None = None
+    profile: ResolvedTarget | None = None
     try:
-        profile = load_profile(getattr(args, "target", None))
-    except ProfileError as e:
+        profile = load_target(getattr(args, "target", None))
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if profile is not None:
-        print_profile_warnings(profile.warnings)
+        print_target_warnings(profile.warnings)
         print(profile.format_banner())
         if not getattr(args, "project_id", None) and profile.target.project_id:
             args.project_id = profile.target.project_id
@@ -239,7 +239,7 @@ def _app_pull(
     overwrite: bool = False,
     app_version: str | None = None,
     app_dir_name: str | None = None,
-    profile: ResolvedProfile | None = None,
+    profile: ResolvedTarget | None = None,
     accept_target_overrides: bool = False,
 ) -> None:
     """Helper to pull an app from CXAS."""
@@ -483,18 +483,18 @@ def _app_pull(
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
     # Resolve --target / CXAS_TARGET at the top (ahead of staging/lint/patch).
-    profile: ResolvedProfile | None = None
+    profile: ResolvedTarget | None = None
     try:
-        profile = load_profile(getattr(args, "target", None))
-        guard_env_profile_target_conflict(
+        profile = load_target(getattr(args, "target", None))
+        guard_env_target_conflict(
             profile, explicit_to=getattr(args, "to", None)
         )
-    except ProfileError as e:
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if profile is not None:
-        print_profile_warnings(profile.warnings)
+        print_target_warnings(profile.warnings)
 
     app_dir = (
         getattr(args, "app_dir", None)
@@ -526,7 +526,7 @@ def app_push(args: argparse.Namespace) -> str | None:
                 command="push",
                 allow_protected=getattr(args, "allow_protected", False),
             )
-        except ProfileError as e:
+        except TargetError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
         return run_hot_patch_cli(args)
@@ -566,7 +566,7 @@ def app_push(args: argparse.Namespace) -> str | None:
                 gecx_diff = render_gecx_config_diff(
                     gecx_path if gecx_path.is_file() else None, profile
                 )
-            except ProfileError as e:
+            except TargetError as e:
                 print(f"Error: {e}", file=sys.stderr)
                 sys.exit(1)
             if app_diff:
@@ -583,7 +583,7 @@ def app_push(args: argparse.Namespace) -> str | None:
             command="push",
             allow_protected=getattr(args, "allow_protected", False),
         )
-    except ProfileError as e:
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -620,7 +620,7 @@ def _app_push(
     display_name: str | None = None,
     env_file: str | None = None,
     args: argparse.Namespace | None = None,
-    profile: ResolvedProfile | None = None,
+    profile: ResolvedTarget | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
     temp_dir = tempfile.mkdtemp()
@@ -678,7 +678,7 @@ def _app_push(
             staged_cfg, overlay_warnings = apply_app_overrides_in_dir(
                 inner_dir, profile
             )
-            print_profile_warnings(overlay_warnings)
+            print_target_warnings(overlay_warnings)
             if staged_cfg is not None:
                 print(
                     f"Applied target '{profile.name}' overrides to staged "
@@ -813,20 +813,20 @@ def app_create(args: argparse.Namespace) -> None:
 
 def app_delete(args: argparse.Namespace) -> None:
     """Handles the 'delete' command."""
-    profile: ResolvedProfile | None = None
+    profile: ResolvedTarget | None = None
     try:
-        profile = load_profile(getattr(args, "target", None))
+        profile = load_target(getattr(args, "target", None))
         guard_protected_mutation(
             profile,
             command="delete",
             allow_protected=getattr(args, "allow_protected", False),
         )
-    except ProfileError as e:
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if profile is not None:
-        print_profile_warnings(profile.warnings)
+        print_target_warnings(profile.warnings)
         if not getattr(args, "project_id", None) and profile.target.project_id:
             args.project_id = profile.target.project_id
         if not getattr(args, "location", None) and profile.target.location:

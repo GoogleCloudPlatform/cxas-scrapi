@@ -40,7 +40,7 @@ from cxas_scrapi.cli.resources_cli import (
     register as register_resources_subparsers,
 )
 from cxas_scrapi.cli.target_cli import (
-    register as register_profile_subparser,
+    register as register_target_subparser,
 )
 from cxas_scrapi.cli.trace_cli import register as register_trace_subparser
 from cxas_scrapi.utils.eval_utils import (
@@ -533,8 +533,8 @@ def run_eval(args: argparse.Namespace) -> None:
     from cxas_scrapi.core.evaluations import Evaluations
     from cxas_scrapi.utils.eval_utils import EvalUtils
     from cxas_scrapi.utils.targets import (
-        ProfileError,
-        print_profile_warnings,
+        TargetError,
+        print_target_warnings,
         resolve_runtime_config,
     )
 
@@ -546,13 +546,13 @@ def run_eval(args: argparse.Namespace) -> None:
                 "modality": getattr(args, "modality", None),
             },
         )
-    except ProfileError as e:
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if runtime.profile is not None:
-        print_profile_warnings(runtime.warnings)
-        print(runtime.profile.format_banner())
+    if runtime.target is not None:
+        print_target_warnings(runtime.warnings)
+        print(runtime.target.format_banner())
         if not getattr(args, "app_name", None) and runtime.app_name:
             args.app_name = runtime.app_name
         if not getattr(args, "modality", None) and runtime.modality:
@@ -808,8 +808,8 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
         generate_combined_report_from_dir,
     )
     from cxas_scrapi.utils.targets import (  # noqa: PLC0415
-        ProfileError,
-        print_profile_warnings,
+        TargetError,
+        print_target_warnings,
         resolve_runtime_config,
     )
 
@@ -823,13 +823,13 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
                 "deployment_id": getattr(args, "deployment_id", None),
             },
         )
-    except ProfileError as e:
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if runtime.profile is not None:
-        print_profile_warnings(runtime.warnings)
-        print(runtime.profile.format_banner())
+    if runtime.target is not None:
+        print_target_warnings(runtime.warnings)
+        print(runtime.target.format_banner())
         if not getattr(args, "app_name", None) and runtime.app_name:
             args.app_name = runtime.app_name
         if not getattr(args, "app_dir", None) and runtime.app_dir:
@@ -1167,7 +1167,7 @@ def ci_test(args: argparse.Namespace) -> None:
     from cxas_scrapi.core.apps import Apps
     from cxas_scrapi.core.evaluations import Evaluations
     from cxas_scrapi.utils.targets import (
-        ProfileError,
+        TargetError,
         resolve_runtime_config,
     )
 
@@ -1181,11 +1181,11 @@ def ci_test(args: argparse.Namespace) -> None:
                 "env_file": getattr(args, "env_file", None),
             },
         )
-    except ProfileError as e:
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if runtime.profile is not None:
+    if runtime.target is not None:
         if not getattr(args, "project_id", None) and runtime.project_id:
             args.project_id = runtime.project_id
         if not getattr(args, "location", None) and runtime.location:
@@ -1600,26 +1600,26 @@ def deployments_promote(args: argparse.Namespace) -> None:
     from cxas_scrapi.cli.app import app_push
     from cxas_scrapi.core.deployments import Deployments
     from cxas_scrapi.utils.targets import (
-        ProfileError,
+        TargetError,
         guard_protected_mutation,
-        load_profile,
-        print_profile_warnings,
+        load_target,
+        print_target_warnings,
     )
 
     profile = None
     try:
-        profile = load_profile(getattr(args, "target", None))
+        profile = load_target(getattr(args, "target", None))
         guard_protected_mutation(
             profile,
             command="deployments promote",
             allow_protected=getattr(args, "allow_protected", False),
         )
-    except ProfileError as e:
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if profile is not None:
-        print_profile_warnings(profile.warnings)
+        print_target_warnings(profile.warnings)
         if not getattr(args, "app_name", None) and (
             profile.target.app_resource_name
         ):
@@ -3693,7 +3693,7 @@ def get_parser() -> argparse.ArgumentParser:
     register_hot_patch_subparsers(subparsers)
 
     # Subparsers for 'profile' — runtime environment profiles.
-    register_profile_subparser(subparsers)
+    register_target_subparser(subparsers)
 
     return parser
 
