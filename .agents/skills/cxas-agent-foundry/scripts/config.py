@@ -129,7 +129,7 @@ def get_project_path(*parts: typing.Any) -> typing.Any:
     return os.path.join(resolve_project_dir(), *parts)
 
 
-def _extract_cli_profile_arg() -> typing.Optional[str]:
+def _extract_cli_target_arg() -> typing.Optional[str]:
     """Extract ``--target <val>`` or ``--target=<val>`` from ``sys.argv``."""
     argv = sys.argv[1:]
     for idx, tok in enumerate(argv):
@@ -159,34 +159,34 @@ def load_config(profile: typing.Optional[str] = None) -> typing.Any:
     with open(config_file) as f:
         config = json.load(f)
 
-    effective_profile = (
+    effective_target = (
         profile
-        or _extract_cli_profile_arg()
+        or _extract_cli_target_arg()
         or os.environ.get("CXAS_TARGET", "").strip()
         or None
     )
-    if effective_profile:
+    if effective_target:
         try:
             from cxas_scrapi.utils.targets import (
-                ProfileError,
+                TargetError,
                 resolve_runtime_config,
             )
 
             try:
                 runtime = resolve_runtime_config(
-                    effective_profile,
+                    effective_target,
                     start_dir=project_dir,
                     base_gecx_config=config,
                 )
-            except ProfileError as e:
-                print(f"Error resolving profile '{effective_profile}': {e}", file=sys.stderr)
+            except TargetError as e:
+                print(f"Error resolving target '{effective_target}': {e}", file=sys.stderr)
                 sys.exit(1)
             config = dict(runtime.gecx_config)
-            if runtime.profile is not None:
-                config["_profile"] = runtime.profile.name
+            if runtime.target is not None:
+                config["_target"] = runtime.target.name
         except ImportError:
             print(
-                f"Warning: profile '{effective_profile}' requested, but "
+                f"Warning: profile '{effective_target}' requested, but "
                 "cxas_scrapi is not installed; falling back to gecx-config.json.",
                 file=sys.stderr,
             )

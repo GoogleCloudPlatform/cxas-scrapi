@@ -25,20 +25,20 @@ if TYPE_CHECKING:
     import argparse
 
 from cxas_scrapi.utils.targets import (
-    ENV_PROFILE_VAR,
-    ProfileError,
-    list_profiles,
-    load_profile,
+    ENV_TARGET_VAR,
+    TargetError,
+    list_targets,
+    load_target,
     render_app_config_diff,
     render_gecx_config_diff,
-    validate_profile,
+    validate_target,
 )
 
 
-def profile_list(args: argparse.Namespace) -> None:
+def target_list(args: argparse.Namespace) -> None:
     """Handle `cxas target list`."""
-    summaries = list_profiles()
-    active_env = os.environ.get(ENV_PROFILE_VAR, "").strip()
+    summaries = list_targets()
+    active_env = os.environ.get(ENV_TARGET_VAR, "").strip()
 
     if getattr(args, "json", False):
         payload = [
@@ -70,54 +70,54 @@ def profile_list(args: argparse.Namespace) -> None:
         print(f"{marker} {s.name:<20} {s.target_label}{prot}{ext}")
 
 
-def profile_show(args: argparse.Namespace) -> None:
+def target_show(args: argparse.Namespace) -> None:
     """Handle `cxas target show [name]`."""
     name = getattr(args, "name", None)
     try:
-        profile = load_profile(name)
-    except ProfileError as e:
+        target = load_target(name)
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if profile is None:
+    if target is None:
         print(
-            f"Error: No target specified and {ENV_PROFILE_VAR} is not set.",
+            f"Error: No target specified and {ENV_TARGET_VAR} is not set.",
             file=sys.stderr,
         )
         sys.exit(1)
 
     if getattr(args, "json", False):
-        print(json.dumps(profile.to_dict(), indent=2))
+        print(json.dumps(target.to_dict(), indent=2))
         return
 
-    print(profile.format_banner())
-    print(f"Source    : {profile.source_path} ({profile.source_kind})")
-    if len(profile.chain) > 1:
-        chain_str = " -> ".join(p.name for p in profile.chain)
+    print(target.format_banner())
+    print(f"Source    : {target.source_path} ({target.source_kind})")
+    if len(target.chain) > 1:
+        chain_str = " -> ".join(p.name for p in target.chain)
         print(f"Chain     : {chain_str}")
-    print(f"Protected : {'true' if profile.protected else 'false'}")
-    if profile.description:
-        print(f"Desc      : {profile.description}")
-    if profile.app_dir:
-        print(f"App Dir   : {profile.app_dir}")
-    if profile.env_file:
-        print(f"Env File  : {profile.env_file}")
+    print(f"Protected : {'true' if target.protected else 'false'}")
+    if target.description:
+        print(f"Desc      : {target.description}")
+    if target.app_dir:
+        print(f"App Dir   : {target.app_dir}")
+    if target.env_file:
+        print(f"Env File  : {target.env_file}")
 
-    if profile.overrides:
+    if target.overrides:
         print("Overrides :")
-        for fname in sorted(profile.overrides):
-            keys = ", ".join(sorted(profile.overrides[fname].keys()))
+        for fname in sorted(target.overrides):
+            keys = ", ".join(sorted(target.overrides[fname].keys()))
             print(f"  - {fname}: {keys or '(empty)'}")
 
-    for warning in profile.warnings:
+    for warning in target.warnings:
         print(f"Warning   : {warning}", file=sys.stderr)
 
     if getattr(args, "diff", False):
-        app_dir = profile.app_dir or profile.project_root
-        app_diff = render_app_config_diff(app_dir, profile)
-        gecx_path = profile.project_root / "gecx-config.json"
+        app_dir = target.app_dir or target.project_root
+        app_diff = render_app_config_diff(app_dir, target)
+        gecx_path = target.project_root / "gecx-config.json"
         gecx_diff = render_gecx_config_diff(
-            gecx_path if gecx_path.is_file() else None, profile
+            gecx_path if gecx_path.is_file() else None, target
         )
         if app_diff:
             print("\n--- App Config Diff ---")
@@ -129,7 +129,7 @@ def profile_show(args: argparse.Namespace) -> None:
             print("\n(No config diffs to display.)")
 
 
-def profile_validate(args: argparse.Namespace) -> None:
+def target_validate(args: argparse.Namespace) -> None:
     """Handle `cxas target validate [name] [--all]`."""
     validate_all = getattr(args, "all", False)
     name = getattr(args, "name", None)
@@ -137,21 +137,21 @@ def profile_validate(args: argparse.Namespace) -> None:
 
     targets: list[str] = []
     if validate_all:
-        targets = [str(s.path) for s in list_profiles()]
+        targets = [str(s.path) for s in list_targets()]
         if not targets:
             if as_json:
-                print(json.dumps({"valid": True, "profiles": []}, indent=2))
+                print(json.dumps({"valid": True, "targets": []}, indent=2))
             else:
                 print("No targets found to validate.")
             return
     elif name:
         targets = [name]
     else:
-        env_ref = os.environ.get(ENV_PROFILE_VAR, "").strip()
+        env_ref = os.environ.get(ENV_TARGET_VAR, "").strip()
         if env_ref:
             targets = [env_ref]
         else:
-            targets = [str(s.path) for s in list_profiles()]
+            targets = [str(s.path) for s in list_targets()]
             if not targets:
                 print(
                     "Error: No target specified and no targets found in "
@@ -163,13 +163,13 @@ def profile_validate(args: argparse.Namespace) -> None:
     results = []
     has_errors = False
     for target in targets:
-        prof, errors, warnings_list = validate_profile(target)
+        prof, errors, warnings_list = validate_target(target)
         valid = not errors
         if not valid:
             has_errors = True
         results.append(
             {
-                "profile": prof.name if prof else target,
+                "target": prof.name if prof else target,
                 "path": str(prof.source_path) if prof else target,
                 "valid": valid,
                 "errors": errors,
@@ -179,12 +179,12 @@ def profile_validate(args: argparse.Namespace) -> None:
 
     if as_json:
         print(
-            json.dumps({"valid": not has_errors, "profiles": results}, indent=2)
+            json.dumps({"valid": not has_errors, "targets": results}, indent=2)
         )
     else:
         for res in results:
             status = "OK" if res["valid"] else "FAILED"
-            print(f"[{status}] {res['profile']} ({res['path']})")
+            print(f"[{status}] {res['target']} ({res['path']})")
             for w in res["warnings"]:
                 print(f"  WARN : {w}", file=sys.stderr)
             for err in res["errors"]:
@@ -212,7 +212,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p_list.add_argument(
         "--json", action="store_true", help="Output targets as JSON."
     )
-    p_list.set_defaults(func=profile_list)
+    p_list.set_defaults(func=target_list)
 
     p_show = profile_subparsers.add_parser(
         "show",
@@ -222,7 +222,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "name",
         nargs="?",
         default=None,
-        help=f"Target name or file path (defaults to ${ENV_PROFILE_VAR}).",
+        help=f"Target name or file path (defaults to ${ENV_TARGET_VAR}).",
     )
     p_show.add_argument(
         "--json", action="store_true", help="Output resolved target as JSON."
@@ -232,7 +232,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Show unified diffs against local app config and gecx-config.json.",
     )
-    p_show.set_defaults(func=profile_show)
+    p_show.set_defaults(func=target_show)
 
     p_val = profile_subparsers.add_parser(
         "validate",
@@ -252,4 +252,4 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p_val.add_argument(
         "--json", action="store_true", help="Output validation result as JSON."
     )
-    p_val.set_defaults(func=profile_validate)
+    p_val.set_defaults(func=target_validate)
