@@ -51,7 +51,7 @@ from cxas_scrapi.collab.metadata import (
     AppMetadataStore,
     current_user,
 )
-from cxas_scrapi.utils.profiles import (
+from cxas_scrapi.utils.targets import (
     PROFILES_REL_DIR,
     ResolvedProfile,
     load_profile,
