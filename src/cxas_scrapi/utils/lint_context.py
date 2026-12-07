@@ -58,6 +58,7 @@ __all__ = [
     "configured_model",
     "dir_name_to_display",
     "extract_variable_schema",
+    "find_app_root",
     "find_resource_config_file",
     "get_toolset_tools",
     "scan_category_manifests",
@@ -88,6 +89,31 @@ def find_resource_config_file(resource_dir: Path) -> Path | None:
         candidate = resource_dir / f"{resource_dir.name}{ext}"
         if candidate.is_file():
             return candidate
+    return None
+
+
+def _has_app_config(directory: Path) -> bool:
+    return any((directory / n).exists() for n in APP_CONFIG_FILENAMES)
+
+
+def find_app_root(app_dir: Path) -> Path | None:
+    """Return the app root under ``app_dir``, or None.
+
+    Handles two layouts: ``app_dir`` itself holds ``app.{json,yaml,yml}``
+    (direct), or the first sorted non-hidden child does (nested, the
+    gecx-skills convention).
+    """
+    if not app_dir.is_dir():
+        return None
+    if _has_app_config(app_dir):
+        return app_dir
+    for child in sorted(app_dir.iterdir()):
+        if (
+            child.is_dir()
+            and not child.name.startswith(".")
+            and _has_app_config(child)
+        ):
+            return child
     return None
 
 
@@ -374,32 +400,20 @@ class LintContext:
         found = (
             self._direct_app_dir_root()
             or self._infer_root_from_path(file_path)
-            or self._scan_app_dir_children()
+            or (
+                find_app_root(self.app_dir)
+                if self.app_dir is not None
+                else None
+            )
         )
         if found is not None:
             return found
         return self.app_dir if file_path is not None else None
 
-    @staticmethod
-    def _has_app_config(directory: Path) -> bool:
-        return any((directory / n).exists() for n in APP_CONFIG_FILENAMES)
-
     def _direct_app_dir_root(self) -> Path | None:
-        if self.app_dir is None or not self.app_dir.exists():
+        if self.app_dir is None or not _has_app_config(self.app_dir):
             return None
-        return self.app_dir if self._has_app_config(self.app_dir) else None
-
-    def _scan_app_dir_children(self) -> Path | None:
-        if self.app_dir is None or not self.app_dir.is_dir():
-            return None
-        for child in sorted(self.app_dir.iterdir()):
-            if (
-                child.is_dir()
-                and not child.name.startswith(".")
-                and self._has_app_config(child)
-            ):
-                return child
-        return None
+        return self.app_dir
 
     def _infer_root_from_path(self, file_path: Path | None) -> Path | None:
         if file_path is None:
@@ -409,7 +423,7 @@ class LintContext:
         for parent in file_path.parents:
             if self.app_dir is not None and parent == self.app_dir:
                 break
-            if self._has_app_config(parent):
+            if _has_app_config(parent):
                 return parent
             if parent.name in RESOURCE_CATEGORIES:
                 return parent.parent
