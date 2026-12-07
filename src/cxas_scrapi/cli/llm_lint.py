@@ -24,7 +24,7 @@ import yaml
 
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
 from cxas_scrapi.utils.gemini import GeminiGenerate
-from cxas_scrapi.utils.profiles import (
+from cxas_scrapi.utils.targets import (
     ProfileError,
     load_profile,
     print_profile_warnings,

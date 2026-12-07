@@ -25,7 +25,7 @@ from cxas_scrapi.collab import workspace as ws
 from cxas_scrapi.collab.metadata import current_user
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
-from cxas_scrapi.utils.profiles import ProfileError, load_profile
+from cxas_scrapi.utils.targets import ProfileError, load_profile
 
 
 def _add_project_location_profile_args(
