@@ -26,10 +26,10 @@ from cxas_scrapi.collab.metadata import (
     current_user,
 )
 from cxas_scrapi.utils.targets import (
-    ProfileError,
+    TargetError,
     guard_protected_mutation,
-    load_profile,
-    print_profile_warnings,
+    load_target,
+    print_target_warnings,
 )
 
 if TYPE_CHECKING:
@@ -46,13 +46,13 @@ def _resolve_lock_target(
 
     profile = None
     try:
-        profile = load_profile(getattr(args, "target", None))
-    except ProfileError as e:
+        profile = load_target(getattr(args, "target", None))
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if profile is not None:
-        print_profile_warnings(profile.warnings)
+        print_target_warnings(profile.warnings)
         print(profile.format_banner())
         if not getattr(args, "project_id", None) and profile.target.project_id:
             args.project_id = profile.target.project_id
@@ -162,18 +162,18 @@ def cmd_rollback(args: argparse.Namespace) -> None:
 
     profile = None
     try:
-        profile = load_profile(getattr(args, "target", None))
+        profile = load_target(getattr(args, "target", None))
         guard_protected_mutation(
             profile,
             command="rollback",
             allow_protected=getattr(args, "allow_protected", False),
         )
-    except ProfileError as e:
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if profile is not None:
-        print_profile_warnings(profile.warnings)
+        print_target_warnings(profile.warnings)
 
     app_name = getattr(args, "app_name", None)
     if not app_name and profile is not None:

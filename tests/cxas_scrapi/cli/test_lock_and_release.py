@@ -42,7 +42,7 @@ from cxas_scrapi.core.apps import Apps
 APP_NAME = "projects/test-proj/locations/us/apps/test-app"
 
 
-def _write_profile(tmp_path: Path, name: str, data: dict) -> Path:
+def _write_target(tmp_path: Path, name: str, data: dict) -> Path:
     (tmp_path / ".git").mkdir(exist_ok=True)
     pdir = tmp_path / ".cxas" / "targets"
     pdir.mkdir(parents=True, exist_ok=True)
@@ -69,7 +69,7 @@ def test_lock_unlock_and_lock_status_cli(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _write_profile(
+    _write_target(
         tmp_path,
         "qa",
         {
@@ -486,7 +486,7 @@ def test_rollback_resolves_version_and_warns_other_deployments(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _write_profile(
+    _write_target(
         tmp_path,
         "prod",
         {
