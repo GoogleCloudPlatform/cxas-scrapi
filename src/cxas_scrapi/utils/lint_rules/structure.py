@@ -29,17 +29,22 @@ from cxas_scrapi.core.app_tree import (
     is_file_path_ref,
     is_flat_openapi_schema,
     iter_category_manifests,
+    iter_flat_config_files,
     resolve_confined_manifest_ref,
 )
 from cxas_scrapi.utils.lint_context import (
-    LintContext,
     ToolsetValidationBehavior,
     as_list,
     get_toolset_tools,
 )
-from cxas_scrapi.utils.linter import LintResult, Rule, Severity, rule
+from cxas_scrapi.utils.linter import (
+    LintContext,
+    LintResult,
+    Rule,
+    Severity,
+    rule,
+)
 from cxas_scrapi.utils.yaml_utils import (
-    CONFIG_EXTENSIONS,
     TOOL_AND_TOOLSET_CATEGORIES,
     load_config_dict,
 )
@@ -831,15 +836,13 @@ def _toolsets_referencing(app_root: Path, schema: Path) -> list[str]:
     for name, mpath in iter_category_manifests(app_root, "toolsets"):
         if mpath.parent == app_root / "toolsets":
             continue
+        data = load_config_dict(mpath)
+        ref = extract_openapi_schema_file_ref(data) if data else None
+        if not ref:
+            continue
         try:
-            data = load_config_dict(mpath, mpath.read_text(encoding="utf-8"))
-            ref = extract_openapi_schema_file_ref(data) if data else None
-            target = (
-                resolve_confined_manifest_ref(app_root, ref, mpath.parent)
-                if ref
-                else None
-            )
-        except (OSError, UnicodeDecodeError, ValueError):
+            target = resolve_confined_manifest_ref(app_root, ref, mpath.parent)
+        except ValueError:
             continue
         if target is not None and target == schema.resolve():
             names.append(name)
@@ -887,10 +890,6 @@ class OpenApiSchemaInResourceDir(Rule):
                 fix=_schema_placement_fix(subdir, app_root, schema),
             )
             for subdir in TOOL_AND_TOOLSET_CATEGORIES
-            if (app_root / subdir).is_dir()
-            for schema in sorted((app_root / subdir).iterdir())
-            if schema.is_file()
-            and not schema.name.startswith(".")
-            and schema.suffix.lower() in CONFIG_EXTENSIONS
-            and is_flat_openapi_schema(schema, app_root / subdir)
+            for schema in iter_flat_config_files(app_root / subdir)
+            if is_flat_openapi_schema(schema, app_root / subdir)
         ]

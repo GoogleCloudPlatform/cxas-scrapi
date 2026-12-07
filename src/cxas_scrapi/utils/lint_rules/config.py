@@ -42,6 +42,9 @@ from cxas_scrapi.utils.linter import (
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
+    DISPLAY_NAME_KEYS,
+    MODEL_SETTINGS_KEYS,
+    get_field,
     load_config_dict,
     load_config_text,
 )
@@ -155,11 +158,8 @@ def _agent_dir_display_name(subdir: Path) -> str | None:
         agent_cfg = subdir / f"{subdir.name}{ext}"
         if not agent_cfg.is_file():
             continue
-        try:
-            agent_data = load_config_dict(agent_cfg, agent_cfg.read_text())
-        except (OSError, UnicodeDecodeError):
-            return None
-        disp = agent_data.get("displayName") if agent_data else None
+        agent_data = load_config_dict(agent_cfg)
+        disp = get_field(agent_data, DISPLAY_NAME_KEYS) if agent_data else None
         return disp if isinstance(disp, str) else None
     return None
 
@@ -244,10 +244,7 @@ def _load_agent_manifest(
     for ext in CONFIG_EXTENSIONS:
         candidate = agent_dir / f"{root_agent_name}{ext}"
         if candidate.is_file():
-            try:
-                return load_config_dict(candidate, candidate.read_text())
-            except (OSError, UnicodeDecodeError):
-                return None
+            return load_config_dict(candidate)
     return None
 
 
@@ -910,9 +907,7 @@ class CompositeSamplingTemperature(Rule):
         if (data := load_config_dict(file_path, content)) is None:
             return []
 
-        model_settings = (
-            data.get("modelSettings") or data.get("model_settings") or {}
-        )
+        model_settings = get_field(data, MODEL_SETTINGS_KEYS) or {}
         if not isinstance(model_settings, dict):
             model_settings = {}
 

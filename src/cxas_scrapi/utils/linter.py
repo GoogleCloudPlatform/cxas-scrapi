@@ -13,7 +13,9 @@
 # limitations under the License.
 
 
-"""CXAS Agent Linter — framework, configuration, discovery, and runner.
+"""CXAS Agent Linter — framework, configuration, and runner.
+
+File discovery lives in :mod:`cxas_scrapi.utils.lint_discovery`.
 
 Rule-based linting engine for validating CXAS agent apps against best
 practices and structural requirements.  Inspired by pylint/ruff: rules
@@ -45,6 +47,7 @@ from cxas_scrapi.utils.lint_context import (
     build_agent_graph,
     collect_known_tool_names,
     configured_model,
+    dir_name_to_display,
     extract_variable_schema,
     get_toolset_tools,
     scan_category_manifests,
@@ -554,9 +557,7 @@ def build_context(
         model=resolved_model,
         agent_models=agent_models,
         all_agent_names=set(agents.keys()),
-        all_agent_display_names={
-            discovery.dir_name_to_display(name) for name in agents
-        },
+        all_agent_display_names={dir_name_to_display(name) for name in agents},
         all_tool_names=all_tool_names,
         all_tool_dirs={name: path.parent for name, path in tools.items()},
         options=config.options,
@@ -689,7 +690,7 @@ def _lint_targets(
             )
             runner.lint_files(
                 [r for r in rules if r.category == "schema"],
-                discovery._discover_resource_dirs("tools"),
+                discovery.discover_tool_dirs(),
             )
         else:
             runner.lint_files(rules, files.get(target_name, {}))

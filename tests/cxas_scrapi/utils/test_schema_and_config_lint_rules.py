@@ -193,6 +193,27 @@ def test_a005_flags_missing_end_session_when_resolved_via_display_name(
     assert "missing 'end_session'" in results[0].message
 
 
+def test_a005_and_a006_resolve_root_agent_via_snake_case_display_name(
+    tmp_path: Path, context: LintContext
+) -> None:
+    app_json = tmp_path / "app.json"
+    app_json.write_text(json.dumps({"rootAgent": "Research Assistant"}))
+
+    agent_dir = tmp_path / "agents" / "research_root"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "research_root.yaml").write_text(
+        "display_name: Research Assistant\ntools: []\n"
+    )
+
+    a006 = AppRootAgentValidation()
+    assert a006.check(app_json, app_json.read_text(), context) == []
+
+    a005 = RootAgentMissingEndSession()
+    results = a005.check(app_json, app_json.read_text(), context)
+    assert len(results) == 1
+    assert "missing 'end_session'" in results[0].message
+
+
 def test_v001_gcs_uri_in_variable_declarations_not_resolved_as_file(
     tmp_path: Path, context: LintContext
 ) -> None:

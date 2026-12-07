@@ -46,6 +46,8 @@ from cxas_scrapi.utils.linter import (
 from cxas_scrapi.utils.python_ast import is_type_checking_guard
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
+    DISPLAY_NAME_KEYS,
+    get_field,
     load_config_dict,
 )
 
@@ -1161,7 +1163,7 @@ class LlmPolicyGuardrailLimit(Rule):
         ):
             if not gcfg or gcfg.get("enabled") is False:
                 continue
-            disp = str(gcfg.get("displayName") or gname)
+            disp = str(get_field(gcfg, DISPLAY_NAME_KEYS) or gname)
             if attached_set is not None and not (
                 gname in attached_set or disp in attached_set
             ):

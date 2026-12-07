@@ -16,10 +16,13 @@
 
 from pathlib import Path
 
-from cxas_scrapi.core.app_tree import is_flat_openapi_schema
+from cxas_scrapi.core.app_tree import (
+    is_flat_openapi_schema,
+    iter_flat_config_files,
+)
 from cxas_scrapi.utils.lint_context import (
     configured_model,
-    dir_name_to_display,
+    find_app_root,
     find_resource_config_file,
 )
 from cxas_scrapi.utils.yaml_utils import (
@@ -88,29 +91,7 @@ class Discovery:
         self.evals_dir = evals_dir
         self.limit_agents = limit_agents
         self.limit_tools = limit_tools
-        self.app_root = self._find_app_root()
-
-    _APP_CONFIG_NAMES = APP_CONFIG_FILENAMES
-
-    def _find_app_root(self) -> Path | None:
-        """Find the actual app root directory.
-
-        Handles two layouts:
-        - Direct: ``app_dir`` itself contains ``app.json``, ``app.yaml``,
-          or ``app.yml``
-        - Nested: ``app_dir/<name>/`` contains the app (gecx-skills convention)
-        """
-        if not self.app_dir.exists():
-            return None
-        if any(
-            (self.app_dir / name).exists() for name in self._APP_CONFIG_NAMES
-        ):
-            return self.app_dir
-        for d in self.app_dir.iterdir():
-            if d.is_dir() and not d.name.startswith("."):  # noqa: SIM102
-                if any((d / name).exists() for name in self._APP_CONFIG_NAMES):
-                    return d
-        return None
+        self.app_root = find_app_root(app_dir)
 
     def discover_global_instruction(self) -> Path | None:
         """Return path to ``global_instruction.txt`` if it exists."""
@@ -166,26 +147,29 @@ class Discovery:
             return {}
         result: dict[str, Path] = {}
         for entry in sorted(tools_dir.iterdir()):
-            if entry.name.startswith("."):
+            if entry.name.startswith(".") or not entry.is_dir():
                 continue
-            if entry.is_dir():
-                if (
-                    self.limit_tools is not None
-                    and entry.name not in self.limit_tools
-                ):
-                    continue
-                target = self._resolve_tool_dir_entry(entry)
-                if target is not None:
-                    result[entry.name] = target
-            elif (
-                entry.is_file()
-                and entry.suffix.lower() in CONFIG_EXTENSIONS
-                and entry.stem
-                and (self.limit_tools is None or entry.stem in self.limit_tools)
-                and not is_flat_openapi_schema(entry, tools_dir)
+            if (
+                self.limit_tools is not None
+                and entry.name not in self.limit_tools
             ):
+                continue
+            target = self._resolve_tool_dir_entry(entry)
+            if target is not None:
+                result[entry.name] = target
+        for entry in self._flat_tool_manifests(tools_dir):
+            if self.limit_tools is None or entry.stem in self.limit_tools:
                 result.setdefault(entry.stem, entry)
         return result
+
+    @staticmethod
+    def _flat_tool_manifests(tools_dir: Path) -> list[Path]:
+        """Flat ``tools/<name>.<ext>`` manifests, excluding OpenAPI schemas."""
+        return [
+            entry
+            for entry in iter_flat_config_files(tools_dir)
+            if not is_flat_openapi_schema(entry, tools_dir)
+        ]
 
     def discover_callbacks(self) -> list[tuple[str, str, str, Path]]:
         """Return ``[(agent_name, cb_type, cb_name, code_path), ...]``."""
@@ -221,7 +205,7 @@ class Discovery:
         """Return path to ``app.json``, ``app.yaml``, or ``app.yml``."""
         if not self.app_root:
             return None
-        for name in self._APP_CONFIG_NAMES:
+        for name in APP_CONFIG_FILENAMES:
             p = self.app_root / name
             if p.exists():
                 return p
@@ -276,23 +260,17 @@ class Discovery:
             return {}
         return {d.name: d for d in sorted(parent.iterdir()) if d.is_dir()}
 
+    def discover_tool_dirs(self) -> dict[str, Path]:
+        """Return ``{name: tool_dir}`` for directory-form tools only."""
+        return self._discover_resource_dirs("tools")
+
     def discover_tool_configs(self) -> dict[str, Path]:
         """Return ``{name: dir_or_file_path}`` for tool dirs and flat tools."""
-        result = self._discover_resource_dirs("tools")
+        result = self.discover_tool_dirs()
         if not self.app_root:
             return result
-        tools_dir = self.app_root / "tools"
-        if not tools_dir.is_dir():
-            return result
-        for entry in sorted(tools_dir.iterdir()):
-            if (
-                not entry.name.startswith(".")
-                and entry.is_file()
-                and entry.suffix.lower() in CONFIG_EXTENSIONS
-                and entry.stem
-                and not is_flat_openapi_schema(entry, tools_dir)
-            ):
-                result.setdefault(entry.stem, entry)
+        for entry in self._flat_tool_manifests(self.app_root / "tools"):
+            result.setdefault(entry.stem, entry)
         return result
 
     def discover_toolsets(self) -> dict[str, Path]:
@@ -306,7 +284,3 @@ class Discovery:
 
     def discover_evaluation_expectations(self) -> dict[str, Path]:
         return self._discover_resource_dirs("evaluationExpectations")
-
-    def dir_name_to_display(self, dir_name: str) -> str:
-        """Convert directory name to display name."""
-        return dir_name_to_display(dir_name)

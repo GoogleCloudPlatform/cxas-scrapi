@@ -26,7 +26,7 @@ import contextlib
 import errno
 import posixpath
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from google.cloud.ces_v1beta import types as ces_types
 
@@ -42,6 +42,9 @@ from cxas_scrapi.utils.yaml_utils import (
     resolve_confined_path,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 __all__ = [
     "TOOL_NAME_CONTAINERS",
     "extract_manifest_file_refs",
@@ -52,6 +55,7 @@ __all__ = [
     "is_openapi_schema_document",
     "is_openapi_schema_file",
     "iter_category_manifests",
+    "iter_flat_config_files",
     "load_manifest_mapping",
     "parse_openapi_schema_file_ref",
     "resolve_app_dir",
@@ -406,6 +410,24 @@ def is_flat_openapi_schema(cfg_path: Path, category_dir: Path) -> bool:
     (``openApiSchema: ...``), not resources.
     """
     return cfg_path.parent == category_dir and is_openapi_schema_file(cfg_path)
+
+
+def iter_flat_config_files(category_dir: Path) -> Iterator[Path]:
+    """Yield sorted non-hidden JSON/YAML files directly in ``category_dir``.
+
+    Callers decide whether a file is a flat resource manifest or a referenced
+    OpenAPI schema via :func:`is_flat_openapi_schema`.
+    """
+    if not category_dir.is_dir():
+        return
+    for entry in sorted(category_dir.iterdir()):
+        if (
+            not entry.name.startswith(".")
+            and entry.is_file()
+            and entry.suffix.lower() in CONFIG_EXTENSIONS
+            and entry.stem
+        ):
+            yield entry
 
 
 def is_openapi_schema_file(path: Path) -> bool:
