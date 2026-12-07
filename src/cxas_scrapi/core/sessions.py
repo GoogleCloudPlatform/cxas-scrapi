@@ -1042,7 +1042,6 @@ class BidiSessionHandler:
                 turn_n1_response = ScrapiRunSessionResponse(
                     original_response=types.RunSessionResponse(outputs=[]),
                     agent_audio_paths={},
-                    barge_in_metadata=metadata,
                 )
                 if self.response_queue is not None:
                     self.response_queue.put(turn_n1_response)
