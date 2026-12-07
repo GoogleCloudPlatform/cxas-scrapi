@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Polymorphic (profile / channel) build lint rules (P001-P005).
+"""Profile-based (profile / channel) build lint rules (P001-P005).
 
 These rules validate apps built by ``cxas build --core-dir/--manifests-dir``.
 P001 and P004 use build profile context: profile and channel are read from the

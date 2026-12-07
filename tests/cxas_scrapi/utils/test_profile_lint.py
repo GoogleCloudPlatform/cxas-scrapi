@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for polymorphic lint rules (P001-P005) and their CLI lint flags."""
+"""Tests for profile lint rules (P001-P005) and their CLI lint flags."""
 
 from __future__ import annotations
 
@@ -81,12 +81,12 @@ _GA_MODELS = {
     _SLOT_GUARDRAIL: "gemini-3.5-flash-lite",
     _SLOT_DATA_STORE: "gemini-3.5-flash-lite",
 }
-_POLY_RULE_IDS = ("P001", "P002", "P003", "P004", "P005")
+_PROFILE_RULE_IDS = ("P001", "P002", "P003", "P004", "P005")
 
 
 @pytest.fixture(autouse=True)
 def _enable_experimental_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Enable experimental profiles for polymorphic lint tests by default.
+    """Enable experimental profiles for profile lint tests by default.
 
     Feature-flag gating tests explicitly clear or override
     ``CXAS_EXPERIMENTAL_PROFILES`` via ``monkeypatch``.
@@ -255,7 +255,7 @@ def _write_shared_core_configs(
     )
 
 
-def _make_poly_workspace(
+def _make_profile_workspace(
     tmp_path: Path,
     *,
     models: dict[str, str] | None = None,
@@ -309,7 +309,7 @@ def _make_poly_workspace(
 
 
 def test_p001_brand_token_leak_sister_and_forbidden(tmp_path: Path) -> None:
-    core_dir, manifests_dir = _make_poly_workspace(tmp_path)
+    core_dir, manifests_dir = _make_profile_workspace(tmp_path)
     _set_forbidden_tokens(manifests_dir, ["LegacyBrand", "SisterSecret"])
     out_dir = tmp_path / "built"
     build_app(
@@ -341,7 +341,7 @@ def test_p001_p004_find_project_manifests_above_built_bundle(
 ) -> None:
     """`cxas build --out dist/` then `cxas lint --app-dir dist/<p>/<ch>` must
     run P001/P004 without --manifests-dir (the bundle names its profile)."""
-    core_dir, manifests_dir = _make_poly_workspace(tmp_path)
+    core_dir, manifests_dir = _make_profile_workspace(tmp_path)
     out_dir = tmp_path / "dist" / "brand_1" / "voice_telephony"
     build_app(
         core_dir, manifests_dir, "brand_1", "VOICE_TELEPHONY", "prod", out_dir
@@ -364,7 +364,7 @@ def test_p001_p004_find_project_manifests_above_built_bundle(
 
 
 def test_p002_agent_tool_count_cap(tmp_path: Path) -> None:
-    core_dir, manifests_dir = _make_poly_workspace(tmp_path)
+    core_dir, manifests_dir = _make_profile_workspace(tmp_path)
     out_dir = tmp_path / "built"
     build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
 
@@ -377,7 +377,7 @@ def test_p002_agent_tool_count_cap(tmp_path: Path) -> None:
 
 
 def test_p003_unresolved_build_tags_and_dangling_tokens(tmp_path: Path) -> None:
-    core_dir, manifests_dir = _make_poly_workspace(tmp_path)
+    core_dir, manifests_dir = _make_profile_workspace(tmp_path)
     out_dir = tmp_path / "built"
     build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
 
@@ -399,7 +399,7 @@ def test_p003_unresolved_build_tags_and_dangling_tokens(tmp_path: Path) -> None:
 
 
 def test_p004_pruned_resources_absent_and_system_tools(tmp_path: Path) -> None:
-    core_dir, manifests_dir = _make_poly_workspace(tmp_path)
+    core_dir, manifests_dir = _make_profile_workspace(tmp_path)
     out_dir = tmp_path / "built"
     build_app(
         core_dir, manifests_dir, "brand_1", "VOICE_TELEPHONY", "prod", out_dir
@@ -436,7 +436,7 @@ def test_p004_pruned_resources_absent_and_system_tools(tmp_path: Path) -> None:
 def test_p005_pinned_ga_models_flags_aliases_and_deprecated(
     tmp_path: Path,
 ) -> None:
-    core_dir, manifests_dir = _make_poly_workspace(
+    core_dir, manifests_dir = _make_profile_workspace(
         tmp_path,
         models={
             _SLOT_AGENT: "default",
@@ -947,7 +947,7 @@ def test_cli_e2e_build_lint_and_list_rules(tmp_path: Path) -> None:
         if re.match(r"^\s+[A-Z]\d{3}\s+", ln)
     ]
     assert len(rule_lines) >= 109  # noqa: PLR2004
-    for pid in _POLY_RULE_IDS:
+    for pid in _PROFILE_RULE_IDS:
         assert pid in list_proc.stdout
 
     core_dir, manifests_dir = _make_extended_workspace(
@@ -981,7 +981,7 @@ def test_cli_e2e_build_lint_and_list_rules(tmp_path: Path) -> None:
         "--manifests-dir",
         str(manifests_dir),
         "--rule",
-        ",".join(_POLY_RULE_IDS),
+        ",".join(_PROFILE_RULE_IDS),
     ]
     lint_ok = _run_cli(lint_args)
     assert lint_ok.returncode == 0, lint_ok.stdout + lint_ok.stderr
@@ -1251,7 +1251,9 @@ def test_lint_rejects_empty_profile_and_channel_flags(
 ) -> None:
     """Explicit empty --profile '' or --channel '' must fail loudly instead of
     silently falling back to deployments/*.yaml."""
-    core_dir, manifests_dir = _make_poly_workspace(tmp_path, models=_GA_MODELS)
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
     out_dir = tmp_path / "built_web"
     build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
 
@@ -1275,7 +1277,9 @@ def test_guardrail_config_iteration_skips_hidden_dotfiles(
     tmp_path: Path,
 ) -> None:
     """Hidden dotfiles inside guardrail directories are ignored by P005."""
-    core_dir, manifests_dir = _make_poly_workspace(tmp_path, models=_GA_MODELS)
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
     out_dir = tmp_path / "built_gr"
     build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
 
@@ -1333,7 +1337,7 @@ def _make_ga_app_with_profile_violations(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize("flag_value", [None, "", "0", "false"])
-def test_profiles_flag_off_hides_cli_flags_and_polymorphic_rules(
+def test_profiles_flag_off_hides_cli_flags_and_profile_rules(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     flag_value: str | None,
@@ -1358,7 +1362,7 @@ def test_profiles_flag_off_hides_cli_flags_and_polymorphic_rules(
 
     list_proc = _run_cli(["lint", "--list-rules"], profiles_flag=flag_value)
     assert list_proc.returncode == 0
-    for pid in _POLY_RULE_IDS:
+    for pid in _PROFILE_RULE_IDS:
         assert pid not in list_proc.stdout
 
     app_dir = _make_ga_app_with_profile_violations(tmp_path)
@@ -1384,7 +1388,7 @@ def test_profiles_flag_off_hides_cli_flags_and_polymorphic_rules(
 
     # Programmatic registry, run_rules, collect_lint_report, and app_lint.
     registry = build_registry()
-    for pid in _POLY_RULE_IDS:
+    for pid in _PROFILE_RULE_IDS:
         assert registry.get(pid) is None
 
     config = LintConfig.load(app_dir)
@@ -1412,7 +1416,7 @@ def test_profiles_flag_off_hides_cli_flags_and_polymorphic_rules(
 
 
 @pytest.mark.parametrize("flag_value", ["1", "true", "yes"])
-def test_profiles_flag_on_enables_cli_flags_and_polymorphic_rules(
+def test_profiles_flag_on_enables_cli_flags_and_profile_rules(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     flag_value: str,
@@ -1428,7 +1432,7 @@ def test_profiles_flag_on_enables_cli_flags_and_polymorphic_rules(
 
     list_proc = _run_cli(["lint", "--list-rules"], profiles_flag=flag_value)
     assert list_proc.returncode == 0
-    for pid in _POLY_RULE_IDS:
+    for pid in _PROFILE_RULE_IDS:
         assert pid in list_proc.stdout
 
     app_dir = _make_ga_app_with_profile_violations(tmp_path)
