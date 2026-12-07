@@ -41,9 +41,12 @@ from cxas_scrapi.core.app_tree import (
 )
 from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
-from cxas_scrapi.utils.app_layout import get_field
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES, DISPLAY_NAME_KEYS
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    DISPLAY_NAME_KEYS,
+    get_field,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable

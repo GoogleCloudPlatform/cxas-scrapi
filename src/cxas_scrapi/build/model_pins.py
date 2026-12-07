@@ -35,14 +35,16 @@ from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.utils.app_layout import (
     AGENTS_DIRNAME,
     FIELD_MODEL,
-    MODEL_SETTINGS_KEYS,
     TOOLS_DIRNAME,
     find_app_config,
     iter_data_store_model_holders,
     iter_guardrail_configs,
     iter_guardrail_model_holders,
 )
-from cxas_scrapi.utils.yaml_utils import iter_category_manifests
+from cxas_scrapi.utils.yaml_utils import (
+    MODEL_SETTINGS_KEYS,
+    iter_category_manifests,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping

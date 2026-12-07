@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
+    get_field,
 )
 
 if TYPE_CHECKING:
@@ -35,7 +36,6 @@ if TYPE_CHECKING:
 
 AGENTS_DIRNAME: str = "agents"
 TOOLS_DIRNAME: str = "tools"
-MODEL_SETTINGS_KEYS: tuple[str, str] = ("modelSettings", "model_settings")
 FIELD_MODEL: str = "model"
 
 _GUARDRAILS_DIRNAME: str = "guardrails"
@@ -66,19 +66,12 @@ _DATA_STORE_MODEL_HOLDER_KEYS: tuple[tuple[str, str], ...] = (
 __all__ = [
     "AGENTS_DIRNAME",
     "FIELD_MODEL",
-    "MODEL_SETTINGS_KEYS",
     "TOOLS_DIRNAME",
     "find_app_config",
-    "get_field",
     "iter_data_store_model_holders",
     "iter_guardrail_configs",
     "iter_guardrail_model_holders",
 ]
-
-
-def get_field(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
-    """Return the first present key's value from ``mapping``, or ``None``."""
-    return next((mapping[key] for key in keys if key in mapping), None)
 
 
 def _is_flat_config(entry: Path) -> bool:

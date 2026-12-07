@@ -49,8 +49,8 @@ from pydantic import (
 
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.deployments import Deployments
-from cxas_scrapi.utils.app_layout import FIELD_MODEL, MODEL_SETTINGS_KEYS
-from cxas_scrapi.utils.yaml_utils import load_yaml_12
+from cxas_scrapi.utils.app_layout import FIELD_MODEL
+from cxas_scrapi.utils.yaml_utils import MODEL_SETTINGS_KEYS, load_yaml_12
 
 _SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _VAR_KEY_CHARS = frozenset(
