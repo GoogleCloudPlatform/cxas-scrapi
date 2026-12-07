@@ -957,7 +957,7 @@ def test_parser_profile_defaults_do_not_clobber_profile_values() -> None:
     assert promote_args.allow_protected is True
 
 
-def test_profile_cli_list_show_validate(
+def test_target_cli_list_show_validate(
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
     capsys: typing.Any,
