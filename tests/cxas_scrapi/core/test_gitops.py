@@ -30,7 +30,7 @@ import yaml
 from cxas_scrapi.core import gitops
 from cxas_scrapi.core.github import init_github_action
 from cxas_scrapi.core.gitops import scaffold_gitops_repo
-from cxas_scrapi.utils.targets import load_profile, validate_profile
+from cxas_scrapi.utils.targets import load_target, validate_target
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -68,11 +68,11 @@ def test_scaffold_gitops_repo_creates_valid_profiles_and_pinned_workflows(
         ("qa", True),
         ("prod", True),
     ):
-        prof, errors, _ = validate_profile(env)
+        prof, errors, _ = validate_target(env)
         assert errors == []
         assert prof is not None
         assert prof.protected is expected_protected
-        loaded = load_profile(env)
+        loaded = load_target(env)
         assert loaded is not None
         assert loaded.target.project_id == "my-gcp-proj"
         assert loaded.target.location == "europe-west2"
@@ -193,7 +193,7 @@ def test_scaffold_gitops_repo_gitlab_provider(
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".git").mkdir()
     for env in ("dev", "qa", "prod"):
-        _, errors, _ = validate_profile(env)
+        _, errors, _ = validate_target(env)
         assert errors == []
 
     # No-overwrite behavior when force=False
@@ -257,7 +257,7 @@ def test_scaffold_gitops_repo_ssm_provider(
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".git").mkdir()
     for env in ("dev", "qa", "prod"):
-        _, errors, _ = validate_profile(env)
+        _, errors, _ = validate_target(env)
         assert errors == []
 
 
