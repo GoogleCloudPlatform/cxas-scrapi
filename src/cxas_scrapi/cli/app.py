@@ -39,7 +39,7 @@ from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
 )
-from cxas_scrapi.utils.profiles import (
+from cxas_scrapi.utils.targets import (
     ProfileError,
     ResolvedProfile,
     apply_app_overrides_in_dir,

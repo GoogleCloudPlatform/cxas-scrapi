@@ -36,11 +36,11 @@ from cxas_scrapi.cli.hot_patch_cli import (
     register as register_hot_patch_subparsers,
 )
 from cxas_scrapi.cli.insights_cli import populate_insights_parser
-from cxas_scrapi.cli.profile_cli import (
-    register as register_profile_subparser,
-)
 from cxas_scrapi.cli.resources_cli import (
     register as register_resources_subparsers,
+)
+from cxas_scrapi.cli.target_cli import (
+    register as register_profile_subparser,
 )
 from cxas_scrapi.cli.trace_cli import register as register_trace_subparser
 from cxas_scrapi.utils.eval_utils import (
@@ -532,7 +532,7 @@ def run_eval(args: argparse.Namespace) -> None:
 
     from cxas_scrapi.core.evaluations import Evaluations
     from cxas_scrapi.utils.eval_utils import EvalUtils
-    from cxas_scrapi.utils.profiles import (
+    from cxas_scrapi.utils.targets import (
         ProfileError,
         print_profile_warnings,
         resolve_runtime_config,
@@ -841,13 +841,13 @@ def evals_trends_cmd(args: argparse.Namespace) -> None:
 
 def combined_evals_report_cmd(args: argparse.Namespace) -> None:
     """Handles the 'evals report' command."""
-    from cxas_scrapi.utils.profiles import (  # noqa: PLC0415
+    from cxas_scrapi.utils.reporting import (  # noqa: PLC0415
+        generate_combined_report_from_dir,
+    )
+    from cxas_scrapi.utils.targets import (  # noqa: PLC0415
         ProfileError,
         print_profile_warnings,
         resolve_runtime_config,
-    )
-    from cxas_scrapi.utils.reporting import (  # noqa: PLC0415
-        generate_combined_report_from_dir,
     )
 
     try:
@@ -1226,7 +1226,7 @@ def ci_test(args: argparse.Namespace) -> None:
     from cxas_scrapi.cli.app import app_push
     from cxas_scrapi.core.apps import Apps
     from cxas_scrapi.core.evaluations import Evaluations
-    from cxas_scrapi.utils.profiles import (
+    from cxas_scrapi.utils.targets import (
         ProfileError,
         resolve_runtime_config,
     )
@@ -1676,7 +1676,7 @@ def deployments_promote(args: argparse.Namespace) -> None:
 
     from cxas_scrapi.cli.app import app_push
     from cxas_scrapi.core.deployments import Deployments
-    from cxas_scrapi.utils.profiles import (
+    from cxas_scrapi.utils.targets import (
         ProfileError,
         guard_protected_mutation,
         load_profile,
