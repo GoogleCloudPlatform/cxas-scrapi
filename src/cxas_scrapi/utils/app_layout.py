@@ -17,7 +17,7 @@
 Single source of truth for config file discovery (``app.{json,yaml,yml}``,
 ``agents/``, ``tools/``, ``guardrails/``) and CES model-slot containers used
 by both ``cxas_scrapi.build`` (model pinning) and
-``cxas_scrapi.utils.lint_rules.polymorphic`` (P005).
+``cxas_scrapi.utils.lint_rules.profiles`` (P005).
 """
 
 from __future__ import annotations

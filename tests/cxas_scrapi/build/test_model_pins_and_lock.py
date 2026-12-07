@@ -35,7 +35,7 @@ from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     BuildManifest,
 )
-from cxas_scrapi.utils.lint_rules.polymorphic import PinnedGaModels
+from cxas_scrapi.utils.lint_rules.profiles import PinnedGaModels
 from cxas_scrapi.utils.linter import LintContext
 from tests.cxas_scrapi.build_fixtures import (
     API_TEMPLATE,
