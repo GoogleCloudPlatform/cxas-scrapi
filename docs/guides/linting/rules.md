@@ -269,6 +269,8 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | T012 | `tool-json-missing-description` | Error | Tool JSON configuration must include description |
     | T015 | `tool-entry-first-def` | Error | Entry tool function must be the first top-level `def` in `python_code.py` |
     | T016 | `tool-return-dict-annotation` | Warning | Python tool entry function should declare a `-> dict` return annotation |
+    | T023 | `mcp-toolset-missing-timeout` | Warning | MCP toolset manifest omits an explicit top-level `timeout` (runtime defaults to 10s) |
+    | T024 | `instruction-hidden-tool-ref` | Warning | Agent instruction statically references `{@TOOL: X}` while `before_model_callback` hides `X` |
 
     ---
 
@@ -317,6 +319,26 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     *Triggers:* The description field is missing or empty in the tool's JSON configuration (and, for `pythonFunction` tools, the Python tool function also lacks a docstring).
 
     *Fix:* Add a docstring to the Python tool function or a `'description'` key within the tool type object (`pythonFunction`, `remoteAgentTool`, `widgetTool`, etc.) in the tool's JSON file.
+
+    ---
+
+    **T023 — mcp-toolset-missing-timeout**
+
+    MCP toolset manifests (`toolsets/<name>/<name>.{json,yaml}`) that omit a top-level `timeout` fall back to a 10-second runtime timeout even though `Toolset.timeout` documents a 30-second default. Slower MCP servers or cold-start handshakes frequently fail at 10 seconds.
+
+    *Triggers:* An MCP toolset manifest (`mcpToolset` / `mcp_toolset`) has no top-level `timeout`, or sets it to `None`, empty string, or zero (`"0s"`).
+
+    *Fix:* Set an explicit top-level `"timeout"` duration in the toolset manifest (recommended: `"20s"` to `"30s"`).
+
+    ---
+
+    **T024 — instruction-hidden-tool-ref**
+
+    When `before_model_callback` dynamically hides a tool via `llm_request.config.hide_tool("X")` or `excluded_tools`, the platform strips that tool's declaration from the model request for that turn. Leaving a static `{@TOOL: X}` reference in `instruction.txt` causes the Console to flag an undeclared-tool error badge on those turns.
+
+    *Triggers:* `agents/<Agent>/instruction.txt` contains `{@TOOL: X}` while any `before_model_callback` for that agent hides `"X"` via `hide_tool()` or `excluded_tools`.
+
+    *Fix:* Replace `{@TOOL: X}` with plain backticks (`` `X` ``) or inject the tool guidance dynamically in `before_model_callback` only on turns when the tool is exposed.
 
 === "E — Evals"
 
@@ -394,6 +416,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | A016 | `llm-policy-guardrail-limit` | Warning | More than 10 enabled `llmPolicy` guardrails attached to an app |
     | A017 | `variable-defaults-and-env-vars` | Error | Validates `variableDeclarations` default types and cross-checks `"$env_var"` placeholders against `environment.json` |
     | A018 | `tool-and-toolset-env-vars` | Error | Validates `"$env_var"` placeholders across `tools/` and `toolsets/` manifests against `environment.json` |
+    | A020 | `agent-mcp-toolset-attached` | Warning | Agent config attaches an MCP toolset directly instead of keeping it App-level only |
 
     ---
 
@@ -436,6 +459,16 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     *Triggers:* A tool or toolset declares `"$env_var"` (or references an OpenAPI schema containing `$env_var`), `environment.json` / `--env-file` is present, and the matching entry under `tools.<key>` / `toolsets.<key>` is missing, still `"$env_var"`, empty, or fails the expected GCP resource-name or HTTP/HTTPS URL format.
 
     *Fix:* Define the concrete environment-specific value under `tools.<displayName_or_dir>` or `toolsets.<displayName_or_dir>` in `environment.json` (or `--env-file`).
+
+    ---
+
+    **A020 — agent-mcp-toolset-attached**
+
+    Attaching an MCP toolset directly in an agent's `toolsets[]` array causes the platform to run eager MCP session initialization and repeated per-turn tool discovery before `before_model_callback` executes. If the MCP server handshake fails (e.g., HTTP 4xx/5xx or timeout), the entire turn aborts before Python error handling or fallback logic can run.
+
+    *Triggers:* An agent config (`agents/<Agent>/<Agent>.json`) references an MCP toolset in `toolsets[]`.
+
+    *Fix:* Keep MCP toolsets defined at the App level under `toolsets/` (detached from individual agents' `toolsets[]`), set an explicit top-level `Toolset.timeout`, and invoke the MCP tool through a Python tool facade with explicit `try/except` error handling. If direct agent attachment is required, set an explicit `Toolset.timeout` on the toolset manifest.
 
 === "S — Structure"
 
