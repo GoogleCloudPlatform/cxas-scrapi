@@ -26,23 +26,23 @@ import pytest
 import yaml
 
 from cxas_scrapi.utils.targets import (
-    ProfileCycleError,
-    ProfileError,
-    ProfileNotFoundError,
-    ProtectedProfileError,
+    ProtectedTargetError,
+    TargetCycleError,
+    TargetError,
+    TargetNotFoundError,
     apply_app_overrides_in_dir,
     deep_merge,
-    guard_env_profile_target_conflict,
+    guard_env_target_conflict,
     guard_protected_mutation,
-    list_profiles,
-    load_profile,
+    list_targets,
+    load_target,
     merge_app_config_data,
     render_app_config_diff,
     render_gecx_config_diff,
     resolve_runtime_config,
     restore_overridden_app_values,
     snapshot_overridden_app_values,
-    validate_profile,
+    validate_target,
 )
 
 
@@ -59,7 +59,7 @@ def _write_json(path: Path, data: dict[str, Any]) -> Path:
 
 
 class TestDiscoveryAndIsolation:
-    """Profile discovery order and multi-project isolation."""
+    """Target discovery order and multi-project isolation."""
 
     def test_explicit_file_path_takes_precedence(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -76,7 +76,7 @@ class TestDiscoveryAndIsolation:
                 }
             },
         )
-        prof = load_profile(str(custom))
+        prof = load_target(str(custom))
         assert prof is not None
         assert prof.source_path == custom.resolve()
         assert prof.target.project_id == "explicit-proj"
@@ -100,9 +100,9 @@ class TestDiscoveryAndIsolation:
             {"target": {"project_id": "p-c"}},
         )
 
-        assert load_profile("a").target.project_id == "p-a"  # type: ignore[union-attr]
-        assert load_profile("b").target.project_id == "p-b"  # type: ignore[union-attr]
-        assert load_profile("c").target.project_id == "p-c"  # type: ignore[union-attr]
+        assert load_target("a").target.project_id == "p-a"  # type: ignore[union-attr]
+        assert load_target("b").target.project_id == "p-b"  # type: ignore[union-attr]
+        assert load_target("c").target.project_id == "p-c"  # type: ignore[union-attr]
 
     def test_env_var_cxas_profile_fallback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -115,7 +115,7 @@ class TestDiscoveryAndIsolation:
         )
         monkeypatch.setenv("CXAS_TARGET", "dev")
 
-        prof = load_profile(None)
+        prof = load_target(None)
         assert prof is not None
         assert prof.name == "dev"
         assert prof.source_kind == "env"
@@ -126,7 +126,7 @@ class TestDiscoveryAndIsolation:
     ) -> None:
         monkeypatch.chdir(tmp_path)
         monkeypatch.delenv("CXAS_TARGET", raising=False)
-        assert load_profile(None) is None
+        assert load_target(None) is None
 
     def test_active_project_isolates_sibling_profiles(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -153,19 +153,19 @@ class TestDiscoveryAndIsolation:
         )
 
         # Active project is proj_a: sees proj_a's dev, NOT proj_b's only_b.
-        prof_a = load_profile("dev")
+        prof_a = load_target("dev")
         assert prof_a is not None
         assert prof_a.target.project_id == "proj-a-dev"
-        with pytest.raises(ProfileNotFoundError):
-            load_profile("only_b")
+        with pytest.raises(TargetNotFoundError):
+            load_target("only_b")
 
         # Switching via GECX_PROJECT env var isolates to proj_b.
         monkeypatch.setenv("GECX_PROJECT", "proj_b")
-        prof_b = load_profile("only_b")
+        prof_b = load_target("only_b")
         assert prof_b is not None
         assert prof_b.target.project_id == "proj-b-only"
-        with pytest.raises(ProfileNotFoundError):
-            load_profile("dev")
+        with pytest.raises(TargetNotFoundError):
+            load_target("dev")
 
 
 class TestInheritanceAndCycles:
@@ -222,7 +222,7 @@ class TestInheritanceAndCycles:
             },
         )
 
-        prof = load_profile("alice.local")
+        prof = load_target("alice.local")
         assert prof is not None
         assert len(prof.chain) == 2
         assert prof.target.project_id == "dev-proj"
@@ -255,12 +255,12 @@ class TestInheritanceAndCycles:
         _write_yaml(tmp_path / ".cxas" / "targets" / "a.yml", {"extends": "b"})
         _write_yaml(tmp_path / ".cxas" / "targets" / "b.yml", {"extends": "a"})
 
-        with pytest.raises(ProfileCycleError, match="a -> b -> a"):
-            load_profile("a")
+        with pytest.raises(TargetCycleError, match="a -> b -> a"):
+            load_target("a")
 
 
 class TestGuardrailsAndValidation:
-    """Protected profile guard, --to conflict, whitelist, secret hygiene."""
+    """Protected target guard, --to conflict, whitelist, secret hygiene."""
 
     def test_protected_guard_blocks_locally_and_allows_with_flag_or_ci(
         self,
@@ -282,10 +282,10 @@ class TestGuardrailsAndValidation:
                 },
             },
         )
-        prof = load_profile("prod")
+        prof = load_target("prod")
         assert prof is not None
 
-        with pytest.raises(ProtectedProfileError, match="protected target"):
+        with pytest.raises(ProtectedTargetError, match="protected target"):
             guard_protected_mutation(prof, command="push")
         out = capsys.readouterr().out
         assert "Target: prod -> prod-proj/us/prod-app" in out
@@ -313,13 +313,13 @@ class TestGuardrailsAndValidation:
             {"target": {"project_id": "p", "location": "us", "app_id": "a"}},
         )
         monkeypatch.setenv("CXAS_TARGET", "dev")
-        env_prof = load_profile(None)
-        with pytest.raises(ProfileError, match="CXAS_TARGET"):
-            guard_env_profile_target_conflict(env_prof, explicit_to="other-app")
+        env_prof = load_target(None)
+        with pytest.raises(TargetError, match="CXAS_TARGET"):
+            guard_env_target_conflict(env_prof, explicit_to="other-app")
 
         # Explicitly passed --target is allowed with --to
-        cli_prof = load_profile("dev")
-        guard_env_profile_target_conflict(cli_prof, explicit_to="other-app")
+        cli_prof = load_target("dev")
+        guard_env_target_conflict(cli_prof, explicit_to="other-app")
 
     def test_rejects_duplicate_target_keys_in_gecx_overrides(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -335,8 +335,8 @@ class TestGuardrailsAndValidation:
                 },
             },
         )
-        with pytest.raises(ProfileError, match="gcp_project_id"):
-            load_profile("bad")
+        with pytest.raises(TargetError, match="gcp_project_id"):
+            load_target("bad")
 
     def test_rejects_disallowed_override_files(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -347,8 +347,8 @@ class TestGuardrailsAndValidation:
             tmp_path / ".cxas" / "targets" / "bad.yml",
             {"overrides": {"environment.json": {"app": {}}}},
         )
-        with pytest.raises(ProfileError, match="not allowed"):
-            load_profile("bad")
+        with pytest.raises(TargetError, match="not allowed"):
+            load_target("bad")
 
     def test_warns_on_secret_like_keys_but_allows_safe_tokens(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -366,7 +366,7 @@ class TestGuardrailsAndValidation:
                 }
             },
         )
-        prof = load_profile("sec")
+        prof = load_target("sec")
         assert prof is not None
         assert any("api_key" in w for w in prof.warnings)
         assert not any("maxOutputTokens" in w for w in prof.warnings)
@@ -381,7 +381,7 @@ class TestGuardrailsAndValidation:
             tmp_path / ".cxas" / "targets" / "dev.yml",
             {"env_file": "${MY_SECRETS_DIR}/dev.env.json"},
         )
-        prof = load_profile("dev")
+        prof = load_target("dev")
         assert prof is not None
         assert prof.env_file == (tmp_path / "sec" / "dev.env.json").resolve()
 
@@ -412,9 +412,9 @@ class TestDeepMergeAndStaging:
         self,
     ) -> None:
         base = {"displayName": "My App", "rootAgent": "root"}
-        with pytest.raises(ProfileError, match="displayName"):
+        with pytest.raises(TargetError, match="displayName"):
             merge_app_config_data(base, {"displayName": None})
-        with pytest.raises(ProfileError, match="rootAgent"):
+        with pytest.raises(TargetError, match="rootAgent"):
             merge_app_config_data(base, {"rootAgent": None})
 
     def test_null_tombstones_survive_single_and_inherited_profiles(
@@ -446,7 +446,7 @@ class TestDeepMergeAndStaging:
                 }
             },
         )
-        single = load_profile("single")
+        single = load_target("single")
         assert single is not None
         assert single.app_overrides["description"] is None
         assert single.app_overrides["modelSettings"]["temperature"] is None
@@ -477,7 +477,7 @@ class TestDeepMergeAndStaging:
                 },
             },
         )
-        _, errors, _ = validate_profile("child")
+        _, errors, _ = validate_target("child")
         assert any("displayName" in err for err in errors)
 
     def test_staging_handles_app_yaml_and_optional_app_wrapper(
@@ -496,7 +496,7 @@ class TestDeepMergeAndStaging:
                 }
             },
         )
-        prof = load_profile("dev")
+        prof = load_target("dev")
         assert prof is not None
 
         # app.yaml with top-level "app" wrapper
@@ -545,7 +545,7 @@ class TestDeepMergeAndStaging:
                 "overrides": {"app.json": {"displayName": "Dev Name"}},
             },
         )
-        prof = load_profile("dev")
+        prof = load_target("dev")
         assert prof is not None
         app_diff = render_app_config_diff(tmp_path, prof)
         assert '-  "displayName": "Base Name"' in app_diff
@@ -574,7 +574,7 @@ class TestPullPreservationAndRuntimeConfig:
                 }
             },
         )
-        prof = load_profile("dev")
+        prof = load_target("dev")
         assert prof is not None
 
         app_dir = tmp_path / "agent"
@@ -611,7 +611,7 @@ class TestPullPreservationAndRuntimeConfig:
         # Non-overridden remote edit is kept!
         assert final["modelSettings"]["temperature"] == 0.5
 
-    def test_list_and_validate_profiles(
+    def test_list_and_validate_targets(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
@@ -631,12 +631,12 @@ class TestPullPreservationAndRuntimeConfig:
                 },
             },
         )
-        summaries = list_profiles()
+        summaries = list_targets()
         names = [s.name for s in summaries]
         assert names == ["dev", "prod"]
         assert summaries[1].protected is True
 
-        prof, errors, _ = validate_profile("prod")
+        prof, errors, _ = validate_target("prod")
         assert prof is not None
         assert errors == []
 
