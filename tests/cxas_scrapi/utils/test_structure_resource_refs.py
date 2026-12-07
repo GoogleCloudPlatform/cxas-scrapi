@@ -173,6 +173,32 @@ def test_s010_agent_missing_guardrail_toolset_and_instruction(
     )
 
 
+def test_s011_instruction_ref_resolves_relative_to_manifest_dir(
+    tmp_path: Path,
+) -> None:
+    """S011 accepts ``instruction`` paths relative to the agent's own dir."""
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "instruction.txt").write_text("<role>Root</role>")
+    agent_json = agent_dir / "root_agent.json"
+    content = json.dumps(
+        {"displayName": "root_agent", "instruction": "instruction.txt"}
+    )
+    agent_json.write_text(content)
+
+    results = AgentResourceReferences().check(
+        agent_json, content, _make_context(tmp_path)
+    )
+    assert results == []
+
+    (agent_dir / "instruction.txt").unlink()
+    results = AgentResourceReferences().check(
+        agent_json, content, _make_context(tmp_path)
+    )
+    assert [r.rule_id for r in results] == ["S011"]
+    assert "instruction.txt" in results[0].message
+
+
 def test_s011_tool_file_references(tmp_path: Path) -> None:
     """S011 checks pythonCode and openApiSchema file existence on disk."""
     tool_dir = tmp_path / "tools" / "lookup_order"
