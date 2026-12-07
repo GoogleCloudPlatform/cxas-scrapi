@@ -1045,7 +1045,7 @@ class UnreachableAgent(Rule):
         if not isinstance(root_ref, str) or not root_ref.strip():
             return []
         app_root = context.app_root or file_path.parent
-        manifests = list(iter_category_manifests(app_root, _FIELD_AGENTS))
+        manifests = list(iter_category_manifests(app_root, AGENTS_DIRNAME))
         if not manifests:
             return []
 
