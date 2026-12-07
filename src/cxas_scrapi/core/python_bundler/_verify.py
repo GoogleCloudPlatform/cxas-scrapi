@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read-only ``python_lib`` bundle verification backing lint rule ``C025``."""
+"""Read-only ``python_lib`` bundle verification backing lint rule ``C025``.
+
+The checks reuse the bundler's own import resolution
+(:func:`compute_closure`) so lint and ``cxas build`` agree on which
+``python_lib`` modules an entrypoint needs.
+"""
 
 from __future__ import annotations
 
@@ -24,6 +29,7 @@ from cxas_scrapi.core.python_bundler._bundler import (
     ModuleTable,
     PythonBundlerError,
     SharedBundleInspection,
+    compute_closure,
     discover_entrypoints,
     inspect_shared_bundle,
     is_python_lib_module,
@@ -48,70 +54,106 @@ class SharedPythonIssue:
     severity: str = "error"
 
 
+def _first_python_lib_import_line(source: str) -> int | None:
+    """Line of the first required runtime ``python_lib`` import, if any."""
+    return next(
+        (
+            imp.lineno
+            for imp in collect_runtime_imports(source)
+            if imp.level == 0
+            and not imp.is_optional
+            and is_python_lib_module(imp.module)
+        ),
+        None,
+    )
+
+
+def _check_without_local_lib(
+    ep: Path, insp: SharedBundleInspection, source: str
+) -> list[SharedPythonIssue]:
+    """No ``python_lib/`` on disk: only the bundle can satisfy imports."""
+    if insp.has_bundle:
+        return []
+    line = _first_python_lib_import_line(source)
+    if line is None:
+        return []
+    return [
+        SharedPythonIssue(
+            ep,
+            f"Imports {PYTHON_LIB_DIR}.* without a CXAS bundle block "
+            f"or a local {PYTHON_LIB_DIR}/ — guaranteed "
+            "ModuleNotFoundError in the CES runtime.",
+            f"Add {PYTHON_LIB_DIR}/ and run `cxas build`, or drop the import.",
+            line,
+        )
+    ]
+
+
+def _check_against_local_lib(
+    ep: Path, insp: SharedBundleInspection, modules: ModuleTable, source: str
+) -> list[SharedPythonIssue]:
+    """Compare the bundle with what ``cxas build`` would emit today."""
+    try:
+        expected = compute_closure(source, modules, str(ep))
+    except PythonBundlerError as exc:
+        return [
+            SharedPythonIssue(
+                ep, str(exc), "Fix the import or the module.", exc.lineno or 1
+            )
+        ]
+    if not insp.has_bundle:
+        if not expected:
+            return []
+        return [
+            SharedPythonIssue(
+                ep,
+                f"Imports {PYTHON_LIB_DIR}.* but has no CXAS bundle block.",
+                line=_first_python_lib_import_line(source) or 1,
+                severity="warning",
+            )
+        ]
+    expected_table = {name: modules[name] for name in expected}
+    if expected_table == insp.bundled_modules:
+        return []
+    changed = sorted(
+        set(expected_table) ^ set(insp.bundled_modules)
+        | {
+            name
+            for name in set(expected_table) & set(insp.bundled_modules)
+            if expected_table[name][0] != insp.bundled_modules[name][0]
+        }
+    )
+    return [
+        SharedPythonIssue(
+            ep,
+            f"CXAS bundle block is stale for {', '.join(changed)} "
+            f"({PYTHON_LIB_DIR}/ sources or imports differ).",
+            severity="warning",
+        )
+    ]
+
+
 def _check_entrypoint(
     ep: Path, insp: SharedBundleInspection, modules: ModuleTable | None
 ) -> list[SharedPythonIssue]:
     if insp.error is not None:
         return [SharedPythonIssue(ep, insp.error)]
-    try:
-        source = ep.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return [SharedPythonIssue(ep, f"Cannot read entrypoint: {exc}")]
-    imports = [
-        imp
-        for imp in collect_runtime_imports(source)
-        if imp.level == 0
-        and not imp.is_optional
-        and is_python_lib_module(imp.module)
-    ]
-    if not imports:
-        return []
-    if not insp.has_bundle:
-        if modules is None:
+    if insp.has_bundle:
+        # The embedded block must satisfy the entrypoint on its own: that is
+        # exactly what the CES runtime sees (direct and transitive imports).
+        try:
+            compute_closure(insp.source, insp.bundled_modules, str(ep))
+        except PythonBundlerError as exc:
             return [
                 SharedPythonIssue(
                     ep,
-                    f"Imports {PYTHON_LIB_DIR}.* without a CXAS bundle block "
-                    f"or a local {PYTHON_LIB_DIR}/ — guaranteed "
-                    "ModuleNotFoundError in the CES runtime.",
-                    f"Add {PYTHON_LIB_DIR}/ and run `cxas build`, or drop the "
-                    "import.",
-                    imports[0].lineno,
+                    f"{exc} — missing from the CXAS bundle block.",
+                    line=exc.lineno or 1,
                 )
             ]
-        return [
-            SharedPythonIssue(
-                ep,
-                f"Imports {PYTHON_LIB_DIR}.* but has no CXAS bundle block.",
-                line=imports[0].lineno,
-                severity="warning",
-            )
-        ]
-    issues = [
-        SharedPythonIssue(
-            ep,
-            f"Imports '{imp.module}' which is missing from the CXAS bundle "
-            "block.",
-            line=imp.lineno,
-        )
-        for imp in imports
-        if imp.module not in insp.bundled_modules
-    ]
-    stale = sorted(
-        name
-        for name, src in insp.bundled_modules.items()
-        if modules is not None and name in modules and modules[name][0] != src
-    )
-    if stale:
-        issues.append(
-            SharedPythonIssue(
-                ep,
-                f"CXAS bundle block is stale for {', '.join(stale)} "
-                f"({PYTHON_LIB_DIR}/ sources differ).",
-                severity="warning",
-            )
-        )
-    return issues
+    if modules is None:
+        return _check_without_local_lib(ep, insp, insp.source)
+    return _check_against_local_lib(ep, insp, modules, insp.source)
 
 
 def verify_shared_python(app_dir: Path) -> list[SharedPythonIssue]:
@@ -120,7 +162,7 @@ def verify_shared_python(app_dir: Path) -> list[SharedPythonIssue]:
     modules: ModuleTable | None = None
     try:
         if python_lib.is_dir():
-            modules = load_python_lib_modules(python_lib)
+            modules, _ = load_python_lib_modules(python_lib)
         entrypoints = discover_entrypoints(app_dir)
     except PythonBundlerError as exc:
         return [SharedPythonIssue(app_dir, str(exc), "Fix the reported file.")]

@@ -258,7 +258,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     Validates shared Python modules under `python_lib/` for UTF-8 readability and compile-time syntax, and checks every callback/guardrail/tool entrypoint that imports `python_lib.*` at runtime (excluding `if TYPE_CHECKING:` blocks and `try: ... except ImportError:` imports) against its `# >>> CXAS BUNDLE` block written by `cxas build`.
 
-    *Triggers:* Syntax/UTF-8 error or symlink in `python_lib/`, unbalanced or malformed bundle markers, a `python_lib.*` import missing from the bundle block, or a `python_lib.*` import with neither a bundle block nor a local `python_lib/` (`Error`); an unbundled `python_lib.*` import when local `python_lib/` exists, or a bundle whose embedded sources differ from `python_lib/` (`Warning`, re-run `cxas build`).
+    *Triggers:* Syntax/UTF-8 error or symlink in `python_lib/`, unbalanced or malformed bundle markers, a `python_lib` module the entrypoint needs (directly, via `from python_lib import <submodule>`, or transitively through a bundled module) that is missing from the bundle block, or a `python_lib.*` import with neither a bundle block nor a local `python_lib/` (`Error`); an unbundled `python_lib.*` import when local `python_lib/` exists, or a bundle whose module set or embedded sources differ from what `cxas build` would emit from `python_lib/` (`Warning`, re-run `cxas build`). The required module set is computed with the same import resolver `cxas build` uses.
 
     *Fix:* Fix syntax errors or run `cxas build` before deploying to CES.
 
@@ -490,7 +490,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **S011 — agent-resource-references**
 
-    Validates that every guardrail in `<agent>.json` `guardrails`, every toolset in `<agent>.json` `toolsets`, and any explicit `instruction` file path in `<agent>.json` exist on disk.
+    Validates that every guardrail in `<agent>.json` `guardrails`, every toolset in `<agent>.json` `toolsets`, and any explicit `instruction` file path in `<agent>.json` exist on disk. Like `cxas push`/`cxas build`, the `instruction` path is resolved app-root-first and then relative to the agent's own directory (so `instruction.txt` next to `<agent>.json` is accepted).
 
     ---
 

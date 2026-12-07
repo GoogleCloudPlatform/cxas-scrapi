@@ -20,9 +20,12 @@ import json
 import re
 import stat
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # Supported CES config file extensions and app filenames (in precedence order).
 CONFIG_EXTENSIONS: tuple[str, ...] = (".json", ".yaml", ".yml")
@@ -30,6 +33,12 @@ YAML_EXTENSIONS: tuple[str, ...] = (".yaml", ".yml")
 APP_CONFIG_FILENAMES: tuple[str, ...] = tuple(
     f"app{ext}" for ext in CONFIG_EXTENSIONS
 )
+# Resource categories whose flat ``<category>/<name>.{json,yaml,yml}`` files may
+# be referenced OpenAPI schemas rather than resources.
+TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
+# ``(camelCase, snake_case)`` spellings of config keys read via ``get_field``.
+DISPLAY_NAME_KEYS: tuple[str, str] = ("displayName", "display_name")
+MODEL_SETTINGS_KEYS: tuple[str, str] = ("modelSettings", "model_settings")
 TOOL_NAME_CONTAINERS: tuple[str, ...] = (
     "openApiTool",
     "open_api_tool",
@@ -62,12 +71,18 @@ TOOL_NAME_CONTAINERS: tuple[str, ...] = (
 )
 
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
-_CONFIG_DICT_ERRORS = (
+# Everything that can go wrong reading/parsing a JSON or YAML config file.
+_CONFIG_IO_ERRORS = (
     OSError,
     UnicodeDecodeError,
     json.JSONDecodeError,
     yaml.YAMLError,
 )
+
+
+def get_field(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    """Return the first non-``None`` value of ``keys`` in ``mapping``."""
+    return next((mapping[k] for k in keys if mapping.get(k) is not None), None)
 
 
 def load_yaml_12(text: str, *, unique_keys: bool = False) -> Any:
@@ -95,11 +110,16 @@ def load_config_dict(
     *,
     empty_yaml_is_dict: bool = False,
 ) -> dict[str, Any] | None:
-    """Load a JSON/YAML config file (or pre-read ``text``) as a dict."""
+    """Load a JSON/YAML config file (or pre-read ``text``) as a dict.
+
+    Returns ``None`` when the file is unreadable, unparsable, or not a
+    mapping. Uses YAML 1.2 boolean rules so unquoted values like
+    ``openApiSchema: NO`` stay strings.
+    """
     try:
         raw = path.read_text(encoding="utf-8") if text is None else text
         data = load_config_text(path, raw)
-    except _CONFIG_DICT_ERRORS:
+    except _CONFIG_IO_ERRORS:
         return None
     if (
         empty_yaml_is_dict

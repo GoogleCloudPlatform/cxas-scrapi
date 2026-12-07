@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import io
+import os
+import subprocess
 import sys
 import zipfile
 from dataclasses import dataclass
@@ -40,6 +42,25 @@ class ZipEntry:
     name: str
     data: bytes
     mode: int
+
+
+def run_cxas_cli(
+    args: list[str], *, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run ``python -m cxas_scrapi.cli.main`` from ``src/`` in a subprocess."""
+    run_env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": str(REPO_ROOT / "src"),
+        **(env or {}),
+    }
+    return subprocess.run(
+        [sys.executable, "-m", "cxas_scrapi.cli.main", *args],
+        capture_output=True,
+        text=True,
+        env=run_env,
+        check=False,
+    )
 
 
 def extract_zip_entries(zip_bytes: bytes) -> dict[str, ZipEntry]:

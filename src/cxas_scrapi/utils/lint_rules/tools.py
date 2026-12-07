@@ -38,6 +38,7 @@ from cxas_scrapi.utils.linter import (
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     YAML_EXTENSIONS,
+    load_config_dict,
     load_config_text,
 )
 
@@ -106,13 +107,7 @@ def _resolve_tool_config_path(file_path: Path) -> Path:
 def _load_tool_config(file_path: Path) -> tuple[dict | None, Path | None]:
     """Load the tool JSON/YAML config from the tool directory or flat file."""
     cfg_path = _resolve_tool_config_path(file_path)
-    if not cfg_path.exists():
-        return None, cfg_path
-    try:
-        data = load_config_text(cfg_path, cfg_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None, cfg_path
-    except (json.JSONDecodeError, yaml.YAMLError, OSError, UnicodeDecodeError):
-        return None, cfg_path
+    return load_config_dict(cfg_path), cfg_path
 
 
 @rule("tools")
@@ -958,11 +953,8 @@ class CompositeToolConversationalPacing(Rule):
             return None, 1
 
         if file_path.suffix.lower() in CONFIG_EXTENSIONS:
-            try:
-                data = load_config_text(file_path, content)
-            except (json.JSONDecodeError, yaml.YAMLError):
-                return None, 1
-            if not isinstance(data, dict):
+            data = load_config_dict(file_path, content)
+            if data is None:
                 return None, 1
 
             desc = data.get("description")

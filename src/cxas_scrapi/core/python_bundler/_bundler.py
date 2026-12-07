@@ -94,15 +94,28 @@ ModuleTable = dict[str, tuple[str, bool]]  # name -> (source, is_package)
 
 
 class PythonBundlerError(Exception):
-    """Raised when ``python_lib/`` cannot be bundled into an entrypoint."""
+    """Raised when ``python_lib/`` cannot be bundled into an entrypoint.
+
+    ``lineno`` is set when the failing statement is in the entrypoint itself.
+    """
+
+    def __init__(self, message: str, *, lineno: int | None = None) -> None:
+        super().__init__(message)
+        self.lineno = lineno
 
 
 @dataclass(frozen=True)
 class SharedBundleInspection:
-    """Marker-based view of the bundle block embedded in one entrypoint."""
+    """Marker-based view of the bundle block embedded in one entrypoint.
+
+    ``source`` is the entrypoint text as read (``""`` if unreadable); import
+    analysis can run on it directly since the block itself imports nothing
+    from ``python_lib``.
+    """
 
     has_bundle: bool = False
     bundled_modules: ModuleTable = field(default_factory=dict)
+    source: str = ""
     error: str | None = None
 
 
@@ -219,7 +232,8 @@ def _resolve_imports(
         if missing and unresolved and not imp.is_optional:
             raise PythonBundlerError(
                 f"Unresolved shared Python import '{missing[0]}' in {where} "
-                f"(line {imp.lineno})"
+                f"(line {imp.lineno})",
+                lineno=imp.lineno if owner is None else None,
             )
         resolved.update(t for t in targets if t not in missing)
     return resolved
@@ -329,8 +343,9 @@ def inspect_shared_bundle(path: Path) -> SharedBundleInspection:
         span = _find_block(lines)
     except PythonBundlerError as exc:
         return SharedBundleInspection(error=str(exc))
+    source = "".join(lines)
     if span is None:
-        return SharedBundleInspection()
+        return SharedBundleInspection(source=source)
     try:
         table = next(
             n.value
@@ -347,8 +362,8 @@ def inspect_shared_bundle(path: Path) -> SharedBundleInspection:
         }
     except (SyntaxError, ValueError, TypeError, StopIteration) as exc:
         msg = f"Malformed CXAS bundle block in {path}: {exc}"
-        return SharedBundleInspection(has_bundle=True, error=msg)
-    return SharedBundleInspection(has_bundle=True, bundled_modules=modules)
+        return SharedBundleInspection(has_bundle=True, source=source, error=msg)
+    return SharedBundleInspection(True, modules, source)
 
 
 def _manifest_python_refs(app_dir: Path, category: str) -> Iterator[Path]:

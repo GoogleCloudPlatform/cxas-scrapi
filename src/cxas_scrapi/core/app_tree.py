@@ -24,12 +24,10 @@ from __future__ import annotations
 import ast
 import contextlib
 import errno
-import json
 import posixpath
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-import yaml
 from google.cloud.ces_v1beta import types as ces_types
 
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
@@ -40,7 +38,7 @@ from cxas_scrapi.utils.yaml_utils import (
     TOOL_NAME_CONTAINERS,
     ConfinedPathError,
     iter_category_manifests,
-    load_config_text,
+    load_config_dict,
     resolve_confined_path,
 )
 
@@ -49,6 +47,7 @@ __all__ = [
     "extract_manifest_file_refs",
     "extract_openapi_schema_file_ref",
     "is_file_path_ref",
+    "is_flat_openapi_schema",
     "is_hidden_app_rel_path",
     "is_openapi_schema_document",
     "is_openapi_schema_file",
@@ -62,13 +61,6 @@ __all__ = [
     "resolve_strict_path",
     "resolve_visible_manifest_ref",
 ]
-
-_CONFIG_IO_ERRORS = (
-    OSError,
-    UnicodeDecodeError,
-    json.JSONDecodeError,
-    yaml.YAMLError,
-)
 
 # Top-level keys of an OpenAPI/Swagger document.
 _OPENAPI_DOCUMENT_KEYS: tuple[str, ...] = ("openapi", "swagger")
@@ -407,15 +399,20 @@ def is_openapi_schema_document(data: Any) -> bool:
     )
 
 
+def is_flat_openapi_schema(cfg_path: Path, category_dir: Path) -> bool:
+    """True for an OpenAPI document sitting directly in ``category_dir``.
+
+    Such ``tools/x.yaml`` / ``toolsets/x.yaml`` files are referenced schemas
+    (``openApiSchema: ...``), not resources.
+    """
+    return cfg_path.parent == category_dir and is_openapi_schema_file(cfg_path)
+
+
 def is_openapi_schema_file(path: Path) -> bool:
     """``is_openapi_schema_document`` for a file; unreadable or unparsable
     files are not treated as schema documents.
     """
-    try:
-        data = load_config_text(path, path.read_text(encoding="utf-8"))
-    except _CONFIG_IO_ERRORS:
-        return False
-    return is_openapi_schema_document(data)
+    return is_openapi_schema_document(load_config_dict(path))
 
 
 def is_hidden_app_rel_path(rel: Path) -> bool:
@@ -505,16 +502,10 @@ def resolve_app_root_entry(
 
 
 def load_manifest_mapping(path: Path) -> dict[str, Any] | None:
-    """Load a YAML 1.2 / JSON manifest file as a dict, or None if unreadable."""
+    """Load a manifest as a dict; ``None`` for non-config suffixes too."""
     if path.suffix.lower() not in CONFIG_EXTENSIONS:
         return None
-    try:
-        # Read-only inspection uses YAML 1.2 boolean rules so unquoted values
-        # like `openApiSchema: NO` are discovered as strings, not `False`.
-        data = load_config_text(path, path.read_text(encoding="utf-8"))
-    except _CONFIG_IO_ERRORS:
-        return None
-    return data if isinstance(data, dict) else None
+    return load_config_dict(path)
 
 
 def resolve_strict_path(

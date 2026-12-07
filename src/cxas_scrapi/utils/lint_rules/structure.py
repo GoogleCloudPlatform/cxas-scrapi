@@ -27,21 +27,28 @@ from pathlib import Path
 from cxas_scrapi.core.app_tree import (
     extract_openapi_schema_file_ref,
     is_file_path_ref,
-    is_openapi_schema_file,
+    is_flat_openapi_schema,
     iter_category_manifests,
     resolve_confined_manifest_ref,
 )
-from cxas_scrapi.utils.linter import (
+from cxas_scrapi.utils.lint_context import (
     LintContext,
-    LintResult,
-    Rule,
-    Severity,
     ToolsetValidationBehavior,
     as_list,
     get_toolset_tools,
-    rule,
 )
-from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS, load_config_dict
+from cxas_scrapi.utils.linter import LintResult, Rule, Severity, rule
+from cxas_scrapi.utils.yaml_utils import (
+    CONFIG_EXTENSIONS,
+    TOOL_AND_TOOLSET_CATEGORIES,
+    load_config_dict,
+)
+
+# S020: where a flat OpenAPI schema under tools/ should move to.
+_TOOLS_SCHEMA_FIX = (
+    "Move it to a schema directory such as schemas/ and update the "
+    "referencing openApiSchema path."
+)
 
 
 @rule("structure")
@@ -818,13 +825,6 @@ class ToolsetFileReferences(Rule):
         return results
 
 
-_SCHEMA_PLACEMENT_DIRS = ("tools", "toolsets")
-_TOOLS_SCHEMA_FIX = (
-    "Move it to a schema directory such as schemas/ and update the "
-    "referencing openApiSchema path."
-)
-
-
 def _toolsets_referencing(app_root: Path, schema: Path) -> list[str]:
     """Names of directory-form toolsets whose openApiSchema is ``schema``."""
     names: list[str] = []
@@ -886,11 +886,11 @@ class OpenApiSchemaInResourceDir(Rule):
                 ),
                 fix=_schema_placement_fix(subdir, app_root, schema),
             )
-            for subdir in _SCHEMA_PLACEMENT_DIRS
+            for subdir in TOOL_AND_TOOLSET_CATEGORIES
             if (app_root / subdir).is_dir()
             for schema in sorted((app_root / subdir).iterdir())
             if schema.is_file()
             and not schema.name.startswith(".")
             and schema.suffix.lower() in CONFIG_EXTENSIONS
-            and is_openapi_schema_file(schema)
+            and is_flat_openapi_schema(schema, app_root / subdir)
         ]

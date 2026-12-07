@@ -30,7 +30,6 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 CALLBACK_SIGNATURES = {
     "before_model_callbacks": (
@@ -517,11 +516,7 @@ class SharedPythonBundleIntegrity(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        app_root = (
-            file_path.parent
-            if file_path.name in APP_CONFIG_FILENAMES
-            else (context.app_root or context.app_dir)
-        )
+        app_root = context.resolve_app_root(file_path) or file_path.parent
         results: list[LintResult] = []
         for issue in verify_shared_python(app_root):
             try:
@@ -539,7 +534,7 @@ class SharedPythonBundleIntegrity(Rule):
                     line=issue.line,
                     severity=sev,
                     message=issue.message,
-                    fix=issue.suggestion or "",
+                    fix=issue.suggestion,
                 )
             )
         return results

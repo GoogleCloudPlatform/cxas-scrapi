@@ -22,6 +22,10 @@ from pathlib import Path
 import pytest
 
 from cxas_scrapi.core.app_tree import is_openapi_schema_file
+from cxas_scrapi.utils.lint_context import (
+    extract_variable_schema,
+    scan_category_manifests,
+)
 from cxas_scrapi.utils.linter import (
     Discovery,
     LintConfig,
@@ -31,8 +35,6 @@ from cxas_scrapi.utils.linter import (
     Rule,
     RuleRegistry,
     Severity,
-    _extract_variable_schema,
-    _scan_category_manifests,
     build_context,
     build_registry,
     get_toolset_tools,
@@ -1200,9 +1202,9 @@ def test_app_yml_lint_a014_parity(tmp_path: typing.Any) -> None:
 def test_extract_variable_schema_and_build_context_handle_malformed_decls(
     tmp_path: Path,
 ) -> None:
-    assert _extract_variable_schema({"variableDeclarations": {"a": 1}}) == {}
-    assert _extract_variable_schema({"variableDeclarations": "not-list"}) == {}
-    assert _extract_variable_schema(
+    assert extract_variable_schema({"variableDeclarations": {"a": 1}}) == {}
+    assert extract_variable_schema({"variableDeclarations": "not-list"}) == {}
+    assert extract_variable_schema(
         {
             "variableDeclarations": [
                 {"name": ["unhashable"], "schema": {"type": "STRING"}},
@@ -1589,4 +1591,4 @@ def test_flat_openapi_schema_classified_consistently_across_linter_and_env_vars(
     discovery = Discovery(tmp_path, tmp_path / "evals")
     assert set(discovery.discover_tools()) == {"lookup"}
     assert set(discovery.discover_tool_configs()) == {"lookup"}
-    assert set(_scan_category_manifests(tmp_path, "tools")) == {"lookup"}
+    assert set(scan_category_manifests(tmp_path, "tools")) == {"lookup"}
