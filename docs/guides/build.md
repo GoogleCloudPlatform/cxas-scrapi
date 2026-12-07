@@ -251,3 +251,6 @@ The `.cxas-build-manifest.json` `python_lib` entry records
 Passing `--native-python-env` on `cxas build` still validates `python_lib/`
 and entrypoint imports but strips any existing bundle block instead of
 embedding one, for apps that ship `python_lib/` through CES `pythonEnvFiles`.
+The `pythonEnvFiles/` directory is maintained by hand (the generator was
+intentionally removed), and the build fails when an entrypoint imports
+`python_lib` but no `pythonEnvFiles/` directory exists.

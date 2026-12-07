@@ -167,6 +167,7 @@ def test_native_python_env_strips_block_and_still_validates(
     tmp_path: Path,
 ) -> None:
     app = _app(tmp_path)
+    (app / "pythonEnvFiles").mkdir()
     bundle_python_lib(app)
     report = bundle_python_lib(app, native_python_env=True)
     assert report.summary() == PythonLibSummary(True, True, ())

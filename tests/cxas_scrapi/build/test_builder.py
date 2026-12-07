@@ -1741,14 +1741,28 @@ def test_build_app_rejects_unresolved_python_lib_import_in_guardrail(
 
 def test_build_app_native_python_env_mode(tmp_path: Path) -> None:
     core_dir, manifests, entrypoint = _make_brand_a_workspace(tmp_path)
+    _write(core_dir / "pythonEnvFiles/requirements.txt", "")
     out = tmp_path / "dist_native"
     rep = _build_profile(
         core_dir, manifests, out, profile="brand_a", native_python_env=True
     )
     assert _rt(out / _CB_1_REL) == entrypoint
-    assert not (out / "pythonEnvFiles").exists()
     _assert_no_python_lib_in_zip(rep.zip_path)
     assert _zip_read(rep.zip_path, f"agent/{_CB_1_REL}") == entrypoint
+
+
+def test_build_app_native_python_env_requires_python_env_files(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests, _entrypoint = _make_brand_a_workspace(tmp_path)
+    with pytest.raises(BuildError, match="no pythonEnvFiles/ directory"):
+        _build_profile(
+            core_dir,
+            manifests,
+            tmp_path / "dist_native",
+            profile="brand_a",
+            native_python_env=True,
+        )
 
 
 def test_build_app_zip_archive_32mib_exact_boundary(
@@ -1854,6 +1868,7 @@ def test_cli_build_native_python_env_zip_e2e(tmp_path: Path) -> None:
     assert "--native-python-env" in r_help.stdout
 
     core, manifests = _make_python_lib_build_workspace(tmp_path)
+    _write(core / "pythonEnvFiles/requirements.txt", "")
     out_native = tmp_path / "cli_native"
     r_build = _cli_build_profile(
         core, manifests, out_native, "--native-python-env", "--zip"
