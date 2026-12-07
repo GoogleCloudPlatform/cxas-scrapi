@@ -237,7 +237,7 @@ def _apply_env_app_overlay(
 ) -> tuple[ConfigMap, tuple[str, bool] | None]:
     source_label = ctx.env_source_label
     try:
-        rendered_layer = ctx.renderer.render_data(layer)
+        rendered_layer = ctx.render_data(layer)
     except BuildError as exc:
         raise BuildError(f"{source_label}: {exc}") from exc
     try:
