@@ -625,6 +625,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | P003 | `unresolved-build-tags` | Error | Built app contains unresolved `@@...@@` placeholders or `{@start/end...}` conditional tags |
     | P004 | `pruned-resources-absent` | Error | Channel-disabled agents or tools are still present or referenced in the built app |
     | P005 | `pinned-ga-models` | Error | Explicit model slot uses an alias (`default`, `latest`, `auto`) or a deprecated `gemini-1.x` / `2.0` / `2.5` model |
+    | P006 | `unreachable-agent` | Warning | Agent under `agents/` is not reachable from `app.json` `rootAgent` via `childAgents` or `transferRules` |
 
     ---
 
@@ -677,3 +678,13 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     *Triggers:* An explicit `modelSettings.model` value is an alias (`default`, `latest`, `auto`, or contains `latest`) or matches a deprecated `gemini-1.x`, `gemini-2.0`, or `gemini-2.5` model.
 
     *Fix:* Set each explicit `modelSettings.model` to a concrete GA model (such as `gemini-3.5-flash` or `gemini-3.5-flash-lite`) in the source configs, or remove the field to use the CES default.
+
+    ---
+
+    **P006 — unreachable-agent**
+
+    Walks the agent graph starting from `app.json` `rootAgent` via `childAgents` and `transferRules` to verify every agent manifest under `agents/` is reachable. Primarily catches grandchild or subtree agents left orphaned after channel pruning removes an intermediate agent.
+
+    *Triggers:* An agent manifest under `agents/` cannot be reached from `rootAgent` through any chain of `childAgents` or `transferRules`.
+
+    *Fix:* Reference the agent from a reachable agent's `childAgents` or `transferRules`, or add it to `disabled_agents` in `channel_policy.yaml`.

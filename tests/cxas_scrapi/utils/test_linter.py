@@ -252,9 +252,9 @@ def test_reset_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(registry_restored.all_rules()) == initial_count
     assert len(registry_restored.all_rules()) == 108  # noqa: PLR2004
 
-    # Dynamic toggle to experimental profiles ON exposes P001-P005 without reload.
+    # Dynamic toggle to experimental profiles ON exposes P001-P006 without reload.
     monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
-    assert len(build_registry().all_rules()) == 114  # noqa: PLR2004
+    assert len(build_registry().all_rules()) == 115  # noqa: PLR2004
     monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
     assert len(build_registry().all_rules()) == 108  # noqa: PLR2004
 
@@ -559,19 +559,19 @@ def test_build_registry_all_rules(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
     ga_registry = build_registry()
     assert len(ga_registry.all_rules()) == 108  # noqa: PLR2004
-    for pid in ("P001", "P002", "P003", "P004", "P005"):
+    for pid in ("P001", "P002", "P003", "P004", "P005", "P006"):
         assert ga_registry.get(pid) is None
 
     monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
     profiles_registry = build_registry()
-    assert len(profiles_registry.all_rules()) == 114  # noqa: PLR2004
-    for pid in ("P001", "P002", "P003", "P004", "P005"):
+    assert len(profiles_registry.all_rules()) == 115  # noqa: PLR2004
+    for pid in ("P001", "P002", "P003", "P004", "P005", "P006"):
         assert profiles_registry.get(pid) is not None
 
-    # Disabling the flag dynamically hides P001-P005 even on an existing registry.
+    # Disabling the flag dynamically hides P001-P006 even on an existing registry.
     monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
     assert len(profiles_registry.all_rules()) == 108  # noqa: PLR2004
-    for pid in ("P001", "P002", "P003", "P004", "P005"):
+    for pid in ("P001", "P002", "P003", "P004", "P005", "P006"):
         assert profiles_registry.get(pid) is None
 
 

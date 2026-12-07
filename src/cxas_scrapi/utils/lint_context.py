@@ -392,7 +392,7 @@ class LintContext:
     app_config: dict[str, typing.Any] | None = None
     variable_schema: dict[str, dict[str, typing.Any]] | None = None
     resource_manifests: dict[str, ManifestMap] = field(default_factory=dict)
-    # Profile-Based Build context for profile lint rules (P001-P005). Profile
+    # Profile-Based Build context for profile lint rules (P001-P006). Profile
     # and channel default to the built bundle's deployments/*.yaml written by
     # `cxas build`; manifests_dir points at the build manifests root.
     manifests_dir: Path | None = None

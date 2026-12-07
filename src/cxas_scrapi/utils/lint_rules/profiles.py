@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Profile-based (profile / channel) build lint rules (P001-P005).
+"""Profile-based (profile / channel) build lint rules (P001-P006).
 
 These rules validate apps built by ``cxas build --core-dir/--manifests-dir``.
 P001 and P004 use build profile context: profile and channel are read from the
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -1029,3 +1030,139 @@ class PinnedGaModels(Rule):
                     )
                 )
         return results
+
+
+def _short_agent_id(ref: str) -> str:
+    if "/agents/" in ref:
+        return ref.rsplit("/agents/", 1)[-1]
+    return ref.removeprefix("agents/")
+
+
+def _resolve_agent_ref(ref: str, aliases: Mapping[str, str]) -> str | None:
+    stripped = ref.strip()
+    return aliases.get(stripped) or aliases.get(_short_agent_id(stripped))
+
+
+def _register_agent_aliases(
+    agent_key: str, cfg: Mapping[str, Any], aliases: dict[str, str]
+) -> None:
+    aliases[agent_key] = agent_key
+    disp = _get_field(cfg, _DISPLAY_NAME_KEYS)
+    if isinstance(disp, str) and disp.strip():
+        aliases.setdefault(disp.strip(), agent_key)
+    name = cfg.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return
+    clean_name = name.strip()
+    aliases.setdefault(clean_name, agent_key)
+    short = _short_agent_id(clean_name)
+    if short:
+        aliases.setdefault(short, agent_key)
+
+
+def _collect_transfer_rule_refs(cfg: Mapping[str, Any]) -> list[str]:
+    refs: list[str] = []
+    for rules_key, child_key in _TRANSFER_RULE_KEYS:
+        rules = cfg.get(rules_key)
+        if not isinstance(rules, list):
+            continue
+        targets = (
+            item.get(child_key) for item in rules if isinstance(item, dict)
+        )
+        refs.extend(
+            t.strip() for t in targets if isinstance(t, str) and t.strip()
+        )
+    return refs
+
+
+def _collect_agent_outgoing_refs(cfg: Mapping[str, Any]) -> list[str]:
+    refs: list[str] = []
+    children = _get_field(cfg, _CHILD_AGENT_KEYS)
+    if isinstance(children, list):
+        refs.extend(
+            item.strip()
+            for item in children
+            if isinstance(item, str) and item.strip()
+        )
+    refs.extend(_collect_transfer_rule_refs(cfg))
+    return refs
+
+
+def _build_agent_graph_index(
+    manifests: list[tuple[str, Path]],
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    aliases: dict[str, str] = {}
+    outgoing: dict[str, list[str]] = {}
+    for agent_key, agent_cfg in manifests:
+        cfg = load_config_dict(agent_cfg) or {}
+        _register_agent_aliases(agent_key, cfg, aliases)
+        outgoing[agent_key] = _collect_agent_outgoing_refs(cfg)
+    return aliases, outgoing
+
+
+def _reachable_agents(
+    root_canonical: str,
+    outgoing: Mapping[str, list[str]],
+    aliases: Mapping[str, str],
+) -> set[str]:
+    reachable = {root_canonical}
+    queue: deque[str] = deque([root_canonical])
+    while queue:
+        current = queue.popleft()
+        for ref in outgoing.get(current, ()):
+            target = _resolve_agent_ref(ref, aliases)
+            if target is not None and target not in reachable:
+                reachable.add(target)
+                queue.append(target)
+    return reachable
+
+
+@rule("structure")
+class UnreachableAgent(Rule):
+    """P006: every agent under agents/ should be reachable from rootAgent."""
+
+    id = "P006"
+    target = "app_config"
+    name = "unreachable-agent"
+    description = (
+        "Every agent under agents/ should be reachable from app.json "
+        "rootAgent via childAgents or transferRules (catches agents orphaned "
+        "after pruning)."
+    )
+    default_severity = Severity.WARNING
+    experimental = True
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        app_data = load_config_dict(file_path, content) or {}
+        root_ref = _get_field(app_data, _ROOT_AGENT_KEYS)
+        if not isinstance(root_ref, str) or not root_ref.strip():
+            return []
+        app_root = context.app_root or file_path.parent
+        manifests = list(iter_category_manifests(app_root, _FIELD_AGENTS))
+        if not manifests:
+            return []
+
+        aliases, outgoing = _build_agent_graph_index(manifests)
+        root_canonical = _resolve_agent_ref(root_ref, aliases)
+        if root_canonical is None:
+            return []
+
+        reachable = _reachable_agents(root_canonical, outgoing, aliases)
+        return [
+            self.make_result(
+                file=_rel(agent_cfg, context),
+                message=(
+                    f"Agent '{agent_key}' is not reachable from rootAgent "
+                    f"'{root_ref}' (possibly orphaned after pruning)."
+                ),
+                fix=(
+                    "Reference it from a reachable agent's "
+                    "childAgents/transferRules, or add it to disabled_agents "
+                    "in channel_policy.yaml."
+                ),
+            )
+            for agent_key, agent_cfg in sorted(manifests, key=lambda m: m[0])
+            if agent_key not in reachable
+        ]

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for profile lint rules (P001-P005) and their CLI lint flags."""
+"""Tests for profile lint rules (P001-P006) and their CLI lint flags."""
 
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ _GA_MODELS = {
     _SLOT_GUARDRAIL: "gemini-3.5-flash-lite",
     _SLOT_DATA_STORE: "gemini-3.5-flash-lite",
 }
-_PROFILE_RULE_IDS = ("P001", "P002", "P003", "P004", "P005")
+_PROFILE_RULE_IDS = ("P001", "P002", "P003", "P004", "P005", "P006")
 
 
 @pytest.fixture(autouse=True)
@@ -1450,3 +1450,201 @@ def test_profiles_flag_on_enables_cli_flags_and_profile_rules(
     assert lint_proc.returncode == 1
     found_ids = {item["rule_id"] for item in json.loads(lint_proc.stdout)}
     assert found_ids == {"P002", "P003", "P005"}
+
+
+def _write_agent_manifest(
+    app_dir: Path, name: str, data: dict, *, flat_yaml: bool = False
+) -> None:
+    agents_dir = app_dir / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    if flat_yaml:
+        (agents_dir / f"{name}.yaml").write_text(
+            yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
+        )
+        return
+    agent_dir = agents_dir / name
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_p006_reachable_tree_camel_snake_display_and_resource_paths(
+    tmp_path: Path,
+) -> None:
+    """P006 passes when all agents are reachable via childAgents/transferRules
+    using displayName, snake_case keys, or full resource paths."""
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Reachable App",
+                "rootAgent": "projects/p/locations/l/apps/a/agents/root_id",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_agent_manifest(
+        app_dir,
+        "root_agent",
+        {
+            "name": "projects/p/locations/l/apps/a/agents/root_id",
+            "displayName": "Root Agent",
+            "childAgents": ["Billing Helper"],
+            "transferRules": [{"childAgent": "agents/support_agent"}],
+        },
+    )
+    _write_agent_manifest(
+        app_dir,
+        "billing_agent",
+        {
+            "displayName": "Billing Helper",
+            "child_agents": ["projects/p/locations/l/apps/a/agents/leaf_id"],
+        },
+    )
+    _write_agent_manifest(
+        app_dir,
+        "support_agent",
+        {
+            "displayName": "Support",
+            "transfer_rules": [{"child_agent": "escalation_agent"}],
+        },
+    )
+    _write_agent_manifest(
+        app_dir,
+        "leaf_agent",
+        {
+            "name": "projects/p/locations/l/apps/a/agents/leaf_id",
+            "displayName": "Leaf",
+        },
+    )
+    _write_agent_manifest(
+        app_dir,
+        "escalation_agent",
+        {"displayName": "Escalation"},
+        flat_yaml=True,
+    )
+
+    rep = collect_lint_report(app_dir)
+    p006 = [r for r in rep.results if r.rule_id == "P006"]
+    assert p006 == [], p006
+
+
+def test_p006_pruning_orphans_grandchild_after_build(tmp_path: Path) -> None:
+    """Pruning an intermediate agent (mid) leaves grandchild (leaf) orphaned
+    and flagged as a P006 warning."""
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
+    _write_agent_manifest(
+        core_dir,
+        "mid",
+        {
+            "displayName": "mid",
+            "childAgents": ["leaf"],
+            **_model_settings(_GA_MODELS, _SLOT_AGENT),
+        },
+    )
+    _write_agent_manifest(
+        core_dir,
+        "leaf",
+        {
+            "displayName": "leaf",
+            **_model_settings(_GA_MODELS, _SLOT_AGENT),
+        },
+    )
+    root_cfg = core_dir / "agents" / "root_agent" / "root_agent.json"
+    root_data = json.loads(root_cfg.read_text("utf-8"))
+    root_data["childAgents"].append("mid")
+    root_cfg.write_text(json.dumps(root_data), encoding="utf-8")
+
+    policy_path = manifests_dir / "profiles" / "brand_1" / "channel_policy.yaml"
+    policy = yaml.safe_load(policy_path.read_text("utf-8"))
+    policy["channels"]["VOICE_TELEPHONY"]["disabled_agents"].append("mid")
+    policy_path.write_text(
+        yaml.safe_dump(policy, sort_keys=False), encoding="utf-8"
+    )
+
+    out_dir = tmp_path / "built_pruned"
+    build_app(
+        core_dir, manifests_dir, "brand_1", "VOICE_TELEPHONY", "prod", out_dir
+    )
+
+    rep = collect_lint_report(out_dir, manifests_dir=manifests_dir)
+    p006 = [r for r in rep.results if r.rule_id == "P006"]
+    assert len(p006) == 1
+    assert p006[0].severity.value == "warning"
+    assert "leaf" in p006[0].message
+    assert p006[0].file == "agents/leaf/leaf.json"
+
+
+def test_p006_flags_flat_yaml_and_nested_json_orphans(tmp_path: Path) -> None:
+    """Both flat YAML and nested JSON unreachable agent manifests are flagged."""
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    _write_agent_manifest(app_dir, "root_agent", {"displayName": "root_agent"})
+    _write_agent_manifest(
+        app_dir, "orphan_flat", {"displayName": "orphan_flat"}, flat_yaml=True
+    )
+    _write_agent_manifest(
+        app_dir, "orphan_nested", {"displayName": "orphan_nested"}
+    )
+
+    rep = collect_lint_report(app_dir)
+    p006 = [r for r in rep.results if r.rule_id == "P006"]
+    assert len(p006) == 2
+    assert {r.file for r in p006} == {
+        "agents/orphan_flat.yaml",
+        "agents/orphan_nested/orphan_nested.json",
+    }
+    assert all(r.severity.value == "warning" for r in p006)
+
+
+def test_p006_handles_cycles_and_still_flags_orphan(tmp_path: Path) -> None:
+    """Cyclic childAgents (root -> a -> b -> a) terminate and flag orphan."""
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    _write_agent_manifest(
+        app_dir, "root", {"displayName": "root", "childAgents": ["a"]}
+    )
+    _write_agent_manifest(
+        app_dir, "a", {"displayName": "a", "childAgents": ["b"]}
+    )
+    _write_agent_manifest(
+        app_dir, "b", {"displayName": "b", "childAgents": ["a"]}
+    )
+    _write_agent_manifest(app_dir, "orphan", {"displayName": "orphan"})
+
+    rep = collect_lint_report(app_dir)
+    p006 = [r for r in rep.results if r.rule_id == "P006"]
+    assert len(p006) == 1
+    assert "orphan" in p006[0].message
+
+
+@pytest.mark.parametrize(
+    "app_payload",
+    [
+        {"displayName": "Missing Root"},
+        {"displayName": "Blank Root", "rootAgent": "   "},
+        {"displayName": "Dangling Root", "rootAgent": "does_not_exist"},
+    ],
+)
+def test_p006_missing_or_dangling_root_agent_returns_no_findings(
+    tmp_path: Path, app_payload: dict
+) -> None:
+    """Missing, blank, or dangling rootAgent yields 0 P006 findings (C004's job)."""
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(json.dumps(app_payload), encoding="utf-8")
+    _write_agent_manifest(app_dir, "orphan", {"displayName": "orphan"})
+
+    rep = collect_lint_report(app_dir)
+    p006 = [r for r in rep.results if r.rule_id == "P006"]
+    assert p006 == []
