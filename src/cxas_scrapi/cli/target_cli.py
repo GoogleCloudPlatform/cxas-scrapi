@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import argparse
 
-from cxas_scrapi.utils.profiles import (
+from cxas_scrapi.utils.targets import (
     ENV_PROFILE_VAR,
     ProfileError,
     list_profiles,

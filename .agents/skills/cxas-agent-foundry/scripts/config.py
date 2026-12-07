@@ -144,7 +144,7 @@ def load_config(profile: typing.Optional[str] = None) -> typing.Any:
     """Load gecx-config.json from the active project and return the full config dict.
 
     Respects ``--target`` and ``CXAS_TARGET`` via
-    ``cxas_scrapi.utils.profiles.resolve_runtime_config`` when ``cxas_scrapi``
+    ``cxas_scrapi.utils.targets.resolve_runtime_config`` when ``cxas_scrapi``
     is installed, with a graceful fallback to raw ``gecx-config.json`` when not.
 
     Required keys: gcp_project_id, deployed_app_id
@@ -167,7 +167,7 @@ def load_config(profile: typing.Optional[str] = None) -> typing.Any:
     )
     if effective_profile:
         try:
-            from cxas_scrapi.utils.profiles import (
+            from cxas_scrapi.utils.targets import (
                 ProfileError,
                 resolve_runtime_config,
             )
