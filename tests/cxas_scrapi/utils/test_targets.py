@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for cxas_scrapi.utils.profiles and foundry config integration."""
+"""Unit tests for cxas_scrapi.utils.targets and foundry config integration."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 import yaml
 
-from cxas_scrapi.utils.profiles import (
+from cxas_scrapi.utils.targets import (
     ProfileCycleError,
     ProfileError,
     ProfileNotFoundError,

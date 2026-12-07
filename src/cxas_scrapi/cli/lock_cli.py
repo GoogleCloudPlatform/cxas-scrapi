@@ -25,7 +25,7 @@ from cxas_scrapi.collab.metadata import (
     LockHeldError,
     current_user,
 )
-from cxas_scrapi.utils.profiles import (
+from cxas_scrapi.utils.targets import (
     ProfileError,
     guard_protected_mutation,
     load_profile,
