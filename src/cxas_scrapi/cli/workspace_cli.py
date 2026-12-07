@@ -25,7 +25,7 @@ from cxas_scrapi.collab import workspace as ws
 from cxas_scrapi.collab.metadata import current_user
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
-from cxas_scrapi.utils.targets import ProfileError, load_profile
+from cxas_scrapi.utils.targets import TargetError, load_target
 
 
 def _add_project_location_profile_args(
@@ -56,8 +56,8 @@ def _resolve_apps_client(
 ) -> tuple[Apps, Any]:
     profile = None
     try:
-        profile = load_profile(getattr(args, "target", None))
-    except ProfileError as e:
+        profile = load_target(getattr(args, "target", None))
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -122,8 +122,8 @@ def workspace_up_cmd(args: argparse.Namespace) -> None:
             team=getattr(args, "team", None),
             ttl_days=getattr(args, "ttl_days", ws.DEFAULT_TTL_DAYS),
             env_file=getattr(args, "env_file", None),
-            use_profile_env_file=not getattr(args, "no_env_file", False),
-            write_profile=not getattr(args, "no_write_target", False),
+            use_target_env_file=not getattr(args, "no_env_file", False),
+            write_target=not getattr(args, "no_write_target", False),
         )
     except Exception as e:
         print(f"Failed to bring up workspace: {e}", file=sys.stderr)
@@ -139,9 +139,9 @@ def workspace_up_cmd(args: argparse.Namespace) -> None:
     if result.team:
         print(f"  team:    {result.team}")
     print(f"  expires: {result.expiry}")
-    if result.profile_path:
-        print(f"  target:  {result.profile_path}")
-        print(f"  export:  export CXAS_TARGET={result.profile_path.stem}")
+    if result.target_path:
+        print(f"  target:  {result.target_path}")
+        print(f"  export:  export CXAS_TARGET={result.target_path.stem}")
 
 
 def workspace_list_cmd(args: argparse.Namespace) -> None:

@@ -253,10 +253,10 @@ def test_workspace_up_idempotent_creates_updates_and_writes_ws_local_yml(
         )
         assert res1.created is True
         assert res1.display_name == "ws/alice/feat-my-feature"
-        assert res1.profile_path == pdir / "ws-feat-my-feature.local.yml"
-        assert res1.profile_path.is_file()
+        assert res1.target_path == pdir / "ws-feat-my-feature.local.yml"
+        assert res1.target_path.is_file()
 
-        written = yaml.safe_load(res1.profile_path.read_text(encoding="utf-8"))
+        written = yaml.safe_load(res1.target_path.read_text(encoding="utf-8"))
         assert written["target"]["project_id"] == "dev-proj"
         assert written["target"]["location"] == "europe-west2"
         assert written["target"]["app_id"] == "ws-123"
@@ -336,8 +336,8 @@ def test_workspace_up_without_profile_pins_display_name_and_respects_cxas_profil
 
     assert captured_profiles[0] is not None
     assert captured_profiles[0].app_overrides["displayName"] == "ws-custom"
-    assert res.profile_path is not None
-    written = yaml.safe_load(res.profile_path.read_text(encoding="utf-8"))
+    assert res.target_path is not None
+    written = yaml.safe_load(res.target_path.read_text(encoding="utf-8"))
     assert written["overrides"]["app.json"]["displayName"] == "ws-custom"
 
     # Now set CXAS_TARGET=envdev and omit profile= arg; project/location come from it
@@ -362,9 +362,9 @@ def test_workspace_up_without_profile_pins_display_name_and_respects_cxas_profil
             apps=fake_apps,
             user="alice@example.com",
         )
-    assert res_env.profile_path is not None
+    assert res_env.target_path is not None
     written_env = yaml.safe_load(
-        res_env.profile_path.read_text(encoding="utf-8")
+        res_env.target_path.read_text(encoding="utf-8")
     )
     assert written_env["target"]["project_id"] == "env-proj"
     assert written_env["target"]["location"] == "europe-west2"
@@ -517,22 +517,22 @@ def test_workspace_up_env_file_isolation_and_parallel_branches(
         )
         err_a = capsys.readouterr().err
         assert "inheriting shared env_file" in err_a
-        assert res_a.profile_path == pdir / "ws-feat-branch-a.local.yml"
+        assert res_a.target_path == pdir / "ws-feat-branch-a.local.yml"
         assert seen_env_files[-1] == str(dev_env.resolve())
 
         # 2. --no-env-file skips profile env_file with no warning & separate branch profile
         res_b = ws.workspace_up(
             profile="dev",
             branch="feat/branch-b",
-            use_profile_env_file=False,
+            use_target_env_file=False,
             apps=fake_apps,
             user="alice@example.com",
         )
         err_b = capsys.readouterr().err
         assert err_b == ""
-        assert res_b.profile_path == pdir / "ws-feat-branch-b.local.yml"
-        assert res_a.profile_path.is_file()
-        assert res_b.profile_path.is_file()
+        assert res_b.target_path == pdir / "ws-feat-branch-b.local.yml"
+        assert res_a.target_path.is_file()
+        assert res_b.target_path.is_file()
         assert seen_env_files[-1] is None
 
         # 3. envs/env-ws.local.json is auto-selected over shared dev env_file with no warning
