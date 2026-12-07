@@ -56,6 +56,7 @@ from cxas_scrapi.core.contracts import (
 from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
+    validate_tool_and_toolset_env_vars,
 )
 from cxas_scrapi.utils.tracing.app_config import (
     has_bool_env_var_placeholders,
@@ -99,6 +100,7 @@ class _StagedInputs:
     dirs: list[Path] = field(default_factory=list)
     schemas: list[Path] = field(default_factory=list)
     manifest_refs: set[tuple[Path, str]] = field(default_factory=set)
+    relative_schemas: dict[Path, Path] = field(default_factory=dict)
     member: MemberSpec | None = None
 
 
@@ -202,6 +204,10 @@ def _stage_single_manifest_refs(
         )
         if resolved is not None:
             _copy_staged_ref(app_dir, temp_dir, resolved, staged)
+            if kind == "OpenAPI schema" and resolved != app_dir / ref:
+                staged.relative_schemas[fpath] = (
+                    temp_dir / resolved.relative_to(app_dir)
+                )
             key = (fpath, ref)
             if key not in staged.manifest_refs:
                 added = True
@@ -586,6 +592,22 @@ def _stage_and_resolve(
         )
         changed = {path for path, _ in staged.manifest_refs - prior_refs}
         resolve_tool_and_toolset_env_vars_in_dir(temp_dir, manifests=changed)
+    if staged.relative_schemas:
+        # CES substitutes URLs in these verbatim schemas during import.
+        env_path = temp_dir / "environment.json"
+        env = (
+            json.loads(env_path.read_text("utf-8"))
+            if env_path.is_file()
+            else {}
+        )
+        _, _, issues = validate_tool_and_toolset_env_vars(
+            temp_dir,
+            env,
+            manifests=set(staged.relative_schemas),
+            schema_paths=staged.relative_schemas,
+        )
+        if issues:
+            raise ValueError("; ".join(issue.message for issue in issues))
     return staged
 
 

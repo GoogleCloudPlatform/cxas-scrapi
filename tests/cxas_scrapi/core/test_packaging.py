@@ -2209,3 +2209,21 @@ def test_package_resolves_bool_env_var_in_mixed_case_tool_yaml(
     out_zip = package_app_archive(app_dir, tmp_path / "bool_ok.zip", env_file)
     staged = yaml.safe_load(_zip_text(out_zip, "agent/tools/x/x.YAML"))
     assert staged["openApiTool"]["ignoreUnknownFields"] is True
+
+
+def test_package_requires_url_for_manifest_relative_schema(
+    tmp_path: Path,
+) -> None:
+    app, _ = _make_app(
+        tmp_path,
+        files={
+            "tools/orders/orders.json": _tool(
+                "orders", openApiSchema="api.yaml"
+            ),
+            "tools/orders/api.yaml": _SCHEMA_WITH_ENV_URL,
+        },
+    )
+    out = tmp_path / "orders.zip"
+    with pytest.raises(ValueError, match=r"orders.*url"):
+        package_app_archive(app, out)
+    assert not out.exists()

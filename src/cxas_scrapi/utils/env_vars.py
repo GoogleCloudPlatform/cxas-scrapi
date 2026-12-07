@@ -814,6 +814,7 @@ def _detect_openapi_schema_placeholder(
     root: Path,
     category: str,
     data: dict[str, Any],
+    schema_path: Path | None = None,
 ) -> tuple[tuple[str, str], Path | None, bool] | None:
     """Return ``((oa_key, 'url'), schema_path, is_inline)`` if OpenAPI schema
     contains ``$env_var``.
@@ -838,7 +839,7 @@ def _detect_openapi_schema_placeholder(
         if ENV_VAR_PLACEHOLDER in schema_val:
             return (oa_key, "url"), None, True
         if "\n" not in schema_val:
-            candidate_path = root / schema_val
+            candidate_path = schema_path or root / schema_val
             if candidate_path.is_file():
                 try:
                     raw = candidate_path.read_text(encoding="utf-8")
@@ -853,6 +854,7 @@ def collect_tool_and_toolset_env_var_placeholders(
     app_dir: str | Path,
     *,
     manifests: set[Path] | None = None,
+    schema_paths: dict[Path, Path] | None = None,
 ) -> list[ResourceEnvPlaceholder]:
     """Return all non-boolean ``"$env_var"`` placeholders across ``tools/``
     and ``toolsets/`` manifests (including OpenAPI schemas with ``$env_var``).
@@ -893,7 +895,12 @@ def collect_tool_and_toolset_env_var_placeholders(
                     )
                 )
 
-            oa_hit = _detect_openapi_schema_placeholder(root, category, data)
+            oa_hit = _detect_openapi_schema_placeholder(
+                root,
+                category,
+                data,
+                schema_paths.get(mpath) if schema_paths else None,
+            )
             if oa_hit is not None:
                 oa_url_path, schema_path, is_inline = oa_hit
                 if oa_url_path not in seen_paths:
@@ -1036,6 +1043,7 @@ def validate_tool_and_toolset_env_vars(
     env_label: str = "environment.json",
     *,
     manifests: set[Path] | None = None,
+    schema_paths: dict[Path, Path] | None = None,
 ) -> tuple[
     list[tuple[ResourceEnvPlaceholder, Any]],
     list[str],
@@ -1047,7 +1055,7 @@ def validate_tool_and_toolset_env_vars(
     Returns ``(resolutions, resolved_labels, issues)``.
     """
     placeholders = collect_tool_and_toolset_env_var_placeholders(
-        app_dir, manifests=manifests
+        app_dir, manifests=manifests, schema_paths=schema_paths
     )
     if not placeholders:
         return [], [], []
