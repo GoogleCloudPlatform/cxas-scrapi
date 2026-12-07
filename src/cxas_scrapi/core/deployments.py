@@ -385,9 +385,7 @@ class Deployments(Apps):
         resp_json = response.json()
 
         result = types.Deployment()
-        json_format.ParseDict(
-            resp_json, result._pb, ignore_unknown_fields=True
-        )
+        json_format.ParseDict(resp_json, result._pb, ignore_unknown_fields=True)
         raw_gtc = resp_json.get("channelProfile", {}).get(
             "googleTelephonyConfig"
         )
