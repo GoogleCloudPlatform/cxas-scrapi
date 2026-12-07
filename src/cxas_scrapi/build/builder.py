@@ -56,8 +56,8 @@ from cxas_scrapi.build.staging import (
 )
 from cxas_scrapi.build.tokens import (
     BuildError,
-    TokenRenderer,
     build_identity_block,
+    build_token_replacements,
     find_dangling_tokens,
     validate_modalities,
 )
@@ -131,7 +131,7 @@ def _prepare_env_json(data: Any, path: Path, ctx: StagingContext) -> Any:
 
 def _render_config_data(path: Path, data: Any, ctx: StagingContext) -> Any:
     try:
-        return ctx.renderer.render_data(data)
+        return ctx.render_data(data)
     except BuildError as exc:
         raise BuildError(f"{path}: {exc}") from exc
 
@@ -175,13 +175,13 @@ def _render_text_file(path: Path, ctx: StagingContext) -> None:
     # is inserted after rendering and never parsed as template syntax.
     try:
         segments = text.split(_IDENTITY_BLOCK_TOKEN) if is_global else [text]
-        parts = [ctx.renderer.substitute_tokens(part) for part in segments]
+        parts = [ctx.substitute_tokens(part) for part in segments]
     except BuildError as exc:
         raise BuildError(f"{path}: {exc}") from exc
     template = _IDENTITY_BLOCK_TOKEN.join(parts)
     validate_modalities(template, rel_path)
     if is_global:
-        id_block = build_identity_block(ctx.manifests, ctx.renderer.profile_id)
+        id_block = build_identity_block(ctx.manifests, ctx.profile.profile_id)
         template = (
             id_block.join(parts)
             if len(parts) > 1
@@ -283,11 +283,15 @@ def _prepare_staging_context(
     if env_m.overrides and not (staging_dir / _ENV_JSON_FILE).exists():
         (staging_dir / _ENV_JSON_FILE).write_text("{}\n", "utf-8")
     env_lbl = str(manifests.root / "envs" / f"{env}.yaml")
+    replacements, env_templates = build_token_replacements(
+        p, pol, env_m, ch, env
+    )
     return StagingContext(
         core_dir=core_dir,
         staging_dir=staging_dir,
         manifests=manifests,
-        renderer=TokenRenderer.from_context(p, pol, env_m, ch, env),
+        replacements=replacements,
+        env_templates=env_templates,
         profile=p,
         policy=pol,
         env_manifest=env_m,
