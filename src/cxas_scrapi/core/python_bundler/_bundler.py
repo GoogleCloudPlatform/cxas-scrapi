@@ -337,9 +337,12 @@ def inspect_shared_bundle(path: Path) -> SharedBundleInspection:
             if isinstance(n, ast.Assign)
             and getattr(n.targets[0], "id", None) == _MODULES
         )
+        raw_modules = ast.literal_eval(table)
+        if not isinstance(raw_modules, dict):
+            raise TypeError(f"{_MODULES} must be a dict")
         modules: ModuleTable = {
             str(k): (str(src), bool(is_pkg))
-            for k, (src, is_pkg) in ast.literal_eval(table).items()
+            for k, (src, is_pkg) in raw_modules.items()
         }
     except (SyntaxError, ValueError, TypeError, StopIteration) as exc:
         msg = f"Malformed CXAS bundle block in {path}: {exc}"

@@ -341,6 +341,19 @@ def test_unbalanced_markers_rejected_and_inspect_reports(
     assert bad.error is not None
 
 
+def test_inspect_reports_non_dict_modules_table(tmp_path: Path) -> None:
+    bundle_python_lib(_app(tmp_path))
+    cb = tmp_path / "app" / CB_REL
+    text = cb.read_text()
+    start = text.index("_modules = {")
+    end = text.index("\n", text.index("}", start))
+    cb.write_text(text[:start] + "_modules = [1, 2]" + text[end:])
+    bad = inspect_shared_bundle(cb)
+    assert bad.has_bundle
+    assert bad.error is not None
+    assert "must be a dict" in bad.error
+
+
 def test_statement_on_header_line_rejected(tmp_path: Path) -> None:
     app = _app(
         tmp_path,

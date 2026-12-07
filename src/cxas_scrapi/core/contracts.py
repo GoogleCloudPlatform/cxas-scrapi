@@ -205,7 +205,7 @@ class PythonLibSummary:
             raise ValueError("Expected object for 'python_lib'.")
         entrypoints = data.get("entrypoints", {})
         if not isinstance(entrypoints, dict) or not all(
-            isinstance(k, str) and isinstance(v, int)
+            isinstance(k, str) and type(v) is int
             for k, v in entrypoints.items()
         ):
             raise ValueError(

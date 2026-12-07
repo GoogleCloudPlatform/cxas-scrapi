@@ -177,11 +177,7 @@ def _try_resolve_existing(
     try:
         candidate = resolve_confined_path(root, rel, label=label)
         return candidate if candidate.is_file() else None
-    except OSError as exc:
-        if ignore_name_too_long and exc.errno == errno.ENAMETOOLONG:
-            return None
-        raise
-    except ConfinedPathError as exc:
+    except (OSError, ConfinedPathError) as exc:
         if ignore_name_too_long and exc.errno == errno.ENAMETOOLONG:
             return None
         raise
