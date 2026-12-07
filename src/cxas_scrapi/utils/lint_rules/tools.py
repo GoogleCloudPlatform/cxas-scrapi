@@ -19,6 +19,7 @@ Validates agent tool Python files against CXAS conventions.
 """
 
 import ast
+import contextlib
 import functools
 import json
 import re
@@ -28,6 +29,7 @@ from pathlib import Path
 
 import yaml
 
+from cxas_scrapi.core.app_tree import resolve_confined_manifest_ref
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -37,6 +39,7 @@ from cxas_scrapi.utils.linter import (
 )
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
+    TOOL_NAME_CONTAINERS,
     YAML_EXTENSIONS,
     load_config_dict,
     load_config_text,
@@ -744,27 +747,12 @@ class MissingToolDescriptionInJSON(Rule):
         if not tool_config:
             return []
 
-        tool_types = [
-            "clientFunction",
-            "openApiTool",
-            "googleSearchTool",
-            "connectorTool",
-            "dataStoreTool",
-            "pythonFunction",
-            "mcpTool",
-            "fileSearchTool",
-            "systemTool",
-            "agentTool",
-            "remoteAgentTool",
-            "widgetTool",
-        ]
-
         description = tool_config.get("description")
         field_name = "description"
         fix_msg = "Add a 'description' key to the tool's JSON file."
 
         active_tool_type = None
-        for t in tool_types:
+        for t in TOOL_NAME_CONTAINERS:
             if tool_config.get(t) is not None:
                 active_tool_type = t
                 break
@@ -775,7 +763,7 @@ class MissingToolDescriptionInJSON(Rule):
                 if isinstance(tool_obj, dict):
                     description = tool_obj.get("description")
                 field_name = f"{active_tool_type}.description"
-                if active_tool_type == "pythonFunction":
+                if active_tool_type in ("pythonFunction", "python_function"):
                     fix_msg = (
                         "Add a docstring to the Python tool function or a "
                         "'description' key to the 'pythonFunction' object in "
@@ -789,22 +777,26 @@ class MissingToolDescriptionInJSON(Rule):
 
         if (
             (not description or not str(description).strip())
-            and active_tool_type == "pythonFunction"
+            and active_tool_type in ("pythonFunction", "python_function")
             and json_path is not None
         ):
             app_root = context.resolve_app_root(json_path) or context.app_dir
-            py_func_cfg = tool_config.get("pythonFunction")
+            py_func_cfg = tool_config.get(active_tool_type)
             code_ref = (
-                py_func_cfg.get("pythonCode")
+                (
+                    py_func_cfg.get("pythonCode")
+                    or py_func_cfg.get("python_code")
+                )
                 if isinstance(py_func_cfg, dict)
                 else None
             )
-            py_path = (
-                (app_root / code_ref)
-                if isinstance(code_ref, str) and code_ref.strip()
-                else (json_path.parent / "python_function" / "python_code.py")
-            )
-            if not py_path.is_file():
+            py_path = None
+            if isinstance(code_ref, str) and code_ref.strip():
+                with contextlib.suppress(ValueError):
+                    py_path = resolve_confined_manifest_ref(
+                        app_root, code_ref, json_path.parent
+                    )
+            if py_path is None:
                 py_path = (
                     json_path.parent / "python_function" / "python_code.py"
                 )

@@ -383,3 +383,28 @@ def test_t012_flat_tool_uses_referenced_function_docstring(
         '    """Look up the current balance."""\n    return 0\n'
     )
     assert MissingToolDescriptionInJSON().check(manifest, "", context) == []
+
+
+def test_t012_accepts_flat_manifest_relative_python_source(
+    tmp_path: Path, context: LintContext
+) -> None:
+    manifest = tmp_path / "tools" / "lookup.yaml"
+    manifest.parent.mkdir()
+    manifest.write_text(
+        "pythonFunction:\n  name: lookup\n  pythonCode: lookup.py\n"
+    )
+    manifest.with_suffix(".py").write_text(
+        'def lookup():\n    """Look up the balance."""\n    return 0\n'
+    )
+    assert MissingToolDescriptionInJSON().check(manifest, "", context) == []
+
+
+def test_t012_accepts_snake_case_client_function_description(
+    tmp_path: Path, context: LintContext
+) -> None:
+    manifest = tmp_path / "tools" / "lookup.yaml"
+    manifest.parent.mkdir()
+    manifest.write_text(
+        "client_function:\n  name: lookup\n  description: Look up a balance.\n"
+    )
+    assert MissingToolDescriptionInJSON().check(manifest, "", context) == []

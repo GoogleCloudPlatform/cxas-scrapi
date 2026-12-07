@@ -367,6 +367,7 @@ def test_cli_e2e_build_then_lint(tmp_path: Path) -> None:
         **{
             CB_REL.replace("root/", "root_agent/"): CB_SRC,
             "python_lib/helpers.py": HELPERS_SRC,
+            "pythonEnvFiles/requirements.txt": "",
             "app.json": {"displayName": "App", "rootAgent": "root_agent"},
             "agents/root_agent/root_agent.json": {"displayName": "root_agent"},
             "agents/root_agent/instruction.txt": "Hi.\n",
