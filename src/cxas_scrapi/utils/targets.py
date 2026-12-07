@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared runtime profile resolution and config overlay engine.
+"""Shared runtime target resolution and config overlay engine.
 
-Profiles let developers and CI pipelines target different CXAS environments
+Targets let developers and CI pipelines target different CXAS environments
 (personal sandboxes, dev, qa, prod) without mutating tracked files in Git.
 
 Discovery order:
@@ -42,10 +42,10 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-ENV_PROFILE_VAR = "CXAS_TARGET"
+ENV_TARGET_VAR = "CXAS_TARGET"
 ENV_PROJECT_VAR = "GECX_PROJECT"
-PROFILES_REL_DIR = Path(".cxas") / "targets"
-PROFILE_EXTENSIONS = (".yml", ".yaml", ".json")
+TARGETS_REL_DIR = Path(".cxas") / "targets"
+TARGET_EXTENSIONS = (".yml", ".yaml", ".json")
 
 ALLOWED_TOP_LEVEL_KEYS = frozenset(
     {
@@ -109,25 +109,25 @@ _SAFE_KEY_ALLOWLIST = frozenset(
 )
 
 
-class ProfileError(ValueError):
-    """Base error raised when loading or validating a CXAS profile."""
+class TargetError(ValueError):
+    """Base error raised when loading or validating a CXAS target."""
 
 
-class ProfileNotFoundError(ProfileError):
-    """Raised when a requested profile name or file cannot be located."""
+class TargetNotFoundError(TargetError):
+    """Raised when a requested target name or file cannot be located."""
 
 
-class ProfileCycleError(ProfileError):
-    """Raised when profile ``extends`` inheritance contains a cycle."""
+class TargetCycleError(TargetError):
+    """Raised when target ``extends`` inheritance contains a cycle."""
 
 
-class ProtectedProfileError(ProfileError):
-    """Raised when a local mutation targets a ``protected: true`` profile."""
+class ProtectedTargetError(TargetError):
+    """Raised when a local mutation targets a ``protected: true`` target."""
 
 
 @dataclass
-class ProfileTarget:
-    """Canonical CES target fields declared in a profile."""
+class TargetEndpoint:
+    """Canonical CES target fields declared in a target."""
 
     project_id: str | None = None
     location: str | None = None
@@ -173,8 +173,8 @@ class ProfileTarget:
 
 
 @dataclass
-class ResolvedProfile:
-    """Fully resolved, inheritance-merged profile."""
+class ResolvedTarget:
+    """Fully resolved, inheritance-merged target."""
 
     name: str
     source_path: Path
@@ -182,7 +182,7 @@ class ResolvedProfile:
     source_kind: str = "cli"  # "cli" or "env"
     chain: list[Path] = field(default_factory=list)
     protected: bool = False
-    target: ProfileTarget = field(default_factory=ProfileTarget)
+    target: TargetEndpoint = field(default_factory=TargetEndpoint)
     app_dir: Path | None = None
     env_file: Path | None = None
     overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -237,7 +237,7 @@ class ResolvedProfile:
         return f"Target: {self.name} -> {self.target.target_label}"
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize resolved profile for ``cxas target show --json``."""
+        """Serialize resolved target for ``cxas target show --json``."""
         return {
             "name": self.name,
             "source_path": str(self.source_path),
@@ -259,7 +259,7 @@ class ResolvedRuntimeConfig:
     """Unified runtime configuration shared across CLI commands & scripts."""
 
     project_root: Path
-    profile: ResolvedProfile | None = None
+    target: ResolvedTarget | None = None
     project_id: str | None = None
     location: str | None = None
     app_id: str | None = None
@@ -275,8 +275,8 @@ class ResolvedRuntimeConfig:
 
 
 @dataclass
-class ProfileSummary:
-    """Lightweight metadata returned by ``list_profiles``."""
+class TargetSummary:
+    """Lightweight metadata returned by ``list_targets``."""
 
     name: str
     path: Path
@@ -328,7 +328,7 @@ def resolve_project_root(
         candidate = (workspace / env_project).resolve()
         if candidate.is_dir():
             return candidate, workspace
-        raise ProfileError(
+        raise TargetError(
             f"{ENV_PROJECT_VAR}='{env_project}' points to non-existent "
             f"directory: {candidate}"
         )
@@ -363,42 +363,40 @@ def _expand_path(raw: str, base_dir: Path) -> Path:
     return path
 
 
-def _looks_like_explicit_path(profile_ref: str) -> bool:
-    """Return True if ``profile_ref`` looks like a file path or filename."""
+def _looks_like_explicit_path(target_ref: str) -> bool:
+    """Return True if ``target_ref`` looks like a file path or filename."""
     return (
-        profile_ref.endswith(PROFILE_EXTENSIONS)
-        or "/" in profile_ref
-        or "\\" in profile_ref
-        or profile_ref.startswith((".", "~"))
+        target_ref.endswith(TARGET_EXTENSIONS)
+        or "/" in target_ref
+        or "\\" in target_ref
+        or target_ref.startswith((".", "~"))
     )
 
 
-def _profile_search_dirs(
-    project_root: Path, workspace_root: Path
-) -> list[Path]:
+def _target_search_dirs(project_root: Path, workspace_root: Path) -> list[Path]:
     """Return ordered list of ``.cxas/targets`` directories to search.
 
     Searches the active project's ``.cxas/targets`` first, then the shared
     repo/workspace root ``.cxas/targets`` (if distinct). Sibling project
     folders are never searched.
     """
-    dirs: list[Path] = [project_root / PROFILES_REL_DIR]
+    dirs: list[Path] = [project_root / TARGETS_REL_DIR]
     if workspace_root.resolve() != project_root.resolve():
-        dirs.append(workspace_root / PROFILES_REL_DIR)
+        dirs.append(workspace_root / TARGETS_REL_DIR)
     return dirs
 
 
-def find_profile_file(
-    profile_ref: str,
+def find_target_file(
+    target_ref: str,
     *,
     project_root: Path,
     workspace_root: Path,
     relative_to: Path | None = None,
 ) -> Path:
-    """Locate a profile file by explicit path or logical name."""
-    ref = profile_ref.strip()
+    """Locate a target file by explicit path or logical name."""
+    ref = target_ref.strip()
     if not ref:
-        raise ProfileNotFoundError("Target name cannot be empty.")
+        raise TargetNotFoundError("Target name cannot be empty.")
 
     expanded = os.path.expanduser(os.path.expandvars(ref))
     direct = Path(expanded)
@@ -414,7 +412,7 @@ def find_profile_file(
     if proj_candidate.is_file():
         return proj_candidate
 
-    search_dirs = _profile_search_dirs(project_root, workspace_root)
+    search_dirs = _target_search_dirs(project_root, workspace_root)
 
     # If user passed a filename like "dev.yml", also check .cxas/targets/
     if _looks_like_explicit_path(ref):
@@ -422,18 +420,18 @@ def find_profile_file(
             candidate = pdir / ref
             if candidate.is_file():
                 return candidate.resolve()
-        raise ProfileNotFoundError(f"Target file not found: '{profile_ref}'.")
+        raise TargetNotFoundError(f"Target file not found: '{target_ref}'.")
 
-    # 2. Named profile inside <root>/.cxas/targets/<name>.{yml,yaml,json}
+    # 2. Named target inside <root>/.cxas/targets/<name>.{yml,yaml,json}
     for pdir in search_dirs:
-        for ext in PROFILE_EXTENSIONS:
+        for ext in TARGET_EXTENSIONS:
             candidate = pdir / f"{ref}{ext}"
             if candidate.is_file():
                 return candidate.resolve()
 
     searched = ", ".join(str(d) for d in search_dirs)
-    raise ProfileNotFoundError(
-        f"Target '{profile_ref}' not found. Searched: {searched}"
+    raise TargetNotFoundError(
+        f"Target '{target_ref}' not found. Searched: {searched}"
     )
 
 
@@ -444,11 +442,11 @@ def _load_structured_file(path: Path) -> Any:
         try:
             return json.loads(text)
         except json.JSONDecodeError as e:
-            raise ProfileError(f"Invalid JSON in '{path}': {e}") from e
+            raise TargetError(f"Invalid JSON in '{path}': {e}") from e
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as e:
-        raise ProfileError(f"Invalid YAML in '{path}': {e}") from e
+        raise TargetError(f"Invalid YAML in '{path}': {e}") from e
     return {} if data is None else data
 
 
@@ -466,7 +464,7 @@ def _scan_secret_like_keys(
     prefix: str,
     warnings_out: list[str],
 ) -> None:
-    """Recursively warn on secret-like keys inside profile overrides."""
+    """Recursively warn on secret-like keys inside target overrides."""
     if isinstance(data, dict):
         for key, value in data.items():
             key_str = str(key)
@@ -561,19 +559,19 @@ def deep_merge(
     return result
 
 
-def _validate_raw_profile(
+def _validate_raw_target(
     raw: Any, path: Path, warnings_out: list[str]
 ) -> dict[str, Any]:
-    """Validate structure, whitelists, and secret hygiene of a raw profile."""
+    """Validate structure, whitelists, and secret hygiene of a raw target."""
     if not isinstance(raw, dict):
-        raise ProfileError(
+        raise TargetError(
             f"Target '{path}' must be a YAML/JSON mapping, got "
             f"{type(raw).__name__}."
         )
 
     unknown_top = sorted(set(raw.keys()) - ALLOWED_TOP_LEVEL_KEYS)
     if unknown_top:
-        raise ProfileError(
+        raise TargetError(
             f"Target '{path}' contains unsupported top-level key(s): "
             f"{', '.join(unknown_top)}. Allowed keys: "
             f"{', '.join(sorted(ALLOWED_TOP_LEVEL_KEYS))}."
@@ -584,28 +582,28 @@ def _validate_raw_profile(
         and raw["extends"] is not None
         and (not isinstance(raw["extends"], str) or not raw["extends"].strip())
     ):
-        raise ProfileError(
+        raise TargetError(
             f"Target '{path}': 'extends' must be a non-empty string."
         )
 
     if "protected" in raw and not isinstance(raw["protected"], bool):
-        raise ProfileError(
+        raise TargetError(
             f"Target '{path}': 'protected' must be a boolean (true/false)."
         )
 
     if "target" in raw and raw["target"] is not None:
         if not isinstance(raw["target"], dict):
-            raise ProfileError(f"Target '{path}': 'target' must be a mapping.")
+            raise TargetError(f"Target '{path}': 'target' must be a mapping.")
         unknown_target = sorted(set(raw["target"].keys()) - ALLOWED_TARGET_KEYS)
         if unknown_target:
-            raise ProfileError(
+            raise TargetError(
                 f"Target '{path}': unsupported key(s) in 'target': "
                 f"{', '.join(unknown_target)}. Allowed: "
                 f"{', '.join(sorted(ALLOWED_TARGET_KEYS))}."
             )
         for tk, tv in raw["target"].items():
             if tv is not None and not isinstance(tv, str):
-                raise ProfileError(
+                raise TargetError(
                     f"Target '{path}': 'target.{tk}' must be a string or null."
                 )
 
@@ -618,25 +616,25 @@ def _validate_raw_profile(
                 or not raw[path_field].strip()
             )
         ):
-            raise ProfileError(
+            raise TargetError(
                 f"Target '{path}': '{path_field}' must be a non-empty "
                 "string or null."
             )
 
     if "overrides" in raw and raw["overrides"] is not None:
         if not isinstance(raw["overrides"], dict):
-            raise ProfileError(
+            raise TargetError(
                 f"Target '{path}': 'overrides' must be a mapping."
             )
         for filename, file_overlay in raw["overrides"].items():
             if filename not in ALLOWED_OVERRIDE_FILES:
-                raise ProfileError(
+                raise TargetError(
                     f"Target '{path}': override file '{filename}' is not "
                     f"allowed. Permitted files: "
                     f"{', '.join(sorted(ALLOWED_OVERRIDE_FILES))}."
                 )
             if file_overlay is not None and not isinstance(file_overlay, dict):
-                raise ProfileError(
+                raise TargetError(
                     f"Target '{path}': overrides['{filename}'] must be a "
                     "mapping."
                 )
@@ -645,7 +643,7 @@ def _validate_raw_profile(
             ):
                 dup_keys = sorted(set(file_overlay.keys()) & GECX_TARGET_KEYS)
                 if dup_keys:
-                    raise ProfileError(
+                    raise TargetError(
                         f"Target '{path}': do not set target key(s) "
                         f"{', '.join(dup_keys)} inside "
                         "overrides['gecx-config.json']; declare them under "
@@ -661,45 +659,45 @@ def _validate_raw_profile(
     return raw
 
 
-def _profile_name_from_path(path: Path) -> str:
-    """Derive a clean profile name from a file path."""
+def _target_name_from_path(path: Path) -> str:
+    """Derive a clean target name from a file path."""
     name = path.name
-    for ext in PROFILE_EXTENSIONS:
+    for ext in TARGET_EXTENSIONS:
         if name.endswith(ext):
             return name[: -len(ext)]
     return path.stem
 
 
-def _load_profile_chain(
-    profile_ref: str,
+def _load_target_chain(
+    target_ref: str,
     *,
     project_root: Path,
     workspace_root: Path,
     seen: list[Path],
     relative_to: Path | None = None,
 ) -> tuple[dict[str, Any], list[Path], list[str]]:
-    """Recursively load a profile and its ``extends`` parent (cycle-checked)."""
-    path = find_profile_file(
-        profile_ref,
+    """Recursively load a target and its ``extends`` parent (cycle-checked)."""
+    path = find_target_file(
+        target_ref,
         project_root=project_root,
         workspace_root=workspace_root,
         relative_to=relative_to,
     )
     if path in seen:
         cycle_paths = [*seen[seen.index(path) :], path]
-        cycle_names = [_profile_name_from_path(p) for p in cycle_paths]
-        raise ProfileCycleError(
+        cycle_names = [_target_name_from_path(p) for p in cycle_paths]
+        raise TargetCycleError(
             f"Target inheritance cycle detected: {' -> '.join(cycle_names)}"
         )
 
     warnings_out: list[str] = []
-    raw = _validate_raw_profile(_load_structured_file(path), path, warnings_out)
+    raw = _validate_raw_target(_load_structured_file(path), path, warnings_out)
 
     parent_ref = raw.get("extends")
     if not parent_ref:
         return raw, [path], warnings_out
 
-    parent_merged, parent_chain, parent_warnings = _load_profile_chain(
+    parent_merged, parent_chain, parent_warnings = _load_target_chain(
         parent_ref,
         project_root=project_root,
         workspace_root=workspace_root,
@@ -746,26 +744,26 @@ def _load_profile_chain(
     return merged, [*parent_chain, path], [*parent_warnings, *warnings_out]
 
 
-def load_profile(
-    profile_ref: str | None = None,
+def load_target(
+    target_ref: str | None = None,
     *,
     start_dir: str | Path | None = None,
-) -> ResolvedProfile | None:
-    """Resolve and load a profile from CLI arg or ``CXAS_TARGET`` env var.
+) -> ResolvedTarget | None:
+    """Resolve and load a target from CLI arg or ``CXAS_TARGET`` env var.
 
-    Returns ``None`` when neither ``profile_ref`` nor ``CXAS_TARGET`` is set.
+    Returns ``None`` when neither ``target_ref`` nor ``CXAS_TARGET`` is set.
     """
     source_kind = "cli"
-    effective_ref = profile_ref
+    effective_ref = target_ref
     if not effective_ref:
-        env_ref = os.environ.get(ENV_PROFILE_VAR, "").strip()
+        env_ref = os.environ.get(ENV_TARGET_VAR, "").strip()
         if not env_ref:
             return None
         effective_ref = env_ref
         source_kind = "env"
 
     project_root, workspace_root = resolve_project_root(start_dir)
-    merged, chain, warnings_out = _load_profile_chain(
+    merged, chain, warnings_out = _load_target_chain(
         effective_ref,
         project_root=project_root,
         workspace_root=workspace_root,
@@ -774,7 +772,7 @@ def load_profile(
 
     leaf_path = chain[-1]
     target_raw = merged.get("target") or {}
-    target = ProfileTarget(
+    target = TargetEndpoint(
         project_id=target_raw.get("project_id"),
         location=target_raw.get("location"),
         app_id=target_raw.get("app_id"),
@@ -801,8 +799,8 @@ def load_profile(
         if isinstance(fdata, dict):
             overrides[fname] = fdata
 
-    return ResolvedProfile(
-        name=_profile_name_from_path(leaf_path),
+    return ResolvedTarget(
+        name=_target_name_from_path(leaf_path),
         source_path=leaf_path,
         project_root=project_root,
         source_kind=source_kind,
@@ -817,32 +815,32 @@ def load_profile(
     )
 
 
-def list_profiles(start_dir: str | Path | None = None) -> list[ProfileSummary]:
-    """List all profiles discovered for the active project / repo."""
+def list_targets(start_dir: str | Path | None = None) -> list[TargetSummary]:
+    """List all targets discovered for the active project / repo."""
     project_root, workspace_root = resolve_project_root(start_dir)
     seen_names: dict[str, Path] = {}
-    for pdir in _profile_search_dirs(project_root, workspace_root):
+    for pdir in _target_search_dirs(project_root, workspace_root):
         if not pdir.is_dir():
             continue
         for entry in sorted(pdir.iterdir()):
             if not entry.is_file():
                 continue
-            if not entry.name.endswith(PROFILE_EXTENSIONS):
+            if not entry.name.endswith(TARGET_EXTENSIONS):
                 continue
-            name = _profile_name_from_path(entry)
+            name = _target_name_from_path(entry)
             if name not in seen_names:
                 seen_names[name] = entry.resolve()
 
-    summaries: list[ProfileSummary] = []
+    summaries: list[TargetSummary] = []
     for name in sorted(seen_names):
         path = seen_names[name]
         try:
             raw = _load_structured_file(path)
             extends = raw.get("extends") if isinstance(raw, dict) else None
-            resolved = load_profile(str(path), start_dir=project_root)
+            resolved = load_target(str(path), start_dir=project_root)
             assert resolved is not None
             summaries.append(
-                ProfileSummary(
+                TargetSummary(
                     name=name,
                     path=path,
                     protected=resolved.protected,
@@ -850,87 +848,87 @@ def list_profiles(start_dir: str | Path | None = None) -> list[ProfileSummary]:
                     extends=extends if isinstance(extends, str) else None,
                 )
             )
-        except ProfileError as e:
-            summaries.append(ProfileSummary(name=name, path=path, error=str(e)))
+        except TargetError as e:
+            summaries.append(TargetSummary(name=name, path=path, error=str(e)))
     return summaries
 
 
-def validate_profile(
-    profile_ref: str,
+def validate_target(
+    target_ref: str,
     *,
     start_dir: str | Path | None = None,
-) -> tuple[ResolvedProfile | None, list[str], list[str]]:
-    """Validate a profile and return ``(resolved, errors, warnings)``."""
+) -> tuple[ResolvedTarget | None, list[str], list[str]]:
+    """Validate a target and return ``(resolved, errors, warnings)``."""
     errors: list[str] = []
     warnings_out: list[str] = []
     try:
-        profile = load_profile(profile_ref, start_dir=start_dir)
-    except ProfileError as e:
+        target = load_target(target_ref, start_dir=start_dir)
+    except TargetError as e:
         return None, [str(e)], []
 
-    if profile is None:
+    if target is None:
         return None, ["No target specified."], []
 
-    warnings_out.extend(profile.warnings)
+    warnings_out.extend(target.warnings)
 
-    if profile.env_file is not None and not profile.env_file.is_file():
+    if target.env_file is not None and not target.env_file.is_file():
         warnings_out.append(
-            f"Configured env_file does not exist on disk: {profile.env_file}"
+            f"Configured env_file does not exist on disk: {target.env_file}"
         )
-    if profile.app_dir is not None and not profile.app_dir.is_dir():
+    if target.app_dir is not None and not target.app_dir.is_dir():
         warnings_out.append(
-            f"Configured app_dir does not exist on disk: {profile.app_dir}"
+            f"Configured app_dir does not exist on disk: {target.app_dir}"
         )
 
     # Validate app overrides against local app.json / app.yaml if present.
-    app_dir = profile.app_dir or profile.project_root
+    app_dir = target.app_dir or target.project_root
     app_cfg = _find_app_config_file(app_dir)
-    if app_cfg is not None and profile.app_overrides:
+    if app_cfg is not None and target.app_overrides:
         try:
             base_data = _load_structured_file(app_cfg)
             if isinstance(base_data, dict):
                 merge_app_config_data(
                     base_data,
-                    profile.app_overrides,
+                    target.app_overrides,
                     warnings_out=warnings_out,
                 )
-        except ProfileError as e:
+        except TargetError as e:
             errors.append(str(e))
 
-    return profile, errors, warnings_out
+    return target, errors, warnings_out
 
 
 def guard_protected_mutation(
-    profile: ResolvedProfile | None,
+    target: ResolvedTarget | None,
     *,
     command: str,
     allow_protected: bool = False,
 ) -> None:
-    """Print profile banner and block local mutations on ``protected: true``."""
-    if profile is None:
+    """Print target banner and block local mutations on ``protected: true``."""
+    if target is None:
         return
 
-    print(profile.format_banner())
-    if profile.protected and not allow_protected and not is_ci_environment():
-        raise ProtectedProfileError(
+    print(target.format_banner())
+    if target.protected and not allow_protected and not is_ci_environment():
+        raise ProtectedTargetError(
             f"Refusing to run '{command}' against protected target "
-            f"'{profile.name}' ({profile.target.target_label}). "
+            f"'{target.name}' ({target.target.target_label}). "
             "Pass --allow-protected or run in CI (CI=true) to proceed."
         )
 
 
-def guard_env_profile_target_conflict(
-    profile: ResolvedProfile | None,
+def guard_env_target_conflict(
+    target: ResolvedTarget | None,
     *,
     explicit_to: str | None,
 ) -> None:
-    """Fail fast if ``--to`` is passed with a ``CXAS_TARGET`` env profile."""
-    if profile is not None and profile.source_kind == "env" and explicit_to:
-        raise ProfileError(
+    """Fail fast if ``--to`` is passed with a ``CXAS_TARGET`` env target."""
+    if target is not None and target.source_kind == "env" and explicit_to:
+        raise TargetError(
             f"Refusing to run with explicit --to '{explicit_to}' while "
-            f"target '{profile.name}' is active via {ENV_PROFILE_VAR}. "
+            f"target '{target.name}' is active via {ENV_TARGET_VAR}. "
             "Pass --target explicitly or unset "
-            f"{ENV_PROFILE_VAR} to avoid silently injecting target overrides "
+            f"{ENV_TARGET_VAR} to avoid silently injecting target overrides "
             "and env_file onto another app."
         )
 
@@ -957,7 +955,7 @@ def _validate_post_merge_app_config(
             and overlay_inner[req_key] is None
             and (req_key in base_inner or req_key not in merged_inner)
         ):
-            raise ProfileError(
+            raise TargetError(
                 f"Target override cannot delete required app config key "
                 f"'{req_key}' with null."
             )
@@ -1020,14 +1018,14 @@ def merge_app_config_data(
 
 def apply_app_overrides_in_dir(
     staged_dir: str | Path,
-    profile: ResolvedProfile | None,
+    target: ResolvedTarget | None,
 ) -> tuple[Path | None, list[str]]:
-    """Apply ``profile.app_overrides`` to staged ``app.json`` or ``app.yaml``.
+    """Apply ``target.app_overrides`` to staged ``app.json`` or ``app.yaml``.
 
     Intended to run inside ``_app_push``'s temp staging dir BEFORE
     ``resolve_app_env_variables_in_dir`` and ``resolve_env_booleans_in_dir``.
     """
-    if profile is None or not profile.app_overrides:
+    if target is None or not target.app_overrides:
         return None, []
 
     app_cfg = _find_app_config_file(staged_dir)
@@ -1036,13 +1034,13 @@ def apply_app_overrides_in_dir(
 
     base_data = _load_structured_file(app_cfg)
     if not isinstance(base_data, dict):
-        raise ProfileError(
+        raise TargetError(
             f"Expected mapping in '{app_cfg}', got {type(base_data).__name__}."
         )
 
     warnings_out: list[str] = []
     merged = merge_app_config_data(
-        base_data, profile.app_overrides, warnings_out=warnings_out
+        base_data, target.app_overrides, warnings_out=warnings_out
     )
     _write_structured_file(app_cfg, merged)
     return app_cfg, warnings_out
@@ -1058,16 +1056,16 @@ def _serialize_for_diff(data: dict[str, Any], suffix: str) -> list[str]:
 
 def render_app_config_diff(
     app_dir: str | Path,
-    profile: ResolvedProfile,
+    target: ResolvedTarget,
 ) -> str:
     """Return a unified diff of ``app.json``/``app.yaml`` with overrides."""
     app_cfg = _find_app_config_file(app_dir)
-    if app_cfg is None or not profile.app_overrides:
+    if app_cfg is None or not target.app_overrides:
         return ""
     base_data = _load_structured_file(app_cfg)
     if not isinstance(base_data, dict):
         return ""
-    merged = merge_app_config_data(base_data, profile.app_overrides)
+    merged = merge_app_config_data(base_data, target.app_overrides)
     before = _serialize_for_diff(base_data, app_cfg.suffix)
     after = _serialize_for_diff(merged, app_cfg.suffix)
     diff = list(
@@ -1075,7 +1073,7 @@ def render_app_config_diff(
             before,
             after,
             fromfile=f"a/{app_cfg.name}",
-            tofile=f"b/{app_cfg.name} (target: {profile.name})",
+            tofile=f"b/{app_cfg.name} (target: {target.name})",
         )
     )
     return "".join(diff)
@@ -1083,16 +1081,16 @@ def render_app_config_diff(
 
 def render_gecx_config_diff(
     base_config_path: Path | None,
-    profile: ResolvedProfile,
+    target: ResolvedTarget,
 ) -> str:
-    """Return a unified diff of ``gecx-config.json`` with profile applied."""
+    """Return a unified diff of ``gecx-config.json`` with target applied."""
     base_data: dict[str, Any] = {}
     label = "gecx-config.json"
     if base_config_path is not None and base_config_path.is_file():
         loaded = _load_structured_file(base_config_path)
         if isinstance(loaded, dict):
             base_data = loaded
-    merged = profile.resolve_gecx_config(base_data)
+    merged = target.resolve_gecx_config(base_data)
     before = _serialize_for_diff(base_data, ".json")
     after = _serialize_for_diff(merged, ".json")
     diff = list(
@@ -1100,7 +1098,7 @@ def render_gecx_config_diff(
             before,
             after,
             fromfile=f"a/{label}",
-            tofile=f"b/{label} (target: {profile.name})",
+            tofile=f"b/{label} (target: {target.name})",
         )
     )
     return "".join(diff)
@@ -1168,22 +1166,22 @@ def _restore_from_snapshot(
 
 def snapshot_overridden_app_values(
     app_dir: str | Path,
-    profile: ResolvedProfile | None,
+    target: ResolvedTarget | None,
 ) -> dict[str, Any]:
     """Snapshot tracked base values in ``app.json``/``app.yaml`` before pull."""
-    if profile is None or not profile.app_overrides:
+    if target is None or not target.app_overrides:
         return {}
     app_cfg = _find_app_config_file(app_dir)
     if app_cfg is None:
         return {}
     try:
         base_data = _load_structured_file(app_cfg)
-    except (ProfileError, OSError):
+    except (TargetError, OSError):
         return {}
     if not isinstance(base_data, dict):
         return {}
 
-    overrides = profile.app_overrides
+    overrides = target.app_overrides
     if isinstance(base_data.get("app"), dict) and not isinstance(
         overrides.get("app"), dict
     ):
@@ -1199,22 +1197,22 @@ def snapshot_overridden_app_values(
 def restore_overridden_app_values(
     app_dir: str | Path,
     snapshot: dict[str, Any],
-    profile: ResolvedProfile | None,
+    target: ResolvedTarget | None,
 ) -> list[str]:
     """Restore base tracked values after ``cxas pull --target`` extracts."""
-    if not snapshot or profile is None or not profile.app_overrides:
+    if not snapshot or target is None or not target.app_overrides:
         return []
     app_cfg = _find_app_config_file(app_dir)
     if app_cfg is None:
         return []
     try:
         pulled_data = _load_structured_file(app_cfg)
-    except (ProfileError, OSError):
+    except (TargetError, OSError):
         return []
     if not isinstance(pulled_data, dict):
         return []
 
-    overrides = profile.app_overrides
+    overrides = target.app_overrides
     restored_paths: list[str] = []
 
     if (
@@ -1257,26 +1255,26 @@ def restore_overridden_app_values(
 
 
 def resolve_runtime_config(
-    profile_name: str | None = None,
+    target_name: str | None = None,
     *,
     start_dir: str | Path | None = None,
     base_gecx_config: dict[str, Any] | None = None,
     cli_overrides: dict[str, Any] | None = None,
 ) -> ResolvedRuntimeConfig:
-    """Resolve runtime config from ``gecx-config.json``, profile, and CLI.
+    """Resolve runtime config from ``gecx-config.json``, target, and CLI.
 
     Precedence (lowest -> highest):
     1. ``gecx-config.json`` at active project root (or ``base_gecx_config``).
-    2. Profile (``--target`` or ``CXAS_TARGET``), including ``extends``.
+    2. Target (``--target`` or ``CXAS_TARGET``), including ``extends``.
     3. Explicit ``cli_overrides`` (non-None values only).
     """
-    profile = load_profile(profile_name, start_dir=start_dir)
-    if profile is not None:
-        project_root = profile.project_root
+    target = load_target(target_name, start_dir=start_dir)
+    if target is not None:
+        project_root = target.project_root
     else:
         project_root, _ = resolve_project_root(start_dir)
 
-    warnings_out: list[str] = list(profile.warnings) if profile else []
+    warnings_out: list[str] = list(target.warnings) if target else []
 
     if base_gecx_config is not None:
         gecx_cfg: dict[str, Any] = copy.deepcopy(base_gecx_config)
@@ -1286,13 +1284,13 @@ def resolve_runtime_config(
             try:
                 loaded = _load_structured_file(gecx_path)
                 gecx_cfg = loaded if isinstance(loaded, dict) else {}
-            except (ProfileError, OSError):
+            except (TargetError, OSError):
                 gecx_cfg = {}
         else:
             gecx_cfg = {}
 
-    if profile is not None:
-        gecx_cfg = profile.resolve_gecx_config(
+    if target is not None:
+        gecx_cfg = target.resolve_gecx_config(
             gecx_cfg, warnings_out=warnings_out
         )
 
@@ -1300,38 +1298,38 @@ def resolve_runtime_config(
 
     project_id = (
         cli.get("project_id")
-        or (profile.target.project_id if profile else None)
+        or (target.target.project_id if target else None)
         or gecx_cfg.get("gcp_project_id")
     )
     location = (
         cli.get("location")
-        or (profile.target.location if profile else None)
+        or (target.target.location if target else None)
         or gecx_cfg.get("location")
     )
     app_id = (
         cli.get("app_id")
-        or (profile.target.app_id if profile else None)
+        or (target.target.app_id if target else None)
         or gecx_cfg.get("deployed_app_id")
     )
     display_name = cli.get("display_name") or (
-        profile.target.display_name if profile else None
+        target.target.display_name if target else None
     )
     deployment_id = (
         cli.get("deployment_id")
-        or (profile.target.deployment_id if profile else None)
+        or (target.target.deployment_id if target else None)
         or gecx_cfg.get("deployment_id")
     )
 
     app_dir: str | None = cli.get("app_dir")
     if not app_dir:
-        if profile and profile.app_dir is not None:
-            app_dir = str(profile.app_dir)
+        if target and target.app_dir is not None:
+            app_dir = str(target.app_dir)
         elif gecx_cfg.get("app_dir"):
             app_dir = str(_expand_path(str(gecx_cfg["app_dir"]), project_root))
 
     env_file: str | None = cli.get("env_file")
-    if not env_file and profile and profile.env_file is not None:
-        env_file = str(profile.env_file)
+    if not env_file and target and target.env_file is not None:
+        env_file = str(target.env_file)
 
     modality = cli.get("modality") or gecx_cfg.get("modality")
     model = cli.get("model") or gecx_cfg.get("model")
@@ -1364,7 +1362,7 @@ def resolve_runtime_config(
 
     return ResolvedRuntimeConfig(
         project_root=project_root,
-        profile=profile,
+        target=target,
         project_id=project_id,
         location=location,
         app_id=app_id,
@@ -1380,7 +1378,7 @@ def resolve_runtime_config(
     )
 
 
-def print_profile_warnings(warnings_list: list[str]) -> None:
-    """Emit profile warnings to stderr."""
+def print_target_warnings(warnings_list: list[str]) -> None:
+    """Emit target warnings to stderr."""
     for warning in warnings_list:
         print(f"Warning: {warning}", file=sys.stderr)
