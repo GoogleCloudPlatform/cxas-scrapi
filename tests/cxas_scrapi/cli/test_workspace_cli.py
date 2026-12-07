@@ -213,7 +213,7 @@ def test_workspace_up_cmd_prints_summary(
         branch="feat/1",
         team="core",
         expiry="2026-12-08T00:00:00Z",
-        profile_path=tmp_path / ".cxas" / "targets" / "ws-feat-1.local.yml",
+        target_path=tmp_path / ".cxas" / "targets" / "ws-feat-1.local.yml",
     )
     with mock.patch(
         "cxas_scrapi.collab.workspace.workspace_up", return_value=fake_res
@@ -255,7 +255,7 @@ def test_workspace_up_no_write_target_flag_and_alias(
     assert args.no_write_target is expected
 
 
-def test_workspace_up_help_hides_deprecated_no_write_profile(
+def test_workspace_up_help_hides_deprecated_no_write_target(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit):

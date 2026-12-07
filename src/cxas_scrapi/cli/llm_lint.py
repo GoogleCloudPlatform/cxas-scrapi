@@ -25,9 +25,9 @@ import yaml
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
 from cxas_scrapi.utils.gemini import GeminiGenerate
 from cxas_scrapi.utils.targets import (
-    ProfileError,
-    load_profile,
-    print_profile_warnings,
+    TargetError,
+    load_target,
+    print_target_warnings,
 )
 
 # CES multi-region codes that are NOT valid Vertex AI regional endpoints.
@@ -352,13 +352,13 @@ def llm_lint(args: argparse.Namespace) -> None:
     """Executes the main linter flow."""
     profile = None
     try:
-        profile = load_profile(getattr(args, "target", None))
-    except ProfileError as e:
+        profile = load_target(getattr(args, "target", None))
+    except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if profile is not None:
-        print_profile_warnings(profile.warnings)
+        print_target_warnings(profile.warnings)
         print(profile.format_banner())
         if not getattr(args, "project_id", None) and profile.target.project_id:
             args.project_id = profile.target.project_id

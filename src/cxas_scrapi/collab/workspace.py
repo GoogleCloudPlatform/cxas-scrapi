@@ -52,9 +52,9 @@ from cxas_scrapi.collab.metadata import (
     current_user,
 )
 from cxas_scrapi.utils.targets import (
-    PROFILES_REL_DIR,
-    ResolvedProfile,
-    load_profile,
+    TARGETS_REL_DIR,
+    ResolvedTarget,
+    load_target,
     resolve_project_root,
 )
 
@@ -66,7 +66,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_TTL_DAYS = 14.0
 DEFAULT_CI_TTL_HOURS = 24.0
 CI_PR_PREFIX = "[CI] PR-"
-WS_LOCAL_PROFILE_FILENAME = "ws.local.yml"
+WS_LOCAL_TARGET_FILENAME = "ws.local.yml"
 SHARED_BRANCHES = frozenset(
     {"main", "master", "dev", "qa", "uat", "prod", "production"}
 )
@@ -165,11 +165,11 @@ def default_workspace_display_name(user: str, branch: str) -> str:
     return f"ws/{user_slug}/{branch_slug}"
 
 
-def default_workspace_profile_filename(branch: str | None) -> str:
+def default_workspace_target_filename(branch: str | None) -> str:
     """Return ``ws-<branch-slug>.local.yml`` or ``ws.local.yml``."""
     if branch and branch.strip():
         return f"ws-{_slug(branch, max_len=40)}.local.yml"
-    return WS_LOCAL_PROFILE_FILENAME
+    return WS_LOCAL_TARGET_FILENAME
 
 
 def is_ci_pr_app_name(display_name: str) -> bool:
@@ -468,19 +468,19 @@ class WorkspaceUpResult:
     branch: str | None
     team: str | None
     expiry: str
-    profile_path: Path | None = None
+    target_path: Path | None = None
 
 
-def _write_ws_local_profile(
+def _write_ws_local_target(
     *,
-    profile_path: Path,
+    target_path: Path,
     project_id: str,
     location: str,
     app_id: str,
     display_name: str,
     app_dir: str | None,
     env_file: str | None,
-    base_profile: ResolvedProfile | None,
+    base_profile: ResolvedTarget | None,
 ) -> Path:
     """Emit gitignored ``.cxas/targets/ws.local.yml`` for the workspace."""
     payload: dict[str, Any] = {
@@ -516,11 +516,11 @@ def _write_ws_local_profile(
         inherited_overrides["app.json"] = {"displayName": display_name}
     payload["overrides"] = inherited_overrides
 
-    profile_path.parent.mkdir(parents=True, exist_ok=True)
-    profile_path.write_text(
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(
         yaml.safe_dump(payload, sort_keys=False), encoding="utf-8"
     )
-    return profile_path
+    return target_path
 
 
 def workspace_up(
@@ -534,9 +534,9 @@ def workspace_up(
     team: str | None = None,
     ttl_days: float = DEFAULT_TTL_DAYS,
     env_file: str | None = None,
-    use_profile_env_file: bool = True,
-    write_profile: bool = True,
-    write_profile_path: str | Path | None = None,
+    use_target_env_file: bool = True,
+    write_target: bool = True,
+    write_target_path: str | Path | None = None,
     apps: Apps | None = None,
     user: str | None = None,
 ) -> WorkspaceUpResult:
@@ -544,18 +544,18 @@ def workspace_up(
     from cxas_scrapi.cli.app import _app_push  # noqa: PLC0415
     from cxas_scrapi.core.apps import Apps as AppsClient  # noqa: PLC0415
 
-    resolved_profile: ResolvedProfile | None = load_profile(profile)
+    resolved_target: ResolvedTarget | None = load_target(profile)
     project_root = (
-        resolved_profile.project_root
-        if resolved_profile is not None
+        resolved_target.project_root
+        if resolved_target is not None
         else resolve_project_root(app_dir)[0]
     )
 
     eff_project_id = project_id or (
-        resolved_profile.target.project_id if resolved_profile else None
+        resolved_target.target.project_id if resolved_target else None
     )
     eff_location = location or (
-        resolved_profile.target.location if resolved_profile else None
+        resolved_target.target.location if resolved_target else None
     )
     if not eff_project_id or not eff_location:
         raise ValueError(
@@ -566,8 +566,8 @@ def workspace_up(
     eff_app_dir = (
         app_dir
         or (
-            str(resolved_profile.app_dir)
-            if resolved_profile and resolved_profile.app_dir
+            str(resolved_target.app_dir)
+            if resolved_target and resolved_target.app_dir
             else None
         )
         or "."
@@ -597,16 +597,16 @@ def workspace_up(
     isolated_ws_env = project_root / "envs" / "env-ws.local.json"
     if env_file:
         eff_env_file: str | None = env_file
-    elif not use_profile_env_file:
+    elif not use_target_env_file:
         eff_env_file = None
     elif isolated_ws_env.is_file():
         eff_env_file = str(isolated_ws_env)
-    elif resolved_profile and resolved_profile.env_file:
-        eff_env_file = str(resolved_profile.env_file)
+    elif resolved_target and resolved_target.env_file:
+        eff_env_file = str(resolved_target.env_file)
         print(
             f"Warning: Workspace '{display_name}' is inheriting shared "
             f"env_file '{eff_env_file}' from target "
-            f"'{resolved_profile.name}'. To avoid writing into shared dev "
+            f"'{resolved_target.name}'. To avoid writing into shared dev "
             "resources (e.g. BQ/GCS), create 'envs/env-ws.local.json', "
             "pass --env-file <isolated.json>, or pass --no-env-file.",
             file=sys.stderr,
@@ -621,30 +621,26 @@ def workspace_up(
     created = existing is None
     target_app_name = getattr(existing, "name", None) if existing else None
 
-    profile_filename = default_workspace_profile_filename(eff_branch)
+    target_filename = default_workspace_target_filename(eff_branch)
 
     # Build a staging profile so app_overrides apply AND displayName is always
     # pinned to the workspace display_name (preventing import_app from renaming
     # the workspace back to tracked app.json on idempotent updates).
-    if resolved_profile is not None:
-        staging_profile = copy.deepcopy(resolved_profile)
+    if resolved_target is not None:
+        staging_target = copy.deepcopy(resolved_target)
         updated_cfg = False
         for cfg_name in ("app.json", "app.yaml"):
-            if cfg_name in staging_profile.overrides and isinstance(
-                staging_profile.overrides[cfg_name], dict
+            if cfg_name in staging_target.overrides and isinstance(
+                staging_target.overrides[cfg_name], dict
             ):
-                staging_profile.overrides[cfg_name]["displayName"] = (
-                    display_name
-                )
+                staging_target.overrides[cfg_name]["displayName"] = display_name
                 updated_cfg = True
         if not updated_cfg:
-            staging_profile.overrides["app.json"] = {
-                "displayName": display_name
-            }
+            staging_target.overrides["app.json"] = {"displayName": display_name}
     else:
-        staging_profile = ResolvedProfile(
-            name=profile_filename.removesuffix(".yml"),
-            source_path=project_root / PROFILES_REL_DIR / profile_filename,
+        staging_target = ResolvedTarget(
+            name=target_filename.removesuffix(".yml"),
+            source_path=project_root / TARGETS_REL_DIR / target_filename,
             project_root=project_root,
             overrides={"app.json": {"displayName": display_name}},
         )
@@ -657,7 +653,7 @@ def workspace_up(
         display_name=display_name,
         env_file=eff_env_file,
         args=None,
-        profile=staging_profile,
+        profile=staging_target,
     )
     if not pushed_app_name:
         raise RuntimeError(
@@ -688,22 +684,22 @@ def workspace_up(
     store.update(_stamp)
 
     written_profile: Path | None = None
-    if write_profile:
-        target_profile_path = (
-            Path(write_profile_path)
-            if write_profile_path
-            else project_root / PROFILES_REL_DIR / profile_filename
+    if write_target:
+        target_target_path = (
+            Path(write_target_path)
+            if write_target_path
+            else project_root / TARGETS_REL_DIR / target_filename
         )
         app_id = pushed_app_name.rsplit("/", 1)[-1]
-        written_profile = _write_ws_local_profile(
-            profile_path=target_profile_path,
+        written_profile = _write_ws_local_target(
+            target_path=target_target_path,
             project_id=eff_project_id,
             location=eff_location,
             app_id=app_id,
             display_name=display_name,
             app_dir=eff_app_dir,
             env_file=eff_env_file,
-            base_profile=resolved_profile,
+            base_profile=resolved_target,
         )
 
     return WorkspaceUpResult(
@@ -714,5 +710,5 @@ def workspace_up(
         branch=eff_branch,
         team=team,
         expiry=expiry,
-        profile_path=written_profile,
+        target_path=written_profile,
     )
