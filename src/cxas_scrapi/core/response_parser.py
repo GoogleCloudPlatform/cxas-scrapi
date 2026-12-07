@@ -316,17 +316,38 @@ class ParsedSessionResponse:
                 top_level_agent_text_found = True
 
             # Top-level session ended flag
-            end_sess = (
-                output.get("end_session") or output.get("endSession")
-                if isinstance(output, dict)
-                else getattr(output, "end_session", None)
-            )
-            if end_sess is not None:
-                if hasattr(output, "_pb"):
-                    if output._pb.WhichOneof("output_type") == "end_session":
-                        self.session_ended = True
+            if isinstance(output, dict):
+                raw_snake = output.get("end_session")
+                raw_camel = output.get("endSession")
+                if isinstance(raw_snake, dict):
+                    end_sess = raw_snake
+                elif isinstance(raw_camel, dict):
+                    end_sess = raw_camel
                 else:
+                    end_sess = None
+            else:
+                end_sess = getattr(output, "end_session", None)
+            if end_sess is not None:
+                is_end_session = (
+                    output._pb.WhichOneof("output_type") == "end_session"
+                    if hasattr(output, "_pb")
+                    else True
+                )
+                if is_end_session:
                     self.session_ended = True
+                    raw_meta = (
+                        end_sess.get("metadata")
+                        if isinstance(end_sess, dict)
+                        else getattr(end_sess, "metadata", None)
+                    )
+                    meta = (
+                        expand_pb_struct(raw_meta)
+                        if raw_meta is not None
+                        else None
+                    )
+                    self.detailed_trace.append(
+                        f"End Session: {meta}" if meta else "End Session"
+                    )
 
             # Top-level Citations
             cit_msg = (
