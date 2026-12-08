@@ -14,12 +14,16 @@
 
 import json
 import typing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
+import yaml
+from google.api_core import exceptions as api_exceptions
 from google.cloud.ces_v1beta import types
 
+from cxas_scrapi.cli.main import export_eval
 from cxas_scrapi.core.evaluations import Evaluations, ExportFormat
 
 
@@ -942,3 +946,440 @@ def test_sync_evaluations_upserts_and_prunes_by_tag(
     assert summary["pushed"] == ["case_keep"]
     assert summary["pruned"] == ["case_stale"]
     assert evals_client.delete_evaluation.call_count == 2
+
+
+@patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
+def test_export_evaluation_dual_failure_raises_and_preserves_file(
+    mock_client_cls: typing.Any,
+    tmp_path: Path,
+) -> None:
+    """Dual gRPC and REST failure raises chained error without overwriting."""
+    existing_file = tmp_path / "account_inquiry.yaml"
+    original_bytes = b"conversations:\n  - conversation: Existing_Eval\n"
+    existing_file.write_bytes(original_bytes)
+
+    evals_client = Evaluations(app_name="projects/p/locations/l/apps/a")
+    grpc_err = api_exceptions.ServiceUnavailable("gRPC 503 unavailable")
+    rest_err = ConnectionError("REST 503 unavailable")
+    evals_client.get_evaluation = MagicMock(side_effect=grpc_err)
+    evals_client.get_evaluation_rest = MagicMock(side_effect=rest_err)
+
+    with pytest.raises(
+        ConnectionError, match="REST 503 unavailable"
+    ) as exc_info:
+        evals_client.export_evaluation(
+            "projects/p/locations/l/apps/a/evaluations/e1",
+            output_path=str(existing_file),
+        )
+
+    assert exc_info.value is rest_err
+    assert exc_info.value.__cause__ is grpc_err
+    assert existing_file.read_bytes() == original_bytes
+
+
+@patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
+def test_export_evaluation_dual_failure_same_exception_no_cause_cycle(
+    mock_client_cls: typing.Any,
+    tmp_path: Path,
+) -> None:
+    """Shared exception instance across gRPC and REST avoids cause cycle."""
+    existing_file = tmp_path / "account_inquiry.yaml"
+    original_bytes = b"original: true\n"
+    existing_file.write_bytes(original_bytes)
+
+    evals_client = Evaluations(app_name="projects/p/locations/l/apps/a")
+    shared_err = RuntimeError("shared transport error")
+    evals_client.get_evaluation = MagicMock(side_effect=shared_err)
+    evals_client.get_evaluation_rest = MagicMock(side_effect=shared_err)
+
+    with pytest.raises(
+        RuntimeError, match="shared transport error"
+    ) as exc_info:
+        evals_client.export_evaluation(
+            "projects/p/locations/l/apps/a/evaluations/e1",
+            output_path=str(existing_file),
+        )
+
+    assert exc_info.value is shared_err
+    assert exc_info.value.__cause__ is None
+    assert existing_file.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("rest_payload", [{}, None, [], ["unexpected"]])
+@patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
+def test_export_evaluation_grpc_error_empty_rest_raises_grpc_error(
+    mock_client_cls: typing.Any,
+    tmp_path: Path,
+    rest_payload: typing.Any,
+) -> None:
+    """gRPC failure with empty or non-dict REST payload raises gRPC error."""
+    existing_file = tmp_path / "order_lookup.yaml"
+    original_bytes = b"conversations:\n  - conversation: Keep_Me\n"
+    existing_file.write_bytes(original_bytes)
+
+    evals_client = Evaluations(app_name="projects/p/locations/l/apps/a")
+    grpc_err = api_exceptions.PermissionDenied("gRPC 403 permission denied")
+    evals_client.get_evaluation = MagicMock(side_effect=grpc_err)
+    evals_client.get_evaluation_rest = MagicMock(return_value=rest_payload)
+
+    with pytest.raises(
+        api_exceptions.PermissionDenied, match="gRPC 403 permission denied"
+    ) as exc_info:
+        evals_client.export_evaluation(
+            "projects/p/locations/l/apps/a/evaluations/e1",
+            output_path=str(existing_file),
+        )
+
+    assert exc_info.value is grpc_err
+    assert existing_file.read_bytes() == original_bytes
+
+
+@patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
+def test_bulk_export_evals_dual_failure_skips_stub_and_reports_zero(
+    mock_client_cls: typing.Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """bulk_export_evals writes no stub and reports 0/1 on dual failure."""
+    evals_client = Evaluations(app_name="projects/p/locations/l/apps/a")
+    evals_client.get_evaluations_map = MagicMock(
+        return_value={
+            "goldens": {
+                "account_inquiry": "projects/p/locations/l/apps/a/evaluations/g1"
+            },
+            "scenarios": {},
+        }
+    )
+    evals_client.get_evaluation = MagicMock(
+        side_effect=RuntimeError("gRPC failed")
+    )
+    evals_client.get_evaluation_rest = MagicMock(
+        side_effect=RuntimeError("REST failed")
+    )
+
+    evals_client.bulk_export_evals("goldens", str(tmp_path))
+
+    out = capsys.readouterr().out
+    assert "Failed to export 'account_inquiry'" in out
+    assert "0/1 goldens" in out
+    assert not (tmp_path / "evals" / "account_inquiry.yaml").exists()
+
+
+@patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
+def test_cli_export_eval_dual_failure_exits_one_and_preserves_file(
+    mock_client_cls: typing.Any,
+    tmp_path: Path,
+) -> None:
+    """CLI export_eval exits 1 and leaves pre-existing file untouched."""
+    existing_file = tmp_path / "billing_agent.yaml"
+    original_bytes = b"conversations:\n  - conversation: Saved_Eval\n"
+    existing_file.write_bytes(original_bytes)
+
+    args = SimpleNamespace(
+        app_name="projects/p/locations/l/apps/a",
+        evaluation_id="projects/p/locations/l/apps/a/evaluations/e1",
+        format="yaml",
+        output=str(existing_file),
+    )
+
+    with (
+        patch.object(
+            Evaluations,
+            "get_evaluation",
+            side_effect=RuntimeError("gRPC failed"),
+        ),
+        patch.object(
+            Evaluations,
+            "get_evaluation_rest",
+            side_effect=ConnectionError("REST failed"),
+        ),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        export_eval(args)
+
+    assert exc_info.value.code == 1
+    assert existing_file.read_bytes() == original_bytes
+
+
+@patch("cxas_scrapi.core.evaluations.Tools")
+@patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
+def test_export_evaluation_legacy_grpc_suppresses_rest_error(
+    mock_client_cls: typing.Any,
+    mock_tools_cls: typing.Any,
+    tmp_path: Path,
+) -> None:
+    """Valid gRPC dict without turns/milestones survives REST probe error."""
+    mock_tools_cls.return_value.get_tools_map.return_value = {}
+    out_file = tmp_path / "legacy_scenario.yaml"
+
+    evals_client = Evaluations(app_name="projects/p/locations/l/apps/a")
+    evals_client.get_evaluation = MagicMock(
+        return_value={
+            "display_name": "Legacy Scenario",
+            "scenario": {"task": "Answer account inquiry"},
+            "tags": ["legacy"],
+        }
+    )
+    evals_client.get_evaluation_rest = MagicMock(
+        side_effect=ConnectionError("REST probe failed")
+    )
+
+    content = evals_client.export_evaluation(
+        "projects/p/locations/l/apps/a/evaluations/legacy-1",
+        output_path=str(out_file),
+    )
+
+    parsed = yaml.safe_load(content)
+    assert parsed["conversations"][0]["conversation"] == "Legacy Scenario"
+    assert parsed["conversations"][0]["tags"] == ["legacy"]
+    assert out_file.read_text(encoding="utf-8") == content
+
+
+@patch("cxas_scrapi.core.evaluations.Tools")
+@patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
+def test_export_evaluation_rest_fallback_camelcase_golden_preserves_fields(
+    mock_client_cls: typing.Any,
+    mock_tools_cls: typing.Any,
+    tmp_path: Path,
+) -> None:
+    """REST fallback parses camelCase golden fields and preserves user keys."""
+    mock_tools_cls.return_value.get_tools_map.return_value = {
+        "projects/p/locations/l/apps/a/tools/t-mapped": "mapped_tool"
+    }
+    out_file = tmp_path / "order_lookup_golden.yaml"
+    evals_client = Evaluations(app_name="projects/p/locations/l/apps/a")
+    evals_client.get_evaluation = MagicMock(
+        side_effect=RuntimeError("gRPC proto error")
+    )
+    evals_client.get_evaluation_rest = MagicMock(
+        return_value={
+            "displayName": "Order Lookup Golden",
+            "tags": ["smoke"],
+            "sessionParameters": {
+                "customerTier": "standard",
+                "nestedMeta": {"regionCode": "us-east"},
+            },
+            "golden": {
+                "turns": [
+                    {
+                        "steps": [
+                            {
+                                "userInput": {
+                                    "event": {"event": "SESSION_START"},
+                                    "variables": {
+                                        "sessionLocale": "en-US",
+                                        "callerInfo": {"preferredLang": "en"},
+                                    },
+                                }
+                            },
+                            {
+                                "expectation": {
+                                    "agentResponse": {
+                                        "chunks": [
+                                            {"text": "Hello."},
+                                            {"text": "How can I help?"},
+                                        ]
+                                    }
+                                }
+                            },
+                            {
+                                "userInput": {
+                                    "text": "Check order 42",
+                                    "variables": {"accountId": "acct-42"},
+                                }
+                            },
+                            {
+                                "expectation": {
+                                    "toolCall": {
+                                        "id": 0,
+                                        "displayName": "order_lookup",
+                                        "args": {
+                                            "orderId": "42",
+                                            "includeHistory": True,
+                                            "filterOpts": {"maxItems": 5},
+                                        },
+                                    }
+                                }
+                            },
+                            {
+                                "expectation": {
+                                    "toolResponse": {
+                                        "id": 0,
+                                        "response": {
+                                            "orderStatus": "shipped",
+                                            "trackingInfo": {
+                                                "trackingCode": "TRK-99"
+                                            },
+                                        },
+                                    }
+                                }
+                            },
+                            {
+                                "expectation": {
+                                    "toolCall": {
+                                        "id": "call-2",
+                                        "tool": (
+                                            "projects/p/locations/l/apps/a"
+                                            "/tools/t-mapped"
+                                        ),
+                                        "args": {},
+                                    }
+                                }
+                            },
+                            {
+                                "expectation": {
+                                    "toolResponse": {
+                                        "id": "unmatched-id",
+                                        "tool": "raw_fallback_tool",
+                                        "response": {"isOk": True},
+                                    }
+                                }
+                            },
+                            {
+                                "expectation": {
+                                    "agentTransfer": {
+                                        "targetAgent": (
+                                            "projects/p/locations/l/apps/a"
+                                            "/agents/billing_agent"
+                                        )
+                                    }
+                                }
+                            },
+                        ]
+                    }
+                ],
+                "evaluationExpectations": ["Answer clearly with order status."],
+            },
+        }
+    )
+
+    content = evals_client.export_evaluation(
+        "projects/p/locations/l/apps/a/evaluations/g-camel",
+        output_path=str(out_file),
+    )
+    assert out_file.read_text(encoding="utf-8") == content
+    parsed = yaml.safe_load(content)
+
+    assert parsed["common_session_parameters"] == {
+        "customerTier": "standard",
+        "nestedMeta": {"regionCode": "us-east"},
+    }
+    conv = parsed["conversations"][0]
+    assert conv["conversation"] == "Order Lookup Golden"
+    assert conv["tags"] == ["smoke"]
+    assert conv["session_parameters"] == {
+        "sessionLocale": "en-US",
+        "callerInfo": {"preferredLang": "en"},
+        "accountId": "acct-42",
+    }
+    assert conv["expectations"] == ["Answer clearly with order status."]
+    assert conv["mocks"] == [
+        {
+            "tool": "order_lookup",
+            "response": {
+                "orderStatus": "shipped",
+                "trackingInfo": {"trackingCode": "TRK-99"},
+            },
+        },
+        {
+            "tool": "raw_fallback_tool",
+            "response": {"isOk": True},
+        },
+    ]
+    assert len(conv["turns"]) == 2
+    assert conv["turns"][0] == {
+        "user_event": "SESSION_START",
+        "agent": "Hello. How can I help?",
+    }
+    assert conv["turns"][1] == {
+        "user": "Check order 42",
+        "tool_calls": [
+            {
+                "action": "order_lookup",
+                "args": {
+                    "orderId": "42",
+                    "includeHistory": True,
+                    "filterOpts": {"maxItems": 5},
+                },
+            },
+            {
+                "action": "mapped_tool",
+                "args": {},
+            },
+            {
+                "action": "transfer_to_agent",
+                "agent": "projects/p/locations/l/apps/a/agents/billing_agent",
+            },
+        ],
+    }
+
+
+def test_eval_dict_to_yaml_golden_null_and_falsy_values() -> None:
+    """Golden conversion guards explicit None and preserves falsy values."""
+    null_golden = Evaluations.eval_dict_to_yaml(
+        {"displayName": "Null Golden", "golden": None}
+    )
+    assert null_golden["conversations"][0] == {
+        "conversation": "Null Golden",
+        "turns": [],
+        "expectations": [],
+        "mocks": [],
+    }
+
+    empty_name = Evaluations.eval_dict_to_yaml({"displayName": ""})
+    assert empty_name["conversations"][0]["conversation"] == ""
+
+    none_name = Evaluations.eval_dict_to_yaml({"displayName": None})
+    assert none_name["conversations"][0]["conversation"] == "Converted_Eval"
+
+    absent_name = Evaluations.eval_dict_to_yaml({})
+    assert absent_name["conversations"][0]["conversation"] == "Converted_Eval"
+
+    falsy_payload = {
+        "displayName": "Falsy Fields",
+        "sessionParameters": {},
+        "golden": {
+            "sessionParameters": {"nestedFlag": False},
+            "evaluationExpectations": None,
+            "turns": [
+                {
+                    "steps": [
+                        {"userInput": None, "expectation": None},
+                        {"userInput": {"text": "", "variables": None}},
+                        {
+                            "expectation": {
+                                "agentResponse": {
+                                    "chunks": [{"text": None}, {"text": ""}]
+                                },
+                                "toolCall": {
+                                    "id": "call-empty",
+                                    "displayName": "account_inquiry",
+                                    "args": {},
+                                },
+                                "toolResponse": {
+                                    "id": "call-empty",
+                                    "response": {},
+                                },
+                                "agentTransfer": {},
+                            }
+                        },
+                    ]
+                }
+            ],
+        },
+    }
+    parsed = Evaluations.eval_dict_to_yaml(falsy_payload)
+    assert parsed["common_session_parameters"] == {"nestedFlag": False}
+    conv = parsed["conversations"][0]
+    assert conv["expectations"] == []
+    assert conv["mocks"] == [{"tool": "account_inquiry", "response": {}}]
+    assert conv["turns"] == [
+        {
+            "user": "",
+            "agent": "",
+            "tool_calls": [
+                {"action": "transfer_to_agent", "agent": ""},
+                {"action": "account_inquiry", "args": {}},
+            ],
+        }
+    ]
