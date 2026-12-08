@@ -293,6 +293,7 @@ class LLMUserConversation(Conversation):
         self.expectation_results: list[ExpectationResult] = []
         # Populated only when the optional Naturalness Metric is configured.
         self.naturalness_result: NaturalnessResult | None = None
+        self.session_ended: bool = False
 
     def _check_conversation_status(self) -> bool:
         """Checks if the conversation should continue."""
@@ -348,7 +349,7 @@ class LLMUserConversation(Conversation):
         if not self.steps_progress:
             return False
         first = self.steps_progress[0].step.static_utterance or ""
-        return first.strip().startswith("event:")
+        return _extract_directive(first, "event") is not None
 
     def _next_user_utterance(self) -> tuple[str, dict[str, Any]]:
         """Generates the next user utterance and variables to inject based
@@ -383,7 +384,10 @@ class LLMUserConversation(Conversation):
                 )
 
                 utterance = active_step_prog.step.static_utterance
-                if utterance.strip().startswith(("event:", "dtmf:")):
+                if (
+                    _extract_directive(utterance, "event") is not None
+                    or _extract_directive(utterance, "dtmf") is not None
+                ):
                     utterance = utterance.strip()
                 session_params = self.test_case.get("session_parameters", {})
                 inject_vars = (
@@ -603,18 +607,71 @@ def _scenario_locale(session_parameters: Mapping[str, Any] | None) -> str:
     return "en-US"
 
 
-def _is_event_step(step: Any) -> bool:
-    utterance = (
-        step.get("static_utterance") if isinstance(step, Mapping) else None
+def _extract_directive(text: Any, prefix: str) -> str | None:
+    """Returns trimmed payload if text starts with `<prefix>:`."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if stripped.lower().startswith(f"{prefix.lower()}:"):
+        return stripped[len(prefix) + 1 :].strip()
+    return None
+
+
+def _is_opening_or_welcome_event(payload: Any, turn_index: int) -> bool:
+    """True for welcome triggers or any opening `event:` at index 0."""
+    if not isinstance(payload, str):
+        return False
+    stripped = payload.strip()
+    if stripped.lower() == "event":
+        return turn_index == 0
+    event_name = _extract_directive(stripped, "event")
+    if event_name is None:
+        return False
+    return turn_index == 0 or event_name.lower() in ("", "welcome")
+
+
+def _is_user_event_line(line: str, *, allow_bare: bool = False) -> bool:
+    """True if a transcript `User:` line carries an `event:` directive."""
+    stripped = line.strip()
+    if not stripped.startswith("User:"):
+        return False
+    payload = stripped.removeprefix("User:").strip()
+    if allow_bare and payload.lower() == "event":
+        return True
+    return _extract_directive(payload, "event") is not None
+
+
+def _count_caller_turns_from_lines(entries: Sequence[Any]) -> int:
+    user_payloads: list[str] = []
+    for entry in entries:
+        for line in str(entry).splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("User:"):
+                continue
+            payload = stripped.removeprefix("User:").strip()
+            if payload:
+                user_payloads.append(payload)
+    return sum(
+        1
+        for idx, payload in enumerate(user_payloads)
+        if not _is_opening_or_welcome_event(payload, idx)
     )
-    return isinstance(utterance, str) and utterance.strip().startswith("event:")
 
 
 def expected_caller_turns(tc: Mapping[str, Any]) -> int:
     """Returns the number of expected caller turns/steps in a scenario."""
     steps = tc.get("steps") or []
     if isinstance(steps, list) and steps:
-        return sum(1 for step in steps if not _is_event_step(step))
+        return sum(
+            1
+            for idx, step in enumerate(steps)
+            if not _is_opening_or_welcome_event(
+                step.get("static_utterance")
+                if isinstance(step, Mapping)
+                else None,
+                idx,
+            )
+        )
     turns = tc.get("turns") or tc.get("conversation_Turns") or []
     if isinstance(turns, list) and turns:
         return len(turns)
@@ -622,32 +679,18 @@ def expected_caller_turns(tc: Mapping[str, Any]) -> int:
 
 
 def actual_caller_turns(row: Mapping[str, Any]) -> int:
-    """Counts actual spoken/text caller turns from a simulation result."""
+    """Counts actual caller turns, excluding opening/welcome events."""
     transcript = str(row.get("transcript") or "")
     if transcript.strip():
-        user_lines = [
-            ln
-            for ln in transcript.splitlines()
-            if ln.strip().startswith("User:")
-            and not ln.strip().startswith("User: event")
-            and ln.strip() != "User:"
-        ]
-        return len(user_lines)
+        return _count_caller_turns_from_lines(transcript.splitlines())
     detailed_trace = row.get("detailed_trace")
     if isinstance(detailed_trace, list) and detailed_trace:
-        user_trace = [
-            str(ln)
-            for ln in detailed_trace
-            if str(ln).strip().startswith("User:")
-            and not str(ln).strip().startswith("User: event")
-            and str(ln).strip() != "User:"
-        ]
-        return len(user_trace)
+        return _count_caller_turns_from_lines(detailed_trace)
     turns = row.get("conversation_Turns") or row.get("conversation_turns")
     if isinstance(turns, list):
         return len(turns)
     turn_count = row.get("turns")
-    if isinstance(turn_count, int):
+    if isinstance(turn_count, int) and not isinstance(turn_count, bool):
         return turn_count
     return 0
 
@@ -1593,14 +1636,16 @@ class SimulationEvals(Apps):
         response = None
         for attempt in range(self.max_retries):
             try:
-                if user_utterance.startswith("event:"):
+                event_name = _extract_directive(user_utterance, "event")
+                dtmf_digits = _extract_directive(user_utterance, "dtmf")
+                if event_name is not None:
                     response = self.sessions_client.run(
-                        event=user_utterance.removeprefix("event:").strip(),
+                        event=event_name,
                         **run_kwargs,
                     )
-                elif user_utterance.startswith("dtmf:"):
+                elif dtmf_digits is not None:
                     response = self.sessions_client.run(
-                        dtmf=user_utterance.removeprefix("dtmf:").strip(),
+                        dtmf=dtmf_digits,
                         **run_kwargs,
                     )
                 else:
@@ -1620,6 +1665,27 @@ class SimulationEvals(Apps):
                     )
                 time.sleep(self.retry_delay_base**attempt)
         return response
+
+    @staticmethod
+    def _handle_bidi_session_ended(
+        response: Any,
+        eval_conv: LLMUserConversation,
+    ) -> bool:
+        """Handles bidi end-of-session sentinels; returns True to break."""
+        if not (isinstance(response, dict) and response.get("session_ended")):
+            return False
+        if (
+            "connection_error" in response
+            and response["connection_error"] is not None
+        ):
+            err_msg = (
+                "Interactive session WebSocket error: "
+                f"{response['connection_error']}"
+            )
+            raise BidiSessionError(err_msg)
+        if not response.get("connection_closed"):
+            eval_conv.session_ended = True
+        return True
 
     @staticmethod
     def _reconcile_completed_steps(
@@ -1765,8 +1831,9 @@ class SimulationEvals(Apps):
             initial_utterance=initial_utterance,
         )
 
-        # Initialize audio paths tracking
+        # Initialize audio paths and session-end tracking
         eval_conv.agent_audio_paths = {}
+        eval_conv.session_ended = False
         current_sim_turn = 0
 
         has_barge_in_step = any(
@@ -1860,13 +1927,7 @@ class SimulationEvals(Apps):
                         )
                     )
 
-                    if isinstance(resp_n, dict) and resp_n.get("session_ended"):
-                        if resp_n.get("connection_error"):
-                            err_msg = (
-                                "Interactive session WebSocket error: "
-                                f"{resp_n['connection_error']}"
-                            )
-                            raise BidiSessionError(err_msg)
+                    if self._handle_bidi_session_ended(resp_n, eval_conv):
                         break
 
                     if resp_n and getattr(resp_n, "agent_audio_paths", None):
@@ -1912,15 +1973,7 @@ class SimulationEvals(Apps):
                         f"User: [Barge-In] {barge_in_utterance}"
                     )
 
-                    if isinstance(response, dict) and response.get(
-                        "session_ended"
-                    ):
-                        if response.get("connection_error"):
-                            err_msg = (
-                                "Interactive session WebSocket error: "
-                                f"{response['connection_error']}"
-                            )
-                            raise BidiSessionError(err_msg)
+                    if self._handle_bidi_session_ended(response, eval_conv):
                         break
 
                     user_utterance = barge_in_utterance
@@ -1931,15 +1984,7 @@ class SimulationEvals(Apps):
                         accumulated_variables,
                     )
                     # Check if session ended via WebSocket endSession
-                    if isinstance(response, dict) and response.get(
-                        "session_ended"
-                    ):
-                        if response.get("connection_error"):
-                            err_msg = (
-                                f"Interactive session WebSocket error: "
-                                f"{response['connection_error']}"
-                            )
-                            raise BidiSessionError(err_msg)
+                    if self._handle_bidi_session_ended(response, eval_conv):
                         break
                 else:
                     response = self._send_request_with_retry(
@@ -1990,6 +2035,7 @@ class SimulationEvals(Apps):
                     )
 
                 if session_ended:
+                    eval_conv.session_ended = True
                     if agent_text:
                         eval_conv._add_agent_response(agent_text)
                     eval_conv._add_agent_tool_calls(tool_calls)
@@ -2001,12 +2047,6 @@ class SimulationEvals(Apps):
                             "\nSession has been closed by the Agent via "
                             "end_session tool."
                         )
-                    # Mark steps as completed if session ending matches
-                    # criteria (escalation/transfer) or if goal was primed as
-                    # ready for completion.
-                    self._reconcile_completed_steps(
-                        eval_conv, session_ended=True
-                    )
                     break
 
                 # Get the next simulated user utterance based on the agent's
@@ -2022,7 +2062,11 @@ class SimulationEvals(Apps):
 
                 current_sim_turn += 1
 
-            self._reconcile_completed_steps(eval_conv)
+            self._reconcile_completed_steps(
+                eval_conv,
+                session_ended=getattr(eval_conv, "session_ended", False)
+                is True,
+            )
 
             if console_logging:
                 self._print_completion_status(eval_conv)
@@ -2135,7 +2179,10 @@ class SimulationEvals(Apps):
             )
             duration_s = round(time.time() - _start, 1)
 
-            self._reconcile_completed_steps(conv)
+            conv_session_ended = getattr(conv, "session_ended", False) is True
+            self._reconcile_completed_steps(
+                conv, session_ended=conv_session_ended
+            )
 
             goals_completed = sum(
                 1
@@ -2220,6 +2267,9 @@ class SimulationEvals(Apps):
                     for r in conv.expectation_results
                 ],
             }
+
+            if conv_session_ended:
+                result["session_ended"] = True
 
             # Only present when the metric was configured, so existing
             # consumers of sim_results.json see an unchanged payload.
@@ -2356,7 +2406,7 @@ class SimulationEvals(Apps):
         return (
             bool(lines)
             and lines[-1].startswith("User:")
-            and not lines[-1].startswith("User: event")
+            and not _is_user_event_line(lines[-1], allow_bare=len(lines) == 1)
         )
 
     @staticmethod
@@ -2399,7 +2449,11 @@ class SimulationEvals(Apps):
             return None
         lines = SimulationEvals._transcript_lines(row)
         sent = [line for line in lines if line.startswith("User:")]
-        spoken = [line for line in sent if not line.startswith("User: event")]
+        spoken = [
+            line
+            for idx, line in enumerate(sent)
+            if not _is_user_event_line(line, allow_bare=idx == 0)
+        ]
         input_types = conv.get("inputTypes") or conv.get("input_types") or []
         if spoken and "INPUT_TYPE_AUDIO" not in input_types:
             return "caller audio never reached CES"
@@ -2464,6 +2518,7 @@ class SimulationEvals(Apps):
         )
         if (
             expected_turns > 0
+            and row.get("session_ended") is not True
             and (has_turn_data or not row.get("passed"))
             and actual_caller_turns(row) == 0
         ):
