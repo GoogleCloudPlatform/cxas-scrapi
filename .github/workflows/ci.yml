@@ -14,7 +14,7 @@ jobs:
     name: Lint & Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
@@ -25,12 +25,14 @@ jobs:
         run: uv run ruff check .
       - name: Run Ruff Formatter
         run: uv run ruff format --check .
+      - name: Run mdformat on SKILL.md files
+        run: git ls-files -z -- 'SKILL.md' '**/SKILL.md' | xargs -0 -r uv run mdformat --check
 
   build-check:
     name: Build Verification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
@@ -48,7 +50,7 @@ jobs:
       matrix:
         python-version: ["3.10", "3.14"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
@@ -66,7 +68,7 @@ jobs:
     if: github.event_name == 'pull_request'
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check for unapproved root-level entries
         run: |
           allowlist=$(grep -vE '^[[:space:]]*(#|$)' .github/root-allowlist.txt | sort -u)
@@ -87,13 +89,15 @@ jobs:
     if: github.event_name == 'pull_request'
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Check for CHANGELOG.md and manifest changes
+        env:
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          if [[ "${{ github.head_ref }}" =~ ^release-please- ]]; then
-            echo "Skipping changelog check for release-please branch: ${{ github.head_ref }}"
+          if [[ "$HEAD_REF" =~ ^release-please- ]]; then
+            echo "Skipping changelog check for release-please branch: $HEAD_REF"
             exit 0
           fi
           if git diff --name-only origin/main...HEAD | grep -qE '^(CHANGELOG\.md|\.release-please-manifest\.json)$'; then

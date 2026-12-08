@@ -13,7 +13,6 @@ End-to-end lifecycle for GECX conversational agents: build, test, debug, iterate
 
 Long debug/build runs skip verification steps under pressure (e.g., pushing without linting, scaffolding without a TDD, claiming "deployed" without actually pushing). The checklist exists because of this. **The instinct to skip a step is the moment the checklist earns its keep — that's when you must consult it, not the moment to bypass it.**
 
-
 ## Quick Reference
 
 ```bash
@@ -73,14 +72,14 @@ python .agents/skills/cxas-agent-foundry/scripts/setup-project.py
 
 For heavy diagnosis/analysis work that would otherwise burn main-thread context, dispatch one of these sub-agents via the `Agent` tool. Pass the contents of the relevant `.md` file as the prompt, then add the inputs the file lists.
 
-| Sub-agent | Reasoning intensity | When to use |
-|---|---|---|
-| `agents/triage-failure.md` | HIGH | Diagnose ONE failing eval. Fan out for the top 5 failures by category priority in parallel. Iterate on more after the first batch returns. |
-| `agents/tdd-writer.md` | HIGH | Reverse-engineer a TDD from an existing agent OR draft from PRD. Returns the TDD + open-questions handoff; main thread runs the show/ask/iterate loop with the user (sub-agents can't ask). |
-| `agents/scaffolder.md` | MEDIUM | Bulk-generate all agent code (agent JSONs, instruction.txt, tool python_code, callbacks, app.json) from an APPROVED TDD. One dispatch replaces 30-60 main-thread file writes. |
-| `agents/coverage-analyst.md` | MEDIUM | Generate a full eval coverage report against an agent's architecture. |
-| `agents/eval-writer.md` | MEDIUM | Generate evals for one entire eval TYPE (all goldens, all sims, etc.) — reads TDD's Coverage Map itself. Max 4 dispatches per build. |
-| `agents/lint-fixer.md` | LOW (mechanical) | Run `cxas lint` and mechanically fix all errors + deterministic warnings until clean. Never run lint on main thread. |
+| Sub-agent                    | Reasoning intensity | When to use                                                                                                                                                                                 |
+| ---------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agents/triage-failure.md`   | HIGH                | Diagnose ONE failing eval. Fan out for the top 5 failures by category priority in parallel. Iterate on more after the first batch returns.                                                  |
+| `agents/tdd-writer.md`       | HIGH                | Reverse-engineer a TDD from an existing agent OR draft from PRD. Returns the TDD + open-questions handoff; main thread runs the show/ask/iterate loop with the user (sub-agents can't ask). |
+| `agents/scaffolder.md`       | MEDIUM              | Bulk-generate all agent code (agent JSONs, instruction.txt, tool python_code, callbacks, app.json) from an APPROVED TDD. One dispatch replaces 30-60 main-thread file writes.               |
+| `agents/coverage-analyst.md` | MEDIUM              | Generate a full eval coverage report against an agent's architecture.                                                                                                                       |
+| `agents/eval-writer.md`      | MEDIUM              | Generate evals for one entire eval TYPE (all goldens, all sims, etc.) — reads TDD's Coverage Map itself. Max 4 dispatches per build.                                                        |
+| `agents/lint-fixer.md`       | LOW (mechanical)    | Run `cxas lint` and mechanically fix all errors + deterministic warnings until clean. Never run lint on main thread.                                                                        |
 
 For running evals: there is no sub-agent. Use `scripts/run-and-report.py --json-summary <path> > /dev/null 2>&1` and read the summary file — see `references/debug.md` → "Quick Start". The work was deterministic, so it lives in the script.
 
@@ -91,36 +90,36 @@ For running evals: there is no sub-agent. Use `scripts/run-and-report.py --json-
 Before routing to any sub-skill, check these signals in order:
 
 1. **Virtualenv exists?** -- Check if `.venv/` directory exists
-2. **Config exists?** -- Check if `.active-project` file exists and the referenced `<project>/gecx-config.json` exists
-3. **Has built before?** -- Check if any `<project>/cxas_app/` directory has content
+1. **Config exists?** -- Check if `.active-project` file exists and the referenced `<project>/gecx-config.json` exists
+1. **Has built before?** -- Check if any `<project>/cxas_app/` directory has content
 
-| Signal | Action |
-|--------|--------|
-| No `.venv/` or no config | **First-time setup needed.** Load `references/setup.md` before doing anything else. |
-| `gecx-config.json` exists but no `cxas_app/` content | Returning user, new project. Route normally. |
-| All exist | Returning user. Route normally. |
+| Signal                                               | Action                                                                              |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| No `.venv/` or no config                             | **First-time setup needed.** Load `references/setup.md` before doing anything else. |
+| `gecx-config.json` exists but no `cxas_app/` content | Returning user, new project. Route normally.                                        |
+| All exist                                            | Returning user. Route normally.                                                     |
 
 ## Detect Intent and Route
 
 Read what the user wants and load the appropriate sub-skill:
 
-| User says... | Phase | Load |
-|-------------|-------|------|
-| "Build me an agent from this PRD" | Build | `references/build.md` |
-| **"Create a new cxas app", "Make a new agent", "Set up an agent", "I wanna build an agent"** | **Build** | **`references/build.md`** |
-| "Create evals for my agent" | Build | `references/build.md` |
-| "Generate tool tests", "create callback tests" | Build | `references/build.md` |
-| "Update evals -- requirements changed" | Build | `references/build.md` |
-| "Update the TDD" | Build | `references/build.md` |
-| "Run evals", "push evals", "check results" | Run | `references/run.md` |
-| "Run tool tests", "test the callbacks" | Run | `references/run.md` |
-| "Generate a report" | Run | `references/run.md` |
-| "Generate interactive report", "cluster failures dashboard" | Run | `references/generating-reports.md` → "Interactive Diagnostic Dashboard" |
-| "Why is this eval failing", "get to 90%" | Debug | `references/debug.md` |
-| "Fix the failing evals", "debug the agent" | Debug | `references/debug.md` |
-| "Tool test is failing", "callback test broke" | Debug | `references/debug.md` |
-| **"Snapshot app version", "Create version", "Compare versions", "List versions"** | **Manage** | **`references/api-reference.md` → "Version Management"** |
-| **"Edit the agent's instructions", "tweak the auth tool", "fix the greeting", "update this callback"** | **Build** (Edit cycle) | **`references/build.md` → "Editing an Existing Agent"** |
+| User says...                                                                                           | Phase                  | Load                                                                    |
+| ------------------------------------------------------------------------------------------------------ | ---------------------- | ----------------------------------------------------------------------- |
+| "Build me an agent from this PRD"                                                                      | Build                  | `references/build.md`                                                   |
+| **"Create a new cxas app", "Make a new agent", "Set up an agent", "I wanna build an agent"**           | **Build**              | **`references/build.md`**                                               |
+| "Create evals for my agent"                                                                            | Build                  | `references/build.md`                                                   |
+| "Generate tool tests", "create callback tests"                                                         | Build                  | `references/build.md`                                                   |
+| "Update evals -- requirements changed"                                                                 | Build                  | `references/build.md`                                                   |
+| "Update the TDD"                                                                                       | Build                  | `references/build.md`                                                   |
+| "Run evals", "push evals", "check results"                                                             | Run                    | `references/run.md`                                                     |
+| "Run tool tests", "test the callbacks"                                                                 | Run                    | `references/run.md`                                                     |
+| "Generate a report"                                                                                    | Run                    | `references/run.md`                                                     |
+| "Generate interactive report", "cluster failures dashboard"                                            | Run                    | `references/generating-reports.md` → "Interactive Diagnostic Dashboard" |
+| "Why is this eval failing", "get to 90%"                                                               | Debug                  | `references/debug.md`                                                   |
+| "Fix the failing evals", "debug the agent"                                                             | Debug                  | `references/debug.md`                                                   |
+| "Tool test is failing", "callback test broke"                                                          | Debug                  | `references/debug.md`                                                   |
+| **"Snapshot app version", "Create version", "Compare versions", "List versions"**                      | **Manage**             | **`references/api-reference.md` → "Version Management"**                |
+| **"Edit the agent's instructions", "tweak the auth tool", "fix the greeting", "update this callback"** | **Build** (Edit cycle) | **`references/build.md` → "Editing an Existing Agent"**                 |
 
 **Any phrasing that implies creating, building, or setting up an agent/app routes to `references/build.md` — even if it sounds like "just create the app shell."** "Create a new cxas app" is NOT a shortcut to scaffolding; it triggers the full build flow (todo.md → interview/PRD → TDD + approval → scaffold → lint → evals → push). Skipping the interview / TDD because the user said "create" instead of "build" is a routing failure.
 
