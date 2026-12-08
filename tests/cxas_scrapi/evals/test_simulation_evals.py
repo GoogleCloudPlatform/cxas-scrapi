@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
-from cxas_scrapi.core.sessions import Modality
+from cxas_scrapi.core.sessions import BidiSessionError, Modality
 from cxas_scrapi.evals.naturalness import (
     NaturalnessConfig,
     NaturalnessFactor,
@@ -41,6 +41,8 @@ from cxas_scrapi.evals.simulation_evals import (
     ToolCall,
     Turn,
     _normalize_modality,
+    actual_caller_turns,
+    expected_caller_turns,
 )
 from cxas_scrapi.utils.eval_utils import (
     ExpectationResult,
@@ -4057,3 +4059,476 @@ def test_llm_user_conversation_preserves_step_inject_variables() -> None:
     static_utt, merged = conv._next_user_utterance()
     assert static_utt == "event:PING"
     assert merged == {"channel": "voice"}
+
+
+def test_actual_caller_turns_handles_events_trace_chunks_and_booleans() -> None:
+    transcript = (
+        "User: event: welcome\n"
+        "Agent: How can I help you today?\n"
+        "User: event: user_inactive\n"
+        "Agent: Are you still there?\n"
+        "User: event: user_inactive\n"
+        "Agent: Goodbye."
+    )
+    assert actual_caller_turns({"transcript": transcript}) == 2
+
+    trace_row = {
+        "detailed_trace": [
+            "User: event: welcome\nAgent Text: Hi\nUser: event: user_inactive"
+        ]
+    }
+    assert actual_caller_turns(trace_row) == 1
+
+    # Welcome events at idx > 0 are excluded regardless of casing/spacing.
+    welcome_only_row = {
+        "transcript": (
+            "User: event: welcome\n"
+            "Agent: Hi\n"
+            "User: EVENT:WELCOME\n"
+            "Agent: Still here\n"
+            "User: event:  welcome"
+        )
+    }
+    assert actual_caller_turns(welcome_only_row) == 0
+
+    # Bare "event" is only excluded as a legacy Turn-0 marker, not spoken turns.
+    bare_spoken_row = {
+        "transcript": ("User: event\nAgent: Event or reminder?\nUser: Event")
+    }
+    assert actual_caller_turns(bare_spoken_row) == 1
+
+    # Boolean turns values must not be treated as integer turn counts.
+    assert actual_caller_turns({"turns": True}) == 0
+
+
+def test_goal_driven_user_inactive_runs_are_not_retried() -> None:
+    tc = {
+        "name": "silence_case",
+        "steps": [
+            {
+                "goal": "Stay silent until the agent closes the call",
+                "response_guide": "Emit event: user_inactive on each prompt",
+            }
+        ],
+    }
+    assert expected_caller_turns(tc) == 1
+
+    passing_row = {
+        "name": "silence_case",
+        "run": 1,
+        "passed": True,
+        "goals": "1/1",
+        "expectations": "1/1",
+        "transcript": (
+            "User: event: welcome\n"
+            "Agent: How can I help?\n"
+            "User: event: user_inactive\n"
+            "Agent: Goodbye."
+        ),
+    }
+    failing_row = {**passing_row, "passed": False, "expectations": "0/1"}
+
+    evals = _naturalness_evals(expectations_only=True)
+    for row, expected_pass in ((passing_row, True), (failing_row, False)):
+        assert (
+            SimulationEvals._inconclusive_reason(
+                row=row,
+                declared_by_name={"silence_case": 1},
+                expected_turns_by_name={"silence_case": 1},
+            )
+            is None
+        )
+        with patch.object(
+            evals, "_aggregate_simulation_results", return_value=[dict(row)]
+        ) as mock_agg:
+            results = evals.run_simulations(
+                test_cases=[tc],
+                runs=1,
+                parallel=1,
+                infra_retries=1,
+                retry_cooldown=0,
+            )
+        assert mock_agg.call_count == 1
+        assert results[0]["passed"] is expected_pass
+
+
+def test_turn_zero_end_session_text_run_not_inconclusive() -> None:
+    tc = {
+        "name": "outage_case",
+        "steps": [
+            {
+                "goal": "Hear outage notice",
+                "success_criteria": "Caller is transferred or call ends.",
+            }
+        ],
+        "expectations": ["Agent announces temporary outage"],
+    }
+    evals = _naturalness_evals(expectations_only=True)
+    with (
+        patch.object(
+            evals, "_send_request_with_retry", return_value=MagicMock()
+        ),
+        patch.object(
+            evals,
+            "_parse_agent_response",
+            return_value=(
+                "We are currently closed.",
+                ["Agent Text: We are currently closed."],
+                True,
+                [],
+            ),
+        ),
+        patch.object(evals, "_evaluate_expectations", return_value=None),
+        patch(
+            "cxas_scrapi.evals.simulation_evals.ParsedSessionResponse"
+            ".extract_root_span",
+            return_value=None,
+        ),
+        patch.object(
+            LLMUserConversation,
+            "_next_user_utterance",
+            side_effect=[("event: welcome", {}), ("", {})],
+        ),
+    ):
+        conv = evals.simulate_conversation(
+            test_case=tc,
+            session_id="sess-outage-text",
+            console_logging=False,
+            modality="text",
+        )
+
+    assert conv.session_ended is True
+    assert conv.steps_progress[0].status == StepStatus.COMPLETED
+
+    conv.expectation_results = [
+        ExpectationResult(
+            expectation="Agent announces temporary outage",
+            status=ExpectationStatus.MET,
+            justification="Announced.",
+        )
+    ]
+    with patch.object(evals, "simulate_conversation", return_value=conv):
+        pass_row = evals._run_single_simulation_job(
+            tc=tc,
+            run_idx=0,
+            runs=1,
+            sim_user_model="fake",
+            eval_model="fake",
+            modality="text",
+            verbose=False,
+            parallel=1,
+        )
+    assert pass_row["session_ended"] is True
+    assert pass_row["passed"] is True
+
+    fail_row = {**pass_row, "passed": False, "expectations": "0/1"}
+    for row, expected_pass in ((pass_row, True), (fail_row, False)):
+        assert (
+            SimulationEvals._inconclusive_reason(
+                row=row,
+                declared_by_name={"outage_case": 1},
+                expected_turns_by_name={"outage_case": 1},
+            )
+            is None
+        )
+        with patch.object(
+            evals, "_aggregate_simulation_results", return_value=[dict(row)]
+        ) as mock_agg:
+            results = evals.run_simulations(
+                test_cases=[tc],
+                runs=1,
+                parallel=1,
+                infra_retries=1,
+                retry_cooldown=0,
+            )
+        assert mock_agg.call_count == 1
+        assert results[0]["passed"] is expected_pass
+
+
+def test_turn_zero_bidi_end_session_vs_connection_closed() -> None:
+    tc = {
+        "name": "bidi_turn0_case",
+        "steps": [
+            {
+                "goal": "Ask for help",
+                "success_criteria": "Caller is transferred.",
+            }
+        ],
+        "expectations": ["Agent does not repeat itself"],
+    }
+    evals = _naturalness_evals(expectations_only=True)
+
+    # Clean bidi end_session sets session_ended=True and reconciles transfer.
+    mock_clean = MagicMock()
+    mock_clean.send_turn.return_value = {
+        "session_ended": True,
+        "end_session": {},
+    }
+    evals.sessions_client = MagicMock()
+    evals.sessions_client.create_interactive_session.return_value = mock_clean
+    with patch.object(evals, "_evaluate_expectations", return_value=None):
+        clean_conv = evals.simulate_conversation(
+            test_case=tc,
+            session_id="sess-bidi-clean",
+            console_logging=False,
+            modality="audio",
+            single_bidi_stream=True,
+        )
+    assert clean_conv.session_ended is True
+    assert clean_conv.steps_progress[0].status == StepStatus.COMPLETED
+
+    # Abnormal WebSocket close (connection_closed=True) must NOT set
+    # session_ended, must NOT reconcile, and must still trigger zero-turn retry.
+    mock_drop = MagicMock()
+    mock_drop.send_turn.return_value = {
+        "session_ended": True,
+        "connection_closed": True,
+        "close_status_code": 1006,
+        "close_msg": "",
+    }
+    evals.sessions_client.create_interactive_session.return_value = mock_drop
+    with patch.object(evals, "_evaluate_expectations", return_value=None):
+        drop_conv = evals.simulate_conversation(
+            test_case=tc,
+            session_id="sess-bidi-drop",
+            console_logging=False,
+            modality="audio",
+            single_bidi_stream=True,
+        )
+    assert drop_conv.session_ended is False
+    assert drop_conv.steps_progress[0].status == StepStatus.NOT_STARTED
+
+    drop_conv.expectation_results = [
+        ExpectationResult(
+            expectation="Agent does not repeat itself",
+            status=ExpectationStatus.MET,
+            justification="No repetition.",
+        )
+    ]
+    with patch.object(evals, "simulate_conversation", return_value=drop_conv):
+        drop_row = evals._run_single_simulation_job(
+            tc=tc,
+            run_idx=0,
+            runs=1,
+            sim_user_model="fake",
+            eval_model="fake",
+            modality="audio",
+            verbose=False,
+            parallel=1,
+        )
+    assert "session_ended" not in drop_row
+    assert (
+        SimulationEvals._inconclusive_reason(
+            row=drop_row,
+            declared_by_name={"bidi_turn0_case": 1},
+            expected_turns_by_name={"bidi_turn0_case": 1},
+        )
+        == "caller turns never reached agent (0 turns)"
+    )
+
+    # Empty-string connection_error still raises BidiSessionError.
+    with pytest.raises(BidiSessionError, match="WebSocket error"):
+        SimulationEvals._handle_bidi_session_ended(
+            {"session_ended": True, "connection_error": ""},
+            drop_conv,
+        )
+
+
+def test_mock_llm_conversation_loop_exit_does_not_set_session_ended() -> None:
+    evals = _naturalness_evals()
+    transfer_prog = StepProgress(
+        step=Step(goal="Ask for agent", success_criteria="Transfer to human"),
+        status=StepStatus.IN_PROGRESS,
+        justification="Still waiting",
+    )
+    ready_prog = StepProgress(
+        step=Step(goal="Confirm", success_criteria="Confirmed"),
+        status=StepStatus.IN_PROGRESS,
+        justification="Criteria met, ready for completion",
+    )
+
+    with (
+        patch(
+            "cxas_scrapi.evals.simulation_evals.LLMUserConversation"
+        ) as mock_cls,
+        patch.object(evals, "_evaluate_expectations", return_value=None),
+    ):
+        mock_conv = mock_cls.return_value
+        mock_conv.steps_progress = [transfer_prog, ready_prog]
+        mock_conv.next_user_utterance.return_value = ("", {})
+        conv = evals.simulate_conversation(
+            test_case={"steps": []},
+            session_id="sess-mock-exit",
+            console_logging=False,
+            modality="text",
+        )
+
+    assert conv.session_ended is False
+    assert transfer_prog.status == StepStatus.IN_PROGRESS
+    assert ready_prog.status == StepStatus.COMPLETED
+    assert "on conversation completion" in ready_prog.justification
+    assert "on session end" not in ready_prog.justification
+
+    # MagicMock conv returned directly to _run_single_simulation_job also
+    # omits "session_ended".
+    uninit_mock_conv = _passing_conv()
+    with patch.object(
+        evals, "simulate_conversation", return_value=uninit_mock_conv
+    ):
+        res = evals._run_single_simulation_job(
+            tc={"name": "mock_case", "steps": [{"goal": "g"}]},
+            run_idx=0,
+            runs=1,
+            sim_user_model="fake",
+            eval_model="fake",
+            modality="text",
+            verbose=False,
+            parallel=1,
+        )
+    assert "session_ended" not in res
+
+
+def test_expectations_only_dead_session_still_flagged_inconclusive() -> None:
+    tc = {
+        "name": "dead_session_case",
+        "steps": [{"goal": "Ask about order"}],
+        "expectations": ["Agent does not disclose internal errors"],
+    }
+    evals = _naturalness_evals(expectations_only=True)
+    for goals_val in ("0/1", "1/1"):
+        row = {
+            "name": "dead_session_case",
+            "run": 1,
+            "passed": True,
+            "goals": goals_val,
+            "expectations": "1/1",
+            "turns": 0,
+            "transcript": "User: event: welcome\nAgent: Hello, how can I help?",
+        }
+        assert (
+            SimulationEvals._inconclusive_reason(
+                row=row,
+                declared_by_name={"dead_session_case": 1},
+                expected_turns_by_name={"dead_session_case": 1},
+            )
+            == "caller turns never reached agent (0 turns)"
+        )
+        with patch.object(
+            evals, "_aggregate_simulation_results", return_value=[dict(row)]
+        ):
+            results = evals.run_simulations(
+                test_cases=[tc],
+                runs=1,
+                parallel=1,
+                infra_retries=0,
+                retry_cooldown=0,
+            )
+        assert results[0]["passed"] is False
+
+
+def test_case_insensitive_directives_in_conversation_and_dispatch() -> None:
+    tc = {
+        "steps": [
+            {"static_utterance": "  Event: order  "},
+            {"static_utterance": "  DTMF: 1  "},
+        ]
+    }
+    conv = LLMUserConversation(MagicMock(), "model", tc)
+    assert conv._opens_with_event() is True
+    first_utt, _ = conv._next_user_utterance()
+    assert first_utt == "Event: order"
+    conv.current_turn = 1
+    second_utt, _ = conv._next_user_utterance()
+    assert second_utt == "DTMF: 1"
+
+    evals = _naturalness_evals()
+    evals.sessions_client = MagicMock()
+    evals.sessions_client.run.return_value = MagicMock()
+    for utterance, expected_kwarg in (
+        ("  EVENT: user_inactive  ", {"event": "user_inactive"}),
+        ("EVENT:WELCOME", {"event": "WELCOME"}),
+        ("  DTMF: 1  ", {"dtmf": "1"}),
+    ):
+        evals.sessions_client.run.reset_mock()
+        evals._send_request_with_retry(
+            session_id="s1",
+            user_utterance=utterance,
+            variables={},
+            modality="audio",
+            console_logging=False,
+        )
+        call_kwargs = evals.sessions_client.run.call_args.kwargs
+        for k, v in expected_kwarg.items():
+            assert call_kwargs[k] == v
+        assert "text" not in call_kwargs
+
+
+def test_audio_lost_turn_and_event_step_symmetry() -> None:
+    ces_conv = {
+        "turns": [{"messages": []}],
+        "inputTypes": ["INPUT_TYPE_EVENT"],
+        "turnCount": 2,
+    }
+    event_row = {
+        "transcript": (
+            "User: event: welcome\nAgent: Hello\nUser: EVENT: user_inactive"
+        )
+    }
+    assert SimulationEvals._ends_unanswered(event_row) is False
+    assert SimulationEvals._lost_turn(event_row, ces_conv) is None
+
+    for spoken_turn in ("eventually I got through", "Event"):
+        spoken_row = {
+            "transcript": (
+                f"User: event: welcome\nAgent: Hello\nUser: {spoken_turn}"
+            )
+        }
+        assert SimulationEvals._ends_unanswered(spoken_row) is True
+        assert (
+            SimulationEvals._lost_turn(spoken_row, ces_conv)
+            == "caller audio never reached CES"
+        )
+
+    mixed_event = {
+        "name": "order_event_case",
+        "steps": [
+            {"static_utterance": "event: order"},
+            {"static_utterance": "event: user_inactive"},
+        ],
+    }
+    assert expected_caller_turns(mixed_event) == 1
+
+    aborted_row = {
+        "name": "order_event_case",
+        "passed": True,
+        "transcript": "User: event: order\nAgent: Welcome.",
+    }
+    assert actual_caller_turns(aborted_row) == 0
+    assert (
+        SimulationEvals._inconclusive_reason(
+            row=aborted_row,
+            declared_by_name={"order_event_case": 1},
+            expected_turns_by_name={"order_event_case": 1},
+        )
+        == "caller turns never reached agent (0 turns)"
+    )
+
+    completed_row = {
+        "name": "order_event_case",
+        "passed": True,
+        "transcript": (
+            "User: event: order\n"
+            "Agent: Welcome.\n"
+            "User: event: user_inactive\n"
+            "Agent: Still there?"
+        ),
+    }
+    assert actual_caller_turns(completed_row) == 1
+    assert (
+        SimulationEvals._inconclusive_reason(
+            row=completed_row,
+            declared_by_name={"order_event_case": 1},
+            expected_turns_by_name={"order_event_case": 1},
+        )
+        is None
+    )
