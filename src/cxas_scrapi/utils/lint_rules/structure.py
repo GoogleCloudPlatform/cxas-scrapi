@@ -21,20 +21,38 @@ not in the agent's tool list, or configs reference missing guardrails,
 toolsets, or code/schema files).
 """
 
-import json
 import re
 from pathlib import Path
 
-import yaml
-
+from cxas_scrapi.core.app_tree import (
+    extract_openapi_schema_file_ref,
+    is_file_path_ref,
+    is_flat_openapi_schema,
+    iter_category_manifests,
+    iter_flat_config_files,
+    resolve_confined_manifest_ref,
+)
+from cxas_scrapi.utils.lint_context import (
+    ToolsetValidationBehavior,
+    as_list,
+    get_toolset_tools,
+)
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
     Rule,
     Severity,
-    ToolsetValidationBehavior,
-    get_toolset_tools,
     rule,
+)
+from cxas_scrapi.utils.yaml_utils import (
+    TOOL_AND_TOOLSET_CATEGORIES,
+    load_config_dict,
+)
+
+# S020: where a flat OpenAPI schema under tools/ should move to.
+_TOOLS_SCHEMA_FIX = (
+    "Move it to a schema directory such as schemas/ and update the "
+    "referencing openApiSchema path."
 )
 
 
@@ -60,25 +78,22 @@ class AgentToolReferences(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         agent_dir = file_path.parent
-        agent_json = agent_dir / f"{agent_dir.name}.json"
-        if not agent_json.exists():
-            return []
-
-        try:
-            agent_config = json.loads(agent_json.read_text())
-        except (json.JSONDecodeError, OSError):
+        agent_config, agent_cfg_path = context.get_resource_config(
+            "agents", agent_dir
+        )
+        if agent_config is None or agent_cfg_path is None:
             return []
 
         app_root = file_path.parent.parent.parent
 
-        known_tools = (
-            set(agent_config.get("tools", [])) | context.platform_tools
-        )
+        known_tools = {
+            t for t in as_list(agent_config.get("tools")) if isinstance(t, str)
+        } | context.platform_tools
 
         bypass_prefixes = set()
 
         # Resolve toolsets and add their tools to known_tools
-        for ts_entry in agent_config.get("toolsets", []):
+        for ts_entry in as_list(agent_config.get("toolsets")):
             if isinstance(ts_entry, dict):
                 toolset_name = ts_entry.get("toolset")
                 allowed_tool_ids = ts_entry.get("toolIds") or ts_entry.get(
@@ -134,7 +149,7 @@ class AgentToolReferences(Rule):
                     fix=(
                         f"Add '{tool_name}' to"
                         " the tools list in"
-                        f" {agent_json.name},"
+                        f" {agent_cfg_path.name},"
                         " or remove the"
                         " reference from the"
                         " instruction."
@@ -178,18 +193,18 @@ class CallbackFileReferences(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        try:
-            agent_config = json.loads(content)
-        except json.JSONDecodeError:
+        agent_config = load_config_dict(file_path, content)
+        if agent_config is None:
             return []
 
         results = []
         code_paths = [
-            cb.get("pythonCode", "")
+            cb.get("pythonCode")
             for cb_type in _CALLBACK_TYPES
-            for cb in agent_config.get(cb_type, [])
+            for cb in as_list(agent_config.get(cb_type))
+            if isinstance(cb, dict)
         ]
-        for code_path in filter(None, code_paths):
+        for code_path in (p for p in code_paths if isinstance(p, str) and p):
             resolved = _resolve_path(context.app_dir, code_path)
             if not resolved.exists():
                 results.append(
@@ -221,16 +236,15 @@ class ChildAgentReferences(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        try:
-            agent_config = json.loads(content)
-        except json.JSONDecodeError:
+        agent_config = load_config_dict(file_path, content)
+        if agent_config is None:
             return []
 
         results = []
-        child_agents = agent_config.get("childAgents", [])
+        child_agents = as_list(agent_config.get("childAgents"))
         valid_agents = context.all_agent_names | context.all_agent_display_names
         for child_name in child_agents:
-            if child_name not in valid_agents:
+            if isinstance(child_name, str) and child_name not in valid_agents:
                 results.append(
                     self.make_result(
                         str(file_path),
@@ -262,9 +276,8 @@ class StrictAgentPathLayout(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         agent_name = file_path.stem
-        try:
-            agent_config = json.loads(content)
-        except json.JSONDecodeError:
+        agent_config = load_config_dict(file_path, content)
+        if agent_config is None:
             return []
 
         results = []
@@ -291,10 +304,12 @@ class StrictAgentPathLayout(Rule):
 
         # 2. Check callbacks paths
         for cb_type in _CALLBACK_TYPES:
-            callbacks = agent_config.get(cb_type, [])
+            callbacks = as_list(agent_config.get(cb_type))
             for i, cb in enumerate(callbacks):
-                code_path = cb.get("pythonCode")
-                if code_path:
+                code_path = (
+                    cb.get("pythonCode") if isinstance(cb, dict) else None
+                )
+                if isinstance(code_path, str) and code_path:
                     expected_prefix = f"agents/{agent_name}/"
                     if not code_path.startswith(expected_prefix):
                         results.append(
@@ -330,30 +345,11 @@ class StrictToolPathLayout(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        tool_name = file_path.name
-
-        yaml_path = file_path / f"{tool_name}.yaml"
-        json_path = file_path / f"{tool_name}.json"
-
-        config_data = None
-        target_path = None
-
-        if yaml_path.exists():
-            try:
-                config_data = yaml.safe_load(yaml_path.read_text())
-                target_path = yaml_path
-            except Exception:
-                return []
-        elif json_path.exists():
-            try:
-                config_data = json.loads(json_path.read_text())
-                target_path = json_path
-            except Exception:
-                return []
-        else:
-            return []
-
-        if not config_data:
+        tool_name = file_path.name if file_path.is_dir() else file_path.stem
+        config_data, target_path = context.get_resource_config(
+            "tools", file_path
+        )
+        if not config_data or target_path is None:
             return []
 
         results = []
@@ -443,22 +439,6 @@ _SINGLETON_GUARDRAIL_TYPES = {
 }
 
 
-def _load_guardrail_config(guardrail_dir: Path) -> dict | None:
-    """Load ``<name>.yaml`` or ``<name>.json`` from a guardrail directory."""
-    for file_name, loader in (
-        (f"{guardrail_dir.name}.yaml", yaml.safe_load),
-        (f"{guardrail_dir.name}.json", json.loads),
-    ):
-        config_path = guardrail_dir / file_name
-        if config_path.exists():
-            try:
-                data = loader(config_path.read_text())
-            except Exception:
-                return None
-            return data if isinstance(data, dict) else None
-    return None
-
-
 @rule("structure")
 class SingletonGuardrailTypes(Rule):
     """At most one guardrail of each singleton type exists per app.
@@ -482,21 +462,24 @@ class SingletonGuardrailTypes(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         guardrail_dir = file_path if file_path.is_dir() else file_path.parent
-        config = _load_guardrail_config(guardrail_dir)
+        config, _ = context.get_resource_config("guardrails", guardrail_dir)
         if config is None:
             return []
 
+        manifests = context.get_category_manifests("guardrails", guardrail_dir)
         results = []
         for type_name, keys in _SINGLETON_GUARDRAIL_TYPES.items():
             if not any(k in config for k in keys):
                 continue
-            duplicates = []
-            for sibling in sorted(guardrail_dir.parent.iterdir()):
-                if not sibling.is_dir() or sibling.name == guardrail_dir.name:
-                    continue
-                sibling_config = _load_guardrail_config(sibling)
-                if sibling_config and any(k in sibling_config for k in keys):
-                    duplicates.append(sibling.name)
+            duplicates = [
+                name
+                for name, (_cfg_path, sibling_config) in sorted(
+                    manifests.items()
+                )
+                if name != guardrail_dir.name
+                and sibling_config
+                and any(k in sibling_config for k in keys)
+            ]
             if duplicates:
                 results.append(
                     self.make_result(
@@ -516,92 +499,6 @@ class SingletonGuardrailTypes(Rule):
         return results
 
 
-def _find_app_root_for_path(file_path: Path, context: LintContext) -> Path:
-    """Resolve the app root directory from context or file_path hierarchy."""
-    if context.app_root and context.app_root.exists():
-        return context.app_root
-    if (context.app_dir / "app.json").exists() or (
-        context.app_dir / "app.yaml"
-    ).exists():
-        return context.app_dir
-    if file_path.name in ("app.json", "app.yaml"):
-        return file_path.parent
-    if file_path.parent.parent.name in (
-        "agents",
-        "tools",
-        "toolsets",
-        "guardrails",
-    ):
-        return file_path.parent.parent.parent
-    if file_path.parent.name in ("agents", "tools", "toolsets", "guardrails"):
-        return file_path.parent.parent
-    return context.app_dir
-
-
-def _load_resource_dir_config(
-    resource_dir: Path,
-) -> tuple[dict | None, Path | None]:
-    """Load ``<name>.yaml`` or ``<name>.json`` from a resource directory."""
-    name = resource_dir.name
-    yaml_path = resource_dir / f"{name}.yaml"
-    json_path = resource_dir / f"{name}.json"
-    if yaml_path.exists():
-        try:
-            data = yaml.safe_load(yaml_path.read_text())
-            return (data if isinstance(data, dict) else None), yaml_path
-        except Exception:
-            return None, yaml_path
-    if json_path.exists():
-        try:
-            data = json.loads(json_path.read_text())
-            return (data if isinstance(data, dict) else None), json_path
-        except Exception:
-            return None, json_path
-    return None, None
-
-
-def _add_config_identifiers(cfg: dict | None, known: set[str]) -> None:
-    """Add ``displayName`` and ``name`` (plus last segment) from ``cfg``."""
-    if not isinstance(cfg, dict):
-        return
-    disp = cfg.get("displayName") or cfg.get("display_name")
-    if isinstance(disp, str) and disp:
-        known.add(disp)
-    cfg_name = cfg.get("name")
-    if isinstance(cfg_name, str) and cfg_name:
-        known.add(cfg_name)
-        known.add(cfg_name.rsplit("/", 1)[-1])
-
-
-def _collect_known_resource_names(app_root: Path, subdir: str) -> set[str]:
-    """Collect valid resource identifiers (dir, stem, displayName, name)."""
-    parent = app_root / subdir
-    if not parent.exists() or not parent.is_dir():
-        return set()
-    known: set[str] = set()
-    for entry in parent.iterdir():
-        if entry.name.startswith("."):
-            continue
-        if entry.is_dir():
-            known.add(entry.name)
-            known.add(entry.name.replace("_", " "))
-            cfg, _ = _load_resource_dir_config(entry)
-            _add_config_identifiers(cfg, known)
-        elif entry.is_file() and entry.suffix in (".json", ".yaml", ".yml"):
-            known.add(entry.stem)
-            known.add(entry.stem.replace("_", " "))
-            try:
-                cfg = (
-                    json.loads(entry.read_text())
-                    if entry.suffix == ".json"
-                    else yaml.safe_load(entry.read_text())
-                )
-            except Exception:
-                cfg = None
-            _add_config_identifiers(cfg, known)
-    return known
-
-
 def _is_missing_local_resource(ref: str, subdir: str, known: set[str]) -> bool:
     """Return True if ``ref`` is a local reference missing from ``known``."""
     if ref in known:
@@ -615,30 +512,15 @@ def _is_missing_local_resource(ref: str, subdir: str, known: set[str]) -> bool:
     return "/" not in ref
 
 
-def _is_file_path_ref(val: object) -> bool:
-    """Return True if val looks like a relative file path reference."""
-    return (
-        isinstance(val, str)
-        and bool(val.strip())
-        and "://" not in val
-        and "\n" not in val
-        and not any(c.isspace() for c in val)
-        and val.endswith((".txt", ".py", ".yaml", ".yml", ".json"))
-    )
-
-
-def _referenced_file_exists(
-    rel_path: str,
-    resource_dir: Path,
-    app_root: Path,
-    context: LintContext,
-) -> bool:
-    """Check if an app-relative file path exists on disk under ``app_root``."""
-    del resource_dir, context
-    p = Path(rel_path)
-    if p.is_absolute() or ".." in p.parts:
+def _manifest_ref_exists(app_root: Path, ref: str, manifest_dir: Path) -> bool:
+    """Return True if ``ref`` resolves to a file confined in ``app_root``."""
+    try:
+        return (
+            resolve_confined_manifest_ref(app_root, ref, manifest_dir)
+            is not None
+        )
+    except ValueError:
         return False
-    return (app_root / p).is_file()
 
 
 @rule("structure")
@@ -656,22 +538,15 @@ class AppResourceReferences(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        try:
-            app_config = (
-                json.loads(content)
-                if file_path.suffix == ".json"
-                else yaml.safe_load(content)
-            )
-        except Exception:
-            return []
-        if not isinstance(app_config, dict):
+        app_config = load_config_dict(file_path, content)
+        if app_config is None:
             return []
 
-        app_root = _find_app_root_for_path(file_path, context)
-        known_guardrails = _collect_known_resource_names(app_root, "guardrails")
+        app_root = context.resolve_app_root(file_path) or context.app_dir
+        known_guardrails = context.known_resource_names("guardrails", file_path)
         results: list[LintResult] = []
 
-        for gr in app_config.get("guardrails") or []:
+        for gr in as_list(app_config.get("guardrails")):
             if isinstance(gr, str) and _is_missing_local_resource(
                 gr, "guardrails", known_guardrails
             ):
@@ -693,8 +568,8 @@ class AppResourceReferences(Rule):
         global_inst = app_config.get("globalInstruction") or app_config.get(
             "global_instruction"
         )
-        if _is_file_path_ref(global_inst) and not _referenced_file_exists(
-            global_inst, file_path.parent, app_root, context
+        if is_file_path_ref(global_inst) and not _manifest_ref_exists(
+            app_root, global_inst, file_path.parent
         ):
             results.append(
                 self.make_result(
@@ -713,9 +588,6 @@ class AppResourceReferences(Rule):
         return results
 
 
-AppGuardrailReferences = AppResourceReferences
-
-
 @rule("structure")
 class AgentResourceReferences(Rule):
     """Agent config references missing guardrails, toolsets, or instruction."""
@@ -732,19 +604,16 @@ class AgentResourceReferences(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        try:
-            agent_config = json.loads(content)
-        except json.JSONDecodeError:
-            return []
-        if not isinstance(agent_config, dict):
+        agent_config = load_config_dict(file_path, content)
+        if agent_config is None:
             return []
 
-        app_root = _find_app_root_for_path(file_path, context)
-        known_guardrails = _collect_known_resource_names(app_root, "guardrails")
-        known_toolsets = _collect_known_resource_names(app_root, "toolsets")
+        app_root = context.resolve_app_root(file_path) or context.app_dir
+        known_guardrails = context.known_resource_names("guardrails", file_path)
+        known_toolsets = context.known_resource_names("toolsets", file_path)
         results: list[LintResult] = []
 
-        for gr in agent_config.get("guardrails") or []:
+        for gr in as_list(agent_config.get("guardrails")):
             if isinstance(gr, str) and _is_missing_local_resource(
                 gr, "guardrails", known_guardrails
             ):
@@ -763,7 +632,7 @@ class AgentResourceReferences(Rule):
                     )
                 )
 
-        for ts_entry in agent_config.get("toolsets") or []:
+        for ts_entry in as_list(agent_config.get("toolsets")):
             ts_name = (
                 ts_entry.get("toolset")
                 if isinstance(ts_entry, dict)
@@ -792,8 +661,8 @@ class AgentResourceReferences(Rule):
                 )
 
         instruction_path = agent_config.get("instruction")
-        if _is_file_path_ref(instruction_path) and not _referenced_file_exists(
-            instruction_path, file_path.parent, app_root, context
+        if is_file_path_ref(instruction_path) and not _manifest_ref_exists(
+            app_root, instruction_path, file_path.parent
         ):
             results.append(
                 self.make_result(
@@ -829,11 +698,13 @@ class ToolFileReferences(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         tool_dir = file_path if file_path.is_dir() else file_path.parent
-        config_data, target_path = _load_resource_dir_config(tool_dir)
+        config_data, target_path = context.get_resource_config(
+            "tools", file_path
+        )
         if not config_data or not target_path:
             return []
 
-        app_root = _find_app_root_for_path(tool_dir, context)
+        app_root = context.resolve_app_root(tool_dir) or context.app_dir
         results: list[LintResult] = []
 
         py_fn = config_data.get("pythonFunction") or config_data.get(
@@ -841,9 +712,9 @@ class ToolFileReferences(Rule):
         )
         if isinstance(py_fn, dict):
             code_path = py_fn.get("pythonCode") or py_fn.get("python_code")
-            if _is_file_path_ref(code_path) and not _referenced_file_exists(
-                code_path, tool_dir, app_root, context
-            ):
+            if is_file_path_ref(
+                code_path, is_code=True
+            ) and not _manifest_ref_exists(app_root, code_path, tool_dir):
                 results.append(
                     self.make_result(
                         str(target_path),
@@ -865,8 +736,8 @@ class ToolFileReferences(Rule):
             schema_path = oa_tool.get("openApiSchema") or oa_tool.get(
                 "open_api_schema"
             )
-            if _is_file_path_ref(schema_path) and not _referenced_file_exists(
-                schema_path, tool_dir, app_root, context
+            if is_file_path_ref(schema_path) and not _manifest_ref_exists(
+                app_root, schema_path, tool_dir
             ):
                 results.append(
                     self.make_result(
@@ -903,7 +774,9 @@ class ToolsetFileReferences(Rule):
     ) -> list[LintResult]:
         toolset_dir = file_path if file_path.is_dir() else file_path.parent
         toolset_name = toolset_dir.name
-        config_data, target_path = _load_resource_dir_config(toolset_dir)
+        config_data, target_path = context.get_resource_config(
+            "toolsets", toolset_dir
+        )
         if not config_data or not target_path:
             return []
 
@@ -916,10 +789,10 @@ class ToolsetFileReferences(Rule):
         schema_path = oa_toolset.get("openApiSchema") or oa_toolset.get(
             "open_api_schema"
         )
-        if not _is_file_path_ref(schema_path):
+        if not is_file_path_ref(schema_path):
             return []
 
-        app_root = _find_app_root_for_path(toolset_dir, context)
+        app_root = context.resolve_app_root(toolset_dir) or context.app_dir
         results: list[LintResult] = []
 
         expected_prefix = f"toolsets/{toolset_name}/"
@@ -939,9 +812,7 @@ class ToolsetFileReferences(Rule):
                 )
             )
 
-        if not _referenced_file_exists(
-            schema_path, toolset_dir, app_root, context
-        ):
+        if not _manifest_ref_exists(app_root, schema_path, toolset_dir):
             results.append(
                 self.make_result(
                     str(target_path),
@@ -957,3 +828,68 @@ class ToolsetFileReferences(Rule):
             )
 
         return results
+
+
+def _toolsets_referencing(app_root: Path, schema: Path) -> list[str]:
+    """Names of directory-form toolsets whose openApiSchema is ``schema``."""
+    names: list[str] = []
+    for name, mpath in iter_category_manifests(app_root, "toolsets"):
+        if mpath.parent == app_root / "toolsets":
+            continue
+        data = load_config_dict(mpath)
+        ref = extract_openapi_schema_file_ref(data) if data else None
+        if not ref:
+            continue
+        try:
+            target = resolve_confined_manifest_ref(app_root, ref, mpath.parent)
+        except ValueError:
+            continue
+        if target is not None and target == schema.resolve():
+            names.append(name)
+    return names
+
+
+def _schema_placement_fix(subdir: str, app_root: Path, schema: Path) -> str:
+    if subdir == "tools":
+        return _TOOLS_SCHEMA_FIX
+    dirs = ", ".join(
+        f"toolsets/{n}/" for n in _toolsets_referencing(app_root, schema)
+    )
+    return (
+        "Move it into the referencing toolset's directory "
+        f"({dirs or 'toolsets/<toolset_name>/'}) and update the "
+        "openApiSchema path."
+    )
+
+
+@rule("structure")
+class OpenApiSchemaInResourceDir(Rule):
+    """OpenAPI schema files must not sit directly under tools/ or toolsets/."""
+
+    id = "S020"
+    name = "openapi-schema-in-resource-dir"
+    description = (
+        "OpenAPI/Swagger schema documents must not sit directly under tools/ "
+        "or toolsets/ (tools: schemas/; toolsets: toolsets/<toolset_name>/)"
+    )
+    default_severity = Severity.ERROR
+    target = "app_config"
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        app_root = context.resolve_app_root(file_path) or file_path.parent
+        return [
+            self.make_result(
+                str(schema),
+                (
+                    f"'{schema.relative_to(app_root).as_posix()}' is an "
+                    f"OpenAPI schema placed in the {subdir}/ resource "
+                    "directory, so it is not a resource."
+                ),
+                fix=_schema_placement_fix(subdir, app_root, schema),
+            )
+            for subdir in TOOL_AND_TOOLSET_CATEGORIES
+            for schema in iter_flat_config_files(app_root / subdir)
+            if is_flat_openapi_schema(schema, app_root / subdir)
+        ]

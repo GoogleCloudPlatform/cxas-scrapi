@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any
 from cxas_scrapi.build.config_io import read_config_data
 from cxas_scrapi.build.context import ENV_JSON_FILENAME
 from cxas_scrapi.build.manifests import BuildChannel
-from cxas_scrapi.build.resource_identity import DISPLAY_NAME_KEYS
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import (
     TOOL_NAME_CONTAINERS,
@@ -43,7 +42,7 @@ from cxas_scrapi.core.app_tree import (
 from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES, DISPLAY_NAME_KEYS
 
 if TYPE_CHECKING:
     from collections.abc import Callable

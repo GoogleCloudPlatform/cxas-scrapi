@@ -176,6 +176,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | C012 | `after-model-unreturned-response` | Error | `after_model_callback` mutates or constructs `LlmResponse` without returning it |
     | C018 | `callback-llm-response-traps` | Error | Catches `Part.from_text(partial=...)`, `Part.from_end_session(session_escalated=...)`, `partial=True` hazards, and empty `parts=[]` |
     | C019 | `sandbox-typing-and-imports` | Error | Unimported `typing` annotations, blocked sandbox HTTP/process imports, or `ThreadPoolExecutor` + `tools.*` (callbacks and tools) |
+    | C025 | `shared-python-bundle-integrity` | Error | Validates `python_lib/` syntax and CXAS bundle blocks in entrypoints (experimental; requires `CXAS_EXPERIMENTAL_PROFILES=1`) |
 
     ---
 
@@ -250,6 +251,16 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     Invalid Python syntax means the callback file can't be loaded. The platform silently fails to register callbacks with syntax errors.
 
     *Fix:* Fix the syntax error. Run `python -m py_compile python_code.py` locally to check.
+
+    ---
+
+    **C025 — shared-python-bundle-integrity** *(experimental; requires `CXAS_EXPERIMENTAL_PROFILES=1`)*
+
+    Validates shared Python modules under `python_lib/` for UTF-8 readability and compile-time syntax, and checks every callback/guardrail/tool entrypoint that imports `python_lib.*` at runtime (excluding `if TYPE_CHECKING:` blocks and `try: ... except ImportError:` imports) against its `# >>> CXAS BUNDLE` block written by `cxas build`.
+
+    *Triggers:* Syntax/UTF-8 error or symlink in `python_lib/`, unbalanced or malformed bundle markers, a `python_lib` module the entrypoint needs (directly, via `from python_lib import <submodule>`, or transitively through a bundled module) that is missing from the bundle block, or a `python_lib.*` import with neither a bundle block nor a local `python_lib/` (`Error`); an unbundled `python_lib.*` import when local `python_lib/` exists, or a bundle whose module set or embedded sources differ from what `cxas build` would emit from `python_lib/` (`Warning`, re-run `cxas build`). The required module set is computed with the same import resolver `cxas build` uses.
+
+    *Fix:* Fix syntax errors or run `cxas build` before deploying to CES.
 
 === "T — Tools"
 
@@ -455,6 +466,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | S011 | `agent-resource-references` | Error | Agent JSON references guardrails, toolsets, or `instruction` files that don't exist |
     | S012 | `tool-file-references` | Error | Tool JSON references `pythonCode` or `openApiSchema` files that don't exist |
     | S013 | `toolset-file-references` | Error | Toolset JSON references `openApiSchema` files that don't exist |
+    | S020 | `openapi-schema-in-resource-dir` | Error | OpenAPI schema file placed directly under `tools/` or `toolsets/` instead of a schema directory |
 
     These rules are similar to I009 and I013 but operate at a higher level, cross-referencing the agent JSON config against the local file system.
 
@@ -478,7 +490,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **S011 — agent-resource-references**
 
-    Validates that every guardrail in `<agent>.json` `guardrails`, every toolset in `<agent>.json` `toolsets`, and any explicit `instruction` file path in `<agent>.json` exist on disk.
+    Validates that every guardrail in `<agent>.json` `guardrails`, every toolset in `<agent>.json` `toolsets`, and any explicit `instruction` file path in `<agent>.json` exist on disk. Like `cxas push`/`cxas build`, the `instruction` path is resolved app-root-first and then relative to the agent's own directory (so `instruction.txt` next to `<agent>.json` is accepted).
 
     ---
 
@@ -491,6 +503,16 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     **S013 — toolset-file-references**
 
     Validates that `openApiToolset.openApiSchema` file paths in `<toolset>.json` exist on disk when non-inline paths are specified.
+
+    ---
+
+    **S020 — openapi-schema-in-resource-dir**
+
+    A file directly under `tools/` or `toolsets/` is an OpenAPI/Swagger schema (its top level has `openapi` or `swagger` and no tool/toolset keys such as `displayName` or `openApiTool`). A schema in a resource directory is not a resource: `cxas push`, `cxas package`, `cxas lint`, and `cxas build` treat it only as a schema referenced by a tool or toolset.
+
+    *Triggers:* A flat `.json`/`.yaml`/`.yml` file in `tools/` or `toolsets/` (not in a resource subdirectory) that parses as an OpenAPI/Swagger document.
+
+    *Fix:* For `tools/`, move the file to a schema directory such as `schemas/`; for `toolsets/`, move it into the referencing toolset's directory (`toolsets/<toolset_name>/`, as S013 requires). Then update the referencing `openApiSchema` path.
 
 === "V — Schema"
 

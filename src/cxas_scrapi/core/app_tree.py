@@ -24,12 +24,10 @@ from __future__ import annotations
 import ast
 import contextlib
 import errno
-import json
 import posixpath
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import yaml
 from google.cloud.ces_v1beta import types as ces_types
 
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
@@ -40,17 +38,24 @@ from cxas_scrapi.utils.yaml_utils import (
     TOOL_NAME_CONTAINERS,
     ConfinedPathError,
     iter_category_manifests,
-    load_config_text,
+    load_config_dict,
     resolve_confined_path,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 __all__ = [
     "TOOL_NAME_CONTAINERS",
     "extract_manifest_file_refs",
+    "extract_openapi_schema_file_ref",
+    "is_file_path_ref",
+    "is_flat_openapi_schema",
     "is_hidden_app_rel_path",
     "is_openapi_schema_document",
     "is_openapi_schema_file",
     "iter_category_manifests",
+    "iter_flat_config_files",
     "load_manifest_mapping",
     "parse_openapi_schema_file_ref",
     "resolve_app_dir",
@@ -60,13 +65,6 @@ __all__ = [
     "resolve_strict_path",
     "resolve_visible_manifest_ref",
 ]
-
-_CONFIG_IO_ERRORS = (
-    OSError,
-    UnicodeDecodeError,
-    json.JSONDecodeError,
-    yaml.YAMLError,
-)
 
 # Top-level keys of an OpenAPI/Swagger document.
 _OPENAPI_DOCUMENT_KEYS: tuple[str, ...] = ("openapi", "swagger")
@@ -245,7 +243,7 @@ def _extract_openapi_from_section(oa: dict[str, Any]) -> str | None:
     return None
 
 
-def _extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
+def extract_openapi_schema_file_ref(data: dict[str, Any]) -> str | None:
     """Extract a file-path OpenAPI schema ref from a tool/toolset mapping."""
     for oa_key in _OPENAPI_SECTIONS:
         oa = data.get(oa_key)
@@ -297,7 +295,8 @@ def _is_inline_python_statement(code: str) -> bool:
             return True
 
 
-def _is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
+def is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
+    """Return True if ``value`` looks like a manifest file path reference."""
     cleaned = parse_openapi_schema_file_ref(value)
     if cleaned is None or cleaned != value:
         return False
@@ -312,20 +311,20 @@ def _callback_python_code(cb: Any) -> tuple[str, str, bool] | None:
     if not isinstance(cb, dict):
         return None
     code = cb.get("pythonCode") or cb.get("python_code")
-    if not _is_file_path_ref(code, is_code=True):
+    if not is_file_path_ref(code, is_code=True):
         return None
     return (code, "pythonCode file", not _is_inline_python_statement(code))
 
 
 def _extract_app_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
     val = data.get("globalInstruction") or data.get("global_instruction")
-    return [(val, "file", False)] if _is_file_path_ref(val) else []
+    return [(val, "file", False)] if is_file_path_ref(val) else []
 
 
 def _extract_agent_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
     refs: list[tuple[str, str, bool]] = []
     inst = data.get("instruction")
-    if _is_file_path_ref(inst):
+    if is_file_path_ref(inst):
         refs.append((inst, "file", False))
     for cb_key in _CALLBACK_LIST_KEYS:
         cb_list = data.get(cb_key)
@@ -354,7 +353,7 @@ def _extract_guardrail_refs(
 
 def _extract_tool_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
     refs: list[tuple[str, str, bool]] = []
-    openapi_ref = _extract_openapi_schema_file_ref(data)
+    openapi_ref = extract_openapi_schema_file_ref(data)
     if openapi_ref is not None:
         refs.append((openapi_ref, "OpenAPI schema", True))
     py_fn = data.get("pythonFunction") or data.get("python_function")
@@ -364,7 +363,7 @@ def _extract_tool_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
 
 
 def _extract_toolset_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
-    openapi_ref = _extract_openapi_schema_file_ref(data)
+    openapi_ref = extract_openapi_schema_file_ref(data)
     return (
         [(openapi_ref, "OpenAPI schema", True)]
         if openapi_ref is not None
@@ -404,15 +403,38 @@ def is_openapi_schema_document(data: Any) -> bool:
     )
 
 
+def is_flat_openapi_schema(cfg_path: Path, category_dir: Path) -> bool:
+    """True for an OpenAPI document sitting directly in ``category_dir``.
+
+    Such ``tools/x.yaml`` / ``toolsets/x.yaml`` files are referenced schemas
+    (``openApiSchema: ...``), not resources.
+    """
+    return cfg_path.parent == category_dir and is_openapi_schema_file(cfg_path)
+
+
+def iter_flat_config_files(category_dir: Path) -> Iterator[Path]:
+    """Yield sorted non-hidden JSON/YAML files directly in ``category_dir``.
+
+    Callers decide whether a file is a flat resource manifest or a referenced
+    OpenAPI schema via :func:`is_flat_openapi_schema`.
+    """
+    if not category_dir.is_dir():
+        return
+    for entry in sorted(category_dir.iterdir()):
+        if (
+            not entry.name.startswith(".")
+            and entry.is_file()
+            and entry.suffix.lower() in CONFIG_EXTENSIONS
+            and entry.stem
+        ):
+            yield entry
+
+
 def is_openapi_schema_file(path: Path) -> bool:
     """``is_openapi_schema_document`` for a file; unreadable or unparsable
     files are not treated as schema documents.
     """
-    try:
-        data = load_config_text(path, path.read_text(encoding="utf-8"))
-    except _CONFIG_IO_ERRORS:
-        return False
-    return is_openapi_schema_document(data)
+    return is_openapi_schema_document(load_config_dict(path))
 
 
 def is_hidden_app_rel_path(rel: Path) -> bool:
@@ -502,16 +524,10 @@ def resolve_app_root_entry(
 
 
 def load_manifest_mapping(path: Path) -> dict[str, Any] | None:
-    """Load a YAML 1.2 / JSON manifest file as a dict, or None if unreadable."""
+    """Load a manifest as a dict; ``None`` for non-config suffixes too."""
     if path.suffix.lower() not in CONFIG_EXTENSIONS:
         return None
-    try:
-        # Read-only inspection uses YAML 1.2 boolean rules so unquoted values
-        # like `openApiSchema: NO` are discovered as strings, not `False`.
-        data = load_config_text(path, path.read_text(encoding="utf-8"))
-    except _CONFIG_IO_ERRORS:
-        return None
-    return data if isinstance(data, dict) else None
+    return load_config_dict(path)
 
 
 def resolve_strict_path(

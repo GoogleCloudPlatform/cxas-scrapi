@@ -23,6 +23,8 @@ from typing import Any
 import yaml
 
 from cxas_scrapi.utils.yaml_utils import (
+    DISPLAY_NAME_KEYS,
+    TOOL_AND_TOOLSET_CATEGORIES,
     TOOL_NAME_CONTAINERS,
     YAML_EXTENSIONS,
     iter_category_manifests,
@@ -526,8 +528,6 @@ def preserve_env_var_placeholders_on_pull(
     return preserved
 
 
-_TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
-
 _EXACT_PATH_VALIDATORS: dict[tuple[str, ...], tuple[re.Pattern[str], str]] = {
     ("connector_toolset", "connection"): (
         CONNECTION_NAME_RE,
@@ -695,7 +695,7 @@ def _get_resource_candidate_keys(
 ) -> tuple[str, tuple[str, ...]]:
     """Return ``(label, ordered_candidate_env_keys)`` for a tool or toolset."""
     keys: list[str] = []
-    for key_name in ("displayName", "display_name"):
+    for key_name in DISPLAY_NAME_KEYS:
         val = data.get(key_name)
         if isinstance(val, str) and val.strip() and val.strip() not in keys:
             keys.append(val.strip())
@@ -863,7 +863,7 @@ def collect_tool_and_toolset_env_var_placeholders(
     descriptors = _get_proto_descriptors()
     found: list[ResourceEnvPlaceholder] = []
 
-    for category in _TOOL_AND_TOOLSET_CATEGORIES:
+    for category in TOOL_AND_TOOLSET_CATEGORIES:
         cat_desc = descriptors.get(category)
         for entry, mpath in iter_category_manifests(root, category):
             if manifests is not None and mpath not in manifests:

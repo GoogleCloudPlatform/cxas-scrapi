@@ -21,11 +21,9 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
-import sys
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
@@ -65,6 +63,10 @@ from cxas_scrapi.utils.yaml_utils import (
     Yaml12SafeLoader,
 )
 from tests.cxas_scrapi import build_fixtures as _bf
+from tests.cxas_scrapi.cli.cli_helpers import run_cxas_cli
+
+if TYPE_CHECKING:
+    import subprocess
 
 _API_TPL = _bf.API_TEMPLATE
 _WS, _ws = _bf.BuildWorkspace, _bf.make_build_workspace
@@ -1520,18 +1522,7 @@ def test_yaml_escaped_placeholder_delimiters(
 
 
 def _run_build_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
-    repo_root = Path(__file__).resolve().parents[3]
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = str(repo_root / "src")
-    env["CXAS_EXPERIMENTAL_PROFILES"] = "1"
-    return subprocess.run(
-        [sys.executable, "-m", "cxas_scrapi.cli.main", *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
+    return run_cxas_cli(args, env={"CXAS_EXPERIMENTAL_PROFILES": "1"})
 
 
 PYTHON_LIB_BRAND_NAME = "Brand X"
