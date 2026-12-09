@@ -25,6 +25,11 @@ from typing import TYPE_CHECKING, Any
 from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import GoogleAuthError
 
+from cxas_scrapi.cli.app_lock import (
+    require_archive_lock_policy,
+    restore_push_lock,
+    unlock_live_app_for_import,
+)
 from cxas_scrapi.cli.archive_verify import load_verified_archive
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import ArtifactDescriptor
@@ -67,6 +72,7 @@ class PreparedArchivePush:
     deployment: str | None
     create_version: bool
     app_version: str | None = None
+    desired_lock: bool | None = None
 
     @property
     def effective_app_version(self) -> str | None:
@@ -307,16 +313,21 @@ def validate_push_flags(args: argparse.Namespace) -> None:
     has_archive = getattr(args, "archive", None) is not None
     has_deployment = getattr(args, "deployment", None) is not None
     has_app_version = getattr(args, "app_version", None) is not None
-    has_archive_opt = any((has_archive, has_deployment, has_app_version))
+    has_governed_lock = bool(getattr(args, "governed_lock", False))
+    has_archive_opt = any(
+        (has_archive, has_deployment, has_app_version, has_governed_lock)
+    )
     if getattr(args, "patch", False) and has_archive_opt:
         raise ValueError(
-            "--patch cannot be combined with --archive, --deployment, or "
-            "--app-version."
+            "--patch cannot be combined with --archive, --deployment, "
+            "--app-version, or --governed-lock."
         )
     if has_deployment and not has_archive:
         raise ValueError("--deployment requires --archive.")
     if has_app_version and not has_archive:
         raise ValueError("--app-version requires --archive.")
+    if has_governed_lock and not has_archive:
+        raise ValueError("--governed-lock requires --archive.")
     if has_archive:
         _validate_archive_flag_combinations(
             args, has_deployment=has_deployment, has_app_version=has_app_version
@@ -367,11 +378,17 @@ def prepare_archive_push(
         deployment = _normalize_deployment_arg(deployment)
         if not create_version and normalized_app_version is None:
             _validate_pinnable_app_version(verified.descriptor.app_version)
+    desired_lock = (
+        require_archive_lock_policy(verified.app_content)
+        if getattr(args, "governed_lock", False)
+        else None
+    )
     return PreparedArchivePush(
         verified=verified,
         deployment=deployment,
         create_version=create_version,
         app_version=normalized_app_version,
+        desired_lock=desired_lock,
     )
 
 
@@ -551,16 +568,32 @@ def push_archive(
             f"channel={member.channel}, env={member.environment} "
             f"(target: {target_app_name or display_name})"
         )
-    app_name = upload_app_bytes(
-        apps_client,
-        prepared.verified.app_content,
-        target_app_name=target_app_name,
-        identifier=identifier,
-        display_name=display_name,
-        overwrite=bool(args and getattr(args, "overwrite", False)),
-    )
-    if prepared.create_version or prepared.deployment is not None:
-        _finalize_archive_push(
-            apps_client, app_name or target_app_name, prepared, args
+    desired_lock = prepared.desired_lock
+    relock_target: str | None = None
+    try:
+        if desired_lock is not None:
+            relock_target = unlock_live_app_for_import(
+                apps_client, target_app_name, desired_lock
+            )
+        app_name = upload_app_bytes(
+            apps_client,
+            prepared.verified.app_content,
+            target_app_name=target_app_name,
+            identifier=identifier,
+            display_name=display_name,
+            overwrite=bool(args and getattr(args, "overwrite", False)),
         )
-    return app_name
+        if app_name and desired_lock is not None:
+            relock_target = app_name if desired_lock else None
+        if prepared.create_version or prepared.deployment is not None:
+            _finalize_archive_push(
+                apps_client, app_name or target_app_name, prepared, args
+            )
+        relock_target = None
+        if desired_lock and app_name:
+            print(f"Locking app {app_name} (locked=true)...")
+            apps_client.update_app(app_name, locked=True)
+            print(f"App {app_name} is locked.")
+        return app_name
+    finally:
+        restore_push_lock(apps_client, relock_target)

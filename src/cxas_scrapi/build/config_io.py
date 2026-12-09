@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Strict JSON / YAML 1.2 config readers used by the build engine."""
+"""Strict JSON / YAML 1.2 config I/O helpers used by the build engine."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 import yaml
 
 from cxas_scrapi.build.tokens import BuildError
-from cxas_scrapi.utils.yaml_utils import load_yaml_12
+from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS, load_yaml_12
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -32,6 +32,7 @@ __all__ = [
     "read_json_strict",
     "read_json_text",
     "read_yaml_text",
+    "write_config_data",
 ]
 
 
@@ -85,3 +86,31 @@ def read_config_data(path: Path) -> Any:
     except (OSError, UnicodeDecodeError) as exc:
         raise BuildError(f"{path}: invalid YAML: {exc}") from exc
     return read_yaml_text(path, text)
+
+
+def write_config_data(
+    path: Path, data: Any, *, is_yaml: bool | None = None
+) -> None:
+    """Write ``data`` as YAML (for ``.yaml``/``.yml``) or strict UTF-8 JSON."""
+    use_yaml = (
+        is_yaml
+        if is_yaml is not None
+        else path.suffix.lower() in YAML_EXTENSIONS
+    )
+    if use_yaml:
+        try:
+            payload = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+        except (TypeError, yaml.YAMLError) as exc:
+            raise BuildError(f"{path}: cannot serialize YAML: {exc}") from exc
+    else:
+        try:
+            payload = (
+                json.dumps(data, indent=2, allow_nan=False, ensure_ascii=False)
+                + "\n"
+            )
+        except (TypeError, ValueError) as exc:
+            raise BuildError(f"{path}: cannot serialize JSON: {exc}") from exc
+    try:
+        path.write_text(payload, encoding="utf-8")
+    except OSError as exc:
+        raise BuildError(f"{path}: cannot write config: {exc}") from exc

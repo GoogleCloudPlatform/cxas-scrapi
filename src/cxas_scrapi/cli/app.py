@@ -27,6 +27,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from cxas_scrapi.cli.app_lock import CES_CALL_ERRORS
 from cxas_scrapi.cli.archive_push import (
     ARCHIVE_PUSH_ERRORS,
     create_pushed_version,
@@ -753,6 +754,29 @@ def apps_get(args: argparse.Namespace) -> None:
     except Exception as e:
         print(f"Failed to get app details: {e}")
         sys.exit(1)
+
+
+def _set_app_lock(args: argparse.Namespace, *, locked: bool) -> None:
+    """Set CES ``App.locked`` to ``locked`` via ``UpdateApp``."""
+    verb = "lock" if locked else "unlock"
+    past = "Locked" if locked else "Unlocked"
+    try:
+        apps_client, app_name, _ = _resolve_app_args(args.app, args)
+        apps_client.update_app(app_name=app_name, locked=locked)
+    except CES_CALL_ERRORS as exc:
+        print(f"Failed to {verb} app '{args.app}': {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"{past} app {app_name} (locked={str(locked).lower()}).")
+
+
+def apps_lock(args: argparse.Namespace) -> None:
+    """Handles the 'apps lock' command."""
+    _set_app_lock(args, locked=True)
+
+
+def apps_unlock(args: argparse.Namespace) -> None:
+    """Handles the 'apps unlock' command."""
+    _set_app_lock(args, locked=False)
 
 
 def _configure_lint_profile_context(

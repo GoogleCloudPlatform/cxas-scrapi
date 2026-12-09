@@ -53,6 +53,7 @@ _EXPERIMENTAL_TOKENS: tuple[str, ...] = (
     "--archive",
     "--deployment",
     "--app-version",
+    "--governed-lock",
     ENV_EXPERIMENTAL_PROFILES,
 )
 _EXPERIMENTAL_COMMANDS: tuple[str, ...] = ("build", "package")
@@ -98,7 +99,7 @@ def test_flag_off_root_help_omits_experimental_surface_and_build_imports(
 
 @pytest.mark.parametrize(
     "subcommand",
-    ["push", "pull", "init", "lint"],
+    ["push", "pull", "init", "lint", "apps"],
 )
 def test_flag_off_subcommand_help_omits_experimental_surface_and_build_imports(
     monkeypatch: pytest.MonkeyPatch,
@@ -172,6 +173,7 @@ def test_flag_off_experimental_commands_emit_opt_in_hint(
             ["--app-version", "projects/p/locations/us/apps/a/versions/v1"],
             id="app_version",
         ),
+        pytest.param(["--governed-lock"], id="governed_lock"),
     ],
 )
 def test_flag_off_push_rejects_experimental_flags(
