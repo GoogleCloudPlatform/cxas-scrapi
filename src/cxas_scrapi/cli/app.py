@@ -755,6 +755,55 @@ def apps_get(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _configure_lint_profile_context(
+    context: Any,
+    args: argparse.Namespace,
+    *,
+    json_output: bool,
+) -> None:
+    """Populate and pre-validate profile/channel lint context once."""
+    if not is_profiles_enabled():
+        return
+    manifests_arg = getattr(args, "manifests_dir", None)
+    context.manifests_dir = (
+        Path(manifests_arg).resolve() if manifests_arg else None
+    )
+    context.profile_id = getattr(args, "profile", None)
+    context.channel = getattr(args, "channel", None)
+    if (
+        context.manifests_dir is None
+        and context.profile_id is None
+        and context.channel is None
+    ):
+        return
+    from cxas_scrapi.utils.lint_rules.profiles import (  # noqa: PLC0415
+        resolve_profile_context_checked,
+    )
+
+    _, _, _, ctx_err = resolve_profile_context_checked(context)
+    if not ctx_err:
+        return
+    if json_output:
+        target = str(
+            context.manifests_dir or context.app_root or context.app_dir
+        )
+        print(
+            json.dumps(
+                [
+                    {
+                        "file": target,
+                        "severity": "error",
+                        "rule_id": "SETUP",
+                        "message": ctx_err,
+                    }
+                ]
+            )
+        )
+    else:
+        print(f"ERROR: {ctx_err}", file=sys.stderr)
+    sys.exit(1)
+
+
 def app_lint(args: argparse.Namespace) -> None:
     """Handles the 'lint' command."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
@@ -864,6 +913,7 @@ def app_lint(args: argparse.Namespace) -> None:
         model_override=model_override,
         env_file=resolved_env_file,
     )
+    _configure_lint_profile_context(context, args, json_output=json_output)
 
     if not json_output:
         print(f"Linting app: {discovery.app_root.name}")

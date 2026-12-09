@@ -214,6 +214,14 @@ class ProfileSettings(_StrictModel):
         return self
 
 
+class ProfileLintConfig(_StrictModel):
+    """Profile-scoped lint rules (e.g. forbidden cross-brand tokens)."""
+
+    # Brand tokens that must never leak into this profile's built bundle
+    # (consumed by lint rule P001 ``brand-token-leak``).
+    forbidden_tokens: list[str] = Field(default_factory=list)
+
+
 class ProfileIdentity(_StrictModel):
     """Business-owned description of a build profile.
 
@@ -230,6 +238,7 @@ class ProfileIdentity(_StrictModel):
         default_factory=ProfileVariables
     )
     settings: ProfileSettings = Field(default_factory=ProfileSettings)
+    lint: ProfileLintConfig = Field(default_factory=ProfileLintConfig)
 
 
 class ChannelCapabilities(_StrictModel):
