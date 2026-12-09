@@ -4532,3 +4532,121 @@ def test_audio_lost_turn_and_event_step_symmetry() -> None:
         )
         is None
     )
+
+
+def test_llm_user_prompt_preserves_utf8_without_ascii_escapes() -> None:
+    """``_prepare_llm_prompt`` keeps UTF-8 steps without ``\\uXXXX``."""
+    mock_genai_client = MagicMock()
+    fr_static = (
+        "En français s'il vous plaît, je veux contester les frais "
+        "interurbains de 18,40 $."
+    )
+    fr_goal = "Confirmer le remboursement réglé en français canadien"
+    test_case = {
+        "steps": [
+            {
+                "goal": "Vérifier la facture en français",
+                "success_criteria": "Facture vérifiée",
+                "response_guide": "Dire bonjour s'il vous plaît",
+            },
+            {
+                "static_utterance": fr_static,
+                "inject_variables": {"locale": "fr-CA"},
+            },
+            {
+                "goal": fr_goal,
+                "success_criteria": "Remboursement confirmé",
+            },
+        ]
+    }
+    conv = LLMUserConversation(mock_genai_client, "model", test_case)
+    prompt = conv._prepare_llm_prompt()
+
+    assert fr_static in prompt
+    assert fr_goal in prompt
+    assert "\\u00e7" not in prompt
+    assert "\\u00ee" not in prompt
+    assert "\\u00e9" not in prompt
+
+
+def test_llm_user_preserves_immutable_steps_on_llm_corruption() -> None:
+    """``step_progresses`` updates status only and never mutates steps."""
+    mock_genai_client = MagicMock()
+    fr_static = (
+        "En français s'il vous plaît, je veux contester les frais "
+        "interurbains de 18,40 $."
+    )
+    fr_goal = "Confirmer le remboursement réglé en français canadien"
+    test_case = {
+        "steps": [
+            {
+                "goal": "Authenticate and check charges",
+                "success_criteria": "Charges listed",
+                "barge_in_after_ms": 1200,
+            },
+            {
+                "static_utterance": fr_static,
+                "inject_variables": {"locale": "fr-CA"},
+            },
+            {
+                "goal": fr_goal,
+                "success_criteria": "Remboursement confirmé",
+            },
+        ]
+    }
+
+    corrupted_progresses = [
+        StepProgress(
+            step=Step(goal="Corrupted goal", success_criteria="Corrupted"),
+            status=StepStatus.COMPLETED,
+            justification="Charges were listed.",
+        ),
+        StepProgress(
+            step=Step(
+                static_utterance=(
+                    "En fran7ais s'il vous pla7t, je veux contester "
+                    "les frais interurbains de 18,40 $."
+                )
+            ),
+            status=StepStatus.NOT_STARTED,
+            justification="",
+        ),
+        StepProgress(
+            step=Step(
+                goal=(
+                    "Confirmer le remboursement r'gl' en fran'ais canadien"
+                ),
+                success_criteria="Remboursement confirm'",
+            ),
+            status=StepStatus.NOT_STARTED,
+            justification="",
+        ),
+    ]
+    mock_genai_client.generate.return_value = LLMUserConversation.Output(
+        next_user_utterance="Could you list my charges?",
+        step_progresses=corrupted_progresses,
+    )
+
+    conv = LLMUserConversation(
+        mock_genai_client, "gemini-3.5-flash-lite", test_case
+    )
+    turn_0, _ = conv.next_user_utterance("")
+    assert turn_0 == "event: welcome"
+
+    turn_1, _ = conv.next_user_utterance("Hello! What is your PIN?")
+    assert turn_1 == "Could you list my charges?"
+    assert conv.steps_progress[0].status == StepStatus.COMPLETED
+    assert conv.steps_progress[0].justification == "Charges were listed."
+    assert (
+        conv.steps_progress[0].step.goal == "Authenticate and check charges"
+    )
+    assert conv.steps_progress[0].step.barge_in_after_ms == 1200
+    assert conv.steps_progress[1].step.static_utterance == fr_static
+    assert (
+        conv.steps_progress[1].step.inject_variables == {"locale": "fr-CA"}
+    )
+    assert conv.steps_progress[2].step.goal == fr_goal
+
+    turn_2, injected = conv.next_user_utterance("Here are your charges.")
+    assert turn_2 == fr_static
+    assert injected == {"locale": "fr-CA"}

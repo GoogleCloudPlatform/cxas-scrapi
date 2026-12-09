@@ -33,6 +33,9 @@ sys.modules["pandas_gbq"] = MagicMock()
 
 from cxas_scrapi.utils.eval_utils import (  # noqa: E402
     EvalUtils,
+    ExpectationOutput,
+    ExpectationResult,
+    ExpectationStatus,
     Turn,
     evaluate_expectations,
 )
@@ -747,3 +750,72 @@ def test_wait_for_run_and_get_results_times_out_while_running() -> None:
             pytest.raises(TimeoutError),
         ):
             utils.wait_for_run_and_get_results("run", timeout_seconds=-1)
+
+
+def test_evaluate_expectations_preserves_utf8_prompt_and_result() -> None:
+    """Expectations stay raw UTF-8 in prompts and survive LLM corruption."""
+    fr_exp = (
+        "The assistant speaks: 'Votre remboursement de 18,40 $ "
+        "apparaîtra sur votre prochaine facture.'"
+    )
+    mock_client = MagicMock()
+    mock_client.generate.return_value = ExpectationOutput(
+        results=[
+            ExpectationResult(
+                expectation=(
+                    "The assistant speaks: 'Votre remboursement de 18,40 $ "
+                    "appara\ttra sur votre prochaine facture.'"
+                ),
+                status=ExpectationStatus.NOT_MET,
+                justification="Missing phrase.",
+            )
+        ]
+    )
+
+    results = evaluate_expectations(
+        gemini_client=mock_client,
+        model_name="gemini-3.5-flash-lite",
+        trace=["User: Bonjour", "Agent: Voici votre remboursement."],
+        expectations=[fr_exp],
+    )
+
+    prompt_sent = mock_client.generate.call_args.kwargs["prompt"]
+    assert fr_exp in prompt_sent
+    assert "\\u00ee" not in prompt_sent
+    assert len(results) == 1
+    assert results[0].expectation == fr_exp
+    assert results[0].status == ExpectationStatus.NOT_MET
+    assert results[0].justification == "Missing phrase."
+
+
+def test_evaluate_expectations_preserves_utf8_partial_results() -> None:
+    """Partial LLM outputs still recover matching UTF-8 expectation text."""
+    exp_a = "Salutation complète en français."
+    exp_b = (
+        "Confirmation exacte: 'Votre remboursement apparaîtra "
+        "d'ici 2 jours ouvrables.'"
+    )
+    mock_client = MagicMock()
+    mock_client.generate.return_value = ExpectationOutput(
+        results=[
+            ExpectationResult(
+                expectation=(
+                    "Confirmation exacte: 'Votre remboursement appara\ttra "
+                    "d'ici 2 jours ouvrables.'"
+                ),
+                status=ExpectationStatus.MET,
+                justification="Exact match.",
+            )
+        ]
+    )
+
+    results = evaluate_expectations(
+        gemini_client=mock_client,
+        model_name="gemini-3.5-flash-lite",
+        trace=["User: Bonjour", "Agent: Votre remboursement apparaîtra..."],
+        expectations=[exp_a, exp_b],
+    )
+
+    assert len(results) == 1
+    assert results[0].expectation == exp_b
+    assert results[0].status == ExpectationStatus.MET
