@@ -1,6 +1,6 @@
 ---
 title: Agent Migration & Optimization
-description: Automatically convert Dialogflow CX flows and playbooks into modular CXAS agents, complete with topology analysis and prompt optimization.
+description: Automatically convert Dialogflow CX and Amazon Lex bots into modular CXAS agents, complete with topology analysis and prompt optimization.
 ---
 
 # Agent Migration & Optimization
@@ -27,14 +27,18 @@ Migrating a DFCX agent involves four main phases:
 `DFCX to CXAS Migration`
 :   Step-by-step walkthrough of the interactive `cxas migrate dfcx` CLI dashboard, explaining every configuration option, how to select resources, and how to review the generated output.
 
+`Amazon Lex to CXAS Migration`
+:   Guide to migrating Amazon Lex (V2 and V1) bots, AWS Lambda fulfillment handlers, and Amazon Connect contact flows into `cxas lint`-clean CXAS 2.0 multi-agent workspaces using `cxas migrate lex` and the bundled `cxas-lex-migration` skill.
+
 ---
 
 ## Quick Start
 
-To launch the interactive migration dashboard immediately:
+To launch the interactive DFCX migration dashboard or run an Amazon Lex migration:
 
 ```bash
 cxas migrate dfcx
+cxas migrate lex --source ./my_lex_bot.zip --target-name "My Support Bot"
 ```
 
-For a detailed walkthrough of the process, start with [DFCX to CXAS Migration](dfcx-migration.md).
+For a detailed walkthrough, start with [DFCX to CXAS Migration](dfcx-migration.md) or [Amazon Lex to CXAS Migration](lex-migration.md).

@@ -36,6 +36,9 @@ from cxas_scrapi.cli.hot_patch_cli import (
     register as register_hot_patch_subparsers,
 )
 from cxas_scrapi.cli.insights_cli import populate_insights_parser
+from cxas_scrapi.cli.lex_migration_cli import (
+    register as register_lex_migration_subparser,
+)
 from cxas_scrapi.cli.resources_cli import (
     register as register_resources_subparsers,
 )
@@ -1974,6 +1977,8 @@ def get_parser() -> argparse.ArgumentParser:
     )
 
     parser_migrate_dfcx.set_defaults(func=run_migration_dashboard)
+
+    register_lex_migration_subparser(migrate_subparsers)
 
     # Parser for 'init-github-action'
     parser_init_gh = subparsers.add_parser(

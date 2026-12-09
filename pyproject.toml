@@ -176,6 +176,9 @@ ignore = [
 "src/cxas_scrapi/utils/metrics_extractor.py" = ["E501"]
 ".agents/skills/cxas-insights/scripts/*.py" = ["E501"]
 ".agents/skills/cxas-composite-voice-agent-optimizer/scripts/*.py" = ["E501"]
+# Lex migration modules emit verbatim HTML, PIF XML, OpenAPI YAML, and
+# generated Python tool/callback templates that should not be reflowed.
+"src/cxas_scrapi/migration/lex/*.py" = ["E501"]
 "tests/cxas_scrapi/**" = ["E501"]
 
 

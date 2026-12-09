@@ -176,6 +176,7 @@ nav:
     - Agent Migration & Optimization:
       - guides/migration/index.md
       - DFCX to CXAS Migration: guides/migration/dfcx-migration.md
+      - Amazon Lex to CXAS Migration: guides/migration/lex-migration.md
     - Testing & Evaluation:
       - guides/evaluation/index.md
       - Platform Goldens: guides/evaluation/platform-goldens.md
