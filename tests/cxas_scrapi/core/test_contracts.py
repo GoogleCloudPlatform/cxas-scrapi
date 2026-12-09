@@ -35,6 +35,7 @@ from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     BuildManifest,
     MemberSpec,
+    PythonLibSummary,
     atomic_write_target,
 )
 
@@ -318,3 +319,57 @@ def test_atomic_write_target_handles_target_vanishing_before_stat(
 
     assert target.read_text(encoding="utf-8") == "replaced"
     assert sorted(target.parent.iterdir()) == [target]
+
+
+def test_build_manifest_python_lib_round_trips_sorted_entrypoints() -> None:
+    summary = PythonLibSummary(
+        present=True,
+        native_python_env=False,
+        entrypoints=(("tools/t/python_code.py", 12), ("agents/a.py", 7)),
+    )
+    manifest = BuildManifest(
+        member=MemberSpec("b", "WEB", "prod"), python_lib=summary
+    )
+    payload = manifest.to_dict()
+    assert payload["python_lib"] == {
+        "present": True,
+        "native_python_env": False,
+        "entrypoints": {"tools/t/python_code.py": 12, "agents/a.py": 7},
+    }
+    restored = BuildManifest.from_dict(json.loads(json.dumps(payload)))
+    assert restored.python_lib == PythonLibSummary(
+        True, False, (("agents/a.py", 7), ("tools/t/python_code.py", 12))
+    )
+    assert (
+        BuildManifest.from_dict(
+            {
+                "schema_version": CONTRACT_SCHEMA_VERSION,
+                "member": payload["member"],
+            }
+        ).python_lib
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not-an-object",
+        {"present": "yes", "native_python_env": False},
+        {"present": True},
+        {"present": True, "native_python_env": False, "entrypoints": ["a"]},
+        {
+            "present": True,
+            "native_python_env": False,
+            "entrypoints": {"a": "1"},
+        },
+        {
+            "present": True,
+            "native_python_env": False,
+            "entrypoints": {"a": True},
+        },
+    ],
+)
+def test_python_lib_summary_rejects_malformed_payloads(raw: Any) -> None:
+    with pytest.raises(ValueError, match="python_lib"):
+        PythonLibSummary.from_dict(raw)

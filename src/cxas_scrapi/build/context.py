@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     )
     from cxas_scrapi.build.resource_identity import IdentitySnapshot
     from cxas_scrapi.build.template_engine import BuildRenderer
+    from cxas_scrapi.core.contracts import PythonLibSummary
 
 ConfigMap: TypeAlias = dict[str, Any]
 ENV_JSON_FILENAME = "environment.json"
@@ -65,3 +66,4 @@ class StagingContext:
         default_factory=dict
     )
     surviving_agents: frozenset[str] = field(default_factory=frozenset)
+    python_lib: PythonLibSummary | None = None
