@@ -1484,6 +1484,14 @@ def deployments_create(args: argparse.Namespace) -> None:
     persona_property = getattr(args, "persona_property", None)
     noise_suppression_level = getattr(args, "noise_suppression_level", None)
 
+    telephony_kwargs: dict[str, Any] = {}
+    if getattr(args, "phone_number_type", None) is not None:
+        telephony_kwargs["phone_number_type"] = args.phone_number_type
+    if getattr(args, "country_code", None) is not None:
+        telephony_kwargs["country_code"] = args.country_code
+    if getattr(args, "telephony_region", None) is not None:
+        telephony_kwargs["telephony_region"] = args.telephony_region
+
     deployments_client = Deployments(app_name=args.app_name)
     deployment = deployments_client.create_deployment(
         deployment_id=args.deployment_id,
@@ -1493,8 +1501,17 @@ def deployments_create(args: argparse.Namespace) -> None:
         traffic_split=traffic_split,
         persona_property=persona_property,
         noise_suppression_level=noise_suppression_level,
+        **telephony_kwargs,
     )
     print(f"Deployment created successfully: {deployment.name}")
+    phone_info = Deployments.extract_phone_number(deployment)
+    if isinstance(phone_info, dict):
+        if phone_info.get("phone_number"):
+            print(f"Provisioned phone number: {phone_info['phone_number']}")
+        if phone_info.get("name"):
+            print(f"Phone number resource: {phone_info['name']}")
+        if phone_info.get("conversation_profile"):
+            print(f"Conversation profile: {phone_info['conversation_profile']}")
 
 
 def deployments_update(args: argparse.Namespace) -> None:
@@ -3302,6 +3319,34 @@ def get_parser() -> argparse.ArgumentParser:
         type=str.lower,
         choices=["low", "moderate", "high", "very_high"],
         help="Noise suppression level for channel profile (e.g. low).",
+    )
+    parser_deps_create.add_argument(
+        "--phone-number-type",
+        required=False,
+        type=str.upper,
+        choices=["PSTN", "VIRTUAL"],
+        help=(
+            "Phone number type to provision for GOOGLE_TELEPHONY_PLATFORM "
+            "deployments (PSTN or VIRTUAL)."
+        ),
+    )
+    parser_deps_create.add_argument(
+        "--country-code",
+        required=False,
+        type=int,
+        help=(
+            "ITU country calling code for PSTN phone numbers (e.g. 1 for US; "
+            "defaults to 1). Requires --phone-number-type."
+        ),
+    )
+    parser_deps_create.add_argument(
+        "--telephony-region",
+        required=False,
+        help=(
+            "GCP region to provision telephony resources in (e.g. "
+            "europe-west1; defaults to deployment location). Requires "
+            "--phone-number-type."
+        ),
     )
     _add_project_location_args(parser_deps_create, required=False)
     parser_deps_create.set_defaults(func=deployments_create)
