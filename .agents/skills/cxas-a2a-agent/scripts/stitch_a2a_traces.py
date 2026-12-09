@@ -182,12 +182,13 @@ def _extract_specialist_turns(
                 if tname:
                     tool_names.append(tname)
                 if not nonce_in:
-                    nonce_in = _find_nonce_recursive(e.get("args"), key_hint="a2a_in")
-            elif kind == "tool_response":
-                if not nonce_out:
-                    nonce_out = _find_nonce_recursive(
-                        e.get("response"), key_hint="a2a_out"
+                    nonce_in = _find_nonce_recursive(
+                        e.get("args"), key_hint="a2a_in"
                     )
+            elif kind == "tool_response" and not nonce_out:
+                nonce_out = _find_nonce_recursive(
+                    e.get("response"), key_hint="a2a_out"
+                )
 
         raw_turn = metric.get("raw_turn")
         if not nonce_in and raw_turn:
@@ -235,8 +236,8 @@ def _extract_orchestrator_hops(
     specialist_labels: set[str],
     specialist_conv_ids: dict[str, str],
 ) -> tuple[str, list[OrchestratorHop]]:
-    """Extract A2A hops from either an ADK hop log or a CES orchestrator trace."""
-    # Case 1: ADK structured hop log (`{"orchestrator_session_id": ..., "hops": [...]}`).
+    """Extract A2A hops from an ADK hop log or a CES orchestrator trace."""
+    # Case 1: ADK structured hop log (`{"orchestrator_session_id", "hops"}`).
     if isinstance(orch_trace.get("hops"), list):
         orch_id = str(
             orch_trace.get("orchestrator_session_id")
@@ -248,7 +249,9 @@ def _extract_orchestrator_hops(
         for idx, raw in enumerate(orch_trace["hops"]):
             if not isinstance(raw, dict):
                 continue
-            spec = str(raw.get("specialist") or raw.get("specialist_app") or "").strip()
+            spec = str(
+                raw.get("specialist") or raw.get("specialist_app") or ""
+            ).strip()
             ctx_id = str(
                 raw.get("context_id") or raw.get("contextId") or ""
             ).strip()
@@ -260,7 +263,9 @@ def _extract_orchestrator_hops(
                     nonce=str(raw.get("nonce") or "").strip(),
                     echoed_nonce=str(raw.get("echoed_nonce") or "").strip(),
                     task=str(raw.get("task") or "").strip(),
-                    spoken_response=str(raw.get("spoken_response") or "").strip(),
+                    spoken_response=str(
+                        raw.get("spoken_response") or ""
+                    ).strip(),
                     outcome=str(raw.get("outcome") or "").strip(),
                     t_send=str(raw.get("t_send") or "").strip(),
                     t_recv=str(raw.get("t_recv") or "").strip(),
@@ -274,7 +279,9 @@ def _extract_orchestrator_hops(
         or str(orch_trace.get("name") or "").rsplit("/", maxsplit=1)[-1]
     ).strip()
 
-    conv_id_to_label = {cid: lbl for lbl, cid in specialist_conv_ids.items() if cid}
+    conv_id_to_label = {
+        cid: lbl for lbl, cid in specialist_conv_ids.items() if cid
+    }
     metrics_by_turn = {
         int(m.get("turn", 0)): m
         for m in (orch_trace.get("turn_metrics") or [])
@@ -292,8 +299,11 @@ def _extract_orchestrator_hops(
 
         if kind == "tool_call":
             tname = str(entry.get("name") or entry.get("tool") or "").strip()
-            args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
-            ctx_id = str(args.get("contextId") or args.get("context_id") or "").strip()
+            raw_args = entry.get("args")
+            args = raw_args if isinstance(raw_args, dict) else {}
+            ctx_id = str(
+                args.get("contextId") or args.get("context_id") or ""
+            ).strip()
             task = str(args.get("task") or "").strip()
             # Match tool to a known specialist label or contextId.
             matched_label = _match_specialist_label(
@@ -319,7 +329,8 @@ def _extract_orchestrator_hops(
                 continue
             resp = entry.get("response")
             if isinstance(resp, dict):
-                msg = resp.get("message") if isinstance(resp.get("message"), dict) else {}
+                raw_msg = resp.get("message")
+                msg = raw_msg if isinstance(raw_msg, dict) else {}
                 resp_ctx = str(
                     msg.get("context_id")
                     or msg.get("contextId")
@@ -329,14 +340,17 @@ def _extract_orchestrator_hops(
                 ).strip()
                 if resp_ctx and not hop.context_id:
                     hop.context_id = resp_ctx
-                hop.echoed_nonce = _find_nonce_recursive(resp, key_hint="a2a_out")
+                hop.echoed_nonce = _find_nonce_recursive(
+                    resp, key_hint="a2a_out"
+                )
                 if not hop.spoken_response:
                     parts = msg.get("parts") or []
                     if isinstance(parts, list):
                         hop.spoken_response = " ".join(
                             str(p.get("text") or "").strip()
                             for p in parts
-                            if isinstance(p, dict) and str(p.get("text") or "").strip()
+                            if isinstance(p, dict)
+                            and str(p.get("text") or "").strip()
                         )
     return orch_id, hops
 
@@ -404,8 +418,8 @@ def stitch(
                     specialist=label,
                     message=(
                         f"Specialists '{prev}' and '{label}' share the same "
-                        f"context_id/conversation_id '{cid}'; allocate distinct "
-                        "app-prefixed contextIds per specialist."
+                        f"context_id/conversation_id '{cid}'; allocate "
+                        "distinct app-prefixed contextIds per specialist."
                     ),
                 )
             )
@@ -430,7 +444,7 @@ def stitch(
         # Join 1: Exact nonce match.
         if hop.nonce:
             for cand in candidates:
-                if cand.nonce_in == hop.nonce or cand.nonce_out == hop.nonce:
+                if hop.nonce in {cand.nonce_in, cand.nonce_out}:
                     matched = cand
                     break
 
@@ -463,7 +477,8 @@ def stitch(
                         specialist=lbl,
                         message=(
                             f"Turn {hop.turn}: dispatched nonce '{hop.nonce}' "
-                            f"!= echoed nonce '{effective_echo}' (stale envelope)."
+                            f"!= echoed nonce '{effective_echo}' "
+                            "(stale envelope)."
                         ),
                     )
                 )
@@ -510,24 +525,30 @@ def stitch(
 
 def render_markdown(result: dict[str, Any]) -> str:
     """Render stitched timeline and anomalies as concise Markdown."""
+    orch_sid = result.get("orchestrator_session_id") or "(unknown)"
     lines = [
         "# Stitched A2A Conversation Trace",
         "",
-        f"- **Orchestrator session:** `{result.get('orchestrator_session_id') or '(unknown)'}`",
+        f"- **Orchestrator session:** `{orch_sid}`",
     ]
     for lbl, cid in sorted((result.get("specialists") or {}).items()):
-        lines.append(f"- **Specialist `{lbl}` contextId:** `{cid or '(unknown)'}`")
+        cid_label = cid or "(unknown)"
+        lines.append(f"- **Specialist `{lbl}` contextId:** `{cid_label}`")
     lines.append("")
 
     anomalies = result.get("anomalies") or []
     lines.append(f"## Integrity Checks ({len(anomalies)} finding(s))")
     lines.append("")
     if not anomalies:
-        lines.append("- No session-ID collisions, nonce mismatches, or turn count drift detected.")
+        lines.append(
+            "- No session-ID collisions, nonce mismatches, "
+            "or turn count drift detected."
+        )
     else:
         for a in anomalies:
             lines.append(
-                f"- **[{a['severity']}] `{a['code']}` (`{a['specialist']}`):** {a['message']}"
+                f"- **[{a['severity']}] `{a['code']}` "
+                f"(`{a['specialist']}`):** {a['message']}"
             )
     lines.append("")
 
@@ -535,9 +556,10 @@ def render_markdown(result: dict[str, Any]) -> str:
     lines.append("")
     for hop in result.get("hops") or []:
         spec_turn = hop.get("matched_specialist_turn")
+        nonce_label = hop["nonce"] or "-"
         lines.append(
             f"### Turn {hop['turn']} -> `{hop['specialist']}` "
-            f"(contextId: `{hop['context_id']}`, nonce: `{hop['nonce'] or '-'}`)"
+            f"(contextId: `{hop['context_id']}`, nonce: `{nonce_label}`)"
         )
         lines.append(f"- **Task sent:** {hop['task'] or '(empty)'}")
         if hop.get("spoken_response"):
@@ -552,12 +574,14 @@ def render_markdown(result: dict[str, Any]) -> str:
             )
             tools = ", ".join(spec_turn.get("tool_names") or []) or "(none)"
             lines.append(
-                f"- **Specialist turn {spec_turn['turn']}** (duration: {dur}, tools: `{tools}`)"
+                f"- **Specialist turn {spec_turn['turn']}** "
+                f"(duration: {dur}, tools: `{tools}`)"
             )
             if spec_turn.get("agent_text"):
                 lines.append(f"  - Specialist reply: {spec_turn['agent_text']}")
             if spec_turn.get("logs"):
-                lines.append(f"  - Matched Cloud Logs: {len(spec_turn['logs'])} entry(ies)")
+                log_count = len(spec_turn["logs"])
+                lines.append(f"  - Matched Cloud Logs: {log_count} entry(ies)")
         else:
             lines.append("- **Specialist turn:** *(unmatched)*")
         lines.append("")
@@ -578,13 +602,18 @@ def _parse_spec_arg(items: list[str]) -> dict[str, Path]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Stitch orchestrator and specialist A2A traces into one timeline."
+        description=(
+            "Stitch orchestrator and specialist A2A traces into one timeline."
+        )
     )
     parser.add_argument(
         "--orchestrator",
         required=True,
         type=Path,
-        help="Path to orchestrator trace JSON (`cxas trace get --format json` or ADK hop log).",
+        help=(
+            "Path to orchestrator trace JSON "
+            "(`cxas trace get --format json` or ADK hop log)."
+        ),
     )
     parser.add_argument(
         "--specialist",

@@ -28,8 +28,11 @@ _SCRIPT_PATH = (
     / "scripts"
     / "stitch_a2a_traces.py"
 )
-_SPEC = importlib.util.spec_from_file_location("stitch_a2a_traces", _SCRIPT_PATH)
-assert _SPEC and _SPEC.loader
+_SPEC = importlib.util.spec_from_file_location(
+    "stitch_a2a_traces", _SCRIPT_PATH
+)
+assert _SPEC is not None
+assert _SPEC.loader is not None
 _MOD = importlib.util.module_from_spec(_SPEC)
 sys.modules["stitch_a2a_traces"] = _MOD
 _SPEC.loader.exec_module(_MOD)
@@ -138,8 +141,12 @@ def test_detects_session_collision_nonce_mismatch_and_turn_drift() -> None:
             },
         ],
     }
-    pay_spec = _spec_trace("shared-sess-99", nonce_in="n-expected", nonce_out="n-stale")
-    ptp_spec = _spec_trace("shared-sess-99", nonce_in="n-ptp", nonce_out="n-ptp")
+    pay_spec = _spec_trace(
+        "shared-sess-99", nonce_in="n-expected", nonce_out="n-stale"
+    )
+    ptp_spec = _spec_trace(
+        "shared-sess-99", nonce_in="n-ptp", nonce_out="n-ptp"
+    )
 
     result = _MOD.stitch(orch, {"payment": pay_spec, "ptp": ptp_spec})
     codes = {a["code"] for a in result["anomalies"]}
@@ -190,4 +197,5 @@ def test_ces_orchestrator_trace_extracts_hops_by_tool_name() -> None:
     result = _MOD.stitch(orch, {"payment": pay_spec})
     assert result["anomalies"] == []
     assert len(result["hops"]) == 1
-    assert result["hops"][0]["matched_specialist_turn"]["conversation_id"] == "ces-pay-456"
+    matched = result["hops"][0]["matched_specialist_turn"]
+    assert matched["conversation_id"] == "ces-pay-456"
