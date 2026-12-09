@@ -40,6 +40,7 @@ from cxas_scrapi.core.app_tree import (
     parse_openapi_schema_file_ref,
     resolve_visible_manifest_ref,
 )
+from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
@@ -68,7 +69,6 @@ logger = logging.getLogger(__name__)
 
 _STAGE_IGNORE_PATTERNS = ("__pycache__", "*.pyc", ".DS_Store")
 _CORE_MANIFESTS_DIRNAME = "manifests"
-BUILD_MARKER_FILE = ".cxas-build-output"
 _ARCHIVE_ROOT_PARTS: tuple[tuple[str, ...], ...] = tuple(
     PurePosixPath(r).parts for r in sorted(VALID_ARCHIVE_ROOTS)
 )

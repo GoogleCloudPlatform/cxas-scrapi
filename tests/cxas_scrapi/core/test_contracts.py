@@ -19,12 +19,15 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import os
 import pickle
+import stat
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from cxas_scrapi.core import artifact_lock as artifact_lock_mod
 from cxas_scrapi.core import contracts as contracts_mod
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
@@ -32,7 +35,11 @@ from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     BuildManifest,
     MemberSpec,
+    atomic_write_target,
 )
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 
 def test_build_manifest_golden_fixture_round_trip(tmp_path: Path) -> None:
@@ -184,10 +191,130 @@ def _internal_import_names(node: ast.AST) -> list[str]:
     return []
 
 
-def test_contracts_module_imports_nothing_from_cxas_scrapi() -> None:
-    assert contracts_mod.__file__ is not None
-    tree = ast.parse(Path(contracts_mod.__file__).read_text(encoding="utf-8"))
+@pytest.mark.parametrize(
+    "leaf_mod",
+    [contracts_mod, artifact_lock_mod],
+    ids=["contracts", "artifact_lock"],
+)
+def test_leaf_module_imports_nothing_from_cxas_scrapi(
+    leaf_mod: ModuleType,
+) -> None:
+    assert leaf_mod.__file__ is not None
+    tree = ast.parse(Path(leaf_mod.__file__).read_text(encoding="utf-8"))
     internal_imports = [
         name for node in ast.walk(tree) for name in _internal_import_names(node)
     ]
     assert internal_imports == []
+
+
+def test_artifact_descriptor_app_version_round_trip() -> None:
+    desc = ArtifactDescriptor(
+        zip_sha256="b" * 64,
+        app_version="projects/p/locations/us/apps/a/versions/v1",
+    )
+    payload = desc.to_dict()
+    assert payload["app_version"] == desc.app_version
+    assert ArtifactDescriptor.from_dict(payload) == desc
+
+    bare = ArtifactDescriptor(zip_sha256="b" * 64)
+    assert "app_version" not in bare.to_dict()
+    with pytest.raises(ValueError, match="app_version"):
+        ArtifactDescriptor.from_dict({**bare.to_dict(), "app_version": 123})
+
+
+def test_save_json_writes_atomically_and_preserves_existing_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "artifact.json"
+    original = ArtifactDescriptor(zip_sha256="a" * 64)
+    original.save_json(target)
+    assert sorted(tmp_path.iterdir()) == [target]
+
+    def _fail_replace(_src: str | os.PathLike[str], _dst: Path) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    replacement = ArtifactDescriptor(zip_sha256="b" * 64)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        replacement.save_json(target)
+
+    assert ArtifactDescriptor.load_json(target) == original
+    assert sorted(tmp_path.iterdir()) == [target]
+
+
+def test_atomic_write_target_replaces_atomically_and_cleans_up_on_error(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "nested" / "payload.txt"
+    with atomic_write_target(target) as tmp:
+        tmp.write_text("v1", encoding="utf-8")
+        assert not target.exists()
+
+    assert target.read_text(encoding="utf-8") == "v1"
+    assert sorted(target.parent.iterdir()) == [target]
+
+    def _abort_write() -> None:
+        with atomic_write_target(target) as tmp:
+            tmp.write_text("partial", encoding="utf-8")
+            raise RuntimeError("mid-write abort")
+
+    with pytest.raises(RuntimeError, match="mid-write abort"):
+        _abort_write()
+
+    assert target.read_text(encoding="utf-8") == "v1"
+    assert sorted(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.parametrize(
+    ("mask", "expected_mode"),
+    [
+        pytest.param(0o022, 0o644, id="standard_umask_022"),
+        pytest.param(0o077, 0o600, id="restrictive_umask_077"),
+    ],
+)
+def test_atomic_write_target_respects_process_umask_for_new_files(
+    tmp_path: Path, mask: int, expected_mode: int
+) -> None:
+    target = tmp_path / "artifact.json"
+    previous_mask = os.umask(mask)
+    try:
+        with atomic_write_target(target) as tmp:
+            tmp.write_text("initial", encoding="utf-8")
+    finally:
+        os.umask(previous_mask)
+
+    assert stat.S_IMODE(target.stat().st_mode) == expected_mode
+
+
+def test_atomic_write_target_preserves_existing_file_mode(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "artifact.json"
+    target.write_text("initial", encoding="utf-8")
+    os.chmod(target, 0o640)
+
+    with atomic_write_target(target) as tmp:
+        tmp.write_text("updated", encoding="utf-8")
+
+    assert target.read_text(encoding="utf-8") == "updated"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+def test_atomic_write_target_handles_target_vanishing_before_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "artifact.json"
+    target.write_text("initial", encoding="utf-8")
+    orig_is_symlink = Path.is_symlink
+
+    def _unlink_on_symlink_check(self: Path) -> bool:
+        if self == target and target.exists():
+            target.unlink()
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _unlink_on_symlink_check)
+    with atomic_write_target(target) as tmp:
+        tmp.write_text("replaced", encoding="utf-8")
+
+    assert target.read_text(encoding="utf-8") == "replaced"
+    assert sorted(target.parent.iterdir()) == [target]
