@@ -35,13 +35,21 @@ from cxas_scrapi.core.app_tree import (
     iter_category_manifests,
     resolve_confined_manifest_ref,
 )
+from cxas_scrapi.utils.app_layout import (
+    AGENTS_DIRNAME,
+    CHILD_AGENT_LIST_KEYS,
+    PREDEFINED_VAR_DECL_KEYS,
+    TOOLS_DIRNAME,
+    TOOLSETS_DIRNAME,
+    VAR_DECL_KEYS,
+)
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
-    CONFIG_EXTENSIONS,
     DISPLAY_NAME_KEYS,
     MODEL_SETTINGS_KEYS,
     TOOL_AND_TOOLSET_CATEGORIES,
     YAML_EXTENSIONS,
+    find_resource_manifest,
     get_field,
     load_config_dict,
 )
@@ -60,15 +68,14 @@ __all__ = [
     "dir_name_to_display",
     "extract_variable_schema",
     "find_app_root",
-    "find_resource_config_file",
     "get_toolset_tools",
     "scan_category_manifests",
 ]
 
 RESOURCE_CATEGORIES: tuple[str, ...] = (
-    "agents",
-    "tools",
-    "toolsets",
+    AGENTS_DIRNAME,
+    TOOLS_DIRNAME,
+    TOOLSETS_DIRNAME,
     "guardrails",
 )
 # CES built-in system tools: referenced by name in an agent's ``tools`` list,
@@ -77,26 +84,12 @@ RESOURCE_CATEGORIES: tuple[str, ...] = (
 CES_PLATFORM_SYSTEM_TOOLS: frozenset[str] = frozenset(
     {"end_session", "customize_response"}
 )
-_VAR_DECL_KEYS = ("variableDeclarations", "variable_declarations")
-_PREDEFINED_VAR_DECL_KEYS = (
-    "predefinedVariableDeclarations",
-    "predefined_variable_declarations",
-)
 _OPENAPI_TOOLSET_KEYS = ("openApiToolset", "open_api_toolset")
 _OPENAPI_HTTP_METHODS: frozenset[str] = frozenset(
     {"get", "post", "put", "delete", "patch", "options", "head", "trace"}
 )
 
 ManifestMap = dict[str, tuple[Path, dict[str, typing.Any] | None]]
-
-
-def find_resource_config_file(resource_dir: Path) -> Path | None:
-    """Return ``<dir>/<dir>.{json,yaml,yml}`` in precedence order, or None."""
-    for ext in CONFIG_EXTENSIONS:
-        candidate = resource_dir / f"{resource_dir.name}{ext}"
-        if candidate.is_file():
-            return candidate
-    return None
 
 
 def _has_app_config(directory: Path) -> bool:
@@ -151,8 +144,8 @@ def extract_variable_schema(
 ) -> dict[str, dict[str, typing.Any]]:
     """Extract ``{var_name: schema_dict}`` from parsed app config."""
     decls = [
-        *as_list(get_field(app_cfg, _VAR_DECL_KEYS)),
-        *as_list(get_field(app_cfg, _PREDEFINED_VAR_DECL_KEYS)),
+        *as_list(get_field(app_cfg, VAR_DECL_KEYS)),
+        *as_list(get_field(app_cfg, PREDEFINED_VAR_DECL_KEYS)),
     ]
     schema: dict[str, dict[str, typing.Any]] = {}
     for decl in decls:
@@ -274,8 +267,8 @@ def get_toolset_tools(
     if allowed_tool_ids is not None and not allowed_tool_ids:
         return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
 
-    toolset_dir = app_root / "toolsets" / toolset_name
-    cfg_file = find_resource_config_file(toolset_dir)
+    toolset_dir = app_root / TOOLSETS_DIRNAME / toolset_name
+    cfg_file = find_resource_manifest(toolset_dir)
     config = load_config_dict(cfg_file) if cfg_file is not None else None
     if config is None:
         return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
@@ -324,7 +317,8 @@ def build_agent_graph(
         model = configured_model(agent_config)
         if model:
             agent_models[parent_name] = model
-        for child_ref in as_list(agent_config.get("childAgents")):
+        children = as_list(get_field(agent_config, CHILD_AGENT_LIST_KEYS))
+        for child_ref in children:
             if not isinstance(child_ref, str):
                 continue
             child_name = (
@@ -492,7 +486,7 @@ class LintContext:
                 cfg_path, cfg_data = entry
                 if cfg_path.parent == resource_dir:
                     return cfg_data, cfg_path
-        cfg_path = find_resource_config_file(resource_dir)
+        cfg_path = find_resource_manifest(resource_dir)
         if cfg_path is None:
             return None, None
         return load_config_dict(cfg_path), cfg_path

@@ -22,6 +22,7 @@ from typing import Any
 
 import yaml
 
+from cxas_scrapi.utils.app_layout import find_app_config
 from cxas_scrapi.utils.yaml_utils import (
     DISPLAY_NAME_KEYS,
     TOOL_AND_TOOLSET_CATEGORIES,
@@ -240,14 +241,6 @@ def extract_env_variable_defaults(
     return parsed.defaults, parsed.errors
 
 
-def _find_app_config_file(app_dir: Path) -> Path | None:
-    for name in ("app.json", "app.yaml"):
-        candidate = app_dir / name
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def _load_config_file(path: Path) -> Any:
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() in YAML_EXTENSIONS:
@@ -276,7 +269,7 @@ def _get_variable_declarations_list(
 
 def collect_env_var_declaration_names(app_dir: str | Path) -> set[str]:
     """Return variable names whose ``schema.default`` is ``"$env_var"``."""
-    app_cfg = _find_app_config_file(Path(app_dir))
+    app_cfg = find_app_config(Path(app_dir))
     if app_cfg is None:
         return set()
     try:
@@ -314,7 +307,7 @@ def resolve_app_env_variables_in_dir(app_dir: str | Path) -> list[str]:
     any placeholder cannot be resolved or fails type validation.
     """
     root = Path(app_dir)
-    app_cfg = _find_app_config_file(root)
+    app_cfg = find_app_config(root)
     env_path = root / "environment.json"
 
     placeholder_decls: list[dict[str, Any]] = []
@@ -423,7 +416,7 @@ def preserve_env_var_placeholders_on_pull(
         return []
 
     root = Path(app_dir)
-    app_cfg = _find_app_config_file(root)
+    app_cfg = find_app_config(root)
     if app_cfg is None:
         return []
 

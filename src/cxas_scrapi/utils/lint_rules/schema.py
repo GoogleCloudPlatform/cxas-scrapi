@@ -21,13 +21,11 @@ Ported from ``utils/validator.py`` — the linter is now the single
 validation tool.
 """
 
-import json
 import re
 import typing
 from pathlib import Path
 
 import proto
-import yaml
 from google.cloud.ces_v1beta import types
 from google.protobuf import json_format
 
@@ -38,25 +36,26 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
+from cxas_scrapi.utils.yaml_utils import (
+    CONFIG_EXTENSIONS,
+    load_config_text,
+)
 
 # ── Shared helpers (ported from Validator) ───────────────────────────────
 
+_RESOLVABLE_EXTENSIONS: tuple[str, ...] = (".txt", ".py", *CONFIG_EXTENSIONS)
+
 
 def _load_json_or_yaml(directory: Path, file_name: str) -> typing.Any:
-    """Load config from ``<file_name>.yaml`` or ``<file_name>.json``."""
-    yaml_path = directory / f"{file_name}.yaml"
-    json_path = directory / f"{file_name}.json"
-
-    if yaml_path.exists():
-        with open(yaml_path) as f:
-            return yaml.safe_load(f)
-    elif json_path.exists():
-        with open(json_path) as f:
-            return json.load(f)
-    else:
-        raise FileNotFoundError(
-            f"Missing {file_name}.yaml or {file_name}.json in {directory}"
-        )
+    """Load config from ``<file_name>.{json,yaml,yml}``."""
+    for ext in CONFIG_EXTENSIONS:
+        candidate = directory / f"{file_name}{ext}"
+        if candidate.is_file():
+            return load_config_text(
+                candidate, candidate.read_text(encoding="utf-8")
+            )
+    expected = ", ".join(f"{file_name}{ext}" for ext in CONFIG_EXTENSIONS)
+    raise FileNotFoundError(f"Missing {expected} in {directory}")
 
 
 _NON_PATH_KEYS: frozenset[str] = frozenset(
@@ -99,7 +98,7 @@ def _resolve_paths(
         isinstance(data, str)
         and "://" not in data
         and not any(c.isspace() for c in data)
-        and data.endswith((".txt", ".py", ".yaml", ".json"))
+        and data.endswith(_RESOLVABLE_EXTENSIONS)
     ):
         path_to_check = Path(data)
         resolved = False

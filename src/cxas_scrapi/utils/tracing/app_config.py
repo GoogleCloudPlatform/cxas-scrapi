@@ -37,6 +37,7 @@ from google.cloud.ces_v1beta import types as ces_types
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 
 from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
     YAML_EXTENSIONS,
     iter_category_manifests,
 )
@@ -632,7 +633,8 @@ def has_bool_env_var_placeholders(agent_dir: str) -> bool:
     `"$env_var"` placeholder.
     """
     app_desc = _RESOURCE_DESCRIPTORS["app"]
-    for fname, is_yaml in (("app.json", False), ("app.yaml", True)):
+    for fname in APP_CONFIG_FILENAMES:
+        is_yaml = Path(fname).suffix.lower() in YAML_EXTENSIONS
         fpath = os.path.join(agent_dir, fname)
         if not os.path.isfile(fpath):
             continue
@@ -803,12 +805,15 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
     env_modified = False
     app_desc = _RESOURCE_DESCRIPTORS["app"]
 
-    # 1. Resolve into app.json / app.yaml
-    app_json_path = os.path.join(agent_dir, "app.json")
-    if os.path.isfile(app_json_path):
+    # 1. Resolve into app.{json,yaml,yml}
+    for fname in APP_CONFIG_FILENAMES:
+        app_path = os.path.join(agent_dir, fname)
+        if not os.path.isfile(app_path):
+            continue
+        is_yaml = Path(fname).suffix.lower() in YAML_EXTENSIONS
         try:
-            with open(app_json_path, encoding="utf-8") as f:
-                app_data = json.load(f)
+            with open(app_path, encoding="utf-8") as f:
+                app_data = yaml.safe_load(f) if is_yaml else json.load(f)
             if isinstance(app_data, dict):
                 target_app = (
                     app_data["app"]
@@ -834,51 +839,14 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
                 app_mod |= t_mod
                 env_modified |= e_mod
                 if app_mod:
-                    with open(app_json_path, "w", encoding="utf-8") as f:
-                        json.dump(app_data, f, indent=2)
+                    with open(app_path, "w", encoding="utf-8") as f:
+                        if is_yaml:
+                            yaml.safe_dump(app_data, f, sort_keys=False)
+                        else:
+                            json.dump(app_data, f, indent=2)
                     any_modified = True
         except Exception as e:
-            logger.warning(
-                f"Failed to resolve booleans in {app_json_path}: {e}"
-            )
-
-    app_yaml_path = os.path.join(agent_dir, "app.yaml")
-    if os.path.isfile(app_yaml_path):
-        try:
-            with open(app_yaml_path, encoding="utf-8") as f:
-                app_yaml_data = yaml.safe_load(f)
-            if isinstance(app_yaml_data, dict):
-                target_app = (
-                    app_yaml_data["app"]
-                    if isinstance(app_yaml_data.get("app"), dict)
-                    else app_yaml_data
-                )
-                yaml_mod = False
-                if isinstance(env_data.get("app"), dict):
-                    t_mod, e_mod = _merge_env_booleans_into_dict(
-                        target_app,
-                        env_data["app"],
-                        app_desc,
-                        skip_keys=_APP_VAR_DECL_KEYS,
-                    )
-                    yaml_mod |= t_mod
-                    env_modified |= e_mod
-                t_mod, e_mod = _merge_env_booleans_into_dict(
-                    target_app,
-                    env_data,
-                    app_desc,
-                    skip_keys=_ENV_CATEGORY_KEYS | _APP_VAR_DECL_KEYS,
-                )
-                yaml_mod |= t_mod
-                env_modified |= e_mod
-                if yaml_mod:
-                    with open(app_yaml_path, "w", encoding="utf-8") as f:
-                        yaml.safe_dump(app_yaml_data, f, sort_keys=False)
-                    any_modified = True
-        except Exception as e:
-            logger.warning(
-                f"Failed to resolve booleans in {app_yaml_path}: {e}"
-            )
+            logger.warning(f"Failed to resolve booleans in {app_path}: {e}")
 
     # 2. Resolve into component manifests (nested or flat)
     for category in _COMPONENT_CATEGORIES:

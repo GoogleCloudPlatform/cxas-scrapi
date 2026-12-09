@@ -40,6 +40,7 @@ from cxas_scrapi.core.app_tree import (
     TOOL_NAME_CONTAINERS,
     is_openapi_schema_document,
 )
+from cxas_scrapi.utils.app_layout import RESOURCE_ID_KEYS
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     DISPLAY_NAME_KEYS,
@@ -73,7 +74,6 @@ IdentitySnapshot: TypeAlias = tuple[
     tuple[tuple[str, Any], ...],
 ]
 
-RESOURCE_ID_KEYS: tuple[str, ...] = ("name", *DISPLAY_NAME_KEYS)
 NAME_KEYS = frozenset({"name"})
 _IDENTITY_KEYS = frozenset(RESOURCE_ID_KEYS)
 _CANONICAL_IDENTITY_KEYS = ("name", DISPLAY_NAME_KEYS[0])

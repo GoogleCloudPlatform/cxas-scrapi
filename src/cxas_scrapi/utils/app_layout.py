@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
+    DISPLAY_NAME_KEYS,
+    find_resource_manifest,
     get_field,
 )
 
@@ -36,6 +38,24 @@ if TYPE_CHECKING:
 
 AGENTS_DIRNAME: str = "agents"
 TOOLS_DIRNAME: str = "tools"
+TOOLSETS_DIRNAME: str = "toolsets"
+ENV_JSON_FILENAME: str = "environment.json"
+RESOURCE_ID_KEYS: tuple[str, ...] = ("name", *DISPLAY_NAME_KEYS)
+ROOT_AGENT_KEYS: tuple[str, str] = ("rootAgent", "root_agent")
+CHILD_AGENT_KEYS: tuple[str, str] = ("childAgent", "child_agent")
+CHILD_AGENT_LIST_KEYS: tuple[str, str] = ("childAgents", "child_agents")
+TRANSFER_RULE_KEYS: tuple[tuple[str, str], ...] = (
+    ("transferRules", "childAgent"),
+    ("transfer_rules", "child_agent"),
+)
+VAR_DECL_KEYS: tuple[str, str] = (
+    "variableDeclarations",
+    "variable_declarations",
+)
+PREDEFINED_VAR_DECL_KEYS: tuple[str, str] = (
+    "predefinedVariableDeclarations",
+    "predefined_variable_declarations",
+)
 FIELD_MODEL: str = "model"
 
 _GUARDRAILS_DIRNAME: str = "guardrails"
@@ -65,8 +85,17 @@ _DATA_STORE_MODEL_HOLDER_KEYS: tuple[tuple[str, str], ...] = (
 
 __all__ = [
     "AGENTS_DIRNAME",
+    "CHILD_AGENT_KEYS",
+    "CHILD_AGENT_LIST_KEYS",
+    "ENV_JSON_FILENAME",
     "FIELD_MODEL",
+    "PREDEFINED_VAR_DECL_KEYS",
+    "RESOURCE_ID_KEYS",
+    "ROOT_AGENT_KEYS",
+    "TOOLSETS_DIRNAME",
     "TOOLS_DIRNAME",
+    "TRANSFER_RULE_KEYS",
+    "VAR_DECL_KEYS",
     "find_app_config",
     "iter_data_store_model_holders",
     "iter_guardrail_configs",
@@ -108,14 +137,7 @@ def iter_guardrail_configs(root: Path) -> Iterator[Path]:
             continue
         if not entry.is_dir():
             continue
-        preferred = next(
-            (
-                candidate
-                for suffix in CONFIG_EXTENSIONS
-                if (candidate := entry / f"{entry.name}{suffix}").is_file()
-            ),
-            None,
-        )
+        preferred = find_resource_manifest(entry)
         if preferred is not None:
             yield preferred
             continue

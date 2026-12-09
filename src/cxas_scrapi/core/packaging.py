@@ -46,6 +46,12 @@ from cxas_scrapi.core.contracts import (
     MemberSpec,
     artifact_descriptor_path,
 )
+from cxas_scrapi.utils.app_layout import (
+    AGENTS_DIRNAME,
+    ENV_JSON_FILENAME,
+    TOOLS_DIRNAME,
+    TOOLSETS_DIRNAME,
+)
 from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
@@ -59,16 +65,14 @@ from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
     {
-        "app.yaml",
-        "app.yml",
-        "app.json",
+        *APP_CONFIG_FILENAMES,
         "global_instruction.txt",
-        "environment.json",
-        "agents",
-        "tools",
+        ENV_JSON_FILENAME,
+        AGENTS_DIRNAME,
+        TOOLS_DIRNAME,
         "examples",
         "guardrails",
-        "toolsets",
+        TOOLSETS_DIRNAME,
         "evaluations",
         "evaluationDatasets",
         "evaluationExpectations",
@@ -266,7 +270,7 @@ def _stage_archive_dir(
             _stage_tree_file(cur, target, dst, staged)
     if env_file is not None:
         _stage_tree_file(
-            env_file, env_file, temp_dir / "environment.json", staged
+            env_file, env_file, temp_dir / ENV_JSON_FILENAME, staged
         )
     return staged
 
@@ -323,41 +327,28 @@ def _validate_output_targets(
 
 
 def _validate_staged_env_file(temp_dir: Path) -> None:
-    env_path = temp_dir / "environment.json"
+    env_path = temp_dir / ENV_JSON_FILENAME
     if not env_path.is_file():
         return
     try:
         data = json.loads(env_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Invalid environment.json: {exc}") from exc
+        raise ValueError(f"Invalid {ENV_JSON_FILENAME}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(
-            "Invalid environment.json: expected a JSON object at top level, "
-            f"got {type(data).__name__}."
+            f"Invalid {ENV_JSON_FILENAME}: expected a JSON object at top "
+            f"level, got {type(data).__name__}."
         )
 
 
 def _resolve_staged_env(temp_dir: Path) -> None:
-    app_yml, app_yaml = temp_dir / "app.yml", temp_dir / "app.yaml"
-    # env_vars.py and tracing/app_config.py only look up app.json / app.yaml.
-    alias_yml = (
-        app_yml.is_file()
-        and not (temp_dir / "app.json").is_file()
-        and not app_yaml.is_file()
-    )
-    if alias_yml:
-        app_yml.rename(app_yaml)
-    try:
-        resolve_app_env_variables_in_dir(temp_dir)
-        resolve_env_booleans_in_dir(str(temp_dir))
-        if has_bool_env_var_placeholders(str(temp_dir)):
-            raise ValueError(
-                "Unresolved boolean '$env_var' placeholder(s) remain in app "
-                "config after applying environment.json."
-            )
-    finally:
-        if alias_yml and app_yaml.exists():
-            app_yaml.rename(app_yml)
+    resolve_app_env_variables_in_dir(temp_dir)
+    resolve_env_booleans_in_dir(str(temp_dir))
+    if has_bool_env_var_placeholders(str(temp_dir)):
+        raise ValueError(
+            "Unresolved boolean '$env_var' placeholder(s) remain in app "
+            f"config after applying {ENV_JSON_FILENAME}."
+        )
     resolve_tool_and_toolset_env_vars_in_dir(temp_dir)
 
 

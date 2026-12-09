@@ -27,6 +27,7 @@ from cxas_scrapi.build.config_io import read_config_data
 from cxas_scrapi.build.staging import BUILD_MARKER_FILE, is_in_archive_roots
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
+from cxas_scrapi.utils.app_layout import VAR_DECL_KEYS
 from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS
 
 if TYPE_CHECKING:
@@ -43,8 +44,7 @@ __all__ = [
     "merge_brand_variable_declarations",
 ]
 
-KEY_VAR_DECLS_CAMEL = "variableDeclarations"
-_KEY_VAR_DECLS_SNAKE = "variable_declarations"
+KEY_VAR_DECLS_CAMEL, _KEY_VAR_DECLS_SNAKE = VAR_DECL_KEYS
 _PROFILE_VAR_PREFIX = "profile_"
 _GET_VARIABLE_KWARGS: frozenset[str] = frozenset(
     {"key", "name", "variable_name"}

@@ -20,13 +20,6 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from cxas_scrapi.build.app_config import KEY_ROOT_AGENT
-from cxas_scrapi.build.brand_variables import KEY_VAR_DECLS_CAMEL
-from cxas_scrapi.build.resource_identity import RESOURCE_ID_KEYS
-from cxas_scrapi.build.resource_pruning import (
-    CHILD_AGENT_KEYS,
-    CHILD_AGENT_LIST_KEYS,
-)
 from cxas_scrapi.build.template_engine import (
     AGENTS_DIR,
     TOOLS_DIR,
@@ -35,6 +28,13 @@ from cxas_scrapi.build.template_engine import (
 )
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import is_openapi_schema_document
+from cxas_scrapi.utils.app_layout import (
+    CHILD_AGENT_KEYS,
+    CHILD_AGENT_LIST_KEYS,
+    RESOURCE_ID_KEYS,
+    ROOT_AGENT_KEYS,
+    VAR_DECL_KEYS,
+)
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 if TYPE_CHECKING:
@@ -44,8 +44,7 @@ __all__ = ["check_dangling_pruned_refs"]
 
 _AGENT_REF_FIELDS = frozenset(
     {
-        KEY_ROOT_AGENT,
-        "root_agent",
+        *ROOT_AGENT_KEYS,
         "entryAgent",
         "entry_agent",
         "targetAgent",
@@ -88,7 +87,7 @@ _ARBITRARY_PAYLOAD_KEYS = frozenset(
     }
 )
 _SKIPPED_TOP_DIRS = frozenset({"deployments", ".github"})
-_VAR_DECL_KEYS = frozenset({KEY_VAR_DECLS_CAMEL, "variable_declarations"})
+_VAR_DECL_KEYS = frozenset(VAR_DECL_KEYS)
 _MCP_TOOLSET_KEYS = frozenset({"mcpToolset", "mcp_toolset"})
 _TOOL_OVERRIDES_KEYS = frozenset({"toolOverrides", "tool_overrides"})
 _PROFILE_VAR_PREFIX = "profile_"
@@ -308,7 +307,7 @@ def _walk_mapping_entry(
     *,
     is_app_root: bool,
 ) -> None:
-    if is_app_root and child_path == KEY_ROOT_AGENT:
+    if is_app_root and child_path == ROOT_AGENT_KEYS[0]:
         return
     if raw_key in _ARBITRARY_PAYLOAD_KEYS:
         return

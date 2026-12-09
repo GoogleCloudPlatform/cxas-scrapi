@@ -96,7 +96,12 @@ class Deployments(Apps):
         cls, kwargs: dict[str, Any], mask_paths: list[str] | None = None
     ) -> types.ChannelProfile.WebWidgetConfig | None:
         """Helper to build WebWidgetConfig and update mask paths."""
-        wwc_fields = ["modality", "theme", "web_widget_title"]
+        wwc_fields = [
+            "modality",
+            "theme",
+            "web_widget_title",
+            "security_settings",
+        ]
         has_wwc_update = any(k in kwargs for k in wwc_fields)
 
         if not has_wwc_update:
@@ -131,10 +136,21 @@ class Deployments(Apps):
                     "channel_profile.web_widget_config.web_widget_title"
                 )
 
+        if "security_settings" in kwargs:
+            wwc.security_settings = (
+                types.ChannelProfile.WebWidgetConfig.SecuritySettings(
+                    **kwargs.pop("security_settings")
+                )
+            )
+            if mask_paths is not None:
+                mask_paths.append(
+                    "channel_profile.web_widget_config.security_settings"
+                )
+
         return wwc
 
     @classmethod
-    def _validate_noise_suppression_level(
+    def validate_noise_suppression_level(
         cls, noise_suppression_level: str | None
     ) -> str | None:
         """Validates and normalizes noise suppression level."""
@@ -220,6 +236,10 @@ class Deployments(Apps):
         | None = None,
         noise_suppression_level: str | None = None,
         traffic_split: dict[str, int] | None = None,
+        profile_id: str | None = None,
+        security_settings: dict[str, Any] | None = None,
+        release_state: str = "RUNNING",
+        allocation_ids: dict[str, str] | None = None,
     ) -> types.Deployment:
         """Creates a new deployment with specified configuration.
 
@@ -261,6 +281,8 @@ class Deployments(Apps):
             types.common.ChannelProfile.ChannelType, channel_type.value
         )
 
+        if profile_id is not None:
+            channel_profile.profile_id = profile_id
         channel_profile.disable_dtmf = disable_dtmf
         channel_profile.disable_barge_in_control = disable_barge_in_control
 
@@ -271,7 +293,7 @@ class Deployments(Apps):
 
         if noise_suppression_level:
             channel_profile.noise_suppression_level = (
-                self._validate_noise_suppression_level(noise_suppression_level)
+                self.validate_noise_suppression_level(noise_suppression_level)
             )
 
         if channel_type == self.ChannelType.WEB_UI:
@@ -279,6 +301,8 @@ class Deployments(Apps):
                 "modality": modality or self.Modality.CHAT_AND_VOICE,
                 "theme": theme or self.Theme.LIGHT,
             }
+            if security_settings is not None:
+                wwc_kwargs["security_settings"] = security_settings
             if web_widget_title:
                 wwc_kwargs["web_widget_title"] = web_widget_title
 
@@ -302,7 +326,9 @@ class Deployments(Apps):
 
                 experiment_config = types.ExperimentConfig()
                 version_release = types.ExperimentConfig.VersionRelease()
-                version_release.state = types.ExperimentConfig.State.RUNNING
+                version_release.state = types.ExperimentConfig.State[
+                    release_state
+                ]
                 for version, split in traffic_split.items():
                     v_name = version
                     if not v_name.startswith("projects/"):
@@ -315,6 +341,8 @@ class Deployments(Apps):
                         )
 
                     allocation = types.ExperimentConfig.VersionRelease.TrafficAllocation()  # noqa: E501
+                    if allocation_ids and v_name in allocation_ids:
+                        allocation.id = allocation_ids[v_name]
                     allocation.app_version = v_name
                     allocation.traffic_percentage = split
                     version_release.traffic_allocations.append(allocation)
@@ -364,6 +392,8 @@ class Deployments(Apps):
         mask_paths = []
 
         channel_profile_fields = [
+            "profile_id",
+            "security_settings",
             "channel_type",
             "modality",
             "theme",
@@ -380,6 +410,10 @@ class Deployments(Apps):
 
         if has_channel_profile_update:
             channel_profile = types.ChannelProfile()
+
+            if "profile_id" in kwargs:
+                channel_profile.profile_id = kwargs.pop("profile_id")
+                mask_paths.append("channel_profile.profile_id")
 
             if "channel_type" in kwargs:
                 channel_type = kwargs.pop("channel_type")
@@ -412,7 +446,7 @@ class Deployments(Apps):
                 noise_level = kwargs.pop("noise_suppression_level")
                 if noise_level:
                     channel_profile.noise_suppression_level = (
-                        self._validate_noise_suppression_level(noise_level)
+                        self.validate_noise_suppression_level(noise_level)
                     )
                 mask_paths.append("channel_profile.noise_suppression_level")
 
@@ -422,6 +456,8 @@ class Deployments(Apps):
 
             deployment.channel_profile = channel_profile
 
+        release_state = kwargs.pop("release_state", "RUNNING")
+        allocation_ids = kwargs.pop("allocation_ids", None)
         traffic_split = kwargs.pop("traffic_split", None)
         if traffic_split is not None:
             if len(traffic_split) < 2:
@@ -437,7 +473,9 @@ class Deployments(Apps):
 
                 experiment_config = types.ExperimentConfig()
                 version_release = types.ExperimentConfig.VersionRelease()
-                version_release.state = types.ExperimentConfig.State.RUNNING
+                version_release.state = types.ExperimentConfig.State[
+                    release_state
+                ]
                 for version, split in traffic_split.items():
                     v_name = version
                     if not v_name.startswith("projects/"):
@@ -450,6 +488,8 @@ class Deployments(Apps):
                         )
 
                     allocation = types.ExperimentConfig.VersionRelease.TrafficAllocation()  # noqa: E501
+                    if allocation_ids and v_name in allocation_ids:
+                        allocation.id = allocation_ids[v_name]
                     allocation.app_version = v_name
                     allocation.traffic_percentage = split
                     version_release.traffic_allocations.append(allocation)

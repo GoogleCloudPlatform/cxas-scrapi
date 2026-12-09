@@ -765,3 +765,45 @@ def test_a003_ignores_non_string_tool_entries(tmp_path: Path) -> None:
         )
         == []
     )
+
+
+def test_v001_schema_valid_accepts_app_yml(
+    tmp_path: Path, context: LintContext
+) -> None:
+    registry = build_registry()
+    rule = registry.get("V001")
+
+    app_dir = tmp_path / "yml_app"
+    app_dir.mkdir()
+    app_yml = app_dir / "app.yml"
+    app_yml.write_text(
+        "displayName: YmlApp\nrootAgent: root_agent\n",
+        encoding="utf-8",
+    )
+
+    with patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"):
+        results = rule.check(
+            app_yml, app_yml.read_text(encoding="utf-8"), context
+        )
+        assert results == []
+
+
+def test_v002_schema_valid_accepts_agent_yml(
+    tmp_path: Path, context: LintContext
+) -> None:
+    registry = build_registry()
+    rule = registry.get("V002")
+
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    agent_yml = agent_dir / "root_agent.yml"
+    agent_yml.write_text(
+        "displayName: Root Agent\n",
+        encoding="utf-8",
+    )
+
+    with patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"):
+        results = rule.check(
+            agent_yml, agent_yml.read_text(encoding="utf-8"), context
+        )
+        assert results == []

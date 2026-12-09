@@ -27,6 +27,12 @@ from cxas_scrapi.build.tokens import (
     build_token_replacements,
     substitute_tokens,
 )
+from cxas_scrapi.utils.app_layout import (
+    AGENTS_DIRNAME as AGENTS_DIR,
+)
+from cxas_scrapi.utils.app_layout import (
+    TOOLS_DIRNAME as TOOLS_DIR,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -53,8 +59,6 @@ __all__ = [
 
 _CondFrame: TypeAlias = tuple[str, str, bool]
 
-AGENTS_DIR = "agents"
-TOOLS_DIR = "tools"
 _COND_START = "{@start"
 _COND_END = "{@end"
 _MALFORMED_COND_RE = re.compile(r"\{@(?:start|end)(?![a-z])[^\r\n}]*\}?")

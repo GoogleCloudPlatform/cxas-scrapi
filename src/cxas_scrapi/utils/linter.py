@@ -26,6 +26,7 @@ Configuration lives in ``cxaslint.yaml``.
 """
 
 import fnmatch
+import importlib
 import json
 import sys
 import typing
@@ -516,7 +517,9 @@ def build_registry() -> RuleRegistry:
     import cxas_scrapi.utils.lint_rules  # noqa: F401,PLC0415
 
     if is_profiles_enabled():
-        import cxas_scrapi.utils.lint_rules.profiles  # noqa: F401,PLC0415
+        # Conditional on CXAS_EXPERIMENTAL_PROFILES so P001-P005 stay unloaded
+        # (and cxas_scrapi.build stays unimported) when the flag is off.
+        importlib.import_module("cxas_scrapi.utils.lint_rules.profiles")
 
     registry = RuleRegistry()
     for _category, rules in get_registered_rules().items():

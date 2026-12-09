@@ -130,28 +130,35 @@ def load_config_dict(
     return data if isinstance(data, dict) else None
 
 
+def find_resource_manifest(resource_dir: Path) -> Path | None:
+    """Return ``<dir>/<dir>.{json,yaml,yml}`` in ranked precedence order."""
+    if not resource_dir.is_dir():
+        return None
+    matches = [
+        entry
+        for entry in resource_dir.iterdir()
+        if entry.is_file()
+        and entry.stem == resource_dir.name
+        and entry.suffix.lower() in CONFIG_EXTENSIONS
+    ]
+    if not matches:
+        return None
+    return min(
+        matches,
+        key=lambda p: (
+            CONFIG_EXTENSIONS.index(p.suffix.lower()),
+            p.suffix != p.suffix.lower(),
+            p.name,
+        ),
+    )
+
+
 def _find_child_manifest(child: Path) -> tuple[str, Path] | None:
     if child.name.startswith("."):
         return None
     if child.is_dir():
-        matches = [
-            entry
-            for entry in child.iterdir()
-            if entry.is_file()
-            and entry.stem == child.name
-            and entry.suffix.lower() in CONFIG_EXTENSIONS
-        ]
-        if not matches:
-            return None
-        best = min(
-            matches,
-            key=lambda p: (
-                CONFIG_EXTENSIONS.index(p.suffix.lower()),
-                p.suffix != p.suffix.lower(),
-                p.name,
-            ),
-        )
-        return (child.name, best)
+        best = find_resource_manifest(child)
+        return (child.name, best) if best is not None else None
     if (
         child.is_file()
         and child.suffix.lower() in CONFIG_EXTENSIONS
@@ -281,6 +288,21 @@ def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
     return cur
+
+
+def assert_no_symlink_in_path(path: Path, root: Path, *, label: str) -> None:
+    """Reject symlinks along ``path`` up to ``root`` and escapes."""
+    resolved_root = root.resolve()
+    curr = path
+    while True:
+        if curr.is_symlink():
+            raise ValueError(f"Symlinks are not permitted in {label}: {curr}")
+        if curr in (root, resolved_root, curr.parent):
+            break
+        curr = curr.parent
+    resolved = path.resolve()
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise ValueError(f"Path escapes {label} ({resolved_root}): {path}")
 
 
 class Yaml12SafeLoader(yaml.SafeLoader):
