@@ -2,40 +2,56 @@
 name: cxas-a2a-agent
 description: >-
   Architects, scaffolds, audits, and debugs multi-app CXAS (CES, GECX)
-  Agent-to-Agent (A2A) systems using the orchestrator-plus-specialist pattern
-  with RemoteAgentTool (agent-as-a-tool), explicit input/output variable
-  mapping (a2a_in / a2a_out envelopes), nonce correlation, resume blobs, warm-up
-  calls, and voice-safe delegation. Use when building a CXAS agent split across
-  multiple independently deployed CES apps or external A2A endpoints, wiring
-  remoteAgentTool and AgentCard JSON, carrying state across A2A hops, reducing
-  cross-app voice latency, debugging reset specialist state, or migrating a
-  large single-app agent to domain apps over A2A. Do not use for single-app
-  agents with Jinja progressive disclosure (use cxas-self-steering-agent) or
-  native audio-to-audio (live) voice model tuning (use
-  cxas-composite-voice-agent-optimizer).
+  Agent-to-Agent (A2A) systems using either a CES orchestrator
+  (`remoteAgentTool`) or a Python `google-adk` (ADK) orchestrator calling GECX
+  specialist apps over A2A v1.0 HTTP+JSON (`message:send`, `message:stream`,
+  `extendedAgentCard`). Covers explicit input/output variable mapping
+  (`a2a_in` / `a2a_out`), nonce correlation, resume blobs, warm-up calls,
+  latency-optimized deterministic routing and direct verbatim response relay,
+  minimal exact-match wait cues, and cross-app trace/log chaining with
+  session-ID collision detection. Use when building a CES-to-CES or ADK-to-GECX
+  multi-app agent, wiring `remoteAgentTool` or `AgentCard` JSON, carrying state
+  across A2A hops, cutting orchestrator latency, debugging reset specialist
+  state, or stitching orchestrator and specialist traces/logs into one
+  conversation. Do not use for single-app agents with Jinja progressive
+  disclosure (use `cxas-self-steering-agent`) or native audio-to-audio (live)
+  voice model tuning (use `cxas-composite-voice-agent-optimizer`).
 ---
 
 # CXAS Agent-to-Agent (A2A) Multi-App Pattern
 
-Build multi-app CXAS agents where one **orchestrator** app owns the customer
-session and invokes independent **specialist** apps as tools via
-`remoteAgentTool` over the A2A protocol.
+Build multi-app CXAS agents where one **orchestrator** (either a CXAS app using
+`remoteAgentTool` or an external Python `google-adk` orchestrator calling A2A
+v1.0 HTTP+JSON) owns the customer session and invokes independent **specialist**
+GECX apps as tools over the A2A protocol.
 
-Read the bundled references before editing tool configs or callbacks:
+Read the bundled references before editing tool configs, ADK orchestrators, or
+callbacks:
 
 - [references/wire-contract.md](references/wire-contract.md) — verified
-  `remoteAgentTool` / `AgentCard` JSON shape (sync and async twins),
+  CES-to-CES `remoteAgentTool` / `AgentCard` JSON shape (sync and async twins),
   `inputVariableMapping` / `outputVariableMapping`, `a2a_in` / `a2a_out`
   envelopes, nonce correlation, `contextId` + resume-blob persistence, and
   callback dispatch patterns.
+- [references/adk-orchestrator.md](references/adk-orchestrator.md) — building a
+  latency-optimized `google-adk` orchestrator calling GECX specialists over A2A
+  v1.0 (`message:send`, `message:stream`, `extendedAgentCard`), IAM/VPC-SC auth,
+  unfiltered variable echo warning, deterministic routing + direct verbatim
+  response relay, minimal exact-match wait cues, and agent-building principles.
 - [references/voice-and-reliability.md](references/voice-and-reliability.md) —
   warm-up calls, the 10-second A2A timeout wall, async twins, specialist-owned
   wait cues (`next_cue`) with a heard-question guard, barge-in handling,
   mid-hop disposition checkpointing, credential isolation, multi-app deployment
   order, and platform quirks.
+- [references/debugging-and-traces.md](references/debugging-and-traces.md) —
+  pulling traces and Cloud Logging from orchestrator and specialist apps via
+  `cxas trace`, chaining them into one complete conversation timeline,
+  session-ID collision detection, and per-hop latency decomposition.
 
 Run `scripts/check_a2a_contract.py` alongside `cxas lint` whenever you add or
-modify a `remoteAgentTool`, variable mapping, or specialist app.
+modify a `remoteAgentTool`, variable mapping, or specialist app. Use
+`scripts/stitch_a2a_traces.py` to chain orchestrator and specialist JSON traces
+and flag session-ID collisions or nonce mismatches.
 
 ## When to Use A2A (vs. Other Skills in This Repo)
 
@@ -43,7 +59,8 @@ modify a `remoteAgentTool`, variable mapping, or specialist app.
 | --- | --- | --- |
 | Single app, one root agent | One team, shared release cycle, lowest voice latency (no network hop). | `cxas-self-steering-agent` |
 | Single app, native sub-agents | Moderate modularization within one CES app and deployment boundary. | `cxas-agent-foundry` |
-| **Multi-app A2A (`remoteAgentTool`)** | Domain apps are owned or released independently, require separate downstream credentials, reuse a specialist across channels/orchestrators, or hit single-app tool/variable ceilings. | **`cxas-a2a-agent`** |
+| **Multi-app CES-to-CES A2A (`remoteAgentTool`)** | Domain apps are owned or released independently inside CES, require separate downstream credentials, reuse a specialist across orchestrators, or hit single-app tool/variable ceilings. | **`cxas-a2a-agent`** |
+| **ADK-to-GECX A2A (`message:send`)** | An external `google-adk` orchestrator (Agent Engine, GKE, or external runtime) invokes GECX specialist apps over A2A v1.0 HTTP+JSON. | **`cxas-a2a-agent`** |
 
 Note: "A2A" here means the **Agent-to-Agent protocol** (`remoteAgentTool`), not
 native audio-to-audio streaming models.
@@ -59,16 +76,27 @@ native audio-to-audio streaming models.
    declare explicit upstream signals in `a2a_out` (such as `status`,
    `handoff`, and `next_cue`).
 
-2. **Treat the model as reader and callbacks as dispatcher on hot hops.** Once
-   a customer enters an active specialist leg (for example, after identity and
-   opening disclosures pass), forward the caller's bare utterance straight to
-   the specialist from the orchestrator's `before_model` callback via
-   `LlmResponse.from_parts([Part.from_function_call(...)])`. Skipping the
-   orchestrator LLM on pass-through turns removes an entire model round trip per
-   turn and avoids the orchestrator paraphrasing either the user's utterance or
-   the specialist's legally required reply. Mark `remoteAgentTool.description`
-   with `"SYSTEM USE ONLY: never call this yourself."` when callbacks own
-   dispatch so the orchestrator LLM does not invent malformed calls.
+2. **Optimize latency with deterministic routing and direct verbatim response
+   relay (keep the model for real decisions).** Following
+   `cxas-self-steering-agent` principles, the model makes every conversational
+   decision (intent, slot extraction, ambiguity, recovery) — never write regex,
+   keyword, or substring intent classifiers in callbacks. Once a customer enters
+   an active specialist leg, bypass the orchestrator LLM on both sides of the
+   hop:
+   - **Pre-hop deterministic routing:** forward the caller's exact unmodified
+     utterance straight to the active specialist in `before_model` (CES:
+     `LlmResponse.from_parts([Part.from_function_call(...)])`; ADK:
+     `before_model_callback` or a thin `BaseAgent` wrapper calling the pooled
+     A2A client directly). Mark CES `remoteAgentTool.description` with
+     `"SYSTEM USE ONLY: never call this yourself."` when callbacks own dispatch.
+   - **Post-hop verbatim relay:** return the specialist's `spoken_response`
+     verbatim without a second orchestrator LLM pass (in ADK, return
+     `LlmResponse(content=types.Content(role="model", parts=[types.Part.from_text(text=reply)]))`).
+     Removing both extra LLM calls cuts 1 to 3+ seconds per turn and prevents
+     paraphrasing dollar figures, dates, or legal disclosures.
+   - **Same-turn handoff chaining:** when Specialist A returns
+     `status == "handoff"`, dispatch Specialist B immediately in code (guarded
+     by `max_hops_per_turn = 2`).
 
 3. **Carry full specialist state explicitly on every hop via variable
    mappings.** In CES A2A invocations, a specialist's session state can reset on
@@ -112,13 +140,21 @@ native audio-to-audio streaming models.
      writes (such as full-record PUT/replace). Never blindly retry row-creating
      log endpoints unless the downstream API deduplicates on call ID.
 
-6. **Keep wait cues specialist-owned and gate them on heard speech.** Have the
-   specialist return an optional `next_cue` (`{"text": "...", "answers": [...]}`)
-   in `a2a_out` declaring the brief acknowledgement line the orchestrator may
-   play before forwarding a matching reply on a slow step. Never play a commit
-   or confirmation cue ("Thanks, submitting that now") if the caller barged in
-   before hearing the question or read-back. Pass `filler_text_delivered` in
-   `a2a_in` so the specialist avoids repeating the same acknowledgement.
+6. **Keep wait cues minimal, specialist-owned, exact-match only, and gated on
+   heard speech.** Have the specialist return an optional `next_cue`
+   (`{"text": "...", "answers": [...]}`) in `a2a_out` only when the next turn
+   is expected to hit a slow backend call:
+   - **Restricted to exact whole-utterance match:** compare only after trivial
+     case/whitespace/edge-punctuation normalization. Never use substring,
+     regex, or keyword scanning (compound or hedged replies like `"yes, wait,
+     can I change the card?"` must never trigger a commit cue).
+   - **Small list only:** keep `answers` tiny (typically 3 to 8 unambiguous
+     whole-utterance tokens for one closed prompt); reject oversized lists in
+     code so cues never turn into a phrase-matching engine.
+   - **Heard-question guard:** never play a commit or confirmation cue
+     ("Thanks, submitting that now") if the caller barged in before hearing the
+     question or read-back. Pass `filler_text_delivered` in `a2a_in` so the
+     specialist avoids repeating the same acknowledgement.
 
 7. **Keep every callback-invoked tool registered on the agent, and never hide
    used tools.** A callback `Part.from_function_call(...)` targeting a tool not
@@ -139,7 +175,20 @@ native audio-to-audio streaming models.
      CES and formatted with a zone suffix such as
      `2026-10-05[America/New_York]`; split on `[` before parsing).
 
+9. **Debug across app boundaries with session-ID collision awareness.** Every
+   GECX specialist turns the incoming `contextId` into its own
+   `conversation_id`. Allocate a distinct, app-prefixed `contextId` per
+   specialist per call (for example `adk-pay-<uuid16>`, `adk-ptp-<uuid16>`) —
+   never share one `contextId` across two specialists or reuse it across calls.
+   When debugging, pull traces and Cloud Logging from the orchestrator **and**
+   every invoked specialist (`cxas trace get <ID> --format json --include-raw
+   --with-logs`) and chain them via `scripts/stitch_a2a_traces.py` to detect
+   shared-ID overwrites, turn-count drift, and stale nonces. See
+   [references/debugging-and-traces.md](references/debugging-and-traces.md).
+
 ## Step-by-Step Build Workflow
+
+### Path A: CES-to-CES Orchestrator (`remoteAgentTool`)
 
 1. **Define app boundaries and contracts first.** List the orchestrator and
    each specialist app, assign a single owner per backend API and credential,
@@ -199,21 +248,78 @@ native audio-to-audio streaming models.
    happy path, specialist-to-specialist handoff, transfer/escalation, mid-turn
    barge-in, and simulated specialist timeout).
 
+### Path B: ADK-to-GECX Orchestrator (`google-adk`)
+
+See [references/adk-orchestrator.md](references/adk-orchestrator.md) for full
+code patterns, auth/IAM details, and VPC-SC notes.
+
+1. **Build the GECX A2A HTTP+JSON client** targeting
+   `POST .../apps/{app}[/versions/{v}|/deployments/{d}]/message:send` (pin a
+   version or deployment beyond dev), using a single pooled `httpx.AsyncClient`
+   and cached Google OAuth bearer tokens (`roles/ces.client` for
+   `ces.sessions.runSession`, plus `ces.apps.get` if reading
+   `extendedAgentCard`; no client ID/secret or key files).
+2. **Send `a2a_in` via `metadata.gecx_a2a_agent_context.variables`** with a
+   per-hop `nonce`, `call_id`, minimal `customer_context` (no bearer tokens or
+   unneeded PII — remember GECX echoes all app variables unfiltered in the
+   reply), and per-specialist `resume` blob.
+3. **Mint a distinct, app-prefixed `contextId` per specialist**
+   (`adk-<specialist>-<uuid16>`) and pre-warm the primary specialist with
+   `"[warm-up]"` during session bootstrap.
+4. **Wire `before_model_callback` (or a thin `BaseAgent` wrapper)** for
+   deterministic routing on active specialist legs, same-turn `handoff`
+   chaining (`max_hops_per_turn = 2`), minimal exact-match `next_cue` checks
+   (list `<= 8`, heard-question guard), and direct verbatim `LlmResponse` relay.
+5. **Log structured hop metadata** (`orchestrator_session_id`, `call_id`,
+   `specialist`, `context_id`, `nonce`, `t_send`, `t_recv` — never raw
+   unredacted `a2a_in` / `a2a_out` payloads on live data) so
+   `scripts/stitch_a2a_traces.py` can chain ADK turns with GECX specialist
+   traces.
+
+## Debugging & Trace Chaining Workflow
+
+When a multi-app conversation drops a slot, times out, or shows missing turns
+(see [references/debugging-and-traces.md](references/debugging-and-traces.md)):
+
+```bash
+export CES_TRANSPORT=rest  # avoids gRPC 4 MB limit on audio conversations
+
+# 1. Pull orchestrator trace (or export ADK structured hop log JSON)
+cxas trace get "<ORCH_CONV_ID>" --app-name "<ORCH_APP>" \
+  --format json --include-raw --with-logs --log-level INFO --out orch.json
+
+# 2. Pull each specialist trace using its contextId from the orchestrator hops
+cxas trace get "<SPEC_CONTEXT_ID>" --app-name "<SPEC_APP>" \
+  --format json --include-raw --with-logs --log-level INFO --out spec_pay.json
+
+# 3. Chain into one timeline and check for session-ID collisions / nonce drift
+python3 .agents/skills/cxas-a2a-agent/scripts/stitch_a2a_traces.py \
+  --orchestrator orch.json --specialist payment=spec_pay.json --format md
+```
+
 ## Output Checklist
 
 Before declaring an A2A build or change ready:
 
 - [ ] `check_a2a_contract.py` exits `0` across the orchestrator and all
-  specialist apps.
+  specialist apps (for CES-to-CES builds).
 - [ ] Every specialist writes to its own `a2a_out_<specialist>` variable on the
-  orchestrator.
+  orchestrator (CES) or its own state slot (ADK).
 - [ ] `nonce` is minted per dispatch and echoed back before the orchestrator
-  trusts `a2a_out_<specialist>`.
-- [ ] No bearer tokens or raw secrets are mapped through `a2a_in`.
-- [ ] `cxas lint` is clean on every modified app (ignoring only the expected
-  predefined-variable notice on `current_date` if used).
-- [ ] Deployed `remoteAgentTool` URLs point to the intended environment and
-  preserve `inputVariableMapping` / `outputVariableMapping`.
+  trusts `a2a_out`.
+- [ ] No bearer tokens, raw secrets, or unnecessary PII are mapped through
+  `a2a_in`, and raw GECX A2A replies (which echo app variables unfiltered) are
+  never printed to unredacted logs on live data.
+- [ ] Delegated turns use deterministic routing + direct verbatim response
+  relay (zero extra orchestrator LLM calls), and any `next_cue` allowlist is
+  small (`<= 8`) and exact whole-utterance match only.
+- [ ] Each specialist gets a distinct, app-prefixed `contextId` per call
+  (no cross-specialist or cross-call `contextId` collisions).
+- [ ] `cxas lint` is clean on every modified CES app (ignoring only the
+  expected predefined-variable notice on `current_date` if used).
+- [ ] Deployed `remoteAgentTool` or ADK target URLs point to the intended
+  environment (pinned version/deployment beyond dev) and preserve variable
+  mappings.
 - [ ] Specialists and orchestrator are packaged/deployed together in
-  specialist-first order, with multi-turn mock replay covering handoff and
-  transfer paths.
+  specialist-first order, with multi-turn mock replay covering handoff,
+  transfer, and stitched trace verification (`stitch_a2a_traces.py`).

@@ -47,11 +47,15 @@ Centralizing filler phrases inside the orchestrator causes mismatched lines
 (for example, saying "Submitting your payment" when the specialist is actually
 re-asking an unclear question).
 
-- **Declare `next_cue` on the specialist.** Return
-  `{"text": "<short neutral line>", "answers": [...]}` in `a2a_out` alongside
-  the question that expects a slow next turn. The orchestrator checks whether
-  the caller's reply matches `answers` on the whole utterance before speaking
-  `text` ahead of `Part.from_function_call(...)`.
+- **Declare `next_cue` on the specialist (exact-match only, small list).**
+  Return `{"text": "<short neutral line>", "answers": [...]}` in `a2a_out`
+  alongside the question that expects a slow next turn. Keep `answers` small
+  (typically 3 to 8 unambiguous whole-utterance tokens for one closed prompt)
+  and check only **exact whole-utterance match** after trivial
+  case/whitespace/edge-punctuation normalization — never substring, regex, or
+  keyword matching — before speaking `text` ahead of
+  `Part.from_function_call(...)`. Compound or hedged replies (such as `"yes,
+  wait, can I change the card?"`) must never trigger a commit cue.
 - **Gate cues on whether the caller actually heard the question.** If the
   caller barged in while a read-back or authorization script was still playing,
   suppress commit/submit cues (such as "Thanks, I am getting that noted" or
@@ -97,10 +101,12 @@ re-asking an unclear question).
   specialists share the same session identifier (for example during a parallel
   turn-1 `"[warm-up]"`), conversation-storage writes keyed without the app or
   source action ID can overwrite turns (appearing as missing opening lines or
-  sparse specialist turn logs even though the audio was spoken). Keep distinct
-  context/session IDs per specialist where feasible, or verify turn logging on
-  both apps under load and request per-source-action storage keying from Google
-  Cloud support if collisions appear.
+  sparse specialist turn logs even though the audio was spoken). Keep distinct,
+  app-prefixed `contextId` values per specialist where feasible, verify turn
+  logging across all apps with `scripts/stitch_a2a_traces.py` (see
+  [references/debugging-and-traces.md](debugging-and-traces.md)), and request
+  per-source-action storage keying from Google Cloud support if collisions
+  appear.
 - **Transcript export views with barge-in.** An interrupted voice turn can be
   stored as an interruption-context chunk followed by the spoken `transcript`
   chunk. Downstream analytics dashboards and export SQL queries should read
