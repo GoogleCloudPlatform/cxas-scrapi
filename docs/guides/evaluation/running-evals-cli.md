@@ -77,6 +77,9 @@ cxas evals report \
   --output-dir "eval-reports"
 ```
 
+!!! tip "Fast binary expectation judging with `--use-decisions-api`"
+    For local simulations and shadow evals with binary yes/no expectations, export `GEMINI_API_KEY` and pass `--use-decisions-api` to score text expectations with the Gemini Decisions API and only escalate failures or low-confidence cases to `--eval-model`. See [Judging Expectations with the Gemini Decisions API](local-simulations.md#judging-expectations-with-the-gemini-decisions-api---use-decisions-api) for flags and authoring tips.
+
 **Run locally via Python:**
 
 ```python

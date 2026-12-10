@@ -60,6 +60,7 @@ from cxas_scrapi.utils.eval_utils import (
     Conversations as GoldenConversations,
 )
 from cxas_scrapi.utils.eval_utils import (
+    DecisionsConfig,
     ExpectationResult,
     ExpectationStatus,
     ToolCall,
@@ -713,6 +714,7 @@ class SimulationEvals(Apps):
         audio_analysis: bool = False,
         sim_user_voices: Sequence[str] | None = None,
         sim_user_tts_model: str | None = None,
+        decisions_config: DecisionsConfig | None = None,
         **kwargs: typing.Any,
     ) -> None:
         self.expectations_only = expectations_only
@@ -722,6 +724,7 @@ class SimulationEvals(Apps):
         # defaults; a dict is merged over the test case's own block.
         self.naturalness = naturalness
         self.audio_analysis = audio_analysis
+        self.decisions_config = decisions_config
         self.sim_user_voices: list[str] = [
             v.strip() for v in (sim_user_voices or []) if v and v.strip()
         ]
@@ -1219,12 +1222,17 @@ class SimulationEvals(Apps):
             if console_logging:
                 print("\nEvaluating Expectations...")
 
+            decisions_cfg = getattr(self, "decisions_config", None)
+            eval_kwargs: dict[str, Any] = {}
+            if decisions_cfg is not None:
+                eval_kwargs["decisions_config"] = decisions_cfg
             eval_conv.expectation_results = evaluate_expectations(
                 gemini_client=self.genai_client,
                 model_name=model,
                 trace=detailed_trace,
                 expectations=all_expectations,
                 audio_paths=audio_paths,
+                **eval_kwargs,
             )
 
     def _conversation_latency(

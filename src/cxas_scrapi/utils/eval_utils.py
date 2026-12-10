@@ -170,6 +170,24 @@ class ExpectationOutput(pydantic.BaseModel):
     results: list[ExpectationResult] = []
 
 
+class DecisionsConfig(pydantic.BaseModel):
+    """Configuration for Gemini Decisions API expectation judging."""
+
+    enabled: bool = False
+    model: str | None = None
+    threshold: float = pydantic.Field(
+        default=0.5, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    confidence_threshold: float = pydantic.Field(
+        default=0.8, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    project_id: str | None = None
+    endpoint: str | None = None
+    api_key: pydantic.SecretStr | None = pydantic.Field(
+        default=None, repr=False, exclude=True
+    )
+
+
 class EvalUtils(Evaluations):
     """Utility class for processing and exporting CXAS Evaluation Results."""
 
@@ -2167,44 +2185,38 @@ class EvalUtils(Evaluations):
         }
 
 
-def evaluate_expectations(
+def _format_expectation(exp: Any) -> tuple[str, bool]:
+    """Formats an expectation entry into `(prompt_text, requires_audio)`."""
+    if isinstance(exp, dict):
+        title = exp.get("title") or exp.get("name") or "Expectation"
+        text = exp.get("expectation", "")
+        return f"{title}: {text}", bool(exp.get("requires_audio_paths", False))
+    if hasattr(exp, "expectation"):
+        title = getattr(exp, "title", "Expectation")
+        text = getattr(exp, "expectation", str(exp))
+        return (
+            f"{title}: {text}",
+            bool(getattr(exp, "requires_audio_paths", False)),
+        )
+    return str(exp), False
+
+
+def _evaluate_expectations_generative(
     gemini_client: Any,
     model_name: str,
     trace: list[str],
     expectations: list[Any],
     audio_paths: dict[int, str] | None = None,
 ) -> list[ExpectationResult]:
-    """Evaluates expectations against the conversation trace using an LLM.
-
-    Args:
-        gemini_client: The GenAI client instance.
-        model_name: The Gemini model name to use.
-        trace: A list of strings representing the conversation trace.
-        expectations: A list of expectations (strings or dictionaries).
-        audio_paths: Optional dictionary mapping simulation turn numbers to
-          audio WAV file paths.
-
-    Returns:
-        A list of ExpectationResult objects.
-    """
+    """Evaluates expectations against the conversation trace using generate()."""
     prompt_expectations = []
     requires_audio = False
 
     for exp in expectations:
-        if isinstance(exp, dict):
-            title = exp.get("title") or exp.get("name") or "Expectation"
-            text = exp.get("expectation", "")
-            prompt_expectations.append(f"{title}: {text}")
-            if exp.get("requires_audio_paths", False):
-                requires_audio = True
-        elif hasattr(exp, "expectation"):
-            title = getattr(exp, "title", "Expectation")
-            text = getattr(exp, "expectation", str(exp))
-            prompt_expectations.append(f"{title}: {text}")
-            if getattr(exp, "requires_audio_paths", False):
-                requires_audio = True
-        else:
-            prompt_expectations.append(str(exp))
+        exp_text, exp_requires_audio = _format_expectation(exp)
+        prompt_expectations.append(exp_text)
+        if exp_requires_audio:
+            requires_audio = True
 
     trace_text = (
         "Refer to the conversation history and interleaved raw audio "
@@ -2263,6 +2275,240 @@ def evaluate_expectations(
     except Exception as e:
         logging.getLogger(__name__).error(f"Error evaluating expectations: {e}")
         return []
+
+
+def evaluate_expectations(
+    gemini_client: Any,
+    model_name: str,
+    trace: list[str],
+    expectations: list[Any],
+    audio_paths: dict[int, str] | None = None,
+    decisions_config: DecisionsConfig | None = None,
+) -> list[ExpectationResult]:
+    """Evaluates expectations against the conversation trace using an LLM.
+
+    When `decisions_config` is enabled, text expectations are first scored in a
+    single Decisions API binary (`noul`) call using dual-threshold cutoffs
+    (`pass_cutoff = max(threshold, confidence_threshold)` and
+    `fail_cutoff = min(threshold, 1.0 - confidence_threshold)`):
+    - Confident passes (`noul >= pass_cutoff`) return immediately as `Met` with
+      the calibrated score.
+    - Confident failures (`noul <= fail_cutoff`) are escalated to the
+      generative judge (`model_name`) for a prose explanation while keeping the
+      Decisions API `Not Met` verdict authoritative.
+    - Uncertain answers (`fail_cutoff < noul < pass_cutoff`) are escalated to
+      the generative judge for both verdict and explanation.
+    - Audio-requiring expectations and API errors/safety blocks fall back cleanly
+      to the generative judge.
+
+    Args:
+        gemini_client: The GenAI client instance (`GeminiGenerate`).
+        model_name: The generative Gemini model name to use (and fallback judge).
+        trace: A list of strings representing the conversation trace.
+        expectations: A list of expectations (strings or dictionaries).
+        audio_paths: Optional dictionary mapping simulation turn numbers to
+          audio WAV file paths.
+        decisions_config: Optional Decisions API configuration.
+
+    Returns:
+        A list of ExpectationResult objects.
+    """
+    if not expectations:
+        return []
+
+    if decisions_config is None or not decisions_config.enabled:
+        return _evaluate_expectations_generative(
+            gemini_client=gemini_client,
+            model_name=model_name,
+            trace=trace,
+            expectations=expectations,
+            audio_paths=audio_paths,
+        )
+
+    trace_input = "\n\n".join(trace)
+    if not trace_input.strip():
+        return _evaluate_expectations_generative(
+            gemini_client=gemini_client,
+            model_name=model_name,
+            trace=trace,
+            expectations=expectations,
+            audio_paths=audio_paths,
+        )
+
+    formatted = [_format_expectation(exp) for exp in expectations]
+    text_indices: list[int] = []
+    audio_indices: list[int] = []
+    blank_indices: list[int] = []
+    for idx, (exp_text, requires_audio) in enumerate(formatted):
+        if requires_audio:
+            audio_indices.append(idx)
+        elif not exp_text.strip():
+            blank_indices.append(idx)
+        else:
+            text_indices.append(idx)
+
+    if not text_indices:
+        return _evaluate_expectations_generative(
+            gemini_client=gemini_client,
+            model_name=model_name,
+            trace=trace,
+            expectations=expectations,
+            audio_paths=audio_paths,
+        )
+
+    questions = {
+        f"q{idx}": {"type": "noul", "instructions": formatted[idx][0]}
+        for idx in text_indices
+    }
+    decision_kwargs: dict[str, Any] = {
+        "input_text": trace_input,
+        "questions": questions,
+    }
+    if decisions_config.model:
+        decision_kwargs["model_name"] = decisions_config.model
+    if decisions_config.project_id:
+        decision_kwargs["project_id"] = decisions_config.project_id
+    if decisions_config.endpoint:
+        decision_kwargs["endpoint"] = decisions_config.endpoint
+    if decisions_config.api_key is not None:
+        secret_key = decisions_config.api_key.get_secret_value()
+        if secret_key:
+            decision_kwargs["api_key"] = secret_key
+    answers = gemini_client.create_decision(**decision_kwargs)
+    if answers is None:
+        return _evaluate_expectations_generative(
+            gemini_client=gemini_client,
+            model_name=model_name,
+            trace=trace,
+            expectations=expectations,
+            audio_paths=audio_paths,
+        )
+
+    pass_cutoff = max(
+        decisions_config.threshold, decisions_config.confidence_threshold
+    )
+    fail_cutoff = min(
+        decisions_config.threshold, 1.0 - decisions_config.confidence_threshold
+    )
+
+    results_by_idx: dict[int, ExpectationResult] = {}
+    confident_fail_scores: dict[int, tuple[float, float]] = {}
+    uncertain_scores: dict[int, tuple[float, float]] = {}
+    escalated_indices: list[int] = list(blank_indices)
+
+    for idx in text_indices:
+        exp_text = formatted[idx][0]
+        ans = answers.get(f"q{idx}")
+        if ans is None:
+            escalated_indices.append(idx)
+            continue
+
+        noul = ans["noul"]
+        conf = ans["confidence"]
+        if noul >= pass_cutoff:
+            results_by_idx[idx] = ExpectationResult(
+                expectation=exp_text,
+                status=ExpectationStatus.MET,
+                justification=(
+                    f"Decisions API: P(Met)={noul:.2f} (confidence={conf:.2f})"
+                ),
+            )
+        elif noul <= fail_cutoff:
+            confident_fail_scores[idx] = (noul, conf)
+            escalated_indices.append(idx)
+        else:
+            uncertain_scores[idx] = (noul, conf)
+            escalated_indices.append(idx)
+
+    fallback_indices = sorted(set(escalated_indices) | set(audio_indices))
+    if fallback_indices:
+        fallback_expectations = [expectations[i] for i in fallback_indices]
+        llm_results = _evaluate_expectations_generative(
+            gemini_client=gemini_client,
+            model_name=model_name,
+            trace=trace,
+            expectations=fallback_expectations,
+            audio_paths=audio_paths if audio_indices else None,
+        )
+        llm_by_idx: dict[int, ExpectationResult] = {}
+        if len(llm_results) == len(fallback_indices):
+            for idx, res in zip(fallback_indices, llm_results):
+                llm_by_idx[idx] = res
+        else:
+            from collections import defaultdict, deque
+
+            by_norm_text: dict[str, deque[ExpectationResult]] = defaultdict(
+                deque
+            )
+            for res in llm_results:
+                by_norm_text[res.expectation.strip()].append(res)
+            for idx in fallback_indices:
+                key = formatted[idx][0].strip()
+                if by_norm_text[key]:
+                    llm_by_idx[idx] = by_norm_text[key].popleft()
+
+        for idx in fallback_indices:
+            exp_text = formatted[idx][0]
+            llm_res = llm_by_idx.get(idx)
+            if idx in audio_indices:
+                results_by_idx[idx] = llm_res or ExpectationResult(
+                    expectation=exp_text,
+                    status=ExpectationStatus.NOT_MET,
+                    justification=(
+                        "Generative judge returned no result for this "
+                        "expectation."
+                    ),
+                )
+            elif idx in confident_fail_scores:
+                noul, conf = confident_fail_scores[idx]
+                llm_just = llm_res.justification if llm_res else ""
+                prefix = (
+                    f"[Decisions API: P(Met)={noul:.2f}, confidence={conf:.2f}]"
+                )
+                justification = f"{prefix} {llm_just}".strip()
+                results_by_idx[idx] = ExpectationResult(
+                    expectation=exp_text,
+                    status=ExpectationStatus.NOT_MET,
+                    justification=justification,
+                )
+            elif idx in uncertain_scores:
+                noul, conf = uncertain_scores[idx]
+                if llm_res is not None:
+                    prefix = (
+                        f"[Decisions API uncertain: P(Met)={noul:.2f}, "
+                        f"confidence={conf:.2f}; adjudicated by {model_name}]"
+                    )
+                    results_by_idx[idx] = ExpectationResult(
+                        expectation=exp_text,
+                        status=llm_res.status,
+                        justification=(
+                            f"{prefix} {llm_res.justification}".strip()
+                        ),
+                    )
+                else:
+                    status = (
+                        ExpectationStatus.MET
+                        if noul >= decisions_config.threshold
+                        else ExpectationStatus.NOT_MET
+                    )
+                    results_by_idx[idx] = ExpectationResult(
+                        expectation=exp_text,
+                        status=status,
+                        justification=(
+                            f"Decisions API: P(Met)={noul:.2f} "
+                            f"(confidence={conf:.2f})"
+                        ),
+                    )
+            else:
+                results_by_idx[idx] = llm_res or ExpectationResult(
+                    expectation=exp_text,
+                    status=ExpectationStatus.NOT_MET,
+                    justification=(
+                        "Decisions API returned no answer for this expectation."
+                    ),
+                )
+
+    return [results_by_idx[i] for i in range(len(expectations))]
 
 
 def add_timestamp_suffix(filename: str, timestamp: str | None) -> str:
