@@ -18,6 +18,7 @@
 import base64
 import concurrent.futures
 import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -38,6 +39,12 @@ from google.protobuf import field_mask_pb2, json_format
 from cxas_scrapi.core.agents import Agents
 from cxas_scrapi.core.common import DEFAULT_API_ENDPOINT, Common
 from cxas_scrapi.core.tools import Tools
+
+# Thread- and async-safe ContextVar used by ``pinned_app_version``
+# when callers cannot pass ``app_version`` directly.
+_PINNED_APP_VERSION: contextvars.ContextVar[str | None] = (
+    contextvars.ContextVar("cxas_pinned_app_version", default=None)
+)
 
 
 class ExportFormat(Enum):
@@ -194,6 +201,7 @@ class Evaluations(Common):
         run_count: int | None = None,
         golden_run_method: str = "STABLE",
         use_tool_fakes: bool | None = None,
+        app_version: str | None = None,
     ) -> dict[str, Any]:
         """Triggers an evaluation run via the REST endpoint."""
         app_name = app_name or self.app_name
@@ -219,6 +227,9 @@ class Evaluations(Common):
             body["runCount"] = run_count
         if golden_run_method:
             body["goldenRunMethod"] = golden_run_method.upper()
+        effective_app_version = app_version or _PINNED_APP_VERSION.get()
+        if effective_app_version:
+            body["appVersion"] = effective_app_version
         resp = session.post(url, json=body, headers=self._get_rest_headers())
         resp.raise_for_status()
         return resp.json()
@@ -1298,6 +1309,7 @@ class Evaluations(Common):
         run_count: int | None = None,
         golden_run_method: str = "STABLE",
         use_tool_fakes: bool | None = None,
+        app_version: str | None = None,
     ) -> Any:
         """Runs an evaluation on the specified app.
 
@@ -1417,6 +1429,10 @@ class Evaluations(Common):
             request.config.tool_call_behaviour = (
                 types.EvaluationToolCallBehaviour.REAL
             )
+
+        effective_app_version = app_version or _PINNED_APP_VERSION.get()
+        if effective_app_version:
+            request.app_version = effective_app_version
 
         return self.client.run_evaluation(request=request)
 

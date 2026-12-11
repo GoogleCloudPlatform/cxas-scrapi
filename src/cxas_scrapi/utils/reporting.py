@@ -7651,6 +7651,8 @@ def generate_combined_report_from_dir(
     bq_dataset: str | None = None,
     bq_create_dataset: bool = False,
     bq_location: str | None = None,
+    snapshot: bool = False,
+    snapshot_label: str | None = None,
 ) -> str | tuple[str, dict[str, Any]]:
     """Load results from directory and generate a combined report.
 
@@ -7755,6 +7757,10 @@ def generate_combined_report_from_dir(
             extra_run_kwargs["sim_user_voices"] = sim_user_voices
         if sim_user_tts_model is not None:
             extra_run_kwargs["sim_user_tts_model"] = sim_user_tts_model
+        if snapshot:
+            extra_run_kwargs["snapshot"] = snapshot
+        if snapshot_label is not None:
+            extra_run_kwargs["snapshot_label"] = snapshot_label
         if trace_config_path:
             extra_run_kwargs["trace_config_path"] = trace_config_path
         if audio_analysis_questions_path:
@@ -8377,6 +8383,8 @@ def run_all_evals(
     exclude_files: list[str] | None = None,
     sim_user_voices: list[str] | None = None,
     sim_user_tts_model: str | None = None,
+    snapshot: bool = False,
+    snapshot_label: str | None = None,
 ) -> dict[str, Any]:
     """Runs all 4 types of evaluations and returns aggregated results.
 
@@ -8436,6 +8444,10 @@ def run_all_evals(
         extra_kwargs["sim_user_voices"] = sim_user_voices
     if sim_user_tts_model is not None:
         extra_kwargs["sim_user_tts_model"] = sim_user_tts_model
+    if snapshot:
+        extra_kwargs["snapshot"] = snapshot
+    if snapshot_label is not None:
+        extra_kwargs["snapshot_label"] = snapshot_label
     if trace_config_path:
         extra_kwargs["trace_config_path"] = trace_config_path
     if audio_analysis_questions_path:

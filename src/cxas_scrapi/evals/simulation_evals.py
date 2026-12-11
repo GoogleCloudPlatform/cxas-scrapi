@@ -1097,6 +1097,7 @@ class SimulationEvals(Apps):
         runs: int = 1,
         timeout_seconds: int = 600,
         use_tool_fakes: bool | None = None,
+        app_version: str | None = None,
     ) -> list[dict[str, Any]]:
         """Pushes and runs simulations on the CES platform via RunEvaluation,
         returning results formatted as simulation result dictionaries.
@@ -1142,6 +1143,8 @@ class SimulationEvals(Apps):
         }
         if use_tool_fakes is not None:
             run_eval_kwargs["use_tool_fakes"] = use_tool_fakes
+        if app_version:
+            run_eval_kwargs["app_version"] = app_version
 
         try:
             run_op = eval_client.run_evaluation(**run_eval_kwargs)
@@ -1169,6 +1172,8 @@ class SimulationEvals(Apps):
             }
             if use_tool_fakes is not None:
                 rest_kwargs["use_tool_fakes"] = use_tool_fakes
+            if app_version:
+                rest_kwargs["app_version"] = app_version
             run_op = eval_client.run_evaluation_rest(**rest_kwargs)
 
         meta_run = getattr(
@@ -3052,6 +3057,7 @@ class SimulationEvals(Apps):
         platform_timeout: int = 600,
         sim_user_voices: Sequence[str] | None = None,
         sim_user_tts_model: str | None = None,
+        app_version: str | None = None,
     ) -> list[dict[str, Any]]:
         """Runs multiple simulations, optionally in parallel.
 
@@ -3178,6 +3184,9 @@ class SimulationEvals(Apps):
                     else:
                         non_fakes_cases.append(ptc)
 
+                platform_extra: dict[str, Any] = {}
+                if app_version is not None:
+                    platform_extra["app_version"] = app_version
                 if fakes_cases:
                     results.extend(
                         self.run_simulations_on_platform(
@@ -3185,6 +3194,7 @@ class SimulationEvals(Apps):
                             runs=runs,
                             timeout_seconds=platform_timeout,
                             use_tool_fakes=True,
+                            **platform_extra,
                         )
                     )
                 if non_fakes_cases:
@@ -3193,6 +3203,7 @@ class SimulationEvals(Apps):
                             non_fakes_cases,
                             runs=runs,
                             timeout_seconds=platform_timeout,
+                            **platform_extra,
                         )
                     )
             if local_cases:

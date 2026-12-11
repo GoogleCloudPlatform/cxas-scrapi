@@ -1,0 +1,940 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for cxas_scrapi.collab.workspace."""
+
+from __future__ import annotations
+
+import datetime
+import json
+from typing import TYPE_CHECKING, Any
+from unittest import mock
+
+import pytest
+import yaml
+from google.cloud.ces_v1beta import types
+
+from cxas_scrapi.collab import workspace as ws
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+APP_PREFIX = "projects/test-proj/locations/us/apps"
+
+
+def _make_app(
+    app_id: str,
+    display_name: str,
+    metadata: dict[str, Any] | None = None,
+    update_time: datetime.datetime | None = None,
+) -> types.App:
+    encoded = {
+        k: (v if isinstance(v, str) else json.dumps(v))
+        for k, v in (metadata or {}).items()
+    }
+    kwargs: dict[str, Any] = {
+        "name": f"{APP_PREFIX}/{app_id}",
+        "display_name": display_name,
+        "metadata": encoded,
+    }
+    if update_time is not None:
+        kwargs["update_time"] = update_time
+    return types.App(**kwargs)
+
+
+def test_is_workspace_recognizes_cxas_workspace_without_parent() -> None:
+    # Local workspace created via `workspace up` has cxas.workspace, NO cxas.parent
+    app = _make_app(
+        "ws-1",
+        "ws/alice/feat-x",
+        metadata={
+            "cxas.workspace": {"owner": "alice@example.com", "branch": "feat/x"}
+        },
+    )
+    info = ws.workspace_info_from_app(app)
+    assert info.is_workspace is True
+    assert info.parent_app is None
+    assert info.owner == "alice@example.com"
+    assert info.branch == "feat/x"
+
+    # Plain app is NOT a workspace
+    plain = _make_app("plain-1", "Production Agent")
+    assert ws.workspace_info_from_app(plain).is_workspace is False
+
+    # [CI] PR-* app IS recognized as a CI workspace
+    ci_app = _make_app("ci-1", "[CI] PR-42")
+    ci_info = ws.workspace_info_from_app(ci_app)
+    assert ci_info.is_ci is True
+    assert ci_info.is_workspace is True
+
+
+def test_delete_workspace_enforces_not_a_workspace_and_not_owner() -> None:
+    apps = mock.MagicMock()
+
+    plain = _make_app("plain-1", "Prod")
+    with pytest.raises(ws.NotAWorkspaceError):
+        ws.delete_workspace(apps, plain, user="alice@example.com")
+    apps.delete_app.assert_not_called()
+
+    bobs = _make_app(
+        "ws-bob",
+        "ws/bob/feat-y",
+        metadata={"cxas.workspace": {"owner": "bob@example.com"}},
+    )
+    with pytest.raises(ws.NotOwnerError):
+        ws.delete_workspace(apps, bobs, user="alice@example.com", force=False)
+    apps.delete_app.assert_not_called()
+
+    # Force allows deleting another user's workspace
+    apps.get_app.return_value = bobs
+    ws.delete_workspace(apps, bobs, user="alice@example.com", force=True)
+    apps.delete_app.assert_called_once_with(
+        app_name=f"{APP_PREFIX}/ws-bob", force=True
+    )
+
+
+def test_expired_workspaces_includes_expired_ci_pr_apps() -> None:
+    now = datetime.datetime(
+        2026, 11, 24, 16, 0, 0, tzinfo=datetime.timezone.utc
+    )
+    past = ws.to_iso(now - datetime.timedelta(hours=2))
+    future = ws.to_iso(now + datetime.timedelta(days=5))
+
+    expired_ws = _make_app(
+        "ws-old",
+        "ws/alice/old",
+        metadata={
+            "cxas.workspace": {"owner": "alice@example.com"},
+            "cxas.expiry": past,
+        },
+    )
+    fresh_ws = _make_app(
+        "ws-fresh",
+        "ws/alice/fresh",
+        metadata={
+            "cxas.workspace": {"owner": "alice@example.com"},
+            "cxas.expiry": future,
+        },
+    )
+    old_ci = _make_app(
+        "ci-old",
+        "[CI] PR-99",
+        update_time=now - datetime.timedelta(hours=48),
+    )
+    new_ci = _make_app(
+        "ci-new",
+        "[CI] PR-100",
+        update_time=now - datetime.timedelta(hours=2),
+    )
+
+    apps = mock.MagicMock()
+    apps.list_apps.return_value = [expired_ws, fresh_ws, old_ci, new_ci]
+
+    found = ws.expired_workspaces(
+        apps,
+        owner="alice@example.com",
+        all_users=False,
+        include_ci=True,
+        ci_ttl_hours=24.0,
+        now=now,
+    )
+    assert [i.display_name for i in found] == ["[CI] PR-99", "ws/alice/old"]
+    assert ws.count_by_owner(found) == {"[CI]": 1, "alice@example.com": 1}
+
+    without_ci = ws.expired_workspaces(
+        apps,
+        owner="alice@example.com",
+        include_ci=False,
+        now=now,
+    )
+    assert [i.display_name for i in without_ci] == ["ws/alice/old"]
+
+
+def test_workspace_up_refuses_shared_branch_without_explicit_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ws.SharedBranchError, match="main"):
+        ws.workspace_up(
+            app_dir=str(tmp_path),
+            project_id="test-proj",
+            location="us",
+            branch="main",
+            apps=mock.MagicMock(),
+            user="alice@example.com",
+        )
+
+
+def test_workspace_up_idempotent_creates_updates_and_writes_ws_local_yml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "src" / "agent"
+    app_dir.mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Base App", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    pdir = tmp_path / ".cxas" / "targets"
+    pdir.mkdir(parents=True)
+    (pdir / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "dev-proj",
+                    "location": "europe-west2",
+                    "app_id": "shared-dev",
+                },
+                "app_dir": "src/agent",
+                "overrides": {
+                    "app.json": {"displayName": "Shared Dev"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    state: dict[str, Any] = {"exists": False, "metadata": {}, "etag": "e1"}
+    ws_app_name = "projects/dev-proj/locations/europe-west2/apps/ws-123"
+
+    fake_apps = mock.MagicMock()
+
+    def _list_apps() -> list[types.App]:
+        if state["exists"]:
+            return [
+                types.App(
+                    name=ws_app_name,
+                    display_name="ws/alice/feat-my-feature",
+                    metadata=dict(state["metadata"]),
+                    etag=state["etag"],
+                )
+            ]
+        return []
+
+    def _get_app(name: str) -> types.App:
+        return types.App(
+            name=name,
+            metadata=dict(state["metadata"]),
+            locked=False,
+            etag=state["etag"],
+        )
+
+    def _update_app(request: types.UpdateAppRequest) -> types.App:
+        state["metadata"] = dict(request.app.metadata)
+        state["etag"] += "x"
+        return _get_app(request.app.name)
+
+    fake_apps.list_apps.side_effect = _list_apps
+    fake_apps.get_app.side_effect = _get_app
+    fake_apps.client.update_app.side_effect = _update_app
+
+    def _fake_push(**_kwargs: Any) -> str:
+        state["exists"] = True
+        return ws_app_name
+
+    with mock.patch("cxas_scrapi.cli.app._app_push", side_effect=_fake_push):
+        # First call creates workspace and writes ws.local.yml
+        res1 = ws.workspace_up(
+            profile="dev",
+            branch="feat/my-feature",
+            team="payments",
+            ttl_days=7,
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+        assert res1.created is True
+        assert res1.display_name == "ws/alice/feat-my-feature"
+        assert res1.target_path == pdir / "ws-feat-my-feature.local.yml"
+        assert res1.target_path.is_file()
+
+        written = yaml.safe_load(res1.target_path.read_text(encoding="utf-8"))
+        assert written["target"]["project_id"] == "dev-proj"
+        assert written["target"]["location"] == "europe-west2"
+        assert written["target"]["app_id"] == "ws-123"
+        assert written["overrides"]["app.json"]["displayName"] == (
+            "ws/alice/feat-my-feature"
+        )
+        assert "cxas.workspace" in state["metadata"]
+        assert "cxas.expiry" in state["metadata"]
+        assert json.loads(state["metadata"]["cxas.team"]) == "payments"
+
+        # Second call is idempotent (updates existing app)
+        res2 = ws.workspace_up(
+            profile="dev",
+            branch="feat/my-feature",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+        assert res2.created is False
+        assert res2.app_name == ws_app_name
+
+
+def test_no_merge_engine_exported() -> None:
+    assert not hasattr(ws, "merge_workspace")
+    assert not hasattr(ws, "MergePlan")
+    assert not hasattr(ws, "MergeResult")
+
+
+def test_workspace_up_without_profile_pins_display_name_and_respects_cxas_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With profile=None, staging & ws.local.yml must still pin displayName;
+    with CXAS_TARGET set, workspace_up must inherit it."""
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Base Tracked Name", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+
+    ws_app_name = "projects/p1/locations/us/apps/ws-999"
+    state: dict[str, Any] = {"metadata": {}, "etag": "e1"}
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = []
+    fake_apps.get_app.side_effect = lambda name: types.App(
+        name=name,
+        metadata=dict(state["metadata"]),
+        locked=False,
+        etag=state["etag"],
+    )
+
+    def _update(request: types.UpdateAppRequest) -> types.App:
+        state["metadata"] = dict(request.app.metadata)
+        state["etag"] += "x"
+        return fake_apps.get_app(request.app.name)
+
+    fake_apps.client.update_app.side_effect = _update
+
+    captured_profiles: list[Any] = []
+
+    def _fake_push(**kwargs: Any) -> str:
+        captured_profiles.append(kwargs.get("profile"))
+        return ws_app_name
+
+    with mock.patch("cxas_scrapi.cli.app._app_push", side_effect=_fake_push):
+        res = ws.workspace_up(
+            app_dir=str(app_dir),
+            project_id="p1",
+            location="us",
+            name="ws-custom",
+            profile=None,
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+
+    assert captured_profiles[0] is not None
+    assert captured_profiles[0].app_overrides["displayName"] == "ws-custom"
+    assert res.target_path is not None
+    written = yaml.safe_load(res.target_path.read_text(encoding="utf-8"))
+    assert written["overrides"]["app.json"]["displayName"] == "ws-custom"
+
+    # Now set CXAS_TARGET=envdev and omit profile= arg; project/location come from it
+    pdir = tmp_path / ".cxas" / "targets"
+    (pdir / "envdev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "env-proj",
+                    "location": "europe-west2",
+                },
+                "app_dir": "agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CXAS_TARGET", "envdev")
+    with mock.patch("cxas_scrapi.cli.app._app_push", side_effect=_fake_push):
+        res_env = ws.workspace_up(
+            name="ws-from-env",
+            profile=None,
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+    assert res_env.target_path is not None
+    written_env = yaml.safe_load(
+        res_env.target_path.read_text(encoding="utf-8")
+    )
+    assert written_env["target"]["project_id"] == "env-proj"
+    assert written_env["target"]["location"] == "europe-west2"
+
+
+def test_apps_delete_app_waits_for_lro() -> None:
+    """Apps.delete_app waits on the DeleteApp LRO .result() before returning."""
+    from cxas_scrapi.core.apps import Apps  # noqa: PLC0415
+
+    apps_inst = Apps.__new__(Apps)
+    fake_lro = mock.MagicMock()
+    fake_client = mock.MagicMock()
+    fake_client.delete_app.return_value = fake_lro
+    apps_inst.client = fake_client
+
+    apps_inst.delete_app("projects/p/locations/us/apps/ws-1")
+    fake_client.delete_app.assert_called_once()
+    fake_lro.result.assert_called_once()
+
+
+def test_delete_workspace_unlocks_locked_app_before_delete() -> None:
+    """delete_workspace unlocks natively locked workspace apps before DeleteApp."""
+    app_name = "projects/p/locations/us/apps/ws-locked"
+    state: dict[str, Any] = {
+        "locked": True,
+        "etag": "e1",
+        "metadata": {
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/x"}
+            ),
+            "cxas.lock": json.dumps(
+                {"by": "alice@example.com", "until": "2099-01-01T00:00:00Z"}
+            ),
+        },
+    }
+    call_order: list[str] = []
+
+    def _get_app(app_name: str) -> types.App:
+        return types.App(
+            name=app_name,
+            display_name="ws/alice/feat-x",
+            locked=state["locked"],
+            metadata=dict(state["metadata"]),
+            etag=state["etag"],
+        )
+
+    def _update_app(request: types.UpdateAppRequest) -> types.App:
+        call_order.append("unlock")
+        if "metadata" in request.update_mask.paths:
+            state["metadata"] = dict(request.app.metadata)
+        if "locked" in request.update_mask.paths:
+            state["locked"] = bool(request.app.locked)
+        state["etag"] += "x"
+        return _get_app(request.app.name)
+
+    def _delete_app(app_name: str, force: bool = False) -> None:
+        del app_name, force
+        call_order.append("delete")
+        assert state["locked"] is False
+        assert "cxas.lock" not in state["metadata"]
+
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.side_effect = _get_app
+    fake_apps.client.update_app.side_effect = _update_app
+    fake_apps.delete_app.side_effect = _delete_app
+
+    # Passing WorkspaceInfo (like cleanup does) fetches full app and unlocks
+    info = ws.workspace_info_from_app(_get_app(app_name))
+    ws.delete_workspace(fake_apps, info, user="alice@example.com")
+    assert call_order == ["unlock", "delete"]
+
+    # Passing a ListApps App proto (where CES omits locked -> False) must ALSO
+    # fetch GetApp (locked=True) and unlock before DeleteApp.
+    state["locked"] = True
+    state["metadata"]["cxas.lock"] = json.dumps(
+        {"by": "alice@example.com", "until": "2099-01-01T00:00:00Z"}
+    )
+    call_order.clear()
+    stale_list_app = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-x",
+        locked=False,
+        metadata=dict(state["metadata"]),
+        etag=state["etag"],
+    )
+    ws.delete_workspace(fake_apps, stale_list_app, user="alice@example.com")
+    assert call_order == ["unlock", "delete"]
+
+
+def test_workspace_up_env_file_isolation_and_parallel_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify branch-scoped profiles, shared env_file warning, --no-env-file, and env-ws.local.json."""
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "src" / "agent"
+    app_dir.mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Shared Dev"}), encoding="utf-8"
+    )
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+    dev_env = envs_dir / "env-dev.json"
+    dev_env.write_text("{}", encoding="utf-8")
+
+    pdir = tmp_path / ".cxas" / "targets"
+    pdir.mkdir(parents=True)
+    (pdir / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {"project_id": "p1", "location": "us"},
+                "app_dir": "src/agent",
+                "env_file": "envs/env-dev.json",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    state: dict[str, Any] = {"metadata": {}, "etag": "e1"}
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = []
+    fake_apps.get_app.side_effect = lambda name: types.App(
+        name=name,
+        metadata=dict(state["metadata"]),
+        locked=False,
+        etag=state["etag"],
+    )
+    fake_apps.client.update_app.side_effect = lambda request: types.App(
+        name=request.app.name,
+        metadata=dict(request.app.metadata),
+        locked=False,
+        etag="e2",
+    )
+
+    seen_env_files: list[str | None] = []
+
+    def _fake_push(**kwargs: Any) -> str:
+        seen_env_files.append(kwargs.get("env_file"))
+        return "projects/p1/locations/us/apps/ws-1"
+
+    with mock.patch("cxas_scrapi.cli.app._app_push", side_effect=_fake_push):
+        # 1. Inheriting shared dev env_file warns on stderr & writes branch-scoped profile
+        res_a = ws.workspace_up(
+            profile="dev",
+            branch="feat/branch-a",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+        err_a = capsys.readouterr().err
+        assert "inheriting shared env_file" in err_a
+        assert res_a.target_path == pdir / "ws-feat-branch-a.local.yml"
+        assert seen_env_files[-1] == str(dev_env.resolve())
+
+        # 2. --no-env-file skips profile env_file with no warning & separate branch profile
+        res_b = ws.workspace_up(
+            profile="dev",
+            branch="feat/branch-b",
+            use_target_env_file=False,
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+        err_b = capsys.readouterr().err
+        assert err_b == ""
+        assert res_b.target_path == pdir / "ws-feat-branch-b.local.yml"
+        assert res_a.target_path.is_file()
+        assert res_b.target_path.is_file()
+        assert seen_env_files[-1] is None
+
+        # 3. envs/env-ws.local.json is auto-selected over shared dev env_file with no warning
+        ws_env = envs_dir / "env-ws.local.json"
+        ws_env.write_text("{}", encoding="utf-8")
+        ws.workspace_up(
+            profile="dev",
+            branch="feat/branch-c",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+        assert capsys.readouterr().err == ""
+        assert seen_env_files[-1] == str(ws_env)
+
+
+def test_workspace_up_refuses_non_workspace_foreign_owner_and_protected_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocking #1: workspace_up must never overwrite non-workspaces, foreign workspaces, or protected targets."""
+    from cxas_scrapi.utils.targets import ProtectedTargetError  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    pdir = tmp_path / ".cxas" / "targets"
+    pdir.mkdir(parents=True)
+    (pdir / "prod.yml").write_text(
+        yaml.safe_dump(
+            {
+                "protected": True,
+                "target": {"project_id": "prod-proj", "location": "us"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+
+    fake_apps = mock.MagicMock()
+    with (
+        mock.patch("cxas_scrapi.cli.app._app_push") as mock_push,
+        pytest.raises(ProtectedTargetError),
+    ):
+        ws.workspace_up(
+            profile="prod",
+            name="Prod App",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+    mock_push.assert_not_called()
+
+    # Non-workspace existing app -> NotAWorkspaceError before push
+    plain = _make_app("prod-1", "Shared Dev")
+    fake_apps.list_apps.return_value = [plain]
+    with (
+        mock.patch("cxas_scrapi.cli.app._app_push") as mock_push,
+        pytest.raises(ws.NotAWorkspaceError),
+    ):
+        ws.workspace_up(
+            app_dir=str(tmp_path),
+            project_id="dev-proj",
+            location="us",
+            name="Shared Dev",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+    mock_push.assert_not_called()
+
+    # Foreign-owned existing workspace -> NotOwnerError before push
+    bobs = _make_app(
+        "ws-bob",
+        "ws/bob/shared",
+        metadata={"cxas.workspace": {"owner": "bob@example.com"}},
+    )
+    fake_apps.list_apps.return_value = [bobs]
+    with (
+        mock.patch("cxas_scrapi.cli.app._app_push") as mock_push,
+        pytest.raises(ws.NotOwnerError),
+    ):
+        ws.workspace_up(
+            app_dir=str(tmp_path),
+            project_id="dev-proj",
+            location="us",
+            name="ws/bob/shared",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+    mock_push.assert_not_called()
+
+
+def test_user_matches_rejects_cross_domain_emails() -> None:
+    """Blocking #3: full emails on different domains must not match."""
+    assert ws._user_matches("alice@google.com", "alice@google.com") is True
+    assert ws._user_matches("alice@vendor-a.com", "alice@google.com") is False
+    assert (
+        ws._user_matches(
+            "ci@proj-a.iam.gserviceaccount.com",
+            "ci@proj-b.iam.gserviceaccount.com",
+        )
+        is False
+    )
+    # Bare username fallback still works
+    assert ws._user_matches("alice@google.com", "alice") is True
+    assert ws._user_matches("alice", "alice@google.com") is True
+
+
+def test_workspace_up_from_subdirectory_serializes_project_relative_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocking #4: running workspace_up from a subdirectory writes project_root-relative paths."""
+    from cxas_scrapi.utils.targets import load_target  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    sub = tmp_path / "agents" / "billing"
+    sub.mkdir(parents=True)
+    (sub / "app.json").write_text(
+        json.dumps({"displayName": "Billing"}), encoding="utf-8"
+    )
+    env_file = sub / "local-env.json"
+    env_file.write_text("{}", encoding="utf-8")
+    pdir = tmp_path / ".cxas" / "targets"
+    pdir.mkdir(parents=True)
+    (pdir / "dev.yml").write_text(
+        yaml.safe_dump({"target": {"project_id": "p1", "location": "us"}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(sub)
+
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = []
+    fake_apps.get_app.side_effect = lambda name: types.App(
+        name=name, metadata={}, locked=False, etag="e1"
+    )
+    fake_apps.client.update_app.side_effect = lambda request: types.App(
+        name=request.app.name,
+        metadata=dict(request.app.metadata),
+        locked=False,
+        etag="e2",
+    )
+
+    with mock.patch(
+        "cxas_scrapi.cli.app._app_push",
+        return_value="projects/p1/locations/us/apps/ws-sub",
+    ):
+        res = ws.workspace_up(
+            app_dir=".",
+            profile="dev",
+            branch="feat/sub-dir",
+            env_file="local-env.json",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+
+    assert res.target_path is not None
+    written = yaml.safe_load(res.target_path.read_text(encoding="utf-8"))
+    assert written["app_dir"] == "agents/billing"
+    assert written["env_file"] == "agents/billing/local-env.json"
+
+    # Reloading via load_target from project root resolves to exact subpaths
+    monkeypatch.chdir(tmp_path)
+    reloaded = load_target(res.target_path.stem)
+    assert reloaded is not None
+    assert reloaded.app_dir == sub.resolve()
+    assert reloaded.env_file == env_file.resolve()
+
+
+def test_delete_workspace_respects_foreign_lock_and_propagates_get_app_error() -> (
+    None
+):
+    """Blocking #5: delete_workspace checks foreign locks when force=False and propagates get_app errors."""
+    from cxas_scrapi.collab.metadata import LockHeldError  # noqa: PLC0415
+
+    app_name = f"{APP_PREFIX}/ws-locked-foreign"
+    locked_app = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-z",
+        locked=True,
+        etag="e1",
+        metadata={
+            "cxas.workspace": json.dumps({"owner": "alice@example.com"}),
+            "cxas.lock": json.dumps(
+                {"by": "bob@example.com", "until": "2099-01-01T00:00:00Z"}
+            ),
+        },
+    )
+
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.return_value = locked_app
+
+    with pytest.raises(LockHeldError):
+        ws.delete_workspace(
+            fake_apps, locked_app, user="alice@example.com", force=False
+        )
+    fake_apps.delete_app.assert_not_called()
+
+    # Propagates get_app errors instead of swallowing
+    fake_apps.get_app.side_effect = RuntimeError("CES unavailable")
+    with pytest.raises(RuntimeError, match="CES unavailable"):
+        ws.delete_workspace(
+            fake_apps, locked_app, user="alice@example.com", force=True
+        )
+    fake_apps.delete_app.assert_not_called()
+
+
+def test_pin_display_name_handles_wrapped_app_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocking #6: wrapped {'app': {...}} overrides keep workspace displayName after merge."""
+    from cxas_scrapi.utils.targets import merge_app_config_data  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    pdir = tmp_path / ".cxas" / "targets"
+    pdir.mkdir(parents=True)
+    (pdir / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {"project_id": "p1", "location": "us"},
+                "overrides": {
+                    "app.json": {
+                        "app": {
+                            "displayName": "Shared Dev",
+                            "description": "Dev desc",
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = []
+    fake_apps.get_app.side_effect = lambda name: types.App(
+        name=name, metadata={}, locked=False, etag="e1"
+    )
+    fake_apps.client.update_app.side_effect = lambda request: types.App(
+        name=request.app.name,
+        metadata=dict(request.app.metadata),
+        locked=False,
+        etag="e2",
+    )
+    captured: list[Any] = []
+
+    def _fake_push(**kwargs: Any) -> str:
+        captured.append(kwargs["profile"])
+        return "projects/p1/locations/us/apps/ws-wrap"
+
+    with mock.patch("cxas_scrapi.cli.app._app_push", side_effect=_fake_push):
+        res = ws.workspace_up(
+            profile="dev",
+            branch="feat/wrapped",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+
+    merged_stage = merge_app_config_data(
+        {"displayName": "Base"}, captured[0].app_overrides
+    )
+    assert merged_stage["displayName"] == "ws/alice/feat-wrapped"
+    assert res.target_path is not None
+    written = yaml.safe_load(res.target_path.read_text(encoding="utf-8"))
+    assert written["overrides"]["app.json"]["app"]["displayName"] == (
+        "ws/alice/feat-wrapped"
+    )
+    assert "displayName" not in written["overrides"]["app.json"]
+
+
+def test_slug_truncation_hash_and_ci_pr_patterns_and_ttl_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Follow-ups: long branch collision resistance, CI PR regex, TTL validation, and metadata hardening."""
+    b1 = "feat/" + "a" * 45 + "-one"
+    b2 = "feat/" + "a" * 45 + "-two"
+    assert ws._slug(b1, max_len=40) != ws._slug(b2, max_len=40)
+    assert len(ws._slug(b1, max_len=40)) <= 40
+
+    # CI PR app name matching
+    assert ws.is_ci_pr_app_name("[CI] PR-42") is True
+    assert ws.is_ci_pr_app_name("[CI] PR-42 my-agent") is True
+    assert ws.is_ci_pr_app_name("[CI] PR Test a1b2c3d4") is True
+    assert ws.is_ci_pr_app_name("[CI] PR-foo") is False
+
+    # Malformed non-string JSON fields & legacy "true" marker
+    weird = _make_app(
+        "ws-weird",
+        "ws/weird",
+        metadata={
+            "cxas.workspace": "true",
+            "cxas.team": json.dumps(["not-a-str"]),
+        },
+    )
+    info = ws.workspace_info_from_app(weird)
+    assert info.is_workspace is True
+    assert info.team is None
+
+    # Naive datetime handling
+    naive_now = datetime.datetime(2026, 11, 24, 16, 0, 0)
+    assert ws.to_iso(naive_now) == "2026-11-24T16:00:00Z"
+    exp_info = ws.WorkspaceInfo(
+        name="n", display_name="d", owner="a", expiry="2026-11-24T15:00:00Z"
+    )
+    assert exp_info.is_expired(now=naive_now) is True
+
+    # Invalid TTL & whitespace branch/blank name fail BEFORE push
+    monkeypatch.chdir(tmp_path)
+    with mock.patch("cxas_scrapi.cli.app._app_push") as mock_push:
+        for bad_ttl in (float("nan"), float("inf"), 0, -5, 1e9):
+            with pytest.raises(ValueError, match="ttl_days"):
+                ws.workspace_up(
+                    project_id="p1",
+                    location="us",
+                    branch="feat/ok",
+                    ttl_days=bad_ttl,
+                    apps=mock.MagicMock(),
+                    user="alice@example.com",
+                )
+        with pytest.raises(ws.SharedBranchError):
+            ws.workspace_up(
+                project_id="p1",
+                location="us",
+                branch="  main  ",
+                apps=mock.MagicMock(),
+                user="alice@example.com",
+            )
+        with pytest.raises(ValueError, match="blank"):
+            ws.workspace_up(
+                project_id="p1",
+                location="us",
+                name="   ",
+                apps=mock.MagicMock(),
+                user="alice@example.com",
+            )
+    mock_push.assert_not_called()
+
+
+def test_workspace_up_refuses_duplicate_display_names_and_uses_name_for_target_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Follow-ups: duplicate display names fail fast; --name derives its own target filename."""
+    (tmp_path / ".git").mkdir()
+    monkeypatch.chdir(tmp_path)
+    dup1 = _make_app(
+        "a1",
+        "ws/alice/feat-dup",
+        metadata={"cxas.workspace": {"owner": "alice@example.com"}},
+    )
+    dup2 = _make_app(
+        "a2",
+        "ws/alice/feat-dup",
+        metadata={"cxas.workspace": {"owner": "alice@example.com"}},
+    )
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = [dup1, dup2]
+    with (
+        mock.patch("cxas_scrapi.cli.app._app_push") as mock_push,
+        pytest.raises(RuntimeError, match="2 existing apps"),
+    ):
+        ws.workspace_up(
+            project_id="p1",
+            location="us",
+            branch="feat/dup",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+    mock_push.assert_not_called()
+
+    # Explicit --name creates distinct target filename instead of clobbering branch file
+    fake_apps.list_apps.return_value = []
+    fake_apps.get_app.side_effect = lambda name: types.App(
+        name=name, metadata={}, locked=False, etag="e1"
+    )
+    fake_apps.client.update_app.side_effect = lambda request: types.App(
+        name=request.app.name,
+        metadata=dict(request.app.metadata),
+        locked=False,
+        etag="e2",
+    )
+    with mock.patch(
+        "cxas_scrapi.cli.app._app_push",
+        return_value="projects/p1/locations/us/apps/ws-n1",
+    ):
+        res1 = ws.workspace_up(
+            project_id="p1",
+            location="us",
+            branch="feat/same",
+            name="custom-alpha",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+        res2 = ws.workspace_up(
+            project_id="p1",
+            location="us",
+            branch="feat/same",
+            name="custom-beta",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+    assert res1.target_path != res2.target_path
+    assert res1.target_path is not None
+    assert res1.target_path.name == "ws-custom-alpha.local.yml"
+    assert res2.target_path is not None
+    assert res2.target_path.name == "ws-custom-beta.local.yml"

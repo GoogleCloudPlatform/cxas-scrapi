@@ -95,6 +95,19 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "Apache",  # the licence header of every file
     "GitLab",
     "Mermaid",
+    # CI/CD providers and dependency bots targeted by `cxas init-gitops`.
+    "Dependabot",
+    "Renovate",
+    "Secure Source Manager",
+    "SSM",
+    "Cloud Build",
+    "ubuntu-latest",  # GitHub-hosted runner label
+    # --- Python packaging toolchain used by generated CI pipelines ---
+    "pip",
+    "PyPI",
+    "uv",
+    "astral-sh",
+    "setup-uv",
     # --- Standard Python ecosystem libraries ---
     "Jinja",
     "Jinja2",
