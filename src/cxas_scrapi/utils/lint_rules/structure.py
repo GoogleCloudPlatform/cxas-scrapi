@@ -12,28 +12,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Structure validation rules (S001-S012).
+"""Structure validation rules (S002-S019).
 
 Validates app structure and cross-references using the existing
 ``cxas_scrapi.utils.validator.Validator`` for structural checks, plus
 custom rules for cross-referencing (e.g., instruction references a tool
-not in the agent's tool list, or configs reference missing guardrails,
-toolsets, or code/schema files).
+not in the agent's tool list, agent hierarchy cycles and orphans, or
+configs reference missing/unused guardrails, toolsets, or code/schema
+files).
 """
 
 import json
 import re
+from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
 
+from cxas_scrapi.utils.app_workspace import (
+    APP_CONFIG_NAMES,
+    CONFIG_EXTENSIONS,
+    AgentGraph,
+    LocalResource,
+    ToolsetValidationBehavior,
+    _load_config_dict,
+    get_toolset_tools,
+    load_dir_config,
+    match_local_resources,
+    normalize_path,
+    rel_to_project,
+    resolve_app_root,
+    resolve_safe_app_file,
+)
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
     Rule,
     Severity,
-    ToolsetValidationBehavior,
-    get_toolset_tools,
     rule,
 )
 
@@ -443,22 +459,6 @@ _SINGLETON_GUARDRAIL_TYPES = {
 }
 
 
-def _load_guardrail_config(guardrail_dir: Path) -> dict | None:
-    """Load ``<name>.yaml`` or ``<name>.json`` from a guardrail directory."""
-    for file_name, loader in (
-        (f"{guardrail_dir.name}.yaml", yaml.safe_load),
-        (f"{guardrail_dir.name}.json", json.loads),
-    ):
-        config_path = guardrail_dir / file_name
-        if config_path.exists():
-            try:
-                data = loader(config_path.read_text())
-            except Exception:
-                return None
-            return data if isinstance(data, dict) else None
-    return None
-
-
 @rule("structure")
 class SingletonGuardrailTypes(Rule):
     """At most one guardrail of each singleton type exists per app.
@@ -482,7 +482,7 @@ class SingletonGuardrailTypes(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         guardrail_dir = file_path if file_path.is_dir() else file_path.parent
-        config = _load_guardrail_config(guardrail_dir)
+        config, _ = load_dir_config(guardrail_dir)
         if config is None:
             return []
 
@@ -494,7 +494,7 @@ class SingletonGuardrailTypes(Rule):
             for sibling in sorted(guardrail_dir.parent.iterdir()):
                 if not sibling.is_dir() or sibling.name == guardrail_dir.name:
                     continue
-                sibling_config = _load_guardrail_config(sibling)
+                sibling_config, _ = load_dir_config(sibling)
                 if sibling_config and any(k in sibling_config for k in keys):
                     duplicates.append(sibling.name)
             if duplicates:
@@ -516,89 +516,12 @@ class SingletonGuardrailTypes(Rule):
         return results
 
 
-def _find_app_root_for_path(file_path: Path, context: LintContext) -> Path:
-    """Resolve the app root directory from context or file_path hierarchy."""
-    if context.app_root and context.app_root.exists():
-        return context.app_root
-    if (context.app_dir / "app.json").exists() or (
-        context.app_dir / "app.yaml"
-    ).exists():
-        return context.app_dir
-    if file_path.name in ("app.json", "app.yaml"):
-        return file_path.parent
-    if file_path.parent.parent.name in (
-        "agents",
-        "tools",
-        "toolsets",
-        "guardrails",
-    ):
-        return file_path.parent.parent.parent
-    if file_path.parent.name in ("agents", "tools", "toolsets", "guardrails"):
-        return file_path.parent.parent
-    return context.app_dir
-
-
-def _load_resource_dir_config(
-    resource_dir: Path,
-) -> tuple[dict | None, Path | None]:
-    """Load ``<name>.yaml`` or ``<name>.json`` from a resource directory."""
-    name = resource_dir.name
-    yaml_path = resource_dir / f"{name}.yaml"
-    json_path = resource_dir / f"{name}.json"
-    if yaml_path.exists():
-        try:
-            data = yaml.safe_load(yaml_path.read_text())
-            return (data if isinstance(data, dict) else None), yaml_path
-        except Exception:
-            return None, yaml_path
-    if json_path.exists():
-        try:
-            data = json.loads(json_path.read_text())
-            return (data if isinstance(data, dict) else None), json_path
-        except Exception:
-            return None, json_path
-    return None, None
-
-
-def _add_config_identifiers(cfg: dict | None, known: set[str]) -> None:
-    """Add ``displayName`` and ``name`` (plus last segment) from ``cfg``."""
-    if not isinstance(cfg, dict):
-        return
-    disp = cfg.get("displayName") or cfg.get("display_name")
-    if isinstance(disp, str) and disp:
-        known.add(disp)
-    cfg_name = cfg.get("name")
-    if isinstance(cfg_name, str) and cfg_name:
-        known.add(cfg_name)
-        known.add(cfg_name.rsplit("/", 1)[-1])
-
-
-def _collect_known_resource_names(app_root: Path, subdir: str) -> set[str]:
-    """Collect valid resource identifiers (dir, stem, displayName, name)."""
-    parent = app_root / subdir
-    if not parent.exists() or not parent.is_dir():
-        return set()
+def _known_resource_names(resources: list[LocalResource]) -> set[str]:
+    """Return exact identifiers plus underscore-as-space aliases."""
     known: set[str] = set()
-    for entry in parent.iterdir():
-        if entry.name.startswith("."):
-            continue
-        if entry.is_dir():
-            known.add(entry.name)
-            known.add(entry.name.replace("_", " "))
-            cfg, _ = _load_resource_dir_config(entry)
-            _add_config_identifiers(cfg, known)
-        elif entry.is_file() and entry.suffix in (".json", ".yaml", ".yml"):
-            known.add(entry.stem)
-            known.add(entry.stem.replace("_", " "))
-            try:
-                cfg = (
-                    json.loads(entry.read_text())
-                    if entry.suffix == ".json"
-                    else yaml.safe_load(entry.read_text())
-                )
-            except Exception:
-                cfg = None
-            _add_config_identifiers(cfg, known)
+    for res in resources:
+        known.update(res.identifiers)
+        known.add(res.key.replace("_", " "))
     return known
 
 
@@ -667,8 +590,11 @@ class AppResourceReferences(Rule):
         if not isinstance(app_config, dict):
             return []
 
-        app_root = _find_app_root_for_path(file_path, context)
-        known_guardrails = _collect_known_resource_names(app_root, "guardrails")
+        ws = context.get_workspace(file_path)
+        app_root = ws.app_root
+        known_guardrails = _known_resource_names(
+            ws.local_resources("guardrails")
+        )
         results: list[LintResult] = []
 
         for gr in app_config.get("guardrails") or []:
@@ -739,9 +665,12 @@ class AgentResourceReferences(Rule):
         if not isinstance(agent_config, dict):
             return []
 
-        app_root = _find_app_root_for_path(file_path, context)
-        known_guardrails = _collect_known_resource_names(app_root, "guardrails")
-        known_toolsets = _collect_known_resource_names(app_root, "toolsets")
+        ws = context.get_workspace(file_path)
+        app_root = ws.app_root
+        known_guardrails = _known_resource_names(
+            ws.local_resources("guardrails")
+        )
+        known_toolsets = _known_resource_names(ws.local_resources("toolsets"))
         results: list[LintResult] = []
 
         for gr in agent_config.get("guardrails") or []:
@@ -829,11 +758,11 @@ class ToolFileReferences(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         tool_dir = file_path if file_path.is_dir() else file_path.parent
-        config_data, target_path = _load_resource_dir_config(tool_dir)
+        config_data, target_path = load_dir_config(tool_dir)
         if not config_data or not target_path:
             return []
 
-        app_root = _find_app_root_for_path(tool_dir, context)
+        app_root = resolve_app_root(tool_dir, context)
         results: list[LintResult] = []
 
         py_fn = config_data.get("pythonFunction") or config_data.get(
@@ -903,7 +832,7 @@ class ToolsetFileReferences(Rule):
     ) -> list[LintResult]:
         toolset_dir = file_path if file_path.is_dir() else file_path.parent
         toolset_name = toolset_dir.name
-        config_data, target_path = _load_resource_dir_config(toolset_dir)
+        config_data, target_path = load_dir_config(toolset_dir)
         if not config_data or not target_path:
             return []
 
@@ -919,7 +848,7 @@ class ToolsetFileReferences(Rule):
         if not _is_file_path_ref(schema_path):
             return []
 
-        app_root = _find_app_root_for_path(toolset_dir, context)
+        app_root = resolve_app_root(toolset_dir, context)
         results: list[LintResult] = []
 
         expected_prefix = f"toolsets/{toolset_name}/"
@@ -956,4 +885,460 @@ class ToolsetFileReferences(Rule):
                 )
             )
 
+        return results
+
+
+@rule("structure")
+class AgentTreeCycle(Rule):
+    """Agent ``childAgents`` hierarchy must not contain cycles."""
+
+    id = "S014"
+    name = "agent-tree-cycle"
+    description = "Agent childAgents hierarchy must form an acyclic tree"
+    default_severity = Severity.ERROR
+    target = "app"
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        graph = context.get_workspace(file_path).agent_graph
+        if not graph.cycles:
+            return []
+
+        report_path = graph.app_config_path or file_path
+        rel = rel_to_project(report_path, context)
+        return [
+            self.make_result(
+                file=rel,
+                message=f"Agent tree contains a cycle: {' -> '.join(cycle)}.",
+                fix=(
+                    "Remove the cyclic reference from childAgents so agents "
+                    "form a tree."
+                ),
+            )
+            for cycle in graph.cycles
+        ]
+
+
+@rule("structure")
+class OrphanedAgent(Rule):
+    """Every agent under ``agents/`` should be reachable from ``rootAgent``."""
+
+    id = "S015"
+    name = "orphaned-agent"
+    description = "Every agent under agents/ is reachable from rootAgent"
+    default_severity = Severity.WARNING
+    target = "app"
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        graph = context.get_workspace(file_path).agent_graph
+        if graph.root_agent_dir is None:
+            return []
+
+        root_label = graph.root_agent_ref or graph.root_agent_dir
+        results: list[LintResult] = []
+        for agent_name in sorted(graph.agent_dirs):
+            if agent_name in graph.reachable:
+                continue
+            target_path = graph.agent_config_paths.get(
+                agent_name, graph.agent_dirs[agent_name]
+            )
+            disp = graph.agent_display_names.get(agent_name)
+            label = (
+                f"'{agent_name}' (displayName '{disp}')"
+                if disp and disp != agent_name
+                else f"'{agent_name}'"
+            )
+            results.append(
+                self.make_result(
+                    file=rel_to_project(target_path, context),
+                    message=(
+                        f"Agent {label} is unreachable from rootAgent "
+                        f"'{root_label}'."
+                    ),
+                    fix=(
+                        f"Add '{agent_name}' to a reachable parent's "
+                        "childAgents list, or remove the unused agent "
+                        "directory."
+                    ),
+                )
+            )
+        return results
+
+
+def _report_unused_resources(
+    rule_obj: Rule,
+    resources: list[LocalResource],
+    agent_refs: dict[LocalResource, set[str]],
+    graph: AgentGraph,
+    context: LintContext,
+    *,
+    label: str,
+    subdir: str,
+    app_referenced: set[LocalResource] | frozenset[LocalResource] = frozenset(),
+) -> list[LintResult]:
+    """Emit warnings for resources unattached or attached only to orphans."""
+    results: list[LintResult] = []
+    app_scope = "the app or " if subdir == "guardrails" else ""
+    for res in resources:
+        if res in app_referenced:
+            continue
+        referencing = sorted(agent_refs.get(res, set()))
+        if not referencing:
+            results.append(
+                rule_obj.make_result(
+                    file=rel_to_project(res.report_path, context),
+                    message=(
+                        f"{label} '{res.key}' is not attached to "
+                        f"{app_scope}any agent."
+                    ),
+                    fix=(
+                        f"Attach '{res.key}' in {app_scope}an agent's "
+                        f"{subdir} list, or remove {subdir}/{res.key}."
+                    ),
+                )
+            )
+        elif graph.root_agent_dir is not None and not any(
+            a in graph.reachable for a in referencing
+        ):
+            unreachable_str = ", ".join(referencing)
+            results.append(
+                rule_obj.make_result(
+                    file=rel_to_project(res.report_path, context),
+                    message=(
+                        f"{label} '{res.key}' is only attached to "
+                        f"unreachable agent(s): {unreachable_str}."
+                    ),
+                    fix=(
+                        f"Attach '{res.key}' to {app_scope}a reachable agent, "
+                        f"connect {unreachable_str} to rootAgent, or remove "
+                        f"the unused {label.lower()}."
+                    ),
+                )
+            )
+    return results
+
+
+@rule("structure")
+class UnusedToolset(Rule):
+    """Every toolset under ``toolsets/`` should attach to a reachable agent."""
+
+    id = "S016"
+    name = "unused-toolset"
+    description = (
+        "Every toolset under toolsets/ is attached to at least one reachable "
+        "agent"
+    )
+    default_severity = Severity.WARNING
+    target = "app"
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        ws = context.get_workspace(file_path)
+        resources = ws.local_resources("toolsets")
+        if not resources:
+            return []
+
+        graph = ws.agent_graph
+        refs_by_resource: dict[LocalResource, set[str]] = defaultdict(set)
+        for agent_name, cfg in sorted(graph.agent_configs.items()):
+            raw_toolsets = cfg.get("toolsets")
+            if not isinstance(raw_toolsets, list):
+                continue
+            for entry in raw_toolsets:
+                ts_ref = (
+                    entry.get("toolset")
+                    if isinstance(entry, dict)
+                    else (entry if isinstance(entry, str) else None)
+                )
+                if isinstance(ts_ref, str) and ts_ref.strip():
+                    for matched in match_local_resources(
+                        ts_ref, "toolsets", resources
+                    ):
+                        refs_by_resource[matched].add(agent_name)
+
+        return _report_unused_resources(
+            self,
+            resources,
+            refs_by_resource,
+            graph,
+            context,
+            label="Toolset",
+            subdir="toolsets",
+        )
+
+
+@rule("structure")
+class UnusedGuardrail(Rule):
+    """Guardrails should attach to the app or at least one reachable agent."""
+
+    id = "S017"
+    name = "unused-guardrail"
+    description = (
+        "Every guardrail under guardrails/ is attached to the app or at least "
+        "one reachable agent"
+    )
+    default_severity = Severity.WARNING
+    target = "app"
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        ws = context.get_workspace(file_path)
+        resources = ws.local_resources("guardrails")
+        if not resources:
+            return []
+
+        graph = ws.agent_graph
+        app_referenced, agent_refs = ws.attached_guardrails
+        return _report_unused_resources(
+            self,
+            resources,
+            agent_refs,
+            graph,
+            context,
+            label="Guardrail",
+            subdir="guardrails",
+            app_referenced=app_referenced,
+        )
+
+
+_AGENT_REF_PATTERN = re.compile(r"\{@AGENT[:\s]+([^}]+)\}", re.IGNORECASE)
+
+
+def _read_agent_instruction(
+    app_root: Path,
+    agent_name: str,
+    agent_dir: Path,
+    graph: AgentGraph,
+    context: LintContext,
+) -> tuple[str, str] | None:
+    """Return ``(instruction_text, report_rel)`` for an agent, or None."""
+    cfg = graph.agent_configs.get(agent_name)
+    raw_inst = cfg.get("instruction") if isinstance(cfg, dict) else None
+    inst_path = (
+        resolve_safe_app_file(app_root, str(raw_inst))
+        if _is_file_path_ref(raw_inst)
+        else None
+    )
+    if inst_path is None:
+        default_inst = agent_dir / "instruction.txt"
+        if default_inst.is_file() and not default_inst.is_symlink():
+            inst_path = default_inst
+
+    if inst_path is not None:
+        try:
+            return (
+                inst_path.read_text(encoding="utf-8"),
+                rel_to_project(inst_path, context),
+            )
+        except (OSError, UnicodeDecodeError):
+            return None
+    if isinstance(raw_inst, str) and raw_inst.strip():
+        cfg_path = graph.agent_config_paths.get(agent_name, agent_dir)
+        return raw_inst, rel_to_project(cfg_path, context)
+    return None
+
+
+@rule("structure")
+class AgentRefSelfOrOrphan(Rule):
+    """Instructions should not target self or orphans via {@AGENT:}."""
+
+    id = "S018"
+    name = "agent-ref-self-or-orphan"
+    description = (
+        "Instructions should not reference the current agent (self-transfer) "
+        "or an orphaned/unreachable agent via {@AGENT:}"
+    )
+    default_severity = Severity.WARNING
+    target = "app"
+
+    def _scan_instruction_refs(
+        self,
+        agent_name: str,
+        inst_text: str,
+        report_rel: str,
+        graph: AgentGraph,
+        resolve_ref: Callable[[object], str | None],
+    ) -> list[LintResult]:
+        results: list[LintResult] = []
+        for line_num, line in enumerate(inst_text.splitlines(), 1):
+            for match in _AGENT_REF_PATTERN.finditer(line):
+                raw_target = match.group(1).strip()
+                resolved = resolve_ref(raw_target)
+                if resolved is None:
+                    continue
+                if resolved == agent_name:
+                    results.append(
+                        self.make_result(
+                            file=report_rel,
+                            line=line_num,
+                            message=(
+                                f"Agent '{agent_name}' references itself "
+                                f"via '{{@AGENT: {raw_target}}}' "
+                                "(self-transfer)."
+                            ),
+                            fix=(
+                                "Remove the self-transfer or target a "
+                                "distinct child/parent agent."
+                            ),
+                        )
+                    )
+                elif (
+                    graph.root_agent_dir is not None
+                    and resolved not in graph.reachable
+                ):
+                    results.append(
+                        self.make_result(
+                            file=report_rel,
+                            line=line_num,
+                            message=(
+                                f"Agent '{agent_name}' references "
+                                f"orphaned/unreachable agent '{resolved}' "
+                                f"via '{{@AGENT: {raw_target}}}'."
+                            ),
+                            fix=(
+                                f"Add '{resolved}' to a reachable parent's "
+                                "childAgents list, or remove the stale "
+                                "{@AGENT:} reference."
+                            ),
+                        )
+                    )
+        return results
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        ws = context.get_workspace(file_path)
+        graph = ws.agent_graph
+        if not graph.agent_dirs:
+            return []
+
+        results: list[LintResult] = []
+        for agent_name, agent_dir in sorted(graph.agent_dirs.items()):
+            loaded = _read_agent_instruction(
+                ws.app_root, agent_name, agent_dir, graph, context
+            )
+            if loaded is None:
+                continue
+            inst_text, report_rel = loaded
+            results.extend(
+                self._scan_instruction_refs(
+                    agent_name, inst_text, report_rel, graph, graph.resolve_ref
+                )
+            )
+        return results
+
+
+_FIELD_LLM_POLICY: tuple[str, str] = ("llmPolicy", "llm_policy")
+_FIELD_LLM_PROMPT_SECURITY: tuple[str, str] = (
+    "llmPromptSecurity",
+    "llm_prompt_security",
+)
+_FIELD_CUSTOM_POLICY: tuple[str, str] = ("customPolicy", "custom_policy")
+
+
+def _extract_guardrail_prompts(data: dict) -> list[str]:
+    """Return prompt strings from llmPolicy and llmPromptSecurity blocks."""
+    prompts: list[str] = []
+    for key in (*_FIELD_LLM_POLICY, *_FIELD_CUSTOM_POLICY):
+        policy = data.get(key)
+        if isinstance(policy, dict):
+            prompt = policy.get("prompt")
+            if isinstance(prompt, str):
+                prompts.append(prompt)
+
+    for sec_key in _FIELD_LLM_PROMPT_SECURITY:
+        sec = data.get(sec_key)
+        if not isinstance(sec, dict):
+            continue
+        for cp_key in _FIELD_CUSTOM_POLICY:
+            custom_policy = sec.get(cp_key)
+            if isinstance(custom_policy, dict):
+                prompt = custom_policy.get("prompt")
+                if isinstance(prompt, str):
+                    prompts.append(prompt)
+
+    return prompts
+
+
+def _is_app_target(file_path: Path, context: LintContext) -> bool:
+    """Return True if ``file_path`` targets an app root, not one guardrail."""
+    if file_path.name in APP_CONFIG_NAMES:
+        return True
+    if not file_path.is_dir():
+        return False
+    target = normalize_path(file_path)
+    if context.app_root is not None and target == normalize_path(
+        context.app_root
+    ):
+        return True
+    if (
+        target == normalize_path(context.app_dir)
+        and target.parent.name != "guardrails"
+    ):
+        return True
+    return any((file_path / name).exists() for name in APP_CONFIG_NAMES)
+
+
+def _iter_guardrail_config_paths(
+    file_path: Path, context: LintContext
+) -> list[Path]:
+    """Return guardrail config paths for an app or direct guardrail path."""
+    if _is_app_target(file_path, context):
+        ws = context.get_workspace(file_path)
+        paths: list[Path] = []
+        for res in ws.local_resources("guardrails"):
+            if res.report_path.is_dir():
+                for ext in CONFIG_EXTENSIONS:
+                    paths.extend(sorted(res.report_path.glob(f"*{ext}")))
+            elif res.report_path.is_file():
+                paths.append(res.report_path)
+        return paths
+    if file_path.is_dir():
+        return [
+            p
+            for ext in CONFIG_EXTENSIONS
+            for p in sorted(file_path.glob(f"*{ext}"))
+        ]
+    if file_path.suffix.lower() in CONFIG_EXTENSIONS:
+        return [file_path]
+    return []
+
+
+@rule("structure")
+class GuardrailJinjaSyntax(Rule):
+    id = "S019"
+    target = "app"
+    name = "guardrail-jinja-syntax"
+    description = "Detects Jinja tokens inside guardrail policy prompts."
+    default_severity = Severity.ERROR
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        results: list[LintResult] = []
+        for cfg_path in _iter_guardrail_config_paths(file_path, context):
+            data = _load_config_dict(cfg_path)
+            if data is None:
+                continue
+
+            prompts = _extract_guardrail_prompts(data)
+            if any("{{" in p or "{%" in p or "{#" in p for p in prompts):
+                results.append(
+                    self.make_result(
+                        file=rel_to_project(cfg_path, context),
+                        message=(
+                            "Jinja tokens {{...}}, {% ... %}, or {# ... #}"
+                            " found inside guardrail policy prompt."
+                        ),
+                        fix=(
+                            "Use flat {variable} placeholders or pre-rendered"
+                            " static text instead of Jinja templates."
+                        ),
+                    )
+                )
         return results
