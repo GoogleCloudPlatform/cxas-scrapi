@@ -533,24 +533,30 @@ def run_eval(args: argparse.Namespace) -> None:
     from cxas_scrapi.core.evaluations import Evaluations
     from cxas_scrapi.utils.eval_utils import EvalUtils
     from cxas_scrapi.utils.targets import (
+        ENV_TARGET_VAR,
         TargetError,
         print_target_warnings,
         resolve_runtime_config,
     )
 
-    try:
-        runtime = resolve_runtime_config(
-            getattr(args, "target", None),
-            cli_overrides={
-                "app_name": getattr(args, "app_name", None),
-                "modality": getattr(args, "modality", None),
-            },
-        )
-    except TargetError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    runtime = None
+    if (
+        getattr(args, "target", None)
+        or os.environ.get(ENV_TARGET_VAR, "").strip()
+    ):
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "target", None),
+                cli_overrides={
+                    "app_name": getattr(args, "app_name", None),
+                    "modality": getattr(args, "modality", None),
+                },
+            )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
-    if runtime.target is not None:
+    if runtime is not None and runtime.target is not None:
         print_target_warnings(runtime.warnings)
         print(runtime.target.format_banner())
         if not getattr(args, "app_name", None) and runtime.app_name:
@@ -845,26 +851,32 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
         generate_combined_report_from_dir,
     )
     from cxas_scrapi.utils.targets import (  # noqa: PLC0415
+        ENV_TARGET_VAR,
         TargetError,
         print_target_warnings,
         resolve_runtime_config,
     )
 
-    try:
-        runtime = resolve_runtime_config(
-            getattr(args, "target", None),
-            cli_overrides={
-                "app_name": getattr(args, "app_name", None),
-                "app_dir": getattr(args, "app_dir", None),
-                "modality": getattr(args, "modality", None),
-                "deployment_id": getattr(args, "deployment_id", None),
-            },
-        )
-    except TargetError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    runtime = None
+    if (
+        getattr(args, "target", None)
+        or os.environ.get(ENV_TARGET_VAR, "").strip()
+    ):
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "target", None),
+                cli_overrides={
+                    "app_name": getattr(args, "app_name", None),
+                    "app_dir": getattr(args, "app_dir", None),
+                    "modality": getattr(args, "modality", None),
+                    "deployment_id": getattr(args, "deployment_id", None),
+                },
+            )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
-    if runtime.target is not None:
+    if runtime is not None and runtime.target is not None:
         print_target_warnings(runtime.warnings)
         print(runtime.target.format_banner())
         if not getattr(args, "app_name", None) and runtime.app_name:
@@ -1227,25 +1239,41 @@ def ci_test(args: argparse.Namespace) -> None:
     from cxas_scrapi.core.apps import Apps
     from cxas_scrapi.core.evaluations import Evaluations
     from cxas_scrapi.utils.targets import (
+        ENV_TARGET_VAR,
         TargetError,
+        guard_protected_mutation,
+        print_target_warnings,
         resolve_runtime_config,
     )
 
-    try:
-        runtime = resolve_runtime_config(
-            getattr(args, "target", None),
-            cli_overrides={
-                "project_id": getattr(args, "project_id", None),
-                "location": getattr(args, "location", None),
-                "app_dir": getattr(args, "app_dir", None),
-                "env_file": getattr(args, "env_file", None),
-            },
-        )
-    except TargetError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    runtime = None
+    if (
+        getattr(args, "target", None)
+        or os.environ.get(ENV_TARGET_VAR, "").strip()
+    ):
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "target", None),
+                cli_overrides={
+                    "project_id": getattr(args, "project_id", None),
+                    "location": getattr(args, "location", None),
+                    "app_dir": getattr(args, "app_dir", None),
+                    "env_file": getattr(args, "env_file", None),
+                    "modality": getattr(args, "modality", None),
+                },
+            )
+            if runtime.target is not None:
+                guard_protected_mutation(
+                    runtime.target,
+                    command="ci-test",
+                    allow_protected=getattr(args, "allow_protected", False),
+                )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
-    if runtime.target is not None:
+    if runtime is not None and runtime.target is not None:
+        print_target_warnings(runtime.warnings)
         if not getattr(args, "project_id", None) and runtime.project_id:
             args.project_id = runtime.project_id
         if not getattr(args, "location", None) and runtime.location:
@@ -1254,6 +1282,10 @@ def ci_test(args: argparse.Namespace) -> None:
             args.app_dir = runtime.app_dir
         if not getattr(args, "env_file", None) and runtime.env_file:
             args.env_file = runtime.env_file
+
+    resolved_modality = getattr(args, "modality", None) or (
+        runtime.modality if runtime is not None else None
+    )
 
     if not getattr(args, "app_dir", None):
         args.app_dir = "."
@@ -1283,6 +1315,8 @@ def ci_test(args: argparse.Namespace) -> None:
     args.display_name = temp_display_name
     args.app_name = None  # Force create by default
     args._ci_test_ephemeral = True
+    if runtime is not None and runtime.target is not None:
+        args._target_already_guarded = True
 
     apps_client = Apps(project_id=args.project_id, location=args.location)
 
@@ -1296,6 +1330,11 @@ def ci_test(args: argparse.Namespace) -> None:
     if not temp_app_name:
         print("Failed to get deployed temp app name. CI Test aborting.")
         sys.exit(1)
+
+    # Scrub CXAS_TARGET from child subprocesses so they don't re-apply or
+    # conflict with the target when invoked with explicit --app-name.
+    subproc_env = os.environ.copy()
+    subproc_env.pop(ENV_TARGET_VAR, None)
 
     try:
         # Run test-tools
@@ -1312,7 +1351,7 @@ def ci_test(args: argparse.Namespace) -> None:
                 test_file,
             ]
             print(f"Executing: {' '.join(cmd)}")
-            res = subprocess.run(cmd, check=False)
+            res = subprocess.run(cmd, check=False, env=subproc_env)
             if res.returncode != 0:
                 print("Tool tests failed.")
                 sys.exit(1)
@@ -1342,8 +1381,10 @@ def ci_test(args: argparse.Namespace) -> None:
                     "--wait",
                     "--filter-auto-metrics",
                 ]
+                if resolved_modality:
+                    cmd.extend(["--modality", resolved_modality])
                 print(f"Executing: {' '.join(cmd)}")
-                res = subprocess.run(cmd, check=False)
+                res = subprocess.run(cmd, check=False, env=subproc_env)
                 if res.returncode != 0:
                     print(f"Evaluation '{eval_id}' failed.")
                     sys.exit(1)
@@ -1677,42 +1718,96 @@ def deployments_promote(args: argparse.Namespace) -> None:
     from cxas_scrapi.cli.app import app_push
     from cxas_scrapi.core.deployments import Deployments
     from cxas_scrapi.utils.targets import (
+        ENV_TARGET_VAR,
         TargetError,
+        guard_env_target_conflict,
         guard_protected_mutation,
-        load_target,
         print_target_warnings,
+        resolve_runtime_config,
     )
 
-    profile = None
-    try:
-        profile = load_target(getattr(args, "target", None))
-        guard_protected_mutation(
-            profile,
-            command="deployments promote",
-            allow_protected=getattr(args, "allow_protected", False),
-        )
-    except TargetError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    explicit_app_resource_name = getattr(args, "app_resource_name", None)
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+    explicit_deployment_id = getattr(args, "deployment_id", None)
+    explicit_live_deployment = getattr(
+        args, "live_deployment_resource_name", None
+    )
+    explicit_app_dir = getattr(args, "app_dir", None)
 
-    if profile is not None:
-        print_target_warnings(profile.warnings)
-        if not getattr(args, "app_name", None) and (
-            profile.target.app_resource_name
+    runtime = None
+    target = None
+    if (
+        getattr(args, "target", None)
+        or os.environ.get(ENV_TARGET_VAR, "").strip()
+    ):
+        start_dir = (
+            explicit_app_dir
+            if explicit_app_dir and os.path.isdir(explicit_app_dir)
+            else None
+        )
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "target", None),
+                start_dir=start_dir,
+                cli_overrides={
+                    "project_id": explicit_project_id,
+                    "location": explicit_location,
+                    "app_name": explicit_app_name or explicit_app_resource_name,
+                    "deployment_id": explicit_deployment_id,
+                    "app_dir": explicit_app_dir,
+                    "env_file": getattr(args, "env_file", None),
+                },
+            )
+            target = runtime.target
+            guard_env_target_conflict(
+                target,
+                explicit_selectors={
+                    "--app-resource-name": explicit_app_resource_name,
+                    "--app-name": explicit_app_name,
+                    "--project-id": explicit_project_id,
+                    "--location": explicit_location,
+                    "--deployment-id": explicit_deployment_id,
+                    "--live-deployment-resource-name": explicit_live_deployment,
+                },
+            )
+            guard_protected_mutation(
+                target,
+                command="deployments promote",
+                allow_protected=getattr(args, "allow_protected", False),
+            )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    if target is not None and runtime is not None:
+        print_target_warnings(runtime.warnings)
+        if not getattr(args, "project_id", None) and runtime.project_id:
+            args.project_id = runtime.project_id
+        if not getattr(args, "location", None) and runtime.location:
+            args.location = runtime.location
+        if not getattr(args, "app_name", None) and runtime.app_name:
+            args.app_name = runtime.app_name
+        if not getattr(args, "app_resource_name", None) and runtime.app_name:
+            args.app_resource_name = runtime.app_name
+        if not getattr(args, "deployment_id", None) and runtime.deployment_id:
+            args.deployment_id = runtime.deployment_id
+        if not getattr(args, "app_dir", None) and runtime.app_dir:
+            args.app_dir = runtime.app_dir
+        if not getattr(args, "env_file", None) and runtime.env_file:
+            args.env_file = runtime.env_file
+        if (
+            not getattr(args, "live_deployment_resource_name", None)
+            and getattr(args, "app_resource_name", None)
+            and getattr(args, "deployment_id", None)
         ):
-            args.app_name = profile.target.app_resource_name
-        if not getattr(args, "app_resource_name", None) and (
-            profile.target.app_resource_name
-        ):
-            args.app_resource_name = profile.target.app_resource_name
-        if not getattr(args, "deployment_id", None) and (
-            profile.target.deployment_id
-        ):
-            args.deployment_id = profile.target.deployment_id
-        if not getattr(args, "app_dir", None) and profile.app_dir:
-            args.app_dir = str(profile.app_dir)
-        if not getattr(args, "env_file", None) and profile.env_file:
-            args.env_file = str(profile.env_file)
+            dep_id = args.deployment_id
+            args.live_deployment_resource_name = (
+                dep_id
+                if str(dep_id).startswith("projects/")
+                else f"{args.app_resource_name}/deployments/{dep_id}"
+            )
 
     has_id = getattr(args, "deployment_id", None)
     has_split_or_ver = getattr(args, "version", None) or getattr(
@@ -1778,12 +1873,13 @@ def deployments_promote(args: argparse.Namespace) -> None:
         app_name=None,
         display_name=None,
         env_file=getattr(args, "env_file", None),
-        project_id=None,
-        location=None,
+        project_id=getattr(args, "project_id", None),
+        location=getattr(args, "location", None),
         create_version=True,
         version_description=f"Promote {time.strftime('%Y%m%d%H%M%S')}",
-        target=str(profile.source_path) if profile is not None else None,
+        target=str(target.source_path) if target is not None else None,
         allow_protected=True,
+        _target_already_guarded=target is not None,
     )
 
     try:
@@ -1902,7 +1998,7 @@ def get_parser() -> argparse.ArgumentParser:
             help=f"The GCP Location (e.g., global, us-central1).{help_suffix}",
         )
 
-    def _add_profile_args(
+    def _add_target_args(
         subparser: argparse.ArgumentParser,
         *,
         include_allow_protected: bool = False,
@@ -1922,8 +2018,8 @@ def get_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 default=False,
                 help=(
-                    "Allow mutating a target marked protected: true from a "
-                    "local workstation (not needed when CI=true)."
+                    "Allow mutating a target marked protected: true "
+                    "(or set CXAS_ALLOW_PROTECTED=1)."
                 ),
             )
 
@@ -2698,7 +2794,7 @@ def get_parser() -> argparse.ArgumentParser:
             "checked against the existing dataset."
         ),
     )
-    _add_profile_args(parser_report)
+    _add_target_args(parser_report)
     parser_report.set_defaults(func=combined_evals_report_cmd)
 
     parser_trends = evals_subparsers.add_parser(
@@ -3024,7 +3120,7 @@ def get_parser() -> argparse.ArgumentParser:
         default=None,
         help="Minimum fraction of evaluations (0.0-1.0) that must pass; fails closed if 0 run.",
     )
-    _add_profile_args(parser_run)
+    _add_target_args(parser_run)
 
     parser_run.set_defaults(func=run_eval)
 
@@ -3077,7 +3173,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_project_location_args(parser_ci_test, required=False)
-    _add_profile_args(parser_ci_test, include_allow_protected=True)
+    _add_target_args(parser_ci_test, include_allow_protected=True)
     parser_ci_test.set_defaults(func=ci_test)
 
     # Parser for 'delete'
@@ -3104,7 +3200,7 @@ def get_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force delete even if there are child resources.",
     )
-    _add_profile_args(parser_delete, include_allow_protected=True)
+    _add_target_args(parser_delete, include_allow_protected=True)
     parser_delete.set_defaults(func=app_delete)
 
     # Parser for 'local-test'
@@ -3182,7 +3278,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_project_location_args(parser_pull, required=False)
-    _add_profile_args(parser_pull)
+    _add_target_args(parser_pull)
     parser_pull.set_defaults(func=app_pull)
 
     # Parser for 'push'
@@ -3238,7 +3334,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     attach_hot_patch_args(parser_push)
-    _add_profile_args(parser_push, include_allow_protected=True)
+    _add_target_args(parser_push, include_allow_protected=True)
     parser_push.set_defaults(func=app_push)
 
     # Parser for 'lint'
@@ -3381,7 +3477,7 @@ def get_parser() -> argparse.ArgumentParser:
         "--output",
         help="Optional path to write the markdown lint report.",
     )
-    _add_profile_args(parser_llm_lint)
+    _add_target_args(parser_llm_lint)
     parser_llm_lint.set_defaults(func=llm_lint)
 
     # Parser for 'help'
@@ -3706,7 +3802,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_project_location_args(parser_deps_promote, required=False)
-    _add_profile_args(parser_deps_promote, include_allow_protected=True)
+    _add_target_args(parser_deps_promote, include_allow_protected=True)
     parser_deps_promote.set_defaults(func=deployments_promote)
 
     # Subparsers for 'local'
@@ -3880,7 +3976,7 @@ def get_parser() -> argparse.ArgumentParser:
     # Subparser for 'watch' — live differential hot-patching on file save.
     register_hot_patch_subparsers(subparsers)
 
-    # Subparsers for 'profile' — runtime environment profiles.
+    # Subparsers for 'target' — runtime environment targets.
     register_target_subparser(subparsers)
 
     return parser

@@ -2431,3 +2431,189 @@ def main_cli_parser() -> typing.Any:
     from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
 
     return get_parser()
+
+
+def test_env_target_conflict_blocks_push_pull_delete_explicit_selectors(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    """Blocking #2: CXAS_TARGET conflicts with explicit app selectors on push/pull/delete."""
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    targets_dir = tmp_path / ".cxas" / "targets"
+    targets_dir.mkdir(parents=True)
+    (targets_dir / "dev.yml").write_text(
+        yaml.safe_dump(
+            {"target": {"project_id": "p", "location": "us", "app_id": "a"}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CXAS_TARGET", "dev")
+
+    # 1. push with --app-name
+    push_app_name_args = main_cli_parser().parse_args(
+        ["push", "--app-name", "projects/other/locations/us/apps/other"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_app_name_args)
+    assert excinfo.value.code == 1
+    assert "--app-name" in capsys.readouterr().err
+
+    # 2. push with --display-name
+    push_display_args = main_cli_parser().parse_args(
+        ["push", "--display-name", "Other Display"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_display_args)
+    assert excinfo.value.code == 1
+    assert "--display-name" in capsys.readouterr().err
+
+    # 2b. push with --project-id and --location (C3)
+    push_proj_args = main_cli_parser().parse_args(
+        ["push", "--project-id", "prod-proj"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_proj_args)
+    assert excinfo.value.code == 1
+    assert "--project-id" in capsys.readouterr().err
+
+    push_loc_args = main_cli_parser().parse_args(
+        ["push", "--location", "europe-west2"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_loc_args)
+    assert excinfo.value.code == 1
+    assert "--location" in capsys.readouterr().err
+
+    # 2c. push with --to only mentions --to once (C4)
+    push_to_args = main_cli_parser().parse_args(
+        ["push", "--to", "some-other-app"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_to_args)
+    assert excinfo.value.code == 1
+    push_to_err = capsys.readouterr().err
+    assert push_to_err.count("--to 'some-other-app'") == 1
+
+    # 3. pull with positional app or --project-id
+    pull_args = main_cli_parser().parse_args(
+        ["pull", "projects/other/locations/us/apps/other"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_pull(pull_args)
+    assert excinfo.value.code == 1
+    assert "CXAS_TARGET" in capsys.readouterr().err
+
+    pull_proj_args = main_cli_parser().parse_args(
+        ["pull", "--project-id", "prod-proj"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_pull(pull_proj_args)
+    assert excinfo.value.code == 1
+    assert "--project-id" in capsys.readouterr().err
+
+    # 4. delete with --app-name, --display-name, and --project-id
+    delete_app_args = main_cli_parser().parse_args(
+        ["delete", "--app-name", "projects/other/locations/us/apps/other"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_delete(delete_app_args)
+    assert excinfo.value.code == 1
+    assert "--app-name" in capsys.readouterr().err
+
+    delete_display_args = main_cli_parser().parse_args(
+        ["delete", "--display-name", "Other App"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_delete(delete_display_args)
+    assert excinfo.value.code == 1
+    assert "--display-name" in capsys.readouterr().err
+
+    delete_proj_args = main_cli_parser().parse_args(
+        ["delete", "--project-id", "prod-proj"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_delete(delete_proj_args)
+    assert excinfo.value.code == 1
+    assert "--project-id" in capsys.readouterr().err
+
+    mock_apps_client.import_app.assert_not_called()
+    mock_apps_client.export_app.assert_not_called()
+    mock_apps_client.delete_app.assert_not_called()
+
+
+def test_partial_target_inherits_gecx_config_for_push_pull_delete(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial target (app_id only) inherits project_id/location from gecx-config.json."""
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Base", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "gecx-config.json").write_text(
+        json.dumps(
+            {
+                "gcp_project_id": "cfg-proj",
+                "location": "europe-west2",
+                "app_dir": "agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    targets_dir = tmp_path / ".cxas" / "targets"
+    targets_dir.mkdir(parents=True)
+    # Only app_id is declared in the target; project_id/location/app_dir come
+    # from gecx-config.json.
+    (targets_dir / "partial.yml").write_text(
+        yaml.safe_dump({"target": {"app_id": "partial-app"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+
+    expected_app = "projects/cfg-proj/locations/europe-west2/apps/partial-app"
+
+    # Push targets existing app (does NOT call import_as_new_app)
+    mock_apps_client.import_app.return_value = _mock_import_lro(
+        expected_app, []
+    )
+    push_args = main_cli_parser().parse_args(["push", "--target", "partial"])
+    cli_app.app_push(push_args)
+    mock_apps_client.import_app.assert_called_once()
+    assert mock_apps_client.import_app.call_args[1]["app_name"] == expected_app
+    mock_apps_client.import_as_new_app.assert_not_called()
+
+    # Pull resolves expected_app and extracts into gecx-config app_dir
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Remote/app.json", json.dumps({"displayName": "Remote"}))
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+    pull_args = main_cli_parser().parse_args(["pull", "--target", "partial"])
+    cli_app.app_pull(pull_args)
+    mock_apps_client.export_app.assert_called_once_with(
+        app_name=expected_app, app_version=None
+    )
+
+    # Delete resolves expected_app
+    delete_args = main_cli_parser().parse_args(
+        ["delete", "--target", "partial"]
+    )
+    cli_app.app_delete(delete_args)
+    mock_apps_client.delete_app.assert_called_once_with(
+        app_name=expected_app, force=False
+    )

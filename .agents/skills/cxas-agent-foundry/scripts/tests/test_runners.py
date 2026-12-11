@@ -55,6 +55,18 @@ def setup_stubs(config_mock: typing.Any) -> typing.Any:
     fake.load_config = lambda: config_mock
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
     fake.resolve_project_dir = lambda: "/tmp/fakeproj"
+    fake.add_target_arg = lambda parser, **kwargs: parser.add_argument(
+        "--target", default=None
+    )
+    fake.format_app_name = (
+        lambda cfg: cfg.get("deployed_app_id")
+        if str(cfg.get("deployed_app_id", "")).startswith("projects/")
+        else (
+            f"projects/{cfg.get('gcp_project_id', 'test-proj')}"
+            f"/locations/{cfg.get('location', 'us')}"
+            f"/apps/{cfg.get('deployed_app_id', 'test-app')}"
+        )
+    )
     sys.modules["config"] = fake
 
     if _SCRIPTS_DIR not in sys.path:
