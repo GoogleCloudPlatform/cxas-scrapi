@@ -42,7 +42,7 @@ from statistics import median
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
 from google import genai
 from google.cloud import bigquery
@@ -72,6 +72,7 @@ from cxas_scrapi.utils.tracing.audio_drift import (
 )
 from cxas_scrapi.utils.tracing.audio_metrics import (
     measure_call,
+    require_audio_metrics_deps,
     try_render_join_steps,
 )
 from cxas_scrapi.utils.tracing.audio_transcription import (
@@ -193,6 +194,7 @@ class Traces(Common):
         self._remote_audio_buckets_cache: (
             tuple[str | None, str | None] | None
         ) = None
+        self._last_listed_audio_files: dict[str, list[str]] = {}
         self.history = ConversationHistory(
             app_name=app_name,
             creds_path=creds_path,
@@ -814,6 +816,9 @@ class Traces(Common):
                     else:
                         files = gcs.list_with_prefix(bucket, prefix=prefix)
                     if files:
+                        self._last_listed_audio_files[conversation_id] = list(
+                            files
+                        )
                         return files
             except Exception as exc:
                 logger.debug("GCS audio listing failed for %s: %s", bucket, exc)
@@ -1401,6 +1406,10 @@ class Traces(Common):
         audio_local_path: str | None = None,
         questions_path: str | None = None,
         questions: list[dict[str, Any]] | None = None,
+        *,
+        model_name: str | None = None,
+        audio_files: Sequence[str] | None = None,
+        max_workers: int = 5,
     ) -> dict[str, Any]:
         """Runs configured audio analyses over the conversation recording.
 
@@ -1411,7 +1420,9 @@ class Traces(Common):
         Returns `{analysis_name: {result: PASS|FAIL|SKIP|ERROR, justification,
         files_analyzed}}`.
         """
-        if normalized is not None:
+        if audio_files is not None:
+            files = list(audio_files)
+        elif normalized is not None:
             files = self.list_audio_files(
                 conversation_id,
                 start_time=normalized.get("start_time"),
@@ -1440,18 +1451,29 @@ class Traces(Common):
         else:
             selected = list(registry.values())
 
+        effective_model = model_name or self.trace_config.gemini.model
         gem = GeminiGenerate(
             project_id=self.project_id,
             credentials=self.creds,
-            model_name=self.trace_config.gemini.model,
+            model_name=effective_model,
         )
         mime_type = self.trace_config.audio.mime_type
+        thinking_level = self.trace_config.gemini.thinking_level
+        if (
+            model_name
+            and "thinking_level"
+            not in self.trace_config.gemini.model_fields_set
+            and effective_model.removeprefix("models/").startswith("gemini-2")
+        ):
+            thinking_level = None
 
-        results: dict[str, Any] = {}
+        per_name: dict[str, dict[str, Any]] = {}
+        runnable: list[tuple[str, AudioAnalysis, list[str]]] = []
         for analysis in selected:
+            name = str(analysis.name)
             analysis_files = analysis.filter_files(files)
             if not analysis_files:
-                results[str(analysis.name)] = {
+                per_name[name] = {
                     "result": "SKIP",
                     "justification": (
                         "No audio files matched this analysis filter."
@@ -1459,20 +1481,52 @@ class Traces(Common):
                     "files_analyzed": [],
                 }
                 continue
+            runnable.append((name, analysis, analysis_files))
+
+        def _run_one(
+            name: str, analysis: AudioAnalysis, analysis_files: list[str]
+        ) -> tuple[str, dict[str, Any]]:
             parts = [
                 genai.types.Part.from_uri(file_uri=f, mime_type=mime_type)
                 for f in analysis_files
             ]
             parts.append(analysis.prompt)
-            response = gem.generate_with_parts(
-                parts=parts,
-                thinking_level=self.trace_config.gemini.thinking_level,
-            )
-            results[str(analysis.name)] = {
-                **_parse_pass_fail(response),
-                "files_analyzed": analysis_files,
-            }
-        return results
+            try:
+                response = gem.generate_with_parts(
+                    parts=parts,
+                    thinking_level=thinking_level,
+                )
+                return name, {
+                    **_parse_pass_fail(response),
+                    "files_analyzed": analysis_files,
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Audio check %s failed: %s", name, exc)
+                return name, {
+                    "result": "ERROR",
+                    "justification": str(exc),
+                    "files_analyzed": [],
+                }
+
+        worker_count = min(max(1, max_workers), len(runnable))
+        if worker_count <= 1:
+            for name, analysis, analysis_files in runnable:
+                done_name, entry = _run_one(name, analysis, analysis_files)
+                per_name[done_name] = entry
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [
+                    pool.submit(_run_one, name, analysis, analysis_files)
+                    for name, analysis, analysis_files in runnable
+                ]
+                for fut in as_completed(futures):
+                    done_name, entry = fut.result()
+                    per_name[done_name] = entry
+
+        return {
+            str(analysis.name): per_name[str(analysis.name)]
+            for analysis in selected
+        }
 
     def measure_audio(
         self,
@@ -1481,6 +1535,7 @@ class Traces(Common):
         start_time: datetime.datetime | str | None = None,
         *,
         prefer_eval: bool = False,
+        audio_files: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Numeric voice-consistency metrics over the agent's turn audio.
 
@@ -1498,12 +1553,16 @@ class Traces(Common):
         Returns `{"call": {...}, "turns": [...]}`, or `{"error": ...}`
         when the conversation has no agent turn recordings.
         """
-        files = self.list_audio_files(
-            conversation_id,
-            start_time=start_time,
-            prefer_eval=prefer_eval,
-            infer_context=(start_time is None and not prefer_eval),
-        )
+        require_audio_metrics_deps()
+        if audio_files is not None:
+            files = list(audio_files)
+        else:
+            files = self.list_audio_files(
+                conversation_id,
+                start_time=start_time,
+                prefer_eval=prefer_eval,
+                infer_context=(start_time is None and not prefer_eval),
+            )
         agent_files = [f for f in files if "agent-turn" in os.path.basename(f)]
         if not agent_files:
             return {

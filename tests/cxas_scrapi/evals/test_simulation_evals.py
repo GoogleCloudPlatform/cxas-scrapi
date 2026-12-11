@@ -27,6 +27,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
+from cxas_scrapi.core import traces as traces_mod
 from cxas_scrapi.core.sessions import BidiSessionError, Modality
 from cxas_scrapi.evals.naturalness import (
     NaturalnessConfig,
@@ -4701,6 +4702,7 @@ def test_evaluate_audio_analysis_forwards_custom_config_and_reuses_traces(
         "sess-1",
         metrics=["agent_cutoff", "cymbal_tone"],
         questions_path=str(questions_json),
+        model_name="gemini-3.5-flash-lite",
     )
     mock_traces.measure_audio.assert_called_once_with("sess-1")
     assert conv.audio_analysis_result["cymbal_tone"]["result"] == "PASS"
@@ -4948,3 +4950,130 @@ def test_evaluate_audio_analysis_local_metrics_turn_mapping_and_agent_text(
         str(valid_wav), ["Your order arrives tomorrow."]
     )
     assert len(conv.audio_drift_result["flagged"]) == 1
+
+
+def test_conversation_latency_passes_bounded_rpc_timeout() -> None:
+    evals = _naturalness_evals()
+    history = MagicMock()
+    history.get_conversation.return_value = "conv"
+
+    with (
+        patch(
+            "cxas_scrapi.evals.simulation_evals.ConversationHistory",
+            return_value=history,
+        ),
+        patch(
+            "cxas_scrapi.evals.simulation_evals.trace_report.normalize",
+            return_value={"turn_metrics": []},
+        ),
+    ):
+        evals._conversation_latency("sess-timeout", timeout_s=60.0)
+
+    call_kwargs = history.get_conversation.call_args.kwargs
+    assert 5.0 <= call_kwargs["timeout"] <= 30.0
+
+
+def test_evaluate_audio_analysis_reuses_naturalness_traces_and_cached_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evals = _naturalness_evals(audio_analysis_metrics=["agent_cutoff"])
+    conv = MagicMock()
+    conv.agent_audio_paths = {}
+
+    monkeypatch.setattr(traces_mod, "ConversationHistory", MagicMock())
+    real_traces = traces_mod.Traces(app_name=evals.app_name, creds=evals.creds)
+    real_traces._last_listed_audio_files["sess-cache"] = [
+        "gs://b/p/sess-cache/agent-turn-1.wav"
+    ]
+    conv._session_traces = real_traces
+
+    with (
+        patch.object(
+            real_traces,
+            "analyze_audio",
+            return_value={
+                "agent_cutoff": {
+                    "result": "PASS",
+                    "justification": "ok",
+                    "files_analyzed": ["gs://b/p/sess-cache/agent-turn-1.wav"],
+                }
+            },
+        ) as mock_analyze,
+        patch.object(
+            real_traces,
+            "measure_audio",
+            return_value={"error": "no audio"},
+        ) as mock_measure,
+    ):
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-cache",
+            modality="audio",
+        )
+
+    mock_analyze.assert_called_once_with(
+        "sess-cache",
+        metrics=["agent_cutoff"],
+        questions_path=None,
+        model_name="gemini-3.5-flash-lite",
+        audio_files=["gs://b/p/sess-cache/agent-turn-1.wav"],
+    )
+    mock_measure.assert_called_once_with(
+        "sess-cache",
+        audio_files=["gs://b/p/sess-cache/agent-turn-1.wav"],
+    )
+
+
+def test_evaluate_audio_analysis_honors_explicit_trace_yaml_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_yaml = tmp_path / "trace.yaml"
+    trace_yaml.write_text("gemini:\n  model: gemini-2.5-pro\n")
+    evals = _naturalness_evals(
+        trace_config_path=trace_yaml,
+        audio_analysis_metrics=["agent_cutoff"],
+    )
+    conv = MagicMock()
+    conv.agent_audio_paths = {}
+
+    monkeypatch.setattr(traces_mod, "ConversationHistory", MagicMock())
+    real_traces = traces_mod.Traces(
+        app_name=evals.app_name,
+        creds=evals.creds,
+        trace_config_path=str(trace_yaml),
+    )
+    conv._session_traces = real_traces
+
+    with (
+        patch.object(
+            real_traces,
+            "analyze_audio",
+            return_value={
+                "agent_cutoff": {
+                    "result": "PASS",
+                    "justification": "ok",
+                    "files_analyzed": ["gs://b/p/sess-yaml/agent-turn-1.wav"],
+                }
+            },
+        ) as mock_analyze,
+        patch.object(
+            real_traces,
+            "measure_audio",
+            return_value={"error": "no audio"},
+        ),
+    ):
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-yaml",
+            modality="audio",
+        )
+
+    assert "model_name" not in mock_analyze.call_args.kwargs

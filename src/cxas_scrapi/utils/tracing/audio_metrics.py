@@ -75,6 +75,18 @@ _MISSING_DEPS_MSG = (
     'pip install "cxas-scrapi[audio-metrics]"'
 )
 
+
+def has_audio_metrics_deps() -> bool:
+    """Returns True when optional signal-level audio deps are installed."""
+    return parselmouth is not None and pyloudnorm is not None
+
+
+def require_audio_metrics_deps() -> None:
+    """Raises ImportError when optional signal-level audio deps are missing."""
+    if not has_audio_metrics_deps():
+        raise ImportError(_MISSING_DEPS_MSG)
+
+
 #: Ignore fragments shorter than this (clicks / aborted turns).
 MIN_TURN_S = 0.6
 
@@ -610,8 +622,7 @@ def measure_call(
         list naming every threshold exceeded; `turns` holds one row per
         file (rows for skipped fragments carry `skipped`).
     """
-    if parselmouth is None or pyloudnorm is None:
-        raise ImportError(_MISSING_DEPS_MSG)
+    require_audio_metrics_deps()
     if meter_cache is None:
         meter_cache = {}
     thresholds = dict(thresholds or DEFAULT_THRESHOLDS)
