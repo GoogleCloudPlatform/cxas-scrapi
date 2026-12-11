@@ -1459,6 +1459,19 @@ class BidiSessionHandler:
                 if self.interactive:
                     self._update_estimated_duration()
 
+                # A self-terminating transfer payload hands off without
+                # end_session; the server streams TTS and attaches
+                # diagnostic_info (final-turn tool calls + root_span) on the
+                # subsequent turn_completed frame before closing the socket.
+                # Mark the transfer now and defer flushing until turn_completed
+                # (or socket close/error if the server closes without one).
+                if (
+                    self.interactive
+                    and not self._self_terminated_transfer
+                    and self._output_ends_session(response.session_output)
+                ):
+                    self._self_terminated_transfer = True
+
                 if response.session_output.turn_completed:
                     logging.debug(
                         "Agent turn network payload completed. "
@@ -1469,22 +1482,15 @@ class BidiSessionHandler:
                     if not self.interactive or self._defer_turn_flush:
                         return
 
-                    turn_audio_path = self._save_agent_audio_for_index(
-                        self.current_agent_turn_idx
-                    )
-
                     if self.response_queue is not None:
-                        original_response = types.RunSessionResponse(
-                            outputs=list(self.current_turn_outputs)
+                        self._flush_current_turn_to_queue()
+                        if self._self_terminated_transfer:
+                            self.response_queue.put({"session_ended": True})
+                    else:
+                        self._save_agent_audio_for_index(
+                            self.current_agent_turn_idx
                         )
-                        turn_response = ScrapiRunSessionResponse(
-                            original_response=original_response,
-                            agent_audio_paths=turn_audio_path,
-                        )
-                        self.response_queue.put(turn_response)
-                        self.current_turn_outputs = []
-
-                    self.current_agent_turn_idx += 1
+                        self.current_agent_turn_idx += 1
 
             has_end_session = (
                 response._pb.HasField("end_session")
@@ -1546,36 +1552,27 @@ class BidiSessionHandler:
                             }
                         )
 
-            # A self-terminating transfer (transferToNga /
-            # transferToDialogflow) hands off with the payload ALONE and no
-            # end_session; the server then closes the socket
-            # (failed_precondition "goodbye"). turn_completed may or may not
-            # fire first, so emit the turn here (if not already flushed) to
-            # capture the transfer, end the session, and mark it so the
-            # impending close reads as a clean teardown, not a connection
-            # error.
-            if (
-                self.interactive
-                and not self._self_terminated_transfer
-                and self.response_queue is not None
-                and response.session_output
-                and self._output_ends_session(response.session_output)
-            ):
-                self._self_terminated_transfer = True
-                if self.current_turn_outputs:
-                    self.response_queue.put(
-                        ScrapiRunSessionResponse(
-                            original_response=types.RunSessionResponse(
-                                outputs=list(self.current_turn_outputs)
-                            ),
-                            agent_audio_paths={},
-                        )
-                    )
-                    self.current_turn_outputs = []
-                self.response_queue.put({"session_ended": True})
-
         except Exception as e:
             logging.debug("Failed to parse message: %s", e)
+
+    def _flush_current_turn_to_queue(self) -> None:
+        """Saves captured audio and enqueues buffered turn outputs once."""
+        if self.response_queue is None or not self.current_turn_outputs:
+            return
+        turn_audio_path = self._save_agent_audio_for_index(
+            self.current_agent_turn_idx
+        )
+        outputs_copy = list(self.current_turn_outputs)
+        self.current_turn_outputs = []
+        self.current_agent_turn_idx += 1
+        self.response_queue.put(
+            ScrapiRunSessionResponse(
+                original_response=types.RunSessionResponse(
+                    outputs=outputs_copy
+                ),
+                agent_audio_paths=turn_audio_path,
+            )
+        )
 
     @staticmethod
     def _output_ends_session(session_output: typing.Any) -> bool:
@@ -1673,8 +1670,11 @@ class BidiSessionHandler:
                 # A self-terminating transfer or server end_session already
                 # ended the session; the socket close that follows
                 # (failed_precondition "goodbye") is the expected teardown, not
-                # a connection failure -- report a clean end.
+                # a connection failure -- flush any remaining turn outputs and
+                # report a clean end.
                 if not self._defer_turn_flush:
+                    if self.interactive and self.current_turn_outputs:
+                        self._flush_current_turn_to_queue()
                     self.response_queue.put({"session_ended": True})
             else:
                 self.response_queue.put(
@@ -1712,20 +1712,7 @@ class BidiSessionHandler:
                 and self.current_turn_outputs
                 and is_clean_close
             ):
-                turn_audio_path = self._save_agent_audio_for_index(
-                    self.current_agent_turn_idx
-                )
-                outputs_copy = list(self.current_turn_outputs)
-                self.current_turn_outputs = []
-                self.current_agent_turn_idx += 1
-                self.response_queue.put(
-                    ScrapiRunSessionResponse(
-                        original_response=types.RunSessionResponse(
-                            outputs=outputs_copy
-                        ),
-                        agent_audio_paths=turn_audio_path,
-                    )
-                )
+                self._flush_current_turn_to_queue()
             if not (
                 self._defer_turn_flush
                 and (

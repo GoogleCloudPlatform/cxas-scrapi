@@ -1275,6 +1275,139 @@ def test_bidi_session_handler_transfer_ends_session() -> None:
     assert {"session_ended": True} in drained
 
 
+def test_bidi_session_handler_transfer_waits_for_turn_completed() -> None:
+    """Self-terminating transfer payloads arriving before turn_completed must
+    wait for turn_completed so TTS audio and diagnostic_info are preserved."""
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "s"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+        capture_agent_audio=True,
+    )
+    handler._save_agent_audio_for_index = MagicMock(
+        return_value={0: "/tmp/turn-0.wav"}
+    )
+
+    transfer_msg = types.BidiSessionServerMessage()
+    json_format.ParseDict(
+        {
+            "sessionOutput": {
+                "turnIndex": 1,
+                "payload": {
+                    "transferToDialogflow": "projects/p/locations/us/agents/a"
+                },
+            }
+        },
+        transfer_msg._pb,
+        ignore_unknown_fields=True,
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            transfer_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+
+    assert handler._self_terminated_transfer is True
+    assert handler.response_queue.empty()
+
+    audio_msg = types.BidiSessionServerMessage(
+        session_output=types.SessionOutput(
+            turn_index=1, audio=b"\x01\x7f" * 160
+        )
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            audio_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+    assert handler.response_queue.empty()
+
+    completed_msg = types.BidiSessionServerMessage()
+    json_format.ParseDict(
+        {
+            "sessionOutput": {
+                "turnIndex": 1,
+                "turnCompleted": True,
+                "diagnosticInfo": {
+                    "messages": [
+                        {"role": "agent", "chunks": [{"text": "Transferring"}]}
+                    ]
+                },
+            }
+        },
+        completed_msg._pb,
+        ignore_unknown_fields=True,
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            completed_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+
+    turn_resp = handler.response_queue.get_nowait()
+    end_marker = handler.response_queue.get_nowait()
+    assert handler.response_queue.empty()
+    assert isinstance(turn_resp, ScrapiRunSessionResponse)
+    assert turn_resp.agent_audio_paths == {0: "/tmp/turn-0.wav"}
+    assert len(turn_resp.outputs) == 3
+    assert turn_resp.outputs[-1].diagnostic_info.messages
+    assert end_marker == {"session_ended": True}
+
+
+def test_bidi_session_handler_transfer_flushes_on_error_without_turn_completed() -> (
+    None
+):
+    """If the server closes after transferToDialogflow without turn_completed,
+    _on_error must flush the buffered turn and captured audio cleanly."""
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "s"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+        capture_agent_audio=True,
+    )
+    handler._save_agent_audio_for_index = MagicMock(
+        return_value={0: "/tmp/turn-0.wav"}
+    )
+
+    transfer_msg = types.BidiSessionServerMessage()
+    json_format.ParseDict(
+        {
+            "sessionOutput": {
+                "turnIndex": 1,
+                "payload": {
+                    "transferToDialogflow": "projects/p/locations/us/agents/a"
+                },
+            }
+        },
+        transfer_msg._pb,
+        ignore_unknown_fields=True,
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            transfer_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+    assert handler.response_queue.empty()
+
+    handler._on_error(MagicMock(), RuntimeError("failed_precondition goodbye"))
+
+    turn_resp = handler.response_queue.get_nowait()
+    end_marker = handler.response_queue.get_nowait()
+    assert handler.response_queue.empty()
+    assert isinstance(turn_resp, ScrapiRunSessionResponse)
+    assert turn_resp.agent_audio_paths == {0: "/tmp/turn-0.wav"}
+    assert len(turn_resp.outputs) == 1
+    assert end_marker == {"session_ended": True}
+
+
 @patch("cxas_scrapi.core.sessions.time.sleep")
 def test_bidi_session_handler_dtmf_waits_for_turn_completion(
     mock_sleep: typing.Any,
