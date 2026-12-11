@@ -73,7 +73,7 @@ and other metadata keys are ignored.
             "nonce": "9f3c2a7e1b04",
             "call_id": "session-12345",
             "warm_up": false,
-            "customer_context": {"account_id": "ACCT-001", "amount_due": "155.00"},
+            "customer_context": {"account_id": "ACCT-001", "amount_due": "120.00"},
             "resume": {}
           }
         }
@@ -123,6 +123,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from google.adk.agents import Agent
@@ -131,6 +132,10 @@ from google.adk.models import LlmRequest, LlmResponse
 from google.genai import types
 
 _PUNCT_EDGE_RE = re.compile(r"^[\s.,!?;:\"'()-]+|[\s.,!?;:\"'()-]+$")
+
+# Set by a streaming voice layer that can play audio before the hop returns;
+# None on a request/response channel, where no wait cue is played.
+EMIT_CUE: Callable[[str], Awaitable[None]] | None = None
 
 
 def _normalize_exact(text: str) -> str:
@@ -178,13 +183,19 @@ async def deterministic_a2a_before_model(
         if getattr(p, "text", None)
     ).strip()
 
-    # Optional: emit minimal exact-match wait cue on streaming/voice channels
-    # before awaiting the A2A hop, and pass cue_text in a2a_in["filler_text_delivered"].
-    cue_text = _match_wait_cue(
-        user_text,
-        state.get(f"_next_cue_{active}"),
-        barge_in_interrupted=bool(state.get("last_turn_barge_in", False)),
-    )
+    # A wait cue only helps if the caller HEARS it before the hop. This callback
+    # returns one response, after the hop, so it cannot speak a cue first.
+    # Only a streaming layer that can play audio now (EMIT_CUE) plays it, and
+    # only a cue that was actually played is reported as delivered.
+    cue_text = ""
+    if EMIT_CUE is not None:
+        cue_text = _match_wait_cue(
+            user_text,
+            state.get(f"_next_cue_{active}"),
+            barge_in_interrupted=bool(state.get("last_turn_barge_in", False)),
+        )
+        if cue_text:
+            await EMIT_CUE(cue_text)
 
     # Call specialist directly over pooled httpx.AsyncClient (handles same-turn
     # handoff chaining up to max_hops_per_turn=2 and nonce verification).

@@ -167,6 +167,7 @@ re-asking an unclear question).
 | Console edits to variable mappings | Silently wiped on next `cxas push` | Keep `inputVariableMapping` / `outputVariableMapping` in source JSON and verify post-push |
 | Older `google-cloud-ces` client wheels | May lack descriptors for newer `RemoteAgentTool` fields during local checks | Keep `cxas-scrapi` current and inspect deployed tool JSON after push |
 | `Part.from_function_call` to an unlisted tool | Dropped silently (no error, no span) | Register every callback-called tool (including `*_async` twins) on the agent's `tools` list |
+| `Part.from_end_session` from a callback | Runs as an `end_session` tool call, and silently does not disconnect when `end_session` is not in the active agent's `tools` list | Register `end_session` on every agent that can end the call |
 | Hiding a tool already used in the session | Triggers `unexpected_function_call` fallback to the caller | Keep tool attached and guard disallowed calls in instructions / tool return payload |
 | `Part.from_text` + `response.partial = True` with `function_call` | Silently drops the `function_call` | Never set `partial = True` when `parts` contains a function call |
 | Declaring `current_date` in `app.json` | Conflicts with reserved predefined variable; value includes `[Region/Zone]` | Omit from `variableDeclarations`; split on `[` before parsing date |

@@ -82,6 +82,8 @@ class OrchestratorHop:
     t_send: str = ""
     t_recv: str = ""
     matched_specialist_turn: SpecialistTurn | None = None
+    # How the specialist turn was joined: "nonce", "time" or "sequence".
+    join: str = ""
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -90,6 +92,27 @@ def _load_json(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return data
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """`value` as an int; `default` when it is missing or not a number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _trace_logs(trace: dict[str, Any]) -> list[Any]:
+    """Cloud Logging rows of a trace export.
+
+    `cxas trace get --with-logs` writes them under `extras["Cloud Logs"]`; a
+    top-level `logs` list is accepted too.
+    """
+    rows = trace.get("logs")
+    if not isinstance(rows, list):
+        extras = trace.get("extras")
+        rows = extras.get("Cloud Logs") if isinstance(extras, dict) else None
+    return rows if isinstance(rows, list) else []
 
 
 def _parse_iso(ts: str) -> datetime.datetime | None:
@@ -145,15 +168,15 @@ def _extract_specialist_turns(
     for entry in trace.get("entries") or []:
         if not isinstance(entry, dict):
             continue
-        t_idx = int(entry.get("turn", 0))
+        t_idx = _as_int(entry.get("turn"))
         entries_by_turn.setdefault(t_idx, []).append(entry)
 
     metrics_by_turn: dict[int, dict[str, Any]] = {}
     for metric in trace.get("turn_metrics") or []:
         if isinstance(metric, dict):
-            metrics_by_turn[int(metric.get("turn", 0))] = metric
+            metrics_by_turn[_as_int(metric.get("turn"))] = metric
 
-    all_logs = trace.get("logs") or []
+    all_logs = _trace_logs(trace)
     turn_indices = sorted(set(entries_by_turn) | set(metrics_by_turn))
     turns: list[SpecialistTurn] = []
 
@@ -235,8 +258,14 @@ def _extract_orchestrator_hops(
     orch_trace: dict[str, Any],
     specialist_labels: set[str],
     specialist_conv_ids: dict[str, str],
+    tool_labels: dict[str, str] | None = None,
 ) -> tuple[str, list[OrchestratorHop]]:
-    """Extract A2A hops from an ADK hop log or a CES orchestrator trace."""
+    """Extract A2A hops from an ADK hop log or a CES orchestrator trace.
+
+    In a CES trace a tool call is a hop when `tool_labels` names its tool, or
+    when its arguments carry the A2A `task` / `contextId` and its tool name or
+    contextId points at one specialist label (see `_match_specialist_label`).
+    """
     # Case 1: ADK structured hop log (`{"orchestrator_session_id", "hops"}`).
     if isinstance(orch_trace.get("hops"), list):
         orch_id = str(
@@ -257,7 +286,7 @@ def _extract_orchestrator_hops(
             ).strip()
             hops.append(
                 OrchestratorHop(
-                    turn=int(raw.get("turn", idx)),
+                    turn=_as_int(raw.get("turn"), idx),
                     specialist=spec,
                     context_id=ctx_id,
                     nonce=str(raw.get("nonce") or "").strip(),
@@ -283,18 +312,21 @@ def _extract_orchestrator_hops(
         cid: lbl for lbl, cid in specialist_conv_ids.items() if cid
     }
     metrics_by_turn = {
-        int(m.get("turn", 0)): m
+        _as_int(m.get("turn")): m
         for m in (orch_trace.get("turn_metrics") or [])
         if isinstance(m, dict)
     }
+    named = dict(tool_labels or {})
 
     hops = []
-    pending_by_name: dict[str, OrchestratorHop] = {}
+    # Calls awaiting their response, per tool name, oldest first: two calls to
+    # the same tool before either answers keep their own responses.
+    pending_by_name: dict[str, list[OrchestratorHop]] = {}
     for entry in orch_trace.get("entries") or []:
         if not isinstance(entry, dict):
             continue
         kind = str(entry.get("kind") or "")
-        turn_idx = int(entry.get("turn", 0))
+        turn_idx = _as_int(entry.get("turn"))
         metric = metrics_by_turn.get(turn_idx, {})
 
         if kind == "tool_call":
@@ -305,10 +337,16 @@ def _extract_orchestrator_hops(
                 args.get("contextId") or args.get("context_id") or ""
             ).strip()
             task = str(args.get("task") or "").strip()
-            # Match tool to a known specialist label or contextId.
-            matched_label = _match_specialist_label(
-                tname, ctx_id, specialist_labels, conv_id_to_label
-            )
+            if tname in named:
+                matched_label = named[tname]
+            elif "task" in args or ctx_id:
+                # Only an A2A call (task / contextId arguments) can be a hop;
+                # any other orchestrator tool is not, whatever its name.
+                matched_label = _match_specialist_label(
+                    tname, ctx_id, specialist_labels, conv_id_to_label
+                )
+            else:
+                matched_label = ""
             if not matched_label:
                 continue
             hop = OrchestratorHop(
@@ -321,12 +359,13 @@ def _extract_orchestrator_hops(
                 t_recv=str(metric.get("end_time") or ""),
             )
             hops.append(hop)
-            pending_by_name[tname] = hop
+            pending_by_name.setdefault(tname, []).append(hop)
         elif kind == "tool_response":
             tname = str(entry.get("name") or entry.get("tool") or "").strip()
-            hop = pending_by_name.pop(tname, None)
-            if hop is None:
+            waiting = pending_by_name.get(tname) or []
+            if not waiting:
                 continue
+            hop = waiting.pop(0)
             resp = entry.get("response")
             if isinstance(resp, dict):
                 raw_msg = resp.get("message")
@@ -373,8 +412,13 @@ def _match_specialist_label(
 def stitch(
     orch_trace: dict[str, Any],
     specialist_traces: dict[str, dict[str, Any]],
+    tool_labels: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Stitch orchestrator and specialist traces and detect A2A anomalies."""
+    """Stitch orchestrator and specialist traces and detect A2A anomalies.
+
+    `tool_labels` maps an orchestrator tool name to a specialist label, for
+    remote tools whose names do not contain the label.
+    """
     anomalies: list[Anomaly] = []
     spec_conv_ids: dict[str, str] = {}
     spec_turns: dict[str, list[SpecialistTurn]] = {}
@@ -385,7 +429,7 @@ def stitch(
         spec_turns[label] = turns
 
     orch_id, hops = _extract_orchestrator_hops(
-        orch_trace, set(specialist_traces), spec_conv_ids
+        orch_trace, set(specialist_traces), spec_conv_ids, tool_labels
     )
 
     # Check 2: Session-ID collision across two distinct specialists.
@@ -424,12 +468,13 @@ def stitch(
             if t.turn not in used_turns.get(lbl, set())
         ]
         matched: SpecialistTurn | None = None
+        join = ""
 
         # Join 1: Exact nonce match.
         if hop.nonce:
             for cand in candidates:
                 if hop.nonce in {cand.nonce_in, cand.nonce_out}:
-                    matched = cand
+                    matched, join = cand, "nonce"
                     break
 
         # Join 2: Timestamp window [t_send - 2s, t_recv + 2s].
@@ -442,16 +487,17 @@ def stitch(
                 for cand in candidates:
                     cdt = _parse_iso(cand.start_time)
                     if cdt and lo <= cdt <= hi:
-                        matched = cand
+                        matched, join = cand, "time"
                         break
 
         # Join 3: Next unused sequential turn for that specialist.
         if matched is None and candidates:
-            matched = candidates[0]
+            matched, join = candidates[0], "sequence"
 
         if matched is not None:
             used_turns[lbl].add(matched.turn)
             hop.matched_specialist_turn = matched
+            hop.join = join
             effective_echo = hop.echoed_nonce or matched.nonce_out
             if hop.nonce and effective_echo and hop.nonce != effective_echo:
                 anomalies.append(
@@ -591,7 +637,8 @@ def render_markdown(result: dict[str, Any]) -> str:
             tools = ", ".join(spec_turn.get("tool_names") or []) or "(none)"
             lines.append(
                 f"- **Specialist turn {spec_turn['turn']}** "
-                f"(duration: {dur}, tools: `{tools}`)"
+                f"(duration: {dur}, tools: `{tools}`, "
+                f"joined by: {hop.get('join') or 'n/a'})"
             )
             if spec_turn.get("agent_text"):
                 lines.append(f"  - Specialist reply: {spec_turn['agent_text']}")
@@ -613,6 +660,19 @@ def _parse_spec_arg(items: list[str]) -> dict[str, Path]:
             )
         label, raw_path = item.split("=", maxsplit=1)
         mapping[label.strip()] = Path(raw_path.strip()).expanduser()
+    return mapping
+
+
+def _parse_tool_arg(items: list[str]) -> dict[str, str]:
+    """{tool_name: label} from repeatable LABEL=TOOL_NAME arguments."""
+    mapping: dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise argparse.ArgumentTypeError(
+                f"Expected LABEL=TOOL_NAME for --tool, got '{item}'."
+            )
+        label, tool_name = item.split("=", maxsplit=1)
+        mapping[tool_name.strip()] = label.strip()
     return mapping
 
 
@@ -638,6 +698,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Specialist trace as LABEL=PATH (repeatable).",
     )
     parser.add_argument(
+        "--tool",
+        action="append",
+        default=[],
+        help=(
+            "Orchestrator remote tool for a specialist as LABEL=TOOL_NAME "
+            "(repeatable; needed when the tool name does not contain LABEL)."
+        ),
+    )
+    parser.add_argument(
         "--format",
         choices=["md", "json"],
         default="md",
@@ -649,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
     spec_paths = _parse_spec_arg(args.specialist)
     spec_traces = {lbl: _load_json(path) for lbl, path in spec_paths.items()}
 
-    result = stitch(orch_trace, spec_traces)
+    result = stitch(orch_trace, spec_traces, _parse_tool_arg(args.tool))
     if args.format == "json":
         print(json.dumps(result, indent=2))
     else:

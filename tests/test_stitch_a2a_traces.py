@@ -258,3 +258,100 @@ def test_ces_to_ces_shared_session_id_with_missing_turns_is_warning() -> None:
     ]
     assert [a["severity"] for a in shared] == ["WARNING"]
     assert any(a["code"] == "TURN_COUNT_MISMATCH" for a in result["anomalies"])
+
+
+def _ces_orch(entries: list[dict]) -> dict:
+    return {
+        "conversation_id": "ces-orch-777",
+        "entries": entries,
+        "turn_metrics": [],
+    }
+
+
+def _a2a_call(turn: int, tool: str, task: str) -> list[dict]:
+    """One CES remote-tool call and its reply, keyed `tool` as `cxas trace get`
+    writes it."""
+    return [
+        {
+            "kind": "tool_call",
+            "turn": turn,
+            "tool": tool,
+            "args": {"task": task},
+        },
+        {
+            "kind": "tool_response",
+            "turn": turn,
+            "tool": tool,
+            "response": {"message": {"parts": [{"text": f"re: {task}"}]}},
+        },
+    ]
+
+
+def test_cloud_logs_from_trace_get_with_logs_are_matched() -> None:
+    # `cxas trace get --with-logs` puts the rows under extras["Cloud Logs"].
+    spec = _spec_trace("pay-ctx-1")
+    spec["extras"] = {
+        "Cloud Logs": [
+            {"timestamp": "2026-12-09T15:00:01.500Z", "message": "in turn"},
+            {"timestamp": "2026-12-09T16:00:00Z", "message": "later"},
+        ]
+    }
+    _, turns = _MOD._extract_specialist_turns("payment", spec)
+    assert [row["message"] for row in turns[0].logs] == ["in turn"]
+
+
+def test_non_a2a_tool_containing_the_label_is_not_a_hop() -> None:
+    orch = _ces_orch(
+        [
+            {
+                "kind": "tool_call",
+                "turn": 0,
+                "tool": "lookup_payment_status",
+                "args": {},
+            },
+            {
+                "kind": "tool_response",
+                "turn": 0,
+                "tool": "lookup_payment_status",
+                "response": {"status": "ok"},
+            },
+            *_a2a_call(1, "call_payment_specialist", "Pay $60 today"),
+        ]
+    )
+    result = _MOD.stitch(orch, {"payment": _spec_trace("pay-ctx-1")})
+    assert [h["task"] for h in result["hops"]] == ["Pay $60 today"]
+    assert result["anomalies"] == []
+
+
+def test_tool_named_explicitly_when_it_lacks_the_label() -> None:
+    orch = _ces_orch(_a2a_call(1, "call_billing", "Pay $60 today"))
+    spec = {"payment": _spec_trace("pay-ctx-1")}
+    assert _MOD.stitch(orch, spec)["hops"] == []
+    result = _MOD.stitch(orch, spec, {"call_billing": "payment"})
+    assert [h["specialist"] for h in result["hops"]] == ["payment"]
+    assert _MOD._parse_tool_arg(["payment=call_billing"]) == {
+        "call_billing": "payment"
+    }
+
+
+def test_overlapping_calls_to_one_tool_keep_their_own_replies() -> None:
+    first, second = (
+        _a2a_call(1, "call_payment_specialist", "first"),
+        _a2a_call(1, "call_payment_specialist", "second"),
+    )
+    orch = _ces_orch([first[0], second[0], first[1], second[1]])
+    result = _MOD.stitch(orch, {"payment": _spec_trace("pay-ctx-1")})
+    assert [(h["task"], h["spoken_response"]) for h in result["hops"]] == [
+        ("first", "re: first"),
+        ("second", "re: second"),
+    ]
+
+
+def test_null_turn_numbers_do_not_crash_and_joins_are_reported() -> None:
+    orch = _ces_orch(_a2a_call(1, "call_payment_specialist", "Pay $60 today"))
+    orch["entries"][0]["turn"] = None
+    spec = _spec_trace("pay-ctx-1")
+    spec["entries"][0]["turn"] = None
+    result = _MOD.stitch(orch, {"payment": spec})
+    assert [h["join"] for h in result["hops"]] == ["sequence"]
+    assert "joined by: sequence" in _MOD.render_markdown(result)

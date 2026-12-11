@@ -150,6 +150,15 @@ python3 .agents/skills/cxas-a2a-agent/scripts/stitch_a2a_traces.py \
   --format md
 ```
 
+A CES orchestrator tool call counts as a hop only when it carries the A2A
+`task` / `contextId` arguments and its tool name contains the specialist label
+(or its `contextId` matches the specialist trace). When a remote tool's name
+does not contain the label, name it explicitly with `--tool LABEL=TOOL_NAME`
+(repeatable). Each hop in the report says how its specialist turn was joined:
+by `nonce`, by `time` window, or by `sequence` (the next unused turn, the
+weakest join). Cloud Logging rows are read from the `--with-logs` output of
+`cxas trace get`.
+
 Use `--format json` for machine-readable output or CI triage.
 
 ## 4. How the Stitcher Chains & Validates Turns

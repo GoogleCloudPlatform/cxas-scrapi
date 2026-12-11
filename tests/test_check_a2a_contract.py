@@ -315,6 +315,58 @@ _BREAKS = {
         ),
         {"A2A011"},
     ),
+    "tool JSON with a second tool-type field": (
+        lambda o, p, s: _edit(
+            _tool(o, "call_sched"), lambda d: d.update(pythonFunction={})
+        ),
+        {"A2A002"},
+    ),
+    "interface without protocolVersion": (
+        lambda o, p, s: _edit(
+            _tool(o, "call_sched"),
+            lambda d: d["remoteAgentTool"]["agentCard"]["supportedInterfaces"][
+                0
+            ].pop("protocolVersion"),
+        ),
+        {"A2A004"},
+    ),
+    "input mapping that is not an object": (
+        lambda o, p, s: _edit(
+            _tool(o, "call_sched"),
+            lambda d: d["remoteAgentTool"].update(
+                inputVariableMapping=["a2a_in"]
+            ),
+        ),
+        # The tool is then stateless with no usable input mapping (A2A013).
+        {"A2A015", "A2A013"},
+    ),
+    "credential mapped back to the orchestrator": (
+        lambda o, p, s: (
+            _edit(
+                o / "app.json",
+                lambda d: d["variableDeclarations"].append(
+                    {"name": "pay_token", "schema": {"type": "STRING"}}
+                ),
+            ),
+            _edit(
+                p / "app.json",
+                lambda d: d["variableDeclarations"].append(
+                    {"name": "access_token", "schema": {"type": "STRING"}}
+                ),
+            ),
+            *(
+                _edit(
+                    _tool(o, name),
+                    lambda d: d["remoteAgentTool"][
+                        "outputVariableMapping"
+                    ].update(access_token="pay_token"),
+                )
+                # Both twins, or their output mappings differ (A2A014).
+                for name in ("call_pay", "call_pay_async")
+            ),
+        ),
+        {"A2A010"},
+    ),
 }
 
 
@@ -325,3 +377,52 @@ def test_each_break_is_caught_on_its_own(tmp_path: Path, label: str) -> None:
     breaker(orch, pay, sched)
     codes = {f.code for f in _MOD.validate(orch, [pay], {"call_sched": sched})}
     assert codes == expected, (label, codes)
+
+
+def test_relative_map_path_checks_the_specialist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A --map path is checked whatever form it is given in (here relative).
+    orch, pay, _ = _build_valid_apps(tmp_path)
+    _edit(tmp_path / "schedule_app" / "app.json", _drop_var("a2a_in"))
+    monkeypatch.chdir(tmp_path)
+    findings = _MOD.validate(orch, [pay], {"call_sched": Path("schedule_app")})
+    assert {(f.code, f.subject) for f in findings} == {("A2A008", "call_sched")}
+
+
+def test_no_tools_listed_on_any_agent_is_caught(tmp_path: Path) -> None:
+    orch, pay, sched = _build_valid_apps(tmp_path)
+    _edit(orch / "agents" / "root" / "root.json", lambda d: d.update(tools=[]))
+    findings = _MOD.validate(orch, [pay], {"call_sched": sched})
+    assert {f.code for f in findings} == {"A2A006"}
+    assert {f.subject for f in findings} == {
+        "call_pay",
+        "call_pay_async",
+        "call_sched",
+    }
+
+
+def test_specialist_never_matched_is_reported(tmp_path: Path) -> None:
+    # Without --map, the schedule app (URL app ID `sched_alias`) never matches
+    # its directory, so its variables would go unchecked without a warning.
+    orch, pay, sched = _build_valid_apps(tmp_path)
+    findings = _MOD.validate(orch, [pay, sched], {})
+    assert [(f.severity, f.code, f.app) for f in findings] == [
+        ("WARNING", "A2A016", "schedule_app")
+    ]
+
+
+def test_no_remote_tools_is_a_warning(tmp_path: Path) -> None:
+    orch, _, _ = _build_valid_apps(tmp_path)
+    for name in ("call_pay", "call_pay_async", "call_sched"):
+        _tool(orch, name).unlink()
+    findings = _MOD.validate(orch, [], {})
+    assert [(f.severity, f.code) for f in findings] == [("WARNING", "A2A000")]
+
+
+def test_missing_specialist_app_json(tmp_path: Path) -> None:
+    orch, pay, sched = _build_valid_apps(tmp_path)
+    (pay / "app.json").unlink()
+    codes = {f.code for f in _MOD.validate(orch, [pay], {"call_sched": sched})}
+    # The app is unreadable, and so every variable mapped into it is unknown.
+    assert codes == {"A2A001", "A2A008"}

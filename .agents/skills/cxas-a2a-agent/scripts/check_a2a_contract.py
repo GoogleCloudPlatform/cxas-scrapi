@@ -15,18 +15,32 @@
 """Offline cross-app contract validator for CXAS A2A (RemoteAgentTool) apps.
 
 Checks an orchestrator app directory (and optional specialist app directories)
-for common Agent-to-Agent wiring bugs that single-app linting cannot catch:
+for common Agent-to-Agent wiring bugs that single-app linting cannot catch.
+Finding codes:
 
-- Conflicting camelCase/snake_case keys or tool-type oneof fields.
-- Missing required AgentCard, AgentInterface, or AgentSkill fields.
-- RemoteAgentTool definitions not attached to any orchestrator agent's `tools`
+- A2A000: no RemoteAgentTool definitions found (warning).
+- A2A001: missing or unparseable app.json, or no orchestrator tools/ directory.
+- A2A002: invalid tool JSON, conflicting camelCase/snake_case keys, or more
+  than one tool-type oneof field.
+- A2A003: missing AgentCard or a required AgentCard field.
+- A2A004: missing or invalid AgentInterface (url, protocolBinding,
+  protocolVersion).
+- A2A005: missing AgentSkill list or a required AgentSkill field.
+- A2A006: RemoteAgentTool not attached to any orchestrator agent's `tools`
   list (callback function_calls to unregistered tools are dropped silently).
-- Mapped orchestrator/specialist variables missing from `variableDeclarations`.
-- Distinct specialist tools overwriting the same orchestrator output variable.
-- Async twins whose target URL or output mapping diverges from their sync pair.
-- Credential/token-like variable names mapped across the A2A boundary.
-- Reserved `current_date` variable declared in `variableDeclarations`.
-- Stateless remote tools that declare no `inputVariableMapping`.
+- A2A007 / A2A008: a mapped orchestrator / specialist variable is missing from
+  that app's `variableDeclarations`.
+- A2A009: two specialists write the same orchestrator output variable.
+- A2A010: a credential-like variable mapped across the A2A boundary, in either
+  direction (warning).
+- A2A011: an interface URL that is neither HTTPS nor a placeholder (warning).
+- A2A012: the reserved `current_date` variable is declared (warning).
+- A2A013: a stateless remote tool with no `inputVariableMapping` (warning).
+- A2A014: an async twin with no sync pair (warning) or a different output
+  mapping (error).
+- A2A015: a variable mapping that is not an object.
+- A2A016: a specialist directory that no RemoteAgentTool resolved to, so its
+  variables were not checked (warning; pair it explicitly with --map).
 """
 
 from __future__ import annotations
@@ -71,7 +85,8 @@ _OTHER_TOOL_KEYS = frozenset(
     }
 )
 _SECRET_KEY_RE = re.compile(
-    r"(bearer|access|auth|refresh|id)_?token|api_?key|secret|password|passwd",
+    r"(bearer|access|auth|refresh|id)_?token|api_?key|secret|password|passwd"
+    r"|(?:^|_)token(?:_|$)",
     re.IGNORECASE,
 )
 _CES_APP_URL_RE = re.compile(
@@ -155,12 +170,16 @@ def _load_app_vars(app_dir: Path, findings: list[Finding]) -> dict[str, str]:
     return result
 
 
-def _load_registered_tools(app_dir: Path) -> set[str]:
-    """Collect tool identifiers referenced by any agent JSON under agents/."""
+def _load_registered_tools(app_dir: Path) -> set[str] | None:
+    """Collect tool identifiers referenced by any agent JSON under agents/.
+
+    Returns None when the app has no agents/ directory (nothing to check
+    against), and a possibly empty set otherwise.
+    """
     agents_dir = app_dir / "agents"
-    registered: set[str] = set()
     if not agents_dir.is_dir():
-        return registered
+        return None
+    registered: set[str] = set()
     for path in sorted(agents_dir.glob("*/*.json")):
         try:
             data = _load_json(path)
@@ -345,7 +364,7 @@ def _validate_var_map(
         findings.append(
             Finding(
                 "ERROR",
-                "A2A006",
+                "A2A015",
                 app_name,
                 tool_label,
                 f"{field_label} must be an object mapping remote->local names.",
@@ -379,9 +398,7 @@ def _validate_var_map(
                     f"'{r_name}'.",
                 )
             )
-        if field_label == "inputVariableMapping" and (
-            _SECRET_KEY_RE.search(r_name) or _SECRET_KEY_RE.search(l_name)
-        ):
+        if _SECRET_KEY_RE.search(r_name) or _SECRET_KEY_RE.search(l_name):
             findings.append(
                 Finding(
                     "WARNING",
@@ -389,7 +406,8 @@ def _validate_var_map(
                     app_name,
                     tool_label,
                     f"Credential-like variable '{r_name}' -> '{l_name}' mapped "
-                    "across A2A; mint downstream tokens locally per app.",
+                    f"across A2A in {field_label}; mint downstream tokens "
+                    "locally per app.",
                 )
             )
     return clean
@@ -421,13 +439,17 @@ def validate(
     orch_vars = _load_app_vars(orchestrator_dir, findings)
     registered_tools = _load_registered_tools(orchestrator_dir)
 
+    # Every specialist path is resolved once, so a relative or symlinked --map
+    # path finds the same variable cache as the directory it names.
+    explicit_map = {tool: path.resolve() for tool, path in explicit_map.items()}
     by_dir_name: dict[str, Path] = {}
     spec_vars_cache: dict[Path, dict[str, str]] = {}
     for sdir in [*specialist_dirs, *explicit_map.values()]:
         resolved = sdir.resolve()
-        by_dir_name[sdir.name] = resolved
+        by_dir_name[resolved.name] = resolved
         if resolved not in spec_vars_cache:
             spec_vars_cache[resolved] = _load_app_vars(resolved, findings)
+    matched_specialists: set[Path] = set()
 
     tools_dir = orchestrator_dir / "tools"
     if not tools_dir.is_dir():
@@ -509,7 +531,7 @@ def validate(
             )
             continue
 
-        if registered_tools and not (
+        if registered_tools is not None and not (
             {tool_label, tool_id, tool_path.parent.name} & registered_tools
         ):
             findings.append(
@@ -531,6 +553,8 @@ def validate(
         )
         spec_vars = spec_vars_cache.get(spec_path) if spec_path else None
         spec_name = spec_path.name if spec_path else None
+        if spec_path is not None:
+            matched_specialists.add(spec_path)
 
         in_map = _validate_var_map(
             orch_name,
@@ -620,6 +644,20 @@ def validate(
                     f"from sync twin '{twin[0]}' ({twin[1]}).",
                 )
             )
+
+    for spec_path in sorted(set(spec_vars_cache) - matched_specialists):
+        findings.append(
+            Finding(
+                "WARNING",
+                "A2A016",
+                spec_path.name,
+                str(spec_path),
+                "No remoteAgentTool resolved to this specialist, so its "
+                "variables were not checked; pair it with --map "
+                "TOOL_NAME=APP_DIR when the directory name differs from the "
+                "app ID in the tool URL.",
+            )
+        )
 
     if remote_count == 0:
         findings.append(

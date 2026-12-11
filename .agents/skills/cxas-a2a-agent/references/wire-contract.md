@@ -7,8 +7,10 @@ the Agent-to-Agent (A2A) protocol.
 ## 1. `remoteAgentTool` JSON Schema
 
 Place each tool at `tools/<tool_name>/<tool_name>.json` inside the orchestrator
-app directory. All fields below match the CES `RemoteAgentTool` / `AgentCard`
-proto contract:
+app directory. The shape below is the tool JSON as CES stores it. Older
+`google-cloud-ces` client releases do not yet carry every field (the variable
+mappings and `statefulAgent` among them), so check a pushed tool against the
+CES API rather than against local client types:
 
 ```json
 {
@@ -136,8 +138,8 @@ the bare caller utterance so logs and transcripts stay readable.
   "channel": "VOICE",
   "customer_context": {
     "account_id": "ACCT-001",
-    "amount_due": "155.00",
-    "due_date": "2026-12-11"
+    "amount_due": "120.00",
+    "due_date": "2026-01-15"
   },
   "handoff_payload": {},
   "resume": {},
@@ -173,9 +175,9 @@ Do **not** include `bearer_token`, `access_token`, `api_key`, or raw secrets in
   "question_id": "confirm_authorization",
   "resume": {
     "step": "await_auth",
-    "amount": "155.00",
-    "date": "2026-12-07",
-    "method_id": "pm_4009",
+    "amount": "120.00",
+    "date": "2026-01-10",
+    "method_id": "pm_0001",
     "notify_once_flags": []
   }
 }
