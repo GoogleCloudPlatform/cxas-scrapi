@@ -162,7 +162,7 @@ cloud_logging:
          OR labels.conversation_id="{conversation_id}")
 
 gemini:
-  model: gemini-2.5-flash
+  model: gemini-3.5-flash
   # Built-in audio analyses are loaded from
   # `cxas_scrapi/utils/tracing/audio_analysis_questions.json`
   # (5 built-ins: agent_voice_consistency, no_long_pauses,

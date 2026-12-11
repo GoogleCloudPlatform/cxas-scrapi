@@ -1359,8 +1359,14 @@ class SimulationEvals(Apps):
         normalized = None
 
         while normalized is None:
+            remaining = deadline - time.monotonic()
+            rpc_timeout = (
+                max(5.0, min(remaining, 30.0)) if timeout_s > 0.0 else 15.0
+            )
             try:
-                conversation = history.get_conversation(session_id)
+                conversation = history.get_conversation(
+                    session_id, timeout=rpc_timeout
+                )
                 normalized = trace_report.normalize(conversation)
             except Exception as exc:  # noqa: BLE001 - never break a run
                 if time.monotonic() + _LATENCY_POLL_INTERVAL_S > deadline:
@@ -1420,6 +1426,7 @@ class SimulationEvals(Apps):
                     creds=self.creds,
                     trace_config_path=self.trace_config_path,
                 )
+                eval_conv._session_traces = traces
                 uris = traces.get_agent_audio_uris(
                     session_id, start_time=start_time
                 )
@@ -1566,6 +1573,7 @@ class SimulationEvals(Apps):
         eval_conv: LLMUserConversation,
         *,
         metric_names: Collection[str] | None = None,
+        eval_model: str | None = None,
     ) -> dict[str, Any] | None:
         selected = self._resolve_local_audio_analyses(traces)
         if metric_names is not None:
@@ -1584,6 +1592,7 @@ class SimulationEvals(Apps):
             return None
 
         extra_generate_kwargs: dict[str, Any] = {}
+        explicit_model = False
         if self.trace_config_path and traces is not None:
             trace_cfg = getattr(traces, "trace_config", None)
             trace_gemini = (
@@ -1595,12 +1604,16 @@ class SimulationEvals(Apps):
                     and trace_gemini.model
                 ):
                     extra_generate_kwargs["model_name"] = trace_gemini.model
+                    explicit_model = True
                 if "thinking_level" in trace_gemini.model_fields_set:
                     extra_generate_kwargs["thinking_level"] = (
                         trace_gemini.thinking_level
                     )
+        if not explicit_model and eval_model:
+            extra_generate_kwargs["model_name"] = eval_model
 
-        checks_result: dict[str, Any] = {}
+        per_name: dict[str, dict[str, Any]] = {}
+        runnable: list[tuple[str, AudioAnalysis]] = []
         for analysis_name, analysis in selected:
             if analysis_name == "no_long_pauses" or not analysis.filter_files(
                 ["agent-turn-1.wav"]
@@ -1610,19 +1623,24 @@ class SimulationEvals(Apps):
                     if analysis_name == "no_long_pauses"
                     else "Required audio files not available locally."
                 )
-                checks_result[analysis_name] = {
+                per_name[analysis_name] = {
                     "result": "SKIP",
                     "justification": justification,
                     "files_analyzed": [],
                 }
                 continue
+            runnable.append((analysis_name, analysis))
+
+        def _run_local(
+            analysis_name: str, analysis: AudioAnalysis
+        ) -> tuple[str, dict[str, Any]]:
             try:
                 parts: list[Any] = [*audio_parts, analysis.prompt]
                 resp = self.genai_client.generate_with_parts(
                     parts=parts, **extra_generate_kwargs
                 )
                 parsed = _parse_pass_fail(resp)
-                checks_result[analysis_name] = {
+                return analysis_name, {
                     **parsed,
                     "files_analyzed": list(analyzed_basenames),
                 }
@@ -1630,12 +1648,31 @@ class SimulationEvals(Apps):
                 logger.warning(
                     "Audio check %s failed: %s", analysis_name, check_exc
                 )
-                checks_result[analysis_name] = {
+                return analysis_name, {
                     "result": "ERROR",
                     "justification": str(check_exc),
                     "files_analyzed": [],
                 }
-        return checks_result
+
+        worker_count = min(5, len(runnable))
+        if worker_count <= 1:
+            for analysis_name, analysis in runnable:
+                done_name, entry = _run_local(analysis_name, analysis)
+                per_name[done_name] = entry
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [
+                    pool.submit(_run_local, analysis_name, analysis)
+                    for analysis_name, analysis in runnable
+                ]
+                for fut in as_completed(futures):
+                    done_name, entry = fut.result()
+                    per_name[done_name] = entry
+
+        return {
+            analysis_name: per_name[analysis_name]
+            for analysis_name, _ in selected
+        }
 
     def _evaluate_audio_analysis(
         self,
@@ -1657,27 +1694,55 @@ class SimulationEvals(Apps):
             print("\nEvaluating Audio Analysis...")
 
         traces: Traces | None = None
+        cached_files: list[str] | None = None
         # 1. Multimodal Gemini Audio Checks
         try:
-            traces = Traces(
-                app_name=self.app_name,
-                creds=self.creds,
-                trace_config_path=self.trace_config_path,
-            )
+            existing_traces = vars(eval_conv).get("_session_traces")
+            if isinstance(Traces, type) and isinstance(existing_traces, Traces):
+                traces = existing_traces
+            else:
+                traces = Traces(
+                    app_name=self.app_name,
+                    creds=self.creds,
+                    trace_config_path=self.trace_config_path,
+                )
+            cached_map = getattr(traces, "_last_listed_audio_files", None)
+            if isinstance(cached_map, dict):
+                maybe_files = cached_map.get(session_id)
+                if isinstance(maybe_files, list) and maybe_files:
+                    cached_files = list(maybe_files)
+
             metrics_list = (
                 list(self.audio_analysis_metrics)
                 if self.audio_analysis_metrics
                 else None
             )
+            analyze_kwargs: dict[str, Any] = {
+                "metrics": metrics_list,
+                "questions_path": self.audio_analysis_questions_path,
+            }
+            trace_cfg = getattr(traces, "trace_config", None)
+            explicit_trace_model = (
+                bool(self.trace_config_path)
+                and isinstance(trace_cfg, TraceConfig)
+                and "model" in trace_cfg.gemini.model_fields_set
+                and bool(trace_cfg.gemini.model)
+            )
+            if not explicit_trace_model and eval_model:
+                analyze_kwargs["model_name"] = eval_model
+            if cached_files is not None:
+                analyze_kwargs["audio_files"] = cached_files
+
             try:
-                res = traces.analyze_audio(
-                    session_id,
-                    metrics=metrics_list,
-                    questions_path=self.audio_analysis_questions_path,
-                )
+                res = traces.analyze_audio(session_id, **analyze_kwargs)
             except Exception as analyze_exc:
                 logger.warning("GCS audio analysis failed: %s", analyze_exc)
                 res = None
+
+            if cached_files is None and isinstance(cached_map, dict):
+                maybe_files = cached_map.get(session_id)
+                if isinstance(maybe_files, list) and maybe_files:
+                    cached_files = list(maybe_files)
 
             if isinstance(res, dict) and not res.get("error"):
                 skipped_metrics = {
@@ -1689,13 +1754,16 @@ class SimulationEvals(Apps):
                 checks_result: dict[str, Any] | None = res
                 if skipped_metrics:
                     local_result = self._evaluate_local_audio_checks(
-                        traces, eval_conv, metric_names=skipped_metrics
+                        traces,
+                        eval_conv,
+                        metric_names=skipped_metrics,
+                        eval_model=eval_model,
                     )
                     if local_result:
                         checks_result = {**res, **local_result}
             else:
                 checks_result = self._evaluate_local_audio_checks(
-                    traces, eval_conv
+                    traces, eval_conv, eval_model=eval_model
                 )
 
             if checks_result is not None:
@@ -1708,7 +1776,12 @@ class SimulationEvals(Apps):
             measured: dict[str, Any] | None = None
             if traces is not None:
                 try:
-                    measured_res = traces.measure_audio(session_id)
+                    if cached_files is not None:
+                        measured_res = traces.measure_audio(
+                            session_id, audio_files=cached_files
+                        )
+                    else:
+                        measured_res = traces.measure_audio(session_id)
                     if isinstance(measured_res, dict) and not measured_res.get(
                         "error"
                     ):

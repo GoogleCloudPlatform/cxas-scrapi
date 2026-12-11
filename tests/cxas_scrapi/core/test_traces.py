@@ -15,6 +15,7 @@
 import datetime
 import json
 import os
+import threading
 import typing
 import zipfile
 from types import SimpleNamespace
@@ -567,10 +568,11 @@ def test_analyze_audio_runs_named_subset(
 ) -> None:
     _patch_audio_files(traces_obj, monkeypatch)
     fake_gem = MagicMock()
-    fake_gem.generate_with_parts.side_effect = [
-        "PASS — voices match",
-        "FAIL — pause at 0:42",
-    ]
+    fake_gem.generate_with_parts.side_effect = lambda parts, **_kw: (
+        "PASS — voices match"
+        if "same speaker" in parts[-1]
+        else "FAIL — pause at 0:42"
+    )
     monkeypatch.setattr(
         traces_mod, "GeminiGenerate", MagicMock(return_value=fake_gem)
     )
@@ -1962,3 +1964,103 @@ def test_list_audio_files_honors_gcs_subclass_list_with_prefix_override(
     assert traces_obj.list_audio_files("conv-3") == [
         "gs://cymbal-audio/evaluations/conv-3/agent-turn-1.wav"
     ]
+
+
+def test_analyze_audio_runs_checks_in_parallel_and_reuses_audio_files(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    monkeypatch.setattr(
+        traces_mod.genai.types.Part, "from_uri", lambda **kw: kw["file_uri"]
+    )
+    traces_obj.list_audio_files = MagicMock(
+        side_effect=AssertionError("should reuse supplied audio_files")
+    )
+
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _parallel_generate(parts: list[typing.Any], **kw: typing.Any) -> str:
+        assert kw.get("thinking_level") == "low"
+        barrier.wait()
+        return "PASS — parallel ok"
+
+    fake_gem = MagicMock()
+    fake_gem.generate_with_parts.side_effect = _parallel_generate
+    gem_cls = MagicMock(return_value=fake_gem)
+    monkeypatch.setattr(traces_mod, "GeminiGenerate", gem_cls)
+
+    out = traces_obj.analyze_audio(
+        "c1",
+        metrics=["agent_voice_consistency", "no_long_pauses"],
+        model_name="gemini-3.5-flash-lite",
+        audio_files=[
+            "gs://b/p/conv-1/agent-turn-1.wav",
+            "gs://b/p/conv-1/full-session.wav",
+        ],
+    )
+
+    assert list(out.keys()) == ["agent_voice_consistency", "no_long_pauses"]
+    assert all(entry["result"] == "PASS" for entry in out.values())
+    assert gem_cls.call_args.kwargs["model_name"] == "gemini-3.5-flash-lite"
+    traces_obj.list_audio_files.assert_not_called()
+
+    fake_gem_g2 = MagicMock()
+    fake_gem_g2.generate_with_parts.return_value = "PASS — ok"
+    monkeypatch.setattr(
+        traces_mod, "GeminiGenerate", MagicMock(return_value=fake_gem_g2)
+    )
+    traces_obj.analyze_audio(
+        "c1",
+        metrics=["agent_cutoff"],
+        model_name="gemini-2.5-flash",
+        audio_files=["gs://b/p/conv-1/agent-turn-1.wav"],
+    )
+    assert (
+        fake_gem_g2.generate_with_parts.call_args.kwargs["thinking_level"]
+        is None
+    )
+
+
+def test_analyze_audio_isolates_per_check_exception(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    _patch_audio_files(traces_obj, monkeypatch)
+
+    def _flaky_generate(parts: list[typing.Any], **_kw: typing.Any) -> str:
+        if "same speaker" in parts[-1]:
+            raise RuntimeError("transient vertex error")
+        return "PASS — no long pauses"
+
+    fake_gem = MagicMock()
+    fake_gem.generate_with_parts.side_effect = _flaky_generate
+    monkeypatch.setattr(
+        traces_mod, "GeminiGenerate", MagicMock(return_value=fake_gem)
+    )
+
+    out = traces_obj.analyze_audio(
+        "c1", metrics=["agent_voice_consistency", "no_long_pauses"]
+    )
+
+    assert out["agent_voice_consistency"]["result"] == "ERROR"
+    assert (
+        "transient vertex error"
+        in out["agent_voice_consistency"]["justification"]
+    )
+    assert out["no_long_pauses"]["result"] == "PASS"
+
+
+def test_measure_audio_checks_optional_deps_before_listing_gcs(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    traces_obj.list_audio_files = MagicMock(
+        side_effect=AssertionError("should not list GCS when deps missing")
+    )
+    monkeypatch.setattr(
+        traces_mod,
+        "require_audio_metrics_deps",
+        MagicMock(side_effect=ImportError("missing optional deps")),
+    )
+
+    with pytest.raises(ImportError, match="missing optional deps"):
+        traces_obj.measure_audio("c1")
+
+    traces_obj.list_audio_files.assert_not_called()
