@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import queue
 import sys
 import threading
@@ -24,11 +25,15 @@ import pytest
 from google.cloud.ces_v1beta import types
 from google.protobuf import json_format
 
+from cxas_scrapi.core.response_parser import ParsedSessionResponse
 from cxas_scrapi.core.sessions import (
+    _CLEAN_WS_CLOSE_CODES,
     AgentTurnManager,
     BidiInteractiveSession,
+    BidiSessionError,
     BidiSessionHandler,
     Modality,
+    ScrapiRunSessionResponse,
     Sessions,
 )
 
@@ -1270,6 +1275,139 @@ def test_bidi_session_handler_transfer_ends_session() -> None:
     assert {"session_ended": True} in drained
 
 
+def test_bidi_session_handler_transfer_waits_for_turn_completed() -> None:
+    """Self-terminating transfer payloads arriving before turn_completed must
+    wait for turn_completed so TTS audio and diagnostic_info are preserved."""
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "s"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+        capture_agent_audio=True,
+    )
+    handler._save_agent_audio_for_index = MagicMock(
+        return_value={0: "/tmp/turn-0.wav"}
+    )
+
+    transfer_msg = types.BidiSessionServerMessage()
+    json_format.ParseDict(
+        {
+            "sessionOutput": {
+                "turnIndex": 1,
+                "payload": {
+                    "transferToDialogflow": "projects/p/locations/us/agents/a"
+                },
+            }
+        },
+        transfer_msg._pb,
+        ignore_unknown_fields=True,
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            transfer_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+
+    assert handler._self_terminated_transfer is True
+    assert handler.response_queue.empty()
+
+    audio_msg = types.BidiSessionServerMessage(
+        session_output=types.SessionOutput(
+            turn_index=1, audio=b"\x01\x7f" * 160
+        )
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            audio_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+    assert handler.response_queue.empty()
+
+    completed_msg = types.BidiSessionServerMessage()
+    json_format.ParseDict(
+        {
+            "sessionOutput": {
+                "turnIndex": 1,
+                "turnCompleted": True,
+                "diagnosticInfo": {
+                    "messages": [
+                        {"role": "agent", "chunks": [{"text": "Transferring"}]}
+                    ]
+                },
+            }
+        },
+        completed_msg._pb,
+        ignore_unknown_fields=True,
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            completed_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+
+    turn_resp = handler.response_queue.get_nowait()
+    end_marker = handler.response_queue.get_nowait()
+    assert handler.response_queue.empty()
+    assert isinstance(turn_resp, ScrapiRunSessionResponse)
+    assert turn_resp.agent_audio_paths == {0: "/tmp/turn-0.wav"}
+    assert len(turn_resp.outputs) == 3
+    assert turn_resp.outputs[-1].diagnostic_info.messages
+    assert end_marker == {"session_ended": True}
+
+
+def test_bidi_session_handler_transfer_flushes_on_error_without_turn_completed() -> (
+    None
+):
+    """If the server closes after transferToDialogflow without turn_completed,
+    _on_error must flush the buffered turn and captured audio cleanly."""
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "s"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+        capture_agent_audio=True,
+    )
+    handler._save_agent_audio_for_index = MagicMock(
+        return_value={0: "/tmp/turn-0.wav"}
+    )
+
+    transfer_msg = types.BidiSessionServerMessage()
+    json_format.ParseDict(
+        {
+            "sessionOutput": {
+                "turnIndex": 1,
+                "payload": {
+                    "transferToDialogflow": "projects/p/locations/us/agents/a"
+                },
+            }
+        },
+        transfer_msg._pb,
+        ignore_unknown_fields=True,
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            transfer_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+    assert handler.response_queue.empty()
+
+    handler._on_error(MagicMock(), RuntimeError("failed_precondition goodbye"))
+
+    turn_resp = handler.response_queue.get_nowait()
+    end_marker = handler.response_queue.get_nowait()
+    assert handler.response_queue.empty()
+    assert isinstance(turn_resp, ScrapiRunSessionResponse)
+    assert turn_resp.agent_audio_paths == {0: "/tmp/turn-0.wav"}
+    assert len(turn_resp.outputs) == 1
+    assert end_marker == {"session_ended": True}
+
+
 @patch("cxas_scrapi.core.sessions.time.sleep")
 def test_bidi_session_handler_dtmf_waits_for_turn_completion(
     mock_sleep: typing.Any,
@@ -1525,3 +1663,862 @@ def test_bidi_session_handler_text_only_bidi_sleeps_without_silence(
     handler._send_silence.assert_not_called()
     assert mock_sleep.call_args_list[:3] == [((1,),)] * 3
     handler._save_and_increment_agent_audio.assert_called_once()
+
+
+@patch("cxas_scrapi.core.sessions.time.sleep")
+def test_bidi_session_handler_send_inputs_forwards_all_config_fields(
+    mock_sleep: typing.Any,
+) -> None:
+    """Dict configs should forward deployment, entry_agent, and other fields."""
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={
+            "session": "projects/p/locations/us/apps/a/sessions/s1",
+            "deployment": "projects/p/locations/us/apps/a/deployments/d1",
+            "entry_agent": "projects/p/locations/us/apps/a/agents/ag1",
+            "time_zone": "America/New_York",
+            "input_audio_config": types.InputAudioConfig(
+                audio_encoding=types.AudioEncoding.LINEAR16,
+                sample_rate_hertz=16000,
+            ),
+            "historical_contexts": None,
+        },
+        inputs=[],
+    )
+    handler.ws_app = MagicMock()
+    handler._send_inputs()
+
+    wire_cfg = json.loads(handler.ws_app.send.call_args.args[0])["config"]
+    assert wire_cfg["session"] == "projects/p/locations/us/apps/a/sessions/s1"
+    assert (
+        wire_cfg["deployment"]
+        == "projects/p/locations/us/apps/a/deployments/d1"
+    )
+    assert wire_cfg["entryAgent"] == "projects/p/locations/us/apps/a/agents/ag1"
+    assert wire_cfg["timeZone"] == "America/New_York"
+    assert wire_cfg["inputAudioConfig"]["sampleRateHertz"] == 16000
+    assert "historicalContexts" not in wire_cfg
+
+
+@pytest.mark.parametrize(
+    ("bad_config", "expected_key"),
+    [
+        ({"session": "s1", "unknown_key": "x"}, "unknown_key"),
+        ({"session": "s1", "unknown_key": None}, "unknown_key"),
+        (
+            {"session": "s1", "ignore_unknown_fields": True, "extra": "x"},
+            "ignore_unknown_fields",
+        ),
+        ({"mapping": {"session": "s1"}}, "mapping"),
+    ],
+    ids=[
+        "unknown_key",
+        "unknown_key_none",
+        "reserved_ignore_unknown_fields",
+        "reserved_mapping",
+    ],
+)
+@patch("cxas_scrapi.core.sessions.threading.Thread")
+def test_bidi_session_handler_run_rejects_invalid_config(
+    mock_thread: typing.Any,
+    bad_config: dict[str, typing.Any],
+    expected_key: str,
+) -> None:
+    """run() and start() raise ValueError before creating a socket."""
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config=bad_config,
+        inputs=[],
+    )
+    with pytest.raises(ValueError, match=expected_key):
+        handler.run()
+    assert handler.ws_app is None
+
+    mock_client = MagicMock(location="us", token="fake", rate_limiter=None)
+    session = BidiInteractiveSession(
+        sessions_client=mock_client,
+        session_id="s1",
+        config=bad_config,
+    )
+    with pytest.raises(ValueError, match=expected_key):
+        session.start()
+    assert session.handler.ws_app is None
+    assert session.wst is None
+    mock_thread.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_item"),
+    [
+        ("EVENT:WELCOME", {"event": {"event": "WELCOME"}}),
+        ("  Event: Custom_Event  ", {"event": {"event": "Custom_Event"}}),
+        ("DTMF:1", {"dtmf": "1"}),
+        ("  Dtmf: 12#* ", {"dtmf": "12#*"}),
+    ],
+    ids=[
+        "upper_event",
+        "mixed_event_whitespace",
+        "upper_dtmf",
+        "mixed_dtmf_whitespace",
+    ],
+)
+@patch("cxas_scrapi.core.sessions.AudioTransformer")
+def test_prepare_turn_input_directive_casing_and_whitespace(
+    mock_audio_transformer_cls: typing.Any,
+    raw_text: str,
+    expected_item: dict[str, typing.Any],
+) -> None:
+    """event:/dtmf: prefixes match case-insensitively with whitespace trimmed."""
+    mock_client = MagicMock(location="us", token="fake", rate_limiter=None)
+    session = BidiInteractiveSession(
+        sessions_client=mock_client,
+        session_id="s1",
+        config={"session": "s1"},
+    )
+
+    items = session._prepare_turn_input(raw_text, variables={"k": "v"})
+
+    assert items == [{"variables": {"k": "v"}}, expected_item]
+    mock_audio_transformer_cls.assert_not_called()
+
+
+@patch("cxas_scrapi.core.sessions.AudioTransformer")
+def test_prepare_turn_input_preserves_spoken_text_for_tts(
+    mock_audio_transformer_cls: typing.Any,
+) -> None:
+    """Non-directive utterances still pass unmodified text to TTS."""
+    mock_transformer = mock_audio_transformer_cls.return_value
+    mock_transformer.text_to_speech_bytes.return_value = {
+        "audio_bytes": b"pcm",
+        "text": "  hello there  ",
+    }
+    mock_client = MagicMock(
+        location="us", token="fake", rate_limiter=None, project_id="p"
+    )
+    session = BidiInteractiveSession(
+        sessions_client=mock_client,
+        session_id="s1",
+        config={"session": "s1"},
+    )
+
+    items = session._prepare_turn_input("  hello there  ")
+
+    assert items == [{"audio": {"audio": b"pcm", "text": "  hello there  "}}]
+    assert (
+        mock_transformer.text_to_speech_bytes.call_args.kwargs["text"]
+        == "  hello there  "
+    )
+
+
+def _make_interactive_session() -> BidiInteractiveSession:
+    mock_client = MagicMock(
+        location="us",
+        token="fake_token",
+        rate_limiter=None,
+        creds=MagicMock(),
+        project_id="p",
+    )
+    return BidiInteractiveSession(
+        sessions_client=mock_client,
+        session_id="s1",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+    )
+
+
+def test_clean_ws_close_codes_constant() -> None:
+    assert isinstance(_CLEAN_WS_CLOSE_CODES, frozenset)
+    assert set(_CLEAN_WS_CLOSE_CODES) == {1000, 1001}
+
+
+@pytest.mark.parametrize(
+    ("close_code", "close_msg", "expected_kind"),
+    [
+        (1005, "", None),
+        (1006, "", None),
+        (
+            1008,
+            "[ORIGINAL ERROR] generic::failed_precondition: closed",
+            "failed_precondition",
+        ),
+        (1011, "internal server error", None),
+        (None, "unexpected EOF", None),
+    ],
+    ids=["1005", "1006", "1008", "1011", "none"],
+)
+def test_bidi_interactive_send_turn_raises_on_abnormal_close(
+    close_code: int | None,
+    close_msg: str,
+    expected_kind: str | None,
+) -> None:
+    session = _make_interactive_session()
+    session.response_queue.put(
+        {
+            "session_ended": True,
+            "connection_closed": True,
+            "close_status_code": close_code,
+            "close_msg": close_msg,
+        }
+    )
+
+    with pytest.raises(BidiSessionError, match="closed abnormally") as exc_info:
+        session.send_turn("Hello", audio_bytes=b"\x01\x00" * 160)
+
+    assert exc_info.value.close_status_code == close_code
+    assert exc_info.value.close_msg == close_msg
+    assert exc_info.value.server_error_kind == expected_kind
+
+
+@pytest.mark.parametrize(
+    ("close_payload", "handler_flag"),
+    [
+        (
+            {
+                "session_ended": True,
+                "connection_closed": True,
+                "close_status_code": 1000,
+                "close_msg": "",
+            },
+            None,
+        ),
+        (
+            {
+                "session_ended": True,
+                "connection_closed": True,
+                "close_status_code": 1001,
+                "close_msg": "going away",
+            },
+            None,
+        ),
+        (
+            {
+                "session_ended": True,
+                "connection_closed": True,
+                "close_status_code": 1008,
+                "close_msg": "goodbye",
+                "end_session": types.EndSession(),
+            },
+            None,
+        ),
+        (
+            {
+                "session_ended": True,
+                "connection_closed": True,
+                "close_status_code": 1008,
+                "close_msg": "goodbye",
+            },
+            "_server_ended_session",
+        ),
+        (
+            {
+                "session_ended": True,
+                "connection_closed": True,
+                "close_status_code": 1006,
+                "close_msg": "",
+            },
+            "_self_terminated_transfer",
+        ),
+    ],
+    ids=[
+        "code_1000",
+        "code_1001",
+        "response_end_session",
+        "handler_server_ended",
+        "handler_self_terminated_transfer",
+    ],
+)
+def test_bidi_interactive_send_turn_allows_clean_close(
+    close_payload: dict[str, typing.Any],
+    handler_flag: str | None,
+) -> None:
+    session = _make_interactive_session()
+    if handler_flag is not None:
+        setattr(session.handler, handler_flag, True)
+    session.response_queue.put(close_payload)
+
+    res = session.send_turn("Hello", audio_bytes=b"\x01\x00" * 160)
+    assert res == close_payload
+
+
+@pytest.mark.parametrize(
+    "end_session_dict",
+    [
+        {"endSession": {}},
+        {"endSession": {"metadata": {"reason": "done"}}},
+    ],
+    ids=["empty_end_session", "metadata_end_session"],
+)
+@patch("cxas_scrapi.core.sessions.wave.open")
+@patch("cxas_scrapi.core.sessions.os.makedirs")
+def test_bidi_handler_on_message_flushes_outputs_and_audio_on_end_session(
+    mock_makedirs: typing.Any,
+    mock_wave_open: typing.Any,
+    end_session_dict: dict[str, typing.Any],
+) -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+        capture_agent_audio=True,
+    )
+
+    loud_audio = b"\xff\x0f" * 1600
+    text_msg = types.BidiSessionServerMessage(
+        session_output=types.SessionOutput(turn_index=1, text="Goodbye now")
+    )
+    audio_msg = types.BidiSessionServerMessage(
+        session_output=types.SessionOutput(turn_index=1, audio=loud_audio)
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            text_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+    handler._on_message(
+        MagicMock(),
+        json_format.MessageToJson(
+            audio_msg._pb, preserving_proto_field_name=False
+        ),
+    )
+    assert resp_q.empty()
+
+    handler._on_message(MagicMock(), json.dumps(end_session_dict))
+
+    assert handler._server_ended_session is True
+    assert handler.agent_turn_manager.turn_completed_flag is True
+    assert handler.current_turn_outputs == []
+    assert handler.current_agent_turn_idx == 1
+
+    flushed = resp_q.get_nowait()
+    sentinel = resp_q.get_nowait()
+    assert resp_q.empty()
+
+    assert isinstance(flushed, ScrapiRunSessionResponse)
+    parsed = ParsedSessionResponse(flushed)
+    assert parsed.consolidated_agent_text == "Goodbye now"
+    assert parsed.session_ended is True
+    assert flushed.agent_audio_paths == {
+        0: "/tmp/scrapi_evals/s1/turn_0_agent.wav"
+    }
+    mock_makedirs.assert_called_once_with("/tmp/scrapi_evals/s1", exist_ok=True)
+    mock_wave_open.assert_called_once_with(
+        "/tmp/scrapi_evals/s1/turn_0_agent.wav", "wb"
+    )
+
+    assert sentinel["session_ended"] is True
+    assert sentinel["end_session"] is not None
+
+
+def test_bidi_handler_on_message_end_session_without_buffered_outputs() -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+
+    handler._on_message(MagicMock(), json.dumps({"endSession": {}}))
+
+    assert handler._server_ended_session is True
+    sentinel = resp_q.get_nowait()
+    assert resp_q.empty()
+    assert sentinel["session_ended"] is True
+    assert sentinel["end_session"] is not None
+
+
+@patch("cxas_scrapi.core.sessions.time.sleep")
+def test_send_barge_in_pair_post_end_session_teardown_does_not_race_queue(
+    mock_sleep: typing.Any,
+) -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    handler.ws_app = MagicMock()
+    handler.ws_app.sock.connected = True
+
+    def fake_stream(
+        input_item: dict[str, typing.Any],
+        turn_index: int,
+        leading_silence: bool = True,
+        trailing_silence: bool = True,
+    ) -> None:
+        if turn_index == 0:
+            handler.current_turn_outputs.append(
+                types.SessionOutput(turn_index=1, text="Goodbye forever")
+            )
+            handler._on_message(MagicMock(), json.dumps({"endSession": {}}))
+            handler._on_error(
+                MagicMock(), RuntimeError("failed_precondition - goodbye")
+            )
+            handler._on_close(
+                MagicMock(), 1008, "failed_precondition - goodbye"
+            )
+
+    handler._stream_input_payload = MagicMock(side_effect=fake_stream)  # type: ignore[method-assign]
+    handler._send_silence = MagicMock()  # type: ignore[method-assign]
+
+    handler._send_barge_in_pair(
+        {
+            "turn": {"audio": b"turn_n"},
+            "barge_in_next": {"audio": b"turn_n1"},
+            "barge_in_after_ms": 1500,
+        },
+        idx=0,
+    )
+
+    resp_n = resp_q.get_nowait()
+    resp_end = resp_q.get_nowait()
+    assert resp_q.empty()
+    assert isinstance(resp_n, ScrapiRunSessionResponse)
+    parsed = ParsedSessionResponse(resp_n)
+    assert parsed.consolidated_agent_text == "Goodbye forever"
+    assert parsed.session_ended is True
+    assert resp_end == {"session_ended": True}
+
+
+@pytest.mark.parametrize("phase", ["turn_n", "turn_n1"])
+def test_bidi_handler_on_message_deferred_end_session_in_barge_in(
+    phase: str,
+) -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    handler._defer_turn_flush = True
+    handler._barge_in_pair_active = True
+    handler._barge_in_phase = phase
+    handler.current_turn_outputs.append(
+        types.SessionOutput(turn_index=1, text="Turn N")
+    )
+    handler.next_turn_outputs.append(
+        types.SessionOutput(turn_index=2, text="Turn N+1")
+    )
+
+    handler._on_message(MagicMock(), json.dumps({"endSession": {}}))
+
+    assert handler._server_ended_session is True
+    assert handler.agent_turn_manager.turn_completed_flag is True
+    assert resp_q.empty()
+
+    if phase == "turn_n":
+        assert ParsedSessionResponse(handler.current_turn_outputs).session_ended
+        assert not ParsedSessionResponse(
+            handler.next_turn_outputs
+        ).session_ended
+        assert handler.next_turn_completed_flag is False
+    else:
+        assert ParsedSessionResponse(handler.next_turn_outputs).session_ended
+        assert not ParsedSessionResponse(
+            handler.current_turn_outputs
+        ).session_ended
+        assert handler.next_turn_completed_flag is True
+
+    # A duplicate endSession frame should not append a second EndSession output.
+    before_len = len(
+        handler.next_turn_outputs
+        if phase == "turn_n1"
+        else handler.current_turn_outputs
+    )
+    handler._on_message(MagicMock(), json.dumps({"endSession": {}}))
+    after_len = len(
+        handler.next_turn_outputs
+        if phase == "turn_n1"
+        else handler.current_turn_outputs
+    )
+    assert after_len == before_len
+
+
+@pytest.mark.parametrize(
+    ("close_code", "flag_name"),
+    [
+        (1000, None),
+        (1001, None),
+        (1008, "_server_ended_session"),
+        (1006, "_self_terminated_transfer"),
+    ],
+    ids=[
+        "code_1000",
+        "code_1001",
+        "server_ended_session",
+        "self_terminated_transfer",
+    ],
+)
+@patch("cxas_scrapi.core.sessions.wave.open")
+@patch("cxas_scrapi.core.sessions.os.makedirs")
+def test_bidi_handler_on_close_flushes_buffered_outputs_on_clean_close(
+    mock_makedirs: typing.Any,
+    mock_wave_open: typing.Any,
+    close_code: int,
+    flag_name: str | None,
+) -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+        capture_agent_audio=True,
+    )
+    handler.current_turn_outputs.append(
+        types.SessionOutput(turn_index=1, text="Final farewell")
+    )
+    handler.turn_audio_buffers[0] = bytearray(b"\xff\x0f" * 800)
+    if flag_name is not None:
+        setattr(handler, flag_name, True)
+
+    handler._on_close(MagicMock(), close_code, "done")
+
+    flushed = resp_q.get_nowait()
+    closed = resp_q.get_nowait()
+    assert resp_q.empty()
+
+    assert isinstance(flushed, ScrapiRunSessionResponse)
+    assert (
+        ParsedSessionResponse(flushed).consolidated_agent_text
+        == "Final farewell"
+    )
+    assert flushed.agent_audio_paths == {
+        0: "/tmp/scrapi_evals/s1/turn_0_agent.wav"
+    }
+    assert handler.current_turn_outputs == []
+    assert handler.current_agent_turn_idx == 1
+    assert closed == {
+        "session_ended": True,
+        "connection_closed": True,
+        "close_status_code": close_code,
+        "close_msg": "done",
+    }
+
+
+def test_bidi_handler_on_close_does_not_flush_on_abnormal_close() -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    handler.current_turn_outputs.append(
+        types.SessionOutput(turn_index=1, text="Truncated reply")
+    )
+
+    handler._on_close(MagicMock(), 1006, "")
+
+    closed = resp_q.get_nowait()
+    assert resp_q.empty()
+    assert closed["connection_closed"] is True
+    assert closed["close_status_code"] == 1006
+    assert len(handler.current_turn_outputs) == 1
+
+
+def test_bidi_handler_on_error_treats_post_end_session_teardown_cleanly() -> (
+    None
+):
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    handler._server_ended_session = True
+
+    handler._on_error(MagicMock(), RuntimeError("failed_precondition goodbye"))
+
+    item = resp_q.get_nowait()
+    assert item == {"session_ended": True}
+    assert "connection_error" not in item
+
+
+def test_bidi_handler_on_error_reports_unexpected_connection_error() -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    err = RuntimeError("socket reset")
+
+    handler._on_error(MagicMock(), err)
+
+    item = resp_q.get_nowait()
+    assert item == {"session_ended": True, "connection_error": err}
+
+
+@pytest.mark.parametrize(
+    "turn_n_termination",
+    ["tool_call", "session_output_end_session", "server_end_session_frame"],
+)
+@patch("cxas_scrapi.core.sessions.time.sleep")
+def test_send_barge_in_pair_treats_turn_n_end_session_as_self_terminating(
+    mock_sleep: typing.Any,
+    turn_n_termination: str,
+) -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    handler.ws_app = MagicMock()
+    handler.ws_app.sock.connected = True
+
+    def fake_stream(
+        input_item: dict[str, typing.Any],
+        turn_index: int,
+        leading_silence: bool = True,
+        trailing_silence: bool = True,
+    ) -> None:
+        if turn_index != 0:
+            return
+        if turn_n_termination == "tool_call":
+            out = types.SessionOutput(
+                turn_index=1,
+                tool_calls=types.ToolCalls(
+                    tool_calls=[
+                        types.ToolCall(
+                            tool="projects/p/locations/us/apps/a/tools/end_session"
+                        )
+                    ]
+                ),
+                turn_completed=True,
+            )
+            handler.current_turn_outputs.append(out)
+            handler.agent_turn_manager.mark_turn_completed()
+        elif turn_n_termination == "session_output_end_session":
+            handler.current_turn_outputs.append(
+                types.SessionOutput(
+                    turn_index=1, text="Bye", turn_completed=True
+                )
+            )
+            handler.current_turn_outputs.append(
+                types.SessionOutput(
+                    turn_index=1, end_session=types.EndSession()
+                )
+            )
+            handler.agent_turn_manager.mark_turn_completed()
+        else:
+            handler.current_turn_outputs.append(
+                types.SessionOutput(turn_index=1, text="Farewell")
+            )
+            handler._on_message(MagicMock(), json.dumps({"endSession": {}}))
+
+    handler._stream_input_payload = MagicMock(side_effect=fake_stream)  # type: ignore[method-assign]
+    handler._send_silence = MagicMock()  # type: ignore[method-assign]
+
+    handler._send_barge_in_pair(
+        {
+            "turn": {"audio": b"turn_n"},
+            "barge_in_next": {"audio": b"turn_n1"},
+            "barge_in_after_ms": 1500,
+        },
+        idx=0,
+    )
+
+    assert handler._server_ended_session is True
+    assert handler.current_turn_outputs == []
+
+    resp_n = resp_q.get_nowait()
+    resp_end = resp_q.get_nowait()
+    assert resp_q.empty()
+    assert isinstance(resp_n, ScrapiRunSessionResponse)
+    assert ParsedSessionResponse(resp_n).session_ended is True
+    assert resp_end == {"session_ended": True}
+
+    if turn_n_termination == "server_end_session_frame":
+        assert handler._stream_input_payload.call_count == 1
+        assert (
+            ParsedSessionResponse(resp_n).consolidated_agent_text == "Farewell"
+        )
+
+
+@patch("cxas_scrapi.core.sessions.time.sleep")
+def test_send_barge_in_pair_marks_server_ended_when_turn_n1_ends_session(
+    mock_sleep: typing.Any,
+) -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    handler.ws_app = MagicMock()
+    handler.ws_app.sock.connected = True
+
+    def fake_stream(
+        input_item: dict[str, typing.Any],
+        turn_index: int,
+        leading_silence: bool = True,
+        trailing_silence: bool = True,
+    ) -> None:
+        if turn_index == 0:
+            handler.current_turn_outputs.append(
+                types.SessionOutput(
+                    turn_index=1, text="Hello", turn_completed=True
+                )
+            )
+            handler.agent_turn_manager.mark_turn_completed()
+        else:
+            handler.next_turn_outputs.append(
+                types.SessionOutput(
+                    turn_index=2,
+                    tool_calls=types.ToolCalls(
+                        tool_calls=[
+                            types.ToolCall(
+                                tool="projects/p/locations/us/apps/a/tools/end_session"
+                            )
+                        ]
+                    ),
+                    turn_completed=True,
+                )
+            )
+            handler.next_turn_completed_flag = True
+
+    handler._stream_input_payload = MagicMock(side_effect=fake_stream)  # type: ignore[method-assign]
+    handler._send_silence = MagicMock()  # type: ignore[method-assign]
+
+    handler._send_barge_in_pair(
+        {
+            "turn": {"audio": b"turn_n"},
+            "barge_in_next": {"audio": b"turn_n1"},
+            "barge_in_after_ms": 1500,
+        },
+        idx=0,
+    )
+
+    resp_n = resp_q.get_nowait()
+    resp_n1 = resp_q.get_nowait()
+    assert isinstance(resp_n, ScrapiRunSessionResponse)
+    assert isinstance(resp_n1, ScrapiRunSessionResponse)
+    assert ParsedSessionResponse(resp_n1).session_ended is True
+    assert handler._server_ended_session is True
+
+
+def test_send_turn_with_barge_in_normalizes_post_end_session_close_on_n1() -> (
+    None
+):
+    session = _make_interactive_session()
+    resp_n_obj = ScrapiRunSessionResponse(
+        original_response=types.RunSessionResponse(
+            outputs=[
+                types.SessionOutput(text="Goodbye"),
+                types.SessionOutput(end_session=types.EndSession()),
+            ]
+        )
+    )
+    session.response_queue.put(resp_n_obj)
+    session.response_queue.put(
+        {
+            "session_ended": True,
+            "connection_closed": True,
+            "close_status_code": 1008,
+            "close_msg": "failed_precondition - goodbye",
+        }
+    )
+
+    resp_n, resp_n1 = session.send_turn_with_barge_in(
+        text="Hello",
+        barge_in_text="Wait",
+        barge_in_after_ms=300,
+        audio_bytes=b"\x01\x00" * 160,
+        barge_in_audio_bytes=b"\x01\x00" * 160,
+    )
+    assert resp_n is resp_n_obj
+    assert resp_n1 == {"session_ended": True}
+
+
+def test_send_turn_with_barge_in_raises_on_abnormal_close_when_not_ended() -> (
+    None
+):
+    session = _make_interactive_session()
+    session.response_queue.put(
+        {
+            "session_ended": True,
+            "connection_closed": True,
+            "close_status_code": 1006,
+            "close_msg": "",
+        }
+    )
+    with pytest.raises(BidiSessionError, match="closed abnormally"):
+        session.send_turn_with_barge_in(
+            text="Hello",
+            barge_in_text="Wait",
+            barge_in_after_ms=300,
+            audio_bytes=b"\x01\x00" * 160,
+            barge_in_audio_bytes=b"\x01\x00" * 160,
+        )
+
+    resp_n_obj = ScrapiRunSessionResponse(
+        original_response=types.RunSessionResponse(
+            outputs=[types.SessionOutput(text="Still active")]
+        )
+    )
+    session.response_queue.put(resp_n_obj)
+    session.response_queue.put(
+        {
+            "session_ended": True,
+            "connection_closed": True,
+            "close_status_code": 1011,
+            "close_msg": "internal error",
+        }
+    )
+    with pytest.raises(BidiSessionError, match="closed abnormally") as exc_info:
+        session.send_turn_with_barge_in(
+            text="Hello",
+            barge_in_text="Wait",
+            barge_in_after_ms=300,
+            audio_bytes=b"\x01\x00" * 160,
+            barge_in_audio_bytes=b"\x01\x00" * 160,
+        )
+    assert exc_info.value.close_status_code == 1011
+
+
+def test_send_turn_with_barge_in_still_raises_connection_error_on_n1_after_end() -> (
+    None
+):
+    session = _make_interactive_session()
+    resp_n_obj = ScrapiRunSessionResponse(
+        original_response=types.RunSessionResponse(
+            outputs=[types.SessionOutput(end_session=types.EndSession())]
+        )
+    )
+    session.response_queue.put(resp_n_obj)
+    session.response_queue.put(
+        {
+            "session_ended": True,
+            "connection_error": RuntimeError("transport error"),
+        }
+    )
+    with pytest.raises(BidiSessionError, match="connection error"):
+        session.send_turn_with_barge_in(
+            text="Hello",
+            barge_in_text="Wait",
+            barge_in_after_ms=300,
+            audio_bytes=b"\x01\x00" * 160,
+            barge_in_audio_bytes=b"\x01\x00" * 160,
+        )
