@@ -256,6 +256,8 @@ def _gate_apps(metadata: dict[str, str], locked: bool = False) -> mock.Mock:
         name=APP_NAME, locked=locked, metadata=metadata, etag="e1"
     )
     return gate_apps
+
+
 def _edit_billing(workspace: Path) -> None:
     (workspace / "agents" / "billing_agent" / "instruction.txt").write_text(
         "Hot-patched billing prompt via cxas CLI!", encoding="utf-8"
@@ -346,6 +348,8 @@ def test_cxas_push_patch_refuses_console_diff_with_fail(
     assert excinfo.value.code == 1
     assert "Drift detected" in capsys.readouterr().err
     assert backend.agent.instruction == "Original billing instruction."
+
+
 def test_cxas_push_patch_refuses_protected_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -389,6 +393,8 @@ def test_cxas_push_patch_refuses_protected_target(
     assert excinfo.value.code == 1
     assert "protected" in capsys.readouterr().err
     assert backend.agent.instruction == "Original billing instruction."
+
+
 def test_cxas_push_patch_resolves_target_app_and_app_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -522,3 +528,55 @@ def test_cxas_push_patch_fails_on_app_json_delta_with_target_overrides_and_warns
     assert "env_file" in err
     assert "app.json" in err
     assert "overrides.app.json" in err
+
+
+def test_cxas_push_patch_records_last_push_and_honours_with_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Important #10: --patch honours --with-lock and updates cxas.last_push."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    workspace = _setup_cli_workspace(tmp_path)
+    _edit_billing(workspace)
+    backend = _CliFakeBackend()
+
+    state: dict[str, object] = {"locked": True, "metadata": {}, "etag": "e1"}
+    gate_apps = mock.MagicMock()
+
+    def _get_app(_name: str) -> types.App:
+        return types.App(
+            name=APP_NAME,
+            locked=bool(state["locked"]),
+            metadata=dict(state["metadata"]),  # type: ignore[arg-type]
+            etag=str(state["etag"]),
+        )
+
+    def _update_app(request: types.UpdateAppRequest) -> types.App:
+        paths = set(request.update_mask.paths)
+        if "metadata" in paths:
+            state["metadata"] = dict(request.app.metadata)
+        if "locked" in paths:
+            state["locked"] = bool(request.app.locked)
+        state["etag"] = f"e{int(str(state['etag'])[1:]) + 1}"
+        return _get_app(APP_NAME)
+
+    gate_apps.get_app.side_effect = _get_app
+    gate_apps.client.update_app.side_effect = _update_app
+
+    args = _patch_args(workspace, "--with-lock")
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(_CliClientAdapter(backend), APP_NAME),
+        ),
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=gate_apps),
+        mock.patch("cxas_scrapi.cli.app.record_last_push") as mock_rec,
+    ):
+        args.func(args)
+
+    assert (
+        backend.agent.instruction == "Hot-patched billing prompt via cxas CLI!"
+    )
+    mock_rec.assert_called_once()
+    # Native lock was restored in finally.
+    assert state["locked"] is True

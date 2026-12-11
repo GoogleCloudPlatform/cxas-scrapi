@@ -54,7 +54,7 @@ TEAM_KEY = "team"
 EXPIRY_KEY = "expiry"
 WORKSPACE_KEY = "workspace"
 
-_RETRYABLE = (gexc.Aborted, gexc.FailedPrecondition)
+_RETRYABLE = (gexc.Aborted,)
 
 
 class LockHeldError(RuntimeError):
@@ -305,18 +305,38 @@ class AppMetadataStore:
         *,
         native_lock: bool | None = None,
         check_lock: bool = True,
+        _forbid_untracked_native_lock: bool = False,
+        _on_app: Callable[[types.App], None] | None = None,
     ) -> dict[str, Any]:
         """Atomically read-modify-writes the decoded ``cxas.*`` dict."""
         last_exc: Exception | None = None
-        restore_native: bool | None = None
         for attempt in range(self.max_retries):
             app = self._fetch()
             raw = dict(app.metadata)
             current = _decode_cxas(raw)
-            if check_lock and app.locked:
-                held = self._active_lock(current.get(LOCK_KEY))
+            pre_lock = current.get(LOCK_KEY)
+            if check_lock:
+                held = self._active_lock(pre_lock)
                 if held and held.get("by") != self.user:
                     raise LockHeldError(held)
+            if (
+                _forbid_untracked_native_lock
+                and app.locked
+                and pre_lock is None
+            ):
+                raise LockHeldError(
+                    {
+                        "by": "unknown (native lock)",
+                        "until": "unknown",
+                        "reason": (
+                            "natively locked outside cxas (e.g. Cloud Console)"
+                        ),
+                    },
+                    f"App {self.app_name} is natively locked outside cxas "
+                    "(no cxas.lock metadata); pass --force to override.",
+                )
+            if _on_app is not None:
+                _on_app(app)
             result = fn(current)
             if result is None:
                 result = current
@@ -330,12 +350,9 @@ class AppMetadataStore:
                     continue
                 new_meta[_full_key(k)] = _encode(v)
 
-            if restore_native is None:
-                restore_native = bool(app.locked)
-                if restore_native and self._is_stale_lock(
-                    current.get(LOCK_KEY)
-                ):
-                    restore_native = False
+            restore_native = bool(app.locked) and not self._is_stale_lock(
+                pre_lock
+            )
             target_locked = (
                 restore_native if native_lock is None else native_lock
             )
@@ -438,7 +455,9 @@ class AppMetadataStore:
         if not isinstance(lock, dict) or not lock.get("by"):
             return None
         until = lock.get("until")
-        if until:
+        if until is not None and until != "":
+            if not isinstance(until, str):
+                return None
             try:
                 if parse_iso(until) <= _now():
                     return None
@@ -464,23 +483,22 @@ class AppMetadataStore:
 
     def clear_stale_lock(self) -> bool:
         """Removes an expired cxas app-lock and its leftover ``App.locked``."""
-        state = self.lock_state()
-        if state["lock"] is not None:
-            return False
-        raw_lock = self.get(LOCK_KEY)
-        if not raw_lock:
-            return False
+        cleared = False
 
         def _fn(d: dict[str, Any]) -> None:
+            nonlocal cleared
             if self._is_stale_lock(d.get(LOCK_KEY)):
                 d.pop(LOCK_KEY, None)
+                cleared = True
+            else:
+                cleared = False
 
-        self.update(
-            _fn,
-            native_lock=False if state["native_locked"] else None,
-            check_lock=False,
-        )
-        return True
+        # ``update()`` computes ``restore_native`` from ``pre_lock`` before
+        # ``_fn`` runs: when ``pre_lock`` is stale, ``restore_native`` becomes
+        # False (clearing ``App.locked``); if another caller took a fresh lock
+        # concurrently, ``_fn`` is a no-op and ``App.locked`` is preserved.
+        self.update(_fn, native_lock=None, check_lock=False)
+        return cleared
 
     def get_lock(self) -> dict[str, Any] | None:
         """Returns the active lock or None if unlocked/expired."""
@@ -521,14 +539,23 @@ class AppMetadataStore:
                 raise LockHeldError(existing)
             d[LOCK_KEY] = new_lock
 
-        self.update(_fn, native_lock=True if native else None, check_lock=False)
+        self.update(
+            _fn,
+            native_lock=True if native else None,
+            check_lock=False,
+            _forbid_untracked_native_lock=not force,
+        )
         return new_lock
 
     def release_lock(self, user: str, force: bool = False) -> bool:
         """Clears ``App.locked`` and deletes ``cxas.lock``."""
-        app = self._fetch()
-        if not app.locked and LOCK_KEY not in _decode_cxas(app.metadata):
-            return False
+        had_lock = False
+
+        def _on_app(app: types.App) -> None:
+            nonlocal had_lock
+            had_lock = bool(app.locked) or (
+                LOCK_KEY in _decode_cxas(app.metadata)
+            )
 
         def _fn(d: dict[str, Any]) -> None:
             existing = self._active_lock(d.get(LOCK_KEY))
@@ -540,8 +567,14 @@ class AppMetadataStore:
                 )
             d.pop(LOCK_KEY, None)
 
-        self.update(_fn, native_lock=False, check_lock=False)
-        return True
+        self.update(
+            _fn,
+            native_lock=False,
+            check_lock=False,
+            _forbid_untracked_native_lock=not force,
+            _on_app=_on_app,
+        )
+        return had_lock
 
     # ---- last_push / parent / team / expiry ------------------------------
 

@@ -15,7 +15,9 @@
 
 """Core Changelogs class for CXAS Scrapi."""
 
+import itertools
 import typing
+from collections.abc import Iterator
 
 from google.cloud.ces_v1beta import types
 
@@ -38,12 +40,34 @@ class Changelogs(Agents):
         self.app_name = app_name
         self.resource_type = "changelogs"
 
-    def list_changelogs(self) -> list[types.Changelog]:
-        """Lists changelogs within the app."""
+    def iter_changelogs(
+        self,
+        *,
+        page_size: int = 200,
+        filter_str: str | None = None,
+    ) -> Iterator[types.Changelog]:
+        """Lazily yields changelogs within the app (newest-first by default)."""
+        request_kwargs: dict[str, typing.Any] = {
+            "parent": self.app_name,
+            "page_size": page_size,
+        }
+        if filter_str:
+            request_kwargs["filter"] = filter_str
+        request = types.ListChangelogsRequest(**request_kwargs)
+        return iter(self.client.list_changelogs(request=request))
 
-        request = types.ListChangelogsRequest(parent=self.app_name)
-        response = self.client.list_changelogs(request=request)
-        return list(response)
+    def list_changelogs(
+        self,
+        *,
+        page_size: int = 200,
+        filter_str: str | None = None,
+        max_items: int | None = None,
+    ) -> list[types.Changelog]:
+        """Lists changelogs within the app."""
+        it = self.iter_changelogs(page_size=page_size, filter_str=filter_str)
+        if max_items is not None:
+            return list(itertools.islice(it, max_items))
+        return list(it)
 
     def get_changelog(self, changelog_id: str) -> types.Changelog:
         """Gets a specific changelog."""

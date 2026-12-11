@@ -849,7 +849,8 @@ def test_app_push_clean_import_reports_no_warnings(
         "projects/test-project/locations/us/apps/new-id", []
     )
 
-    app_name = cli_app.app_push(args)
+    with mock.patch("cxas_scrapi.cli.app.record_last_push"):
+        app_name = cli_app.app_push(args)
 
     assert app_name == "projects/test-project/locations/us/apps/new-id"
 

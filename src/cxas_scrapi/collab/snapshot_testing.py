@@ -40,6 +40,7 @@ import contextlib
 import dataclasses
 import datetime
 import functools
+import hashlib
 import json
 import os
 import re
@@ -134,17 +135,61 @@ def _current_user() -> str:
 
 
 def _slug(value: str, max_len: int = _MAX_ID_LEN) -> str:
-    """Lowercase [a-z0-9-] slug usable in resource IDs."""
-    local = value.split("@", 1)[0]
-    slug = re.sub(r"[^a-z0-9]+", "-", local.lower()).strip("-")
-    return (slug or "user")[:max_len].strip("-")
+    """Lowercase [a-z0-9-] slug usable in resource IDs.
+
+    When ``value`` contains a domain (``user@domain``), appends a short
+    deterministic hash of the full lowercased identity so ``alice@a.com`` and
+    ``alice@b.com`` never collide or prune each other's snapshot versions.
+    """
+    normalized = value.strip().lower()
+    has_domain = "@" in normalized
+    local = normalized.split("@", 1)[0]
+    slug = re.sub(r"[^a-z0-9]+", "-", local).strip("-") or "user"
+    if has_domain:
+        ident_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:6]
+        prefix_room = max(1, max_len - len(ident_hash) - 1)
+        prefix = slug[:prefix_room].strip("-") or "u"
+        return f"{prefix}-{ident_hash}"[:max_len].strip("-")
+    return slug[:max_len].strip("-")
 
 
-def snapshot_deployment_id(user: str | None = None) -> str:
-    """Returns the per-user reusable snapshot deployment id."""
+def _ci_run_id() -> str | None:
+    """Return a per-run identifier in CI to isolate concurrent snapshot jobs."""
+    explicit = os.environ.get("CXAS_SNAPSHOT_RUN_ID", "").strip()
+    if explicit:
+        return explicit
+    gh_run = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if gh_run:
+        attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "").strip()
+        job = os.environ.get("GITHUB_JOB", "").strip()
+        return f"{gh_run}-{attempt}-{job}"
+    for var in ("CI_JOB_ID", "BUILD_ID", "CLOUD_BUILD_ID"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val
+    if os.environ.get("CI", "").strip().lower() in ("1", "true", "yes"):
+        return f"pid-{os.getpid()}"
+    return None
+
+
+def snapshot_deployment_id(
+    user: str | None = None,
+    *,
+    run_id: str | None = None,
+) -> str:
+    """Returns the per-user (and per-run in CI) snapshot deployment id."""
     user = user or _current_user()
-    room = _MAX_ID_LEN - len(SNAPSHOT_DEPLOYMENT_PREFIX) - 1
-    return f"{SNAPSHOT_DEPLOYMENT_PREFIX}-{_slug(user, room)}"
+    effective_run_id = run_id if run_id is not None else _ci_run_id()
+    run_suffix = ""
+    if effective_run_id:
+        run_hash = hashlib.sha256(effective_run_id.encode("utf-8")).hexdigest()[
+            :8
+        ]
+        run_suffix = f"-r{run_hash}"
+    room = _MAX_ID_LEN - len(SNAPSHOT_DEPLOYMENT_PREFIX) - 1 - len(run_suffix)
+    return (
+        f"{SNAPSHOT_DEPLOYMENT_PREFIX}-{_slug(user, max(8, room))}{run_suffix}"
+    )
 
 
 def snapshot_version_display_name(
@@ -217,6 +262,7 @@ def freeze_snapshot_info(
     versions: Any = None,
     deployments: Any = None,
     keep: int | None = 10,
+    run_id: str | None = None,
 ) -> SnapshotInfo:
     """Creates an app version + points the user's snapshot deployment at it.
 
@@ -228,7 +274,11 @@ def freeze_snapshot_info(
         deployments: Optional ``Deployments`` client (for tests / reuse).
         keep: Prune this user's older ``test-snapshot-*`` versions beyond the
             newest ``keep`` (never the deployed one). ``None`` disables.
+        run_id: Optional run identifier for deployment isolation (auto-detected
+            in CI when unset).
     """
+    if keep is not None and keep < 0:
+        raise ValueError(f"keep must be non-negative (got {keep}).")
     user = user or _current_user()
     if versions is None:
         from cxas_scrapi.core.versions import Versions  # noqa: PLC0415
@@ -239,7 +289,7 @@ def freeze_snapshot_info(
 
         deployments = Deployments(app_name=app_name)
 
-    deployment_id = snapshot_deployment_id(user)
+    deployment_id = snapshot_deployment_id(user, run_id=run_id)
     created = False
     existing_dep = None
     try:
@@ -347,6 +397,8 @@ def prune_snapshot_versions(
     Only versions whose display name matches our naming scheme *and* the
     user's slug are considered; ``protect`` names are never deleted.
     """
+    if keep < 0:
+        raise ValueError(f"keep must be non-negative (got {keep}).")
     protect = protect or set()
     user_slug = snapshot_version_display_name(user).split("-", 4)[-1]
     pattern = re.compile(
@@ -378,48 +430,24 @@ def prune_snapshot_versions(
 
 @contextlib.contextmanager
 def pinned_app_version(app_version: str | None) -> Iterator[None]:
-    """Makes ``Evaluations.run_evaluation`` evaluate ``app_version``.
+    """Thread-safely pins ``run_evaluation`` and ``run_evaluation_rest``.
 
-    ``RunEvaluationRequest.app_version`` exists in the API but
-    ``Evaluations.run_evaluation`` does not expose it; this scoped wrapper
-    sets it on outgoing requests (only when not already set).
+    Uses a ``contextvars.ContextVar`` in ``cxas_scrapi.core.evaluations`` so
+    concurrent threads/tasks never interfere, and both gRPC and REST evaluation
+    paths honour ``app_version`` when not passed explicitly.
     """
     if not app_version:
         yield
         return
-    from cxas_scrapi.core.evaluations import Evaluations  # noqa: PLC0415
+    from cxas_scrapi.core.evaluations import (  # noqa: PLC0415
+        _PINNED_APP_VERSION,
+    )
 
-    original = Evaluations.run_evaluation
-
-    @functools.wraps(original)
-    def _run(self: Any, *args: Any, **kwargs: Any) -> Any:
-        client = self.client
-        had_attr = "run_evaluation" in vars(client)
-        inner = client.run_evaluation
-
-        def _client_run(*cargs: Any, **ckwargs: Any) -> Any:
-            request = ckwargs.get("request")
-            if request is not None and not getattr(
-                request, "app_version", None
-            ):
-                request.app_version = app_version
-            return inner(*cargs, **ckwargs)
-
-        client.run_evaluation = _client_run
-        try:
-            return original(self, *args, **kwargs)
-        finally:
-            if had_attr:
-                client.run_evaluation = inner
-            else:
-                with contextlib.suppress(AttributeError):
-                    del client.run_evaluation
-
-    Evaluations.run_evaluation = _run
+    token = _PINNED_APP_VERSION.set(app_version)
     try:
         yield
     finally:
-        Evaluations.run_evaluation = original
+        _PINNED_APP_VERSION.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -473,35 +501,101 @@ def is_config_change(entry: Any) -> bool:
 
 
 def list_config_changes(
-    app_name: str, changelogs: Any = None, config_only: bool = True
+    app_name: str,
+    changelogs: Any = None,
+    config_only: bool = True,
+    *,
+    since_seq: int | None = None,
+    since_time: datetime.datetime | None = None,
+    creds: Any = None,
 ) -> list[Any] | None:
-    """Changelog entries with an int sequence number (None if unknown)."""
+    """Changelog entries with an int sequence number (None if unknown).
+
+    Paginates lazily when ``changelogs`` exposes ``iter_changelogs`` (newest-
+    first from CES) and stops once entries are older than ``since_seq`` /
+    ``since_time``.
+    """
     try:
         if changelogs is None:
             from cxas_scrapi.core.changelogs import (  # noqa: PLC0415
                 Changelogs,
             )
 
-            changelogs = Changelogs(app_name=app_name)
-        return [
-            c
-            for c in changelogs.list_changelogs()
-            if isinstance(getattr(c, "sequence_number", None), int)
-            and (not config_only or is_config_change(c))
-        ]
+            kwargs: dict[str, Any] = {"app_name": app_name}
+            if creds is not None:
+                kwargs["creds"] = creds
+            changelogs = Changelogs(**kwargs)
+
+        is_newest_first = callable(
+            getattr(type(changelogs), "iter_changelogs", None)
+        )
+        entries_iter = (
+            changelogs.iter_changelogs(page_size=200)
+            if is_newest_first
+            else changelogs.list_changelogs()
+        )
+        matched: list[Any] = []
+        for entry in entries_iter:
+            seq = getattr(entry, "sequence_number", None)
+            if not isinstance(seq, int):
+                continue
+            if is_newest_first:
+                ts = _entry_time(entry)
+                older_than_time = (
+                    since_time is not None
+                    and ts is not None
+                    and ts < since_time
+                )
+                older_than_seq = since_seq is not None and seq <= since_seq
+                if since_time is not None and since_seq is not None:
+                    if older_than_time and older_than_seq:
+                        break
+                elif older_than_time or older_than_seq:
+                    break
+            if not config_only or is_config_change(entry):
+                matched.append(entry)
+        return matched
     except Exception:  # noqa: BLE001
         return None
 
 
 def latest_changelog_seq(
-    app_name: str, changelogs: Any = None, config_only: bool = True
+    app_name: str,
+    changelogs: Any = None,
+    config_only: bool = True,
+    *,
+    creds: Any = None,
 ) -> int | None:
     """Returns the highest changelog sequence number, or None if unknown.
 
     With ``config_only`` (default) only entries that change agent behaviour
     count (see ``is_config_change``).
     """
-    entries = list_config_changes(app_name, changelogs, config_only)
+    try:
+        if changelogs is None:
+            from cxas_scrapi.core.changelogs import (  # noqa: PLC0415
+                Changelogs,
+            )
+
+            kwargs: dict[str, Any] = {"app_name": app_name}
+            if creds is not None:
+                kwargs["creds"] = creds
+            changelogs = Changelogs(**kwargs)
+
+        if callable(getattr(type(changelogs), "iter_changelogs", None)):
+            for entry in changelogs.iter_changelogs(page_size=50):
+                seq = getattr(entry, "sequence_number", None)
+                if not isinstance(seq, int):
+                    continue
+                if not config_only or is_config_change(entry):
+                    return int(seq)
+            return 0
+    except Exception:  # noqa: BLE001
+        return None
+
+    entries = list_config_changes(
+        app_name, changelogs, config_only, creds=creds
+    )
     if entries is None:
         return None
     return max((int(c.sequence_number) for c in entries), default=0)
@@ -519,8 +613,10 @@ def _entry_time(entry: Any) -> datetime.datetime | None:
 def _parse_iso(value: str | None) -> datetime.datetime | None:
     if not value:
         return None
+    from cxas_scrapi.collab.metadata import parse_iso  # noqa: PLC0415
+
     try:
-        return datetime.datetime.fromisoformat(value)
+        return parse_iso(value)
     except ValueError:
         return None
 
@@ -644,8 +740,8 @@ class RunContext:
 
     @property
     def pinned_version(self) -> str | None:
-        """Version to pin platform goldens to (snapshot mode only)."""
-        return self.app_version if self.frozen else None
+        """Version to pin platform goldens and platform sims to."""
+        return self.app_version
 
     def stamp(self) -> dict[str, Any]:
         """JSON-serialisable record of the run's version."""
@@ -748,11 +844,21 @@ class RunContext:
             return self.stamp()
         if not self.app_name:
             return self.stamp()
-        entries = list_config_changes(self.app_name, self._changelogs)
+        started = _parse_iso(self.started_at)
+        since_time = (
+            started - DRAFT_PROPAGATION_LAG if started is not None else None
+        )
+        entries = list_config_changes(
+            self.app_name,
+            self._changelogs,
+            since_seq=self.changelog_seq_start,
+            since_time=since_time,
+        )
         if entries is None:
             return self.stamp()
         self.changelog_seq_end = max(
-            (int(e.sequence_number) for e in entries), default=0
+            (int(e.sequence_number) for e in entries),
+            default=self.changelog_seq_start or 0,
         )
         live = self.live_draft_categories
         if live:
@@ -783,12 +889,6 @@ class RunContext:
         unpinned = self.unpinned_categories
         if not (unpinned and self.app_name):
             return
-        entries = list_config_changes(self.app_name, self._changelogs)
-        if entries is None:
-            return
-        self.changelog_seq_end = max(
-            (int(e.sequence_number) for e in entries), default=0
-        )
         starts = [
             t
             for c in unpinned
@@ -801,6 +901,15 @@ class RunContext:
         frozen = _parse_iso(self.frozen_at)
         if frozen is not None and frozen < window_start:
             window_start = frozen
+        entries = list_config_changes(
+            self.app_name, self._changelogs, since_time=window_start
+        )
+        if entries is None:
+            return
+        self.changelog_seq_end = max(
+            (int(e.sequence_number) for e in entries),
+            default=self.changelog_seq_start or 0,
+        )
         changes = [
             e
             for e in entries

@@ -464,42 +464,39 @@ def run_all_evals(
                         sim_kwargs["audio_analysis"] = audio_analysis
                     if platform_sims:
                         sim_kwargs["run_on_platform"] = platform_sims
+                        if run_ctx.pinned_version:
+                            sim_kwargs["app_version"] = run_ctx.pinned_version
                     if sim_user_voices:
                         sim_kwargs["sim_user_voices"] = sim_user_voices
                     run_ctx.mark_ran("simulation")
-                    sim_results = sim_evals.run_simulations(
-                        test_cases,
-                        runs=runs,
-                        parallel=parallel,
-                        sim_user_model=sim_user_model,
-                        eval_model=eval_model,
-                        modality=modality,
-                        background_noise_file=bg_noise_file,
-                        bg_noise_snr=bg_noise_snr,
-                        burst_noise_files=burst_noise_files,
-                        burst_noise_snr=burst_noise_snr,
-                        use_tool_fakes=use_tool_fakes,
-                        skip_playback_wait=skip_playback_wait,
-                        single_bidi_stream=single_bidi_stream,
-                        progress_callback=lambda c, t: (
-                            progress_callback("simulations", c, t)
-                            if progress_callback
-                            else None
-                        ),
-                        capture_agent_audio=capture_agent_audio,
-                        naturalness=naturalness,
-                        **sim_kwargs,
-                    )
+                    with snapshot_testing.pinned_app_version(
+                        run_ctx.pinned_version if platform_sims else None
+                    ):
+                        sim_results = sim_evals.run_simulations(
+                            test_cases,
+                            runs=runs,
+                            parallel=parallel,
+                            sim_user_model=sim_user_model,
+                            eval_model=eval_model,
+                            modality=modality,
+                            background_noise_file=bg_noise_file,
+                            bg_noise_snr=bg_noise_snr,
+                            burst_noise_files=burst_noise_files,
+                            burst_noise_snr=burst_noise_snr,
+                            use_tool_fakes=use_tool_fakes,
+                            skip_playback_wait=skip_playback_wait,
+                            single_bidi_stream=single_bidi_stream,
+                            progress_callback=lambda c, t: (
+                                progress_callback("simulations", c, t)
+                                if progress_callback
+                                else None
+                            ),
+                            capture_agent_audio=capture_agent_audio,
+                            naturalness=naturalness,
+                            **sim_kwargs,
+                        )
                     results["simulation"] = sim_results
                     if output_dir:
-                        save_path = os.path.join(
-                            output_dir,
-                            add_timestamp_suffix(
-                                SIM_RESULTS_FILENAME, timestamp
-                            ),
-                        )
-                        with open(save_path, "w") as f:
-                            json.dump(sim_results, f, indent=2)
                         cases_path = os.path.join(
                             output_dir,
                             add_timestamp_suffix("sim_cases.yaml", timestamp),
@@ -593,15 +590,6 @@ def run_all_evals(
                         ),
                     )
                     results["shadow"] = shadow_results
-                    if output_dir:
-                        save_path = os.path.join(
-                            output_dir,
-                            add_timestamp_suffix(
-                                SHADOW_RESULTS_FILENAME, timestamp
-                            ),
-                        )
-                        with open(save_path, "w") as f:
-                            json.dump(shadow_results, f, indent=2)
 
     # 5. Platform goldens (Run and Wait in Batches)
     if "goldens" in include and evaluations_to_run:
@@ -627,6 +615,8 @@ def run_all_evals(
             }
             if golden_run_method != "STABLE":
                 run_eval_kwargs["golden_run_method"] = golden_run_method
+            if run_ctx.pinned_version:
+                run_eval_kwargs["app_version"] = run_ctx.pinned_version
             run_ctx.mark_ran("golden")
             with snapshot_testing.pinned_app_version(run_ctx.pinned_version):
                 operation = eval_client.run_evaluation(**run_eval_kwargs)
@@ -663,14 +653,6 @@ def run_all_evals(
                     f"    ERROR: Failed to resolve run name for batch "
                     f"{idx + 1}. Skipping."
                 )
-        if output_dir and results["golden"]:
-            ces_save_path = os.path.join(
-                output_dir,
-                add_timestamp_suffix("ces_results.json", timestamp),
-            )
-            with open(ces_save_path, "w", encoding="utf-8") as f:
-                json.dump(results["golden"], f, indent=2, default=str)
-
     try:
         stamp = snapshot_testing.report_finish(run_ctx)
         snapshot_testing.stamp_results(results, stamp)
@@ -678,5 +660,28 @@ def run_all_evals(
             snapshot_testing.write_run_context(output_dir, stamp, timestamp)
     except Exception as e:  # noqa: BLE001
         print(f"Warning: could not stamp app version on results: {e}")
+
+    if output_dir:
+        if results.get("simulation"):
+            save_path = os.path.join(
+                output_dir,
+                add_timestamp_suffix(SIM_RESULTS_FILENAME, timestamp),
+            )
+            with open(save_path, "w", encoding="utf-8") as f:
+                json.dump(results["simulation"], f, indent=2)
+        if results.get("shadow"):
+            save_path = os.path.join(
+                output_dir,
+                add_timestamp_suffix(SHADOW_RESULTS_FILENAME, timestamp),
+            )
+            with open(save_path, "w", encoding="utf-8") as f:
+                json.dump(results["shadow"], f, indent=2)
+        if results.get("golden"):
+            ces_save_path = os.path.join(
+                output_dir,
+                add_timestamp_suffix("ces_results.json", timestamp),
+            )
+            with open(ces_save_path, "w", encoding="utf-8") as f:
+                json.dump(results["golden"], f, indent=2, default=str)
 
     return results

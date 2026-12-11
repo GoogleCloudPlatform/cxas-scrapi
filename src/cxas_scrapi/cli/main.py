@@ -586,24 +586,6 @@ def run_eval(args: argparse.Namespace) -> None:
         print(f"Error: {LABEL_WITHOUT_SNAPSHOT_ERROR}", file=sys.stderr)
         sys.exit(2)
 
-    if snapshot:
-        from cxas_scrapi.collab.snapshot_testing import (
-            begin_run,
-            pinned_app_version,
-            report_finish,
-        )
-
-        snap_ctx = begin_run(args.app_name, snapshot=True, label=snapshot_label)
-        try:
-            with pinned_app_version(snap_ctx.pinned_version):
-                args.snapshot = False
-                args.snapshot_label = None
-                run_eval(args)
-        finally:
-            with contextlib.suppress(Exception):
-                report_finish(snap_ctx)
-        return
-
     print(f"Triggering evaluation for App: {args.app_name}")
     eval_client = Evaluations(app_name=args.app_name)
     eval_utils = EvalUtils(app_name=args.app_name)
@@ -611,7 +593,8 @@ def run_eval(args: argparse.Namespace) -> None:
     eval_type = getattr(args, "eval_type", None)
     run_count = getattr(args, "run_count", None)
 
-    # Determine which evaluations to run
+    # Determine which evaluations to run BEFORE freezing a snapshot so invalid
+    # or empty selectors never create an unused snapshot version/deployment.
     evaluations_to_run = []
     if args.evaluation_id:
         evaluations_to_run.append(args.evaluation_id)
@@ -661,6 +644,17 @@ def run_eval(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
+    snap_ctx = None
+    pinned_version: str | None = None
+    if snapshot:
+        from cxas_scrapi.collab.snapshot_testing import (
+            begin_run,
+            report_finish,
+        )
+
+        snap_ctx = begin_run(args.app_name, snapshot=True, label=snapshot_label)
+        pinned_version = snap_ctx.pinned_version
+
     runs = getattr(args, "runs", 1) or getattr(args, "run_count", 1) or 1
     min_run_passes = getattr(args, "min_run_passes", None)
     min_pass_rate = getattr(args, "min_pass_rate", None)
@@ -674,12 +668,15 @@ def run_eval(args: argparse.Namespace) -> None:
 
             run_ids: list[str] = []
             for run_idx in range(runs):
-                op = eval_client.run_evaluation(
-                    evaluations=evaluations_to_run,
-                    app_name=args.app_name,
-                    modality=args.modality,
-                    golden_run_method=args.golden_run_method,
-                )
+                loop_kwargs: dict[str, Any] = {
+                    "evaluations": evaluations_to_run,
+                    "app_name": args.app_name,
+                    "modality": args.modality,
+                    "golden_run_method": args.golden_run_method,
+                }
+                if pinned_version:
+                    loop_kwargs["app_version"] = pinned_version
+                op = eval_client.run_evaluation(**loop_kwargs)
                 print(
                     f"Evaluation run {run_idx + 1}/{runs} triggered successfully."
                 )
@@ -733,6 +730,8 @@ def run_eval(args: argparse.Namespace) -> None:
             "modality": args.modality,
             "golden_run_method": args.golden_run_method,
         }
+        if pinned_version:
+            run_eval_kwargs["app_version"] = pinned_version
         if eval_type is not None:
             run_eval_kwargs["eval_type"] = eval_type
         if run_count is not None:
@@ -824,6 +823,10 @@ def run_eval(args: argparse.Namespace) -> None:
     except Exception as e:
         print(f"Failed to run evaluation: {e}")
         sys.exit(1)
+    finally:
+        if snap_ctx is not None:
+            with contextlib.suppress(Exception):
+                report_finish(snap_ctx)
 
 
 def _bq_dataset(value: str) -> str:

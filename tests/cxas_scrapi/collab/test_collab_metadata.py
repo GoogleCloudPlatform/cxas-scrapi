@@ -204,3 +204,82 @@ def test_owners_and_history_removed_from_store() -> None:
     assert not hasattr(store, "get_owners")
     assert not hasattr(store, "set_owner")
     assert not hasattr(store, "record_history")
+
+
+def test_update_enforces_foreign_lock_when_native_locked_is_false() -> None:
+    """Blocking #4: check_lock must enforce foreign cxas.lock even if App.locked=False."""
+    future = (
+        datetime.datetime.now(datetime.timezone.utc)
+        + datetime.timedelta(minutes=30)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake = _FakeApps(
+        metadata={"cxas.lock": json.dumps({"by": "alice", "until": future})},
+        locked=False,
+    )
+    store = AppMetadataStore(APP_NAME, apps=fake, retry_backoff=0.0, user="bob")
+    with pytest.raises(LockHeldError, match="alice"):
+        store.set("team", "payments")
+
+
+def test_clear_stale_lock_does_not_unlock_concurrent_fresh_lock() -> None:
+    """clear_stale_lock checks staleness inside CAS update() without unlocking a fresh lock."""
+    future = (
+        datetime.datetime.now(datetime.timezone.utc)
+        + datetime.timedelta(minutes=30)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake = _FakeApps(
+        metadata={"cxas.lock": json.dumps({"by": "carol", "until": future})},
+        locked=True,
+    )
+    store = AppMetadataStore(APP_NAME, apps=fake, retry_backoff=0.0, user="bob")
+    assert store.clear_stale_lock() is False
+    assert fake.locked is True
+    assert json.loads(fake.metadata["cxas.lock"])["by"] == "carol"
+
+
+def test_acquire_and_release_refuse_console_only_native_lock_without_force() -> (
+    None
+):
+    """Console-only native lock (App.locked=True, no cxas.lock) requires --force."""
+    fake = _FakeApps(metadata={}, locked=True)
+    store = AppMetadataStore(
+        APP_NAME, apps=fake, retry_backoff=0.0, user="alice"
+    )
+    with pytest.raises(LockHeldError, match="natively locked outside cxas"):
+        store.acquire_lock(user="alice")
+    with pytest.raises(LockHeldError, match="natively locked outside cxas"):
+        store.release_lock(user="alice")
+
+    # With force=True both succeed.
+    store.acquire_lock(user="alice", force=True)
+    assert json.loads(fake.metadata["cxas.lock"])["by"] == "alice"
+    assert store.release_lock(user="alice", force=True) is True
+    assert fake.locked is False
+
+
+def test_active_lock_ignores_non_string_until() -> None:
+    assert (
+        AppMetadataStore._active_lock({"by": "alice", "until": 12345}) is None
+    )
+    assert (
+        AppMetadataStore._active_lock({"by": "alice", "until": ["2099"]})
+        is None
+    )
+
+
+def test_update_does_not_retry_non_locked_failed_precondition() -> None:
+    fake = _FakeApps()
+    calls = 0
+
+    def _fail(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise gexc.FailedPrecondition("unrelated precondition error")
+
+    fake.client.update_app.side_effect = _fail
+    store = AppMetadataStore(
+        APP_NAME, apps=fake, max_retries=4, retry_backoff=0.0, user="alice"
+    )
+    with pytest.raises(gexc.FailedPrecondition, match="unrelated"):
+        store.set("team", "core")
+    assert calls == 1
