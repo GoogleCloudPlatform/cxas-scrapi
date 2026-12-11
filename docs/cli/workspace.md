@@ -5,10 +5,10 @@
 ## Usage
 
 ```bash
-cxas workspace up [--app-dir DIR] [--target TARGET] [--name NAME] [--team TEAM] [--ttl-days DAYS] [--env-file FILE | --no-env-file] [--no-write-target]
-cxas workspace list [--mine] [--team TEAM] [--include-ci] [--json]
-cxas workspace down [NAME] [--branch BRANCH] [--pr NUM] [--force] [--yes]
-cxas workspace cleanup [--team TEAM] [--all-users] [--include-ci] [--ci-ttl-hours HOURS] [--dry-run] [--yes]
+cxas workspace up [--app-dir DIR] [--target TARGET] [--project-id ID --location LOC] [--branch BRANCH] [--name NAME] [--team TEAM] [--ttl-days DAYS] [--env-file FILE | --no-env-file] [--no-write-target] [--allow-protected]
+cxas workspace list [--mine] [--team TEAM] [--include-ci] [--json] [--target TARGET | --project-id ID --location LOC]
+cxas workspace down [NAME] [--branch BRANCH] [--pr NUM] [--force] [--yes] [--target TARGET | --project-id ID --location LOC]
+cxas workspace cleanup [--team TEAM] [--all-users] [--include-ci] [--ci-ttl-hours HOURS] [--dry-run] [--yes] [--target TARGET | --project-id ID --location LOC]
 ```
 
 ## Subcommands
@@ -19,12 +19,14 @@ Idempotently creates or updates an ephemeral workspace app named `ws/<user>/<bra
 
 If `--env-file` is not passed, `workspace up` checks for an isolated `envs/env-ws.local.json` first; if it falls back to inheriting a shared `env_file` from `--target`, it prints a warning recommending `envs/env-ws.local.json`, `--env-file`, or `--no-env-file` so ephemeral workspaces do not accidentally write into shared `dev` backends.
 
-Refuses shared branches (`main`, `master`, `dev`, `qa`, `uat`, `prod`) unless `--name` is passed explicitly.
+Refuses shared branches (`main`, `master`, `dev`, `qa`, `uat`, `prod`, `production`) unless `--name` is passed explicitly. Refuses protected targets (`protected: true`) unless `--allow-protected` (or `CXAS_ALLOW_PROTECTED=1`) is set, and refuses to overwrite non-workspace apps or workspaces owned by another user.
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--app-dir DIR` | Target `app_dir` or `.` | Local app directory to push. |
 | `--target TARGET` | `$CXAS_TARGET` | Base target to inherit target project/location, `env_file`, and overrides from. |
+| `--project-id ID` | Target `project_id` | GCP Project ID (when not supplied by `--target`). |
+| `--location LOC` | Target `location` | GCP Location (when not supplied by `--target`). |
 | `--name NAME` | `ws/<user>/<branch>` | Explicit workspace display name. |
 | `--branch BRANCH` | Current Git branch | Override detected Git branch name. |
 | `--team TEAM` | — | Optional team tag recorded in `cxas.team`. |
@@ -32,6 +34,7 @@ Refuses shared branches (`main`, `master`, `dev`, `qa`, `uat`, `prod`) unless `-
 | `--env-file FILE` | `envs/env-ws.local.json` or target `env_file` | Environment JSON file to inject. |
 | `--no-env-file` | `false` | Do not inherit `env_file` from `--target`. |
 | `--no-write-target` | `false` | Skip writing `.cxas/targets/ws-<branch-slug>.local.yml`. (`--no-write-profile` is a deprecated alias.) |
+| `--allow-protected` | `false` | Allow creating/updating a workspace against a `protected: true` target. |
 
 ### `cxas workspace list`
 

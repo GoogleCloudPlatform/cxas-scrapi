@@ -61,13 +61,14 @@ def _resolve_apps_client(
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
+    is_resource = bool(identifier and identifier.startswith("projects/"))
     project_id = (
-        (Common._get_project_id(identifier) if identifier else None)
+        (Common._get_project_id(identifier) if is_resource else None)
         or getattr(args, "project_id", None)
         or (profile.target.project_id if profile else None)
     )
     location = (
-        (Common._get_location(identifier) if identifier else None)
+        (Common._get_location(identifier) if is_resource else None)
         or getattr(args, "location", None)
         or (profile.target.location if profile else None)
     )
@@ -91,7 +92,10 @@ def _confirm(prompt: str, assume_yes: bool) -> bool:
             file=sys.stderr,
         )
         return False
-    answer = input(f"{prompt} [y/N]: ").strip().lower()
+    try:
+        answer = input(f"{prompt} [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
     return answer in ("y", "yes")
 
 
@@ -124,6 +128,7 @@ def workspace_up_cmd(args: argparse.Namespace) -> None:
             env_file=getattr(args, "env_file", None),
             use_target_env_file=not getattr(args, "no_env_file", False),
             write_target=not getattr(args, "no_write_target", False),
+            allow_protected=bool(getattr(args, "allow_protected", False)),
         )
     except Exception as e:
         print(f"Failed to bring up workspace: {e}", file=sys.stderr)
@@ -191,40 +196,79 @@ def workspace_list_cmd(args: argparse.Namespace) -> None:
 def workspace_down_cmd(args: argparse.Namespace) -> None:
     """Handle `cxas workspace down` (and alias `delete`)."""
     pr_num = getattr(args, "pr", None)
-    name = getattr(args, "name", None)
-    branch = getattr(args, "branch", None)
+    raw_name = getattr(args, "name", None)
+    raw_branch = getattr(args, "branch", None)
+    name = raw_name.strip() if isinstance(raw_name, str) else None
+    branch = raw_branch.strip() if isinstance(raw_branch, str) else None
+    if raw_name is not None and not name:
+        print("Error: workspace name cannot be blank.", file=sys.stderr)
+        sys.exit(1)
+    if raw_branch is not None and not branch:
+        print("Error: --branch cannot be blank.", file=sys.stderr)
+        sys.exit(1)
 
+    # Priority: explicit --pr / name / --branch -> --target app identity ->
+    # current Git branch fallback.
     identifier: str | None = None
-    if pr_num is not None:
-        identifier = f"{ws.CI_PR_PREFIX}{pr_num}"
-    elif name:
-        identifier = name
-    else:
-        eff_branch = branch or ws.current_git_branch()
-        if eff_branch:
+    if pr_num is None:
+        if name:
+            identifier = name
+        elif branch:
             identifier = ws.default_workspace_display_name(
-                current_user(), eff_branch
+                current_user(), branch
             )
 
     apps, profile = _resolve_apps_client(args, identifier)
-    if not identifier and profile is not None:
-        identifier = (
-            profile.target.app_resource_name or profile.target.display_name
-        )
 
-    if not identifier:
-        print(
-            "Error: Could not determine workspace to delete. Pass a workspace "
-            "name, --pr <num>, --branch <name>, or --target.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    if pr_num is not None:
+        try:
+            pr_matches = ws.find_ci_pr_apps(apps, pr_num)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        if not pr_matches:
+            print(
+                f"Error: No '[CI] PR-{str(pr_num).strip()}' app found.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if len(pr_matches) > 1:
+            names = ", ".join(
+                f"'{getattr(a, 'display_name', '')}' ({getattr(a, 'name', '')})"
+                for a in pr_matches
+            )
+            print(
+                f"Error: Multiple apps match PR #{str(pr_num).strip()}: "
+                f"{names}. Pass the exact display name or resource name.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        app = pr_matches[0]
+    else:
+        if not identifier and profile is not None:
+            identifier = (
+                profile.target.app_resource_name or profile.target.display_name
+            )
+        if not identifier:
+            eff_branch = ws.current_git_branch()
+            if eff_branch:
+                identifier = ws.default_workspace_display_name(
+                    current_user(), eff_branch
+                )
 
-    try:
-        app = ws.find_app(apps, identifier)
-    except LookupError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+        if not identifier:
+            print(
+                "Error: Could not determine workspace to delete. Pass a "
+                "workspace name, --pr <num>, --branch <name>, or --target.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        try:
+            app = ws.find_app(apps, identifier)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
     info = ws.workspace_info_from_app(app)
     if not info.is_workspace:
@@ -260,7 +304,15 @@ def workspace_down_cmd(args: argparse.Namespace) -> None:
         print(f"Failed to delete workspace: {e}", file=sys.stderr)
         sys.exit(1)
 
+    removed_targets = ws.cleanup_local_target_files(
+        app_name=info.name,
+        display_name=info.display_name,
+        project_root=profile.project_root if profile else None,
+        extra_path=profile.source_path if profile else None,
+    )
     print(f"Deleted workspace {info.display_name} ({info.name}).")
+    for removed in removed_targets:
+        print(f"Removed local target {removed}.")
 
 
 def workspace_cleanup_cmd(args: argparse.Namespace) -> None:
@@ -331,6 +383,8 @@ def workspace_cleanup_cmd(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
     print(f"Cleanup complete: deleted {deleted}/{len(expired)} workspace(s).")
+    if deleted < len(expired):
+        sys.exit(1)
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -394,6 +448,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         default=False,
         help="Do not write .cxas/targets/ws-<branch>.local.yml.",
+    )
+    p_up.add_argument(
+        "--allow-protected",
+        action="store_true",
+        default=False,
+        help="Allow creating/updating a workspace against a protected target.",
     )
     # Deprecated alias kept so existing scripts keep working.
     p_up.add_argument(
