@@ -887,8 +887,23 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
         from cxas_scrapi.core.audio_transformer import parse_noise_snr
 
         extra_report_kwargs["burst_noise_snr"] = parse_noise_snr(burst_snr_raw)
+    audio_analysis_metrics_list = (
+        [x.strip() for x in args.audio_analysis_metrics.split(",") if x.strip()]
+        if getattr(args, "audio_analysis_metrics", None)
+        else []
+    )
     if getattr(args, "audio_analysis", None) is not None:
         extra_report_kwargs["audio_analysis"] = args.audio_analysis
+    if getattr(args, "trace_config", None):
+        extra_report_kwargs["trace_config_path"] = args.trace_config
+    if getattr(args, "audio_analysis_questions", None):
+        extra_report_kwargs["audio_analysis_questions_path"] = (
+            args.audio_analysis_questions
+        )
+    if audio_analysis_metrics_list:
+        extra_report_kwargs["audio_analysis_metrics"] = (
+            audio_analysis_metrics_list
+        )
     if getattr(args, "infra_retries", 2) != 2:
         extra_report_kwargs["infra_retries"] = args.infra_retries
     if getattr(args, "retry_parallel", None) is not None:
@@ -2295,6 +2310,30 @@ def get_parser() -> argparse.ArgumentParser:
             "Run comprehensive audio analysis (Gemini multimodal audio checks, "
             "signal-level acoustic & voice-drift metrics, and naturalness grading) "
             "and include the Audio Analysis tab in the report. Off by default."
+        ),
+    )
+    parser_report.add_argument(
+        "--trace-config",
+        default=None,
+        help=(
+            "Optional path to a trace.yaml config file for audio analysis "
+            "(custom audio metrics, questions file, Gemini model, or bucket override)."
+        ),
+    )
+    parser_report.add_argument(
+        "--audio-analysis-questions",
+        default=None,
+        help=(
+            "Optional path to a JSON/JSON5/YAML scorecard template file with "
+            "custom audio analysis questions."
+        ),
+    )
+    parser_report.add_argument(
+        "--audio-analysis-metrics",
+        default=None,
+        help=(
+            "Optional comma-separated list of audio analysis metric names to "
+            "run (built-in or custom)."
         ),
     )
     parser_report.add_argument(

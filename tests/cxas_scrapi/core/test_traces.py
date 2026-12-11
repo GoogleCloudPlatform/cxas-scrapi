@@ -1826,3 +1826,139 @@ def test_direct_analyze_audio_and_transcribe_infer_eval_context(
     assert len(probed) == 1
     assert probed[0][0] == "gs://cymbal-eval-audio"
     assert "p/l/a/2026-09-18" in probed[0][1]
+
+
+def test_list_audio_files_drops_empty_wavs_with_real_gcs_utils(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    traces_obj.trace_config.audio.bucket_override = "gs://cymbal-audio"
+    marker = SimpleNamespace(name="evaluations/conv-1/METADATA.json", size=120)
+    empty_wav = SimpleNamespace(
+        name="evaluations/conv-1/agent-turn-1.wav", size=44
+    )
+    valid_wav = SimpleNamespace(
+        name="evaluations/conv-1/agent-turn-2.wav", size=16044
+    )
+
+    mock_client = MagicMock()
+
+    def _list_blobs(
+        _bucket: str, prefix: str = "", max_results: int = 5000
+    ) -> list[typing.Any]:
+        if prefix == "evaluations/conv-1/":
+            if max_results == 1:
+                return [marker]
+            return [marker, empty_wav, valid_wav]
+        return []
+
+    mock_client.list_blobs.side_effect = _list_blobs
+    monkeypatch.setattr(
+        "cxas_scrapi.utils.gcs_utils.storage.Client",
+        MagicMock(return_value=mock_client),
+    )
+
+    assert traces_obj.list_audio_files("conv-1") == [
+        "gs://cymbal-audio/evaluations/conv-1/METADATA.json",
+        "gs://cymbal-audio/evaluations/conv-1/agent-turn-2.wav",
+    ]
+
+
+def test_list_audio_files_returns_empty_when_only_empty_wavs_remain(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    traces_obj.trace_config.audio.bucket_override = "gs://cymbal-audio"
+    marker = SimpleNamespace(name="evaluations/conv-2/METADATA.json", size=120)
+    empty_wav = SimpleNamespace(
+        name="evaluations/conv-2/agent-turn-1.wav", size=44
+    )
+    zero_wav = SimpleNamespace(
+        name="evaluations/conv-2/full-session.wav", size=0
+    )
+
+    mock_client = MagicMock()
+
+    def _list_blobs(
+        _bucket: str, prefix: str = "", max_results: int = 5000
+    ) -> list[typing.Any]:
+        if prefix == "evaluations/conv-2/":
+            if max_results == 1:
+                return [marker]
+            return [marker, empty_wav, zero_wav]
+        return []
+
+    mock_client.list_blobs.side_effect = _list_blobs
+    monkeypatch.setattr(
+        "cxas_scrapi.utils.gcs_utils.storage.Client",
+        MagicMock(return_value=mock_client),
+    )
+
+    assert traces_obj.list_audio_files("conv-2") == []
+
+
+def test_resolve_audio_analyses_relative_questions_file_against_config_dir(
+    tmp_path: typing.Any, monkeypatch: typing.Any
+) -> None:
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+
+    q_file = cfg_dir / "cymbal_audio_questions.json"
+    q_file.write_text(
+        json.dumps(
+            {
+                "qaScorecard": {"displayName": "Cymbal Audio"},
+                "qaQuestions": [
+                    {
+                        "abbreviation": "cymbal_clarity",
+                        "questionBody": "Was the Cymbal agent audio clear?",
+                        "fileFilter": "agent-turn",
+                    }
+                ],
+            }
+        )
+    )
+    trace_yaml = cfg_dir / "trace.yaml"
+    trace_yaml.write_text(
+        "audio:\n  questions_file: cymbal_audio_questions.json\n"
+    )
+
+    monkeypatch.chdir(other_dir)
+    traces = Traces(
+        app_name=APP,
+        app_dir=str(tmp_path / "missing"),
+        trace_config_path=str(trace_yaml),
+    )
+    resolved = traces._resolve_audio_analyses()
+    assert "cymbal_clarity" in resolved
+    assert "Cymbal agent audio clear" in resolved["cymbal_clarity"].prompt
+
+
+def test_list_audio_files_honors_gcs_subclass_list_with_prefix_override(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    traces_obj.trace_config.audio.bucket_override = "gs://cymbal-audio"
+
+    class _CustomGCS(traces_mod.GCSUtils):
+        def __init__(self, **_kwargs: typing.Any) -> None:
+            pass
+
+        def find_dir_for_conversation(
+            self, *_args: typing.Any, **_kwargs: typing.Any
+        ) -> str:
+            return "evaluations/conv-3/"
+
+        def list_with_prefix(
+            self, *_args: typing.Any, **_kwargs: typing.Any
+        ) -> list[str]:
+            return ["gs://cymbal-audio/evaluations/conv-3/agent-turn-1.wav"]
+
+        def list_with_prefix_and_sizes(
+            self, *_args: typing.Any, **_kwargs: typing.Any
+        ) -> list[tuple[str, int | None]]:
+            raise AssertionError("should call overridden list_with_prefix")
+
+    monkeypatch.setattr(traces_mod, "GCSUtils", _CustomGCS)
+    assert traces_obj.list_audio_files("conv-3") == [
+        "gs://cymbal-audio/evaluations/conv-3/agent-turn-1.wav"
+    ]

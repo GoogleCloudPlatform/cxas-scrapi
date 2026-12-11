@@ -128,6 +128,29 @@ def test_get_parser_evals_report_timestamped() -> None:
     assert args.timestamped is True
 
 
+def test_get_parser_evals_report_audio_analysis_options() -> None:
+    parser = get_parser()
+    args = parser.parse_args(
+        [
+            "evals",
+            "report",
+            "--output-dir",
+            "/path/to/output",
+            "--audio-analysis",
+            "--trace-config",
+            "/path/to/trace.yaml",
+            "--audio-analysis-questions",
+            "/path/to/questions.json",
+            "--audio-analysis-metrics",
+            "agent_cutoff,cymbal_tone",
+        ]
+    )
+    assert args.audio_analysis is True
+    assert args.trace_config == "/path/to/trace.yaml"
+    assert args.audio_analysis_questions == "/path/to/questions.json"
+    assert args.audio_analysis_metrics == "agent_cutoff,cymbal_tone"
+
+
 def test_cli_installed_help() -> None:
     """Test that the 'cxas' command is installed and executable (verifies
     setup.py)."""

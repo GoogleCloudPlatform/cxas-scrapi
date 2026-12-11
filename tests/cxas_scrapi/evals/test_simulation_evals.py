@@ -15,8 +15,13 @@
 
 """Unit tests for the eval conversation utility."""
 
+import io
+import json
 import typing
 import unittest
+import wave
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -4532,3 +4537,414 @@ def test_audio_lost_turn_and_event_step_symmetry() -> None:
         )
         is None
     )
+
+
+def _write_test_wav(path: Path, nframes: int) -> Path:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x01\x02" * nframes)
+    path.write_bytes(buf.getvalue())
+    return path
+
+
+def test_init_audio_analysis_config_validation_and_normalization() -> None:
+    default_evals = _naturalness_evals()
+    assert default_evals.trace_config_path is None
+    assert default_evals.audio_analysis_questions_path is None
+    assert default_evals.audio_analysis_metrics is None
+
+    configured = _naturalness_evals(
+        trace_config_path=Path("/tmp/trace.yaml"),
+        audio_analysis_questions_path="  /tmp/questions.json  ",
+        audio_analysis_metrics=[
+            " agent_cutoff ",
+            "",
+            "agent_cutoff",
+            "cymbal_check",
+        ],
+    )
+    assert configured.trace_config_path == "/tmp/trace.yaml"
+    assert configured.audio_analysis_questions_path == "/tmp/questions.json"
+    assert configured.audio_analysis_metrics == (
+        "agent_cutoff",
+        "cymbal_check",
+    )
+
+    blank = _naturalness_evals(
+        trace_config_path="   ",
+        audio_analysis_questions_path="",
+        audio_analysis_metrics=["", "  "],
+    )
+    assert blank.trace_config_path is None
+    assert blank.audio_analysis_questions_path is None
+    assert blank.audio_analysis_metrics is None
+
+    with pytest.raises(TypeError, match="trace_config_path"):
+        _naturalness_evals(trace_config_path=123)
+    with pytest.raises(TypeError, match="audio_analysis_questions_path"):
+        _naturalness_evals(audio_analysis_questions_path=b"/tmp/q.json")
+    with pytest.raises(TypeError, match="audio_analysis_metrics"):
+        _naturalness_evals(audio_analysis_metrics="agent_cutoff")
+    with pytest.raises(TypeError, match="audio_analysis_metrics"):
+        _naturalness_evals(audio_analysis_metrics=b"agent_cutoff")
+    with pytest.raises(TypeError, match="audio_analysis_metrics"):
+        _naturalness_evals(audio_analysis_metrics=["agent_cutoff", 99])
+
+
+def test_resolve_agent_audio_skips_empty_local_wavs(tmp_path: Path) -> None:
+    empty_wav = _write_test_wav(tmp_path / "turn_0.wav", 0)
+    valid_wav = _write_test_wav(tmp_path / "turn_1.wav", 320)
+
+    evals = _naturalness_evals()
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(empty_wav), 1: str(valid_wav)}
+
+    with patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces:
+        mock_traces.return_value.get_agent_audio_uris.return_value = {}
+        paths = evals._resolve_agent_audio(
+            conv, "sess-1", None, NaturalnessConfig()
+        )
+
+    assert paths == {1: str(valid_wav)}
+
+
+def test_resolve_agent_audio_falls_back_when_gcs_has_only_empty_wavs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    valid_wav = _write_test_wav(tmp_path / "turn_0.wav", 320)
+    trace_yaml = tmp_path / "trace.yaml"
+    trace_yaml.write_text("audio:\n  bucket_override: gs://cymbal-bucket\n")
+
+    evals = _naturalness_evals(trace_config_path=trace_yaml)
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(valid_wav)}
+
+    marker = SimpleNamespace(
+        name="evaluations/sess-empty/METADATA.json", size=120
+    )
+    empty_gcs_wav = SimpleNamespace(
+        name="evaluations/sess-empty/agent-turn-1.wav", size=44
+    )
+    mock_storage = MagicMock()
+
+    def _list_blobs(
+        _bucket: str, prefix: str = "", max_results: int = 5000
+    ) -> list[typing.Any]:
+        if prefix == "evaluations/sess-empty/":
+            return [marker] if max_results == 1 else [marker, empty_gcs_wav]
+        return []
+
+    mock_storage.list_blobs.side_effect = _list_blobs
+    monkeypatch.setattr(
+        "cxas_scrapi.utils.gcs_utils.storage.Client",
+        MagicMock(return_value=mock_storage),
+    )
+    monkeypatch.setattr(
+        "cxas_scrapi.core.traces.ConversationHistory", MagicMock()
+    )
+
+    paths = evals._resolve_agent_audio(
+        conv, "sess-empty", None, NaturalnessConfig(audio_source="auto")
+    )
+
+    assert paths == {0: str(valid_wav)}
+
+
+def test_evaluate_audio_analysis_forwards_custom_config_and_reuses_traces(
+    tmp_path: Path,
+) -> None:
+    trace_yaml = tmp_path / "trace.yaml"
+    questions_json = tmp_path / "questions.json"
+    evals = _naturalness_evals(
+        trace_config_path=trace_yaml,
+        audio_analysis_questions_path=questions_json,
+        audio_analysis_metrics=["agent_cutoff", "cymbal_tone"],
+    )
+    conv = MagicMock()
+    conv.agent_audio_paths = {}
+
+    with patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces_cls:
+        mock_traces = mock_traces_cls.return_value
+        mock_traces.analyze_audio.return_value = {
+            "agent_cutoff": {
+                "result": "PASS",
+                "justification": "ok",
+                "files_analyzed": ["gs://b/agent-turn-1.wav"],
+            },
+            "cymbal_tone": {
+                "result": "PASS",
+                "justification": "warm",
+                "files_analyzed": ["gs://b/agent-turn-1.wav"],
+            },
+        }
+        mock_traces.measure_audio.return_value = {"error": "no audio"}
+
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-1",
+            modality="audio",
+        )
+
+    mock_traces_cls.assert_called_once_with(
+        app_name=evals.app_name,
+        creds=evals.creds,
+        trace_config_path=str(trace_yaml),
+    )
+    mock_traces.analyze_audio.assert_called_once_with(
+        "sess-1",
+        metrics=["agent_cutoff", "cymbal_tone"],
+        questions_path=str(questions_json),
+    )
+    mock_traces.measure_audio.assert_called_once_with("sess-1")
+    assert conv.audio_analysis_result["cymbal_tone"]["result"] == "PASS"
+
+
+def test_evaluate_audio_analysis_merges_skipped_gcs_checks_from_local_wavs(
+    tmp_path: Path,
+) -> None:
+    empty_wav = _write_test_wav(tmp_path / "turn_0.wav", 0)
+    valid_wav = _write_test_wav(tmp_path / "turn_1.wav", 320)
+
+    evals = _naturalness_evals(
+        audio_analysis_metrics=["no_long_pauses", "agent_cutoff"]
+    )
+    evals.genai_client.generate_with_parts.return_value = (
+        "PASS - no abrupt cutoff"
+    )
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(empty_wav), 1: str(valid_wav)}
+
+    with patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces_cls:
+        mock_traces = mock_traces_cls.return_value
+        mock_traces.analyze_audio.return_value = {
+            "no_long_pauses": {
+                "result": "PASS",
+                "justification": "smooth",
+                "files_analyzed": ["gs://b/full-session.wav"],
+            },
+            "agent_cutoff": {
+                "result": "SKIP",
+                "justification": "No audio files matched this analysis filter.",
+                "files_analyzed": [],
+            },
+        }
+        mock_traces.measure_audio.return_value = {"error": "no audio"}
+
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-partial",
+            modality="audio",
+        )
+
+    assert conv.audio_analysis_result["no_long_pauses"]["result"] == "PASS"
+    assert conv.audio_analysis_result["agent_cutoff"]["result"] == "PASS"
+    assert conv.audio_analysis_result["agent_cutoff"]["files_analyzed"] == [
+        "turn_1.wav"
+    ]
+    evals.genai_client.generate_with_parts.assert_called_once()
+
+
+def test_evaluate_audio_analysis_does_not_read_local_wavs_when_no_skipped_eligible(
+    tmp_path: Path,
+) -> None:
+    evals = _naturalness_evals()
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(tmp_path / "turn_0.wav")}
+
+    with (
+        patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces_cls,
+        patch(
+            "cxas_scrapi.evals.simulation_evals._load_local_audio_parts"
+        ) as mock_load,
+    ):
+        mock_traces = mock_traces_cls.return_value
+        mock_traces.analyze_audio.return_value = {
+            "agent_cutoff": {
+                "result": "PASS",
+                "justification": "ok",
+                "files_analyzed": ["gs://b/agent-turn-1.wav"],
+            },
+            "no_long_pauses": {
+                "result": "SKIP",
+                "justification": "No audio files matched this analysis filter.",
+                "files_analyzed": [],
+            },
+        }
+        mock_traces.measure_audio.return_value = {"error": "no audio"}
+
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-ineligible",
+            modality="audio",
+        )
+
+    mock_load.assert_not_called()
+    assert conv.audio_analysis_result["no_long_pauses"]["result"] == "SKIP"
+
+
+def test_evaluate_audio_analysis_full_local_fallback_uses_custom_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    q_file = cfg_dir / "custom_questions.json"
+    q_file.write_text(
+        json.dumps(
+            {
+                "qaScorecard": {"displayName": "Cymbal Custom"},
+                "qaQuestions": [
+                    {
+                        "abbreviation": "cymbal_warmth",
+                        "questionBody": "Did the Cymbal agent sound warm?",
+                        "fileFilter": "agent-turn",
+                    }
+                ],
+            }
+        )
+    )
+    trace_yaml = cfg_dir / "trace.yaml"
+    trace_yaml.write_text(
+        "audio:\n"
+        "  questions_file: custom_questions.json\n"
+        "gemini:\n"
+        "  model: gemini-2.5-pro\n"
+        "  thinking_level: high\n"
+    )
+    empty_wav = _write_test_wav(tmp_path / "turn_0.wav", 0)
+    valid_wav = _write_test_wav(tmp_path / "turn_1.wav", 320)
+
+    evals = _naturalness_evals(
+        trace_config_path=trace_yaml,
+        audio_analysis_metrics=["cymbal_warmth", "no_long_pauses"],
+    )
+    evals.genai_client.generate_with_parts.return_value = (
+        "PASS - warm voice delivery"
+    )
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(empty_wav), 1: str(valid_wav)}
+
+    monkeypatch.setattr(
+        "cxas_scrapi.core.traces.ConversationHistory", MagicMock()
+    )
+    with (
+        patch(
+            "cxas_scrapi.core.traces.Traces.analyze_audio",
+            side_effect=RuntimeError("GCS unavailable"),
+        ),
+        patch(
+            "cxas_scrapi.core.traces.Traces.measure_audio",
+            return_value={"error": "no audio"},
+        ),
+        patch(
+            "cxas_scrapi.evals.simulation_evals.measure_call",
+            side_effect=ImportError("optional"),
+        ),
+    ):
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-fallback",
+            modality="audio",
+        )
+
+    assert conv.audio_analysis_result["cymbal_warmth"]["result"] == "PASS"
+    assert conv.audio_analysis_result["cymbal_warmth"]["files_analyzed"] == [
+        "turn_1.wav"
+    ]
+    assert conv.audio_analysis_result["no_long_pauses"]["result"] == "SKIP"
+
+    call_kwargs = evals.genai_client.generate_with_parts.call_args.kwargs
+    assert call_kwargs["model_name"] == "gemini-2.5-pro"
+    assert call_kwargs["thinking_level"] == "high"
+    assert len(call_kwargs["parts"]) == 2
+    assert "Cymbal agent sound warm" in call_kwargs["parts"][-1]
+
+
+def test_evaluate_audio_analysis_local_metrics_turn_mapping_and_agent_text(
+    tmp_path: Path,
+) -> None:
+    empty_wav = _write_test_wav(tmp_path / "capture_0.wav", 0)
+    valid_wav = _write_test_wav(tmp_path / "capture_1.wav", 320)
+
+    evals = _naturalness_evals()
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(empty_wav), 1: str(valid_wav)}
+    detailed_trace = [
+        "User: Hello",
+        "Agent Text: Welcome to Cymbal support.",
+        "User: Check my order",
+        "Agent Text: Your order arrives tomorrow.",
+    ]
+
+    with (
+        patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces_cls,
+        patch(
+            "cxas_scrapi.evals.simulation_evals.measure_call"
+        ) as mock_measure_call,
+        patch(
+            "cxas_scrapi.evals.simulation_evals.try_render_join_steps",
+            return_value=[],
+        ) as mock_joins,
+        patch(
+            "cxas_scrapi.evals.simulation_evals.flag_drift",
+            side_effect=lambda rows: [rows[0]],
+        ),
+    ):
+        mock_traces = mock_traces_cls.return_value
+        mock_traces.analyze_audio.return_value = {"error": "none"}
+        mock_traces.measure_audio.return_value = {"error": "none"}
+        mock_measure_call.return_value = (
+            {"n_turns": 1},
+            [
+                {
+                    "path": str(valid_wav),
+                    "turn": 0,
+                    "dur_s": 1.8,
+                    "lufs": -18.0,
+                    "f0_median_hz": 200.0,
+                    "artic_rate": 4.2,
+                    "n_syl": 8,
+                    "seams": [],
+                }
+            ],
+        )
+
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=detailed_trace,
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-drift",
+            modality="audio",
+        )
+
+    mock_measure_call.assert_called_once_with([str(valid_wav)])
+    assert conv.audio_metrics_result["call"]["conversation_id"] == "sess-drift"
+    assert conv.audio_metrics_result["turns"][0]["turn"] == 2
+    assert len(conv.audio_drift_result["rows"]) == 1
+    row = conv.audio_drift_result["rows"][0]
+    assert row["turn"] == 2
+    assert row["agent_text"] == "Your order arrives tomorrow."
+    mock_joins.assert_called_once_with(
+        str(valid_wav), ["Your order arrives tomorrow."]
+    )
+    assert len(conv.audio_drift_result["flagged"]) == 1

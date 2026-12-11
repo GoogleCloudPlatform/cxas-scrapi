@@ -736,12 +736,16 @@ For audio and voice simulations, `SimulationEvals` can perform comprehensive per
 sim_evals = SimulationEvals(
     app_name="projects/my-project/locations/us/apps/my-app",
     audio_analysis=True,  # Opt-in comprehensive audio evaluation
+    trace_config_path="configs/trace.yaml",  # Optional trace.yaml (custom metrics, model, questions_file)
+    audio_analysis_questions_path="configs/audio_questions.json",  # Optional custom scorecard template
+    audio_analysis_metrics=["agent_voice_consistency", "custom_clarity"],  # Optional subset of checks
 )
 ```
 
 When `audio_analysis=True`:
 - **Naturalness Grading**: Evaluates the 5-point naturalness rubric across all conversation runs.
-- **Multimodal Audio Checks**: Evaluates 5 Gemini perceptual checks (voice consistency, no long pauses, agent having trouble, agent looping, agent cutoff) directly on agent speech audio.
+- **Multimodal Audio Checks**: Evaluates built-in Gemini perceptual checks (voice consistency, no long pauses, agent having trouble, agent looping, agent cutoff) plus any custom questions supplied via `trace_config_path` or `audio_analysis_questions_path` (scoped by `audio_analysis_metrics` if provided). Relative `audio.questions_file` paths in `trace.yaml` resolve against the `trace.yaml` directory. If GCS audio is unavailable or individual GCS checks return `SKIP`, eligible agent-turn checks automatically fall back to non-empty locally captured WAVs.
+- **Empty-WAV Filtering**: Empty or header-only (`<= 44`-byte / zero-frame) WAV files are automatically excluded from both GCS listings and local audio captures before sending audio to Gemini or DSP analyzers.
 - **Signal-Level Acoustic Consistency**: Calculates ITU-R BS.1770 integrated loudness (LUFS), articulation rate, and median pitch (F0 in Hz and semitones).
 - **Voice Drift & Seam Detection**: Detects cross-turn timbre and pitch seams, abrupt loudness steps, audio truncation, and cached-versus-fresh TTS boundaries.
 
