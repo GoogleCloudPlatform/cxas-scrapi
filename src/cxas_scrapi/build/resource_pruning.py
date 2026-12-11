@@ -40,7 +40,7 @@ from cxas_scrapi.build.template_engine import (
 )
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import (
-    is_openapi_schema_file,
+    is_flat_openapi_schema,
     iter_category_manifests,
 )
 from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS
@@ -192,7 +192,7 @@ def iter_resource_entries(
             col_dir.parent, col_dir.name
         )
         # Flat OpenAPI schemas are referenced files, not resources.
-        if not (cfg.parent == col_dir and is_openapi_schema_file(cfg))
+        if not is_flat_openapi_schema(cfg, col_dir)
     )
     if not unique_stems:
         return entries

@@ -13,7 +13,9 @@
 # limitations under the License.
 
 
-"""CXAS Agent Linter — framework, configuration, discovery, and runner.
+"""CXAS Agent Linter — framework, configuration, and runner.
+
+File discovery lives in :mod:`cxas_scrapi.utils.lint_discovery`.
 
 Rule-based linting engine for validating CXAS agent apps against best
 practices and structural requirements.  Inspired by pylint/ruff: rules
@@ -25,7 +27,7 @@ Configuration lives in ``cxaslint.yaml``.
 
 import fnmatch
 import json
-import re
+import sys
 import typing
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -34,6 +36,47 @@ from enum import Enum
 from pathlib import Path
 
 import yaml
+
+from cxas_scrapi.utils.feature_flags import is_profiles_enabled
+from cxas_scrapi.utils.lint_context import (
+    RESOURCE_CATEGORIES,
+    LintContext,
+    ToolsetResolution,
+    ToolsetValidationBehavior,
+    as_list,
+    build_agent_graph,
+    collect_known_tool_names,
+    configured_model,
+    dir_name_to_display,
+    extract_variable_schema,
+    get_toolset_tools,
+    scan_category_manifests,
+)
+from cxas_scrapi.utils.lint_discovery import Discovery
+from cxas_scrapi.utils.yaml_utils import load_config_dict
+
+__all__ = [
+    "SINGLE_RESOURCE_RULES",
+    "Discovery",
+    "LintConfig",
+    "LintContext",
+    "LintReport",
+    "LintResult",
+    "Rule",
+    "RuleRegistry",
+    "Severity",
+    "ToolsetResolution",
+    "ToolsetValidationBehavior",
+    "as_list",
+    "build_context",
+    "build_registry",
+    "get_registered_rules",
+    "get_toolset_tools",
+    "reset_registry",
+    "rule",
+    "run_rules",
+]
+
 
 # ── Severity ─────────────────────────────────────────────────────────────
 
@@ -50,22 +93,6 @@ class Severity(Enum):
         if isinstance(s, bool):
             return cls.OFF if not s else cls.ERROR
         return cls(str(s).lower())
-
-
-# ── Toolset Resolution ────────────────────────────────────────────────────
-
-
-class ToolsetValidationBehavior(Enum):
-    STRICT = "strict"  # Enforce strict operation-level checks (OpenAPI)
-    BYPASS = "bypass"  # Bypass operation-level checks (MCP/Connector)
-
-
-@dataclass
-class ToolsetResolution:
-    """Structured result of resolving a toolset offline."""
-
-    behavior: ToolsetValidationBehavior
-    tools: list[str] = field(default_factory=list)
 
 
 # ── Lint Result ──────────────────────────────────────────────────────────
@@ -145,8 +172,6 @@ class LintReport:
         self, json_output: bool = False, show_fixes: bool = False
     ) -> None:
         """Print results and exit with code 1 if errors, 0 otherwise."""
-        import sys  # noqa: PLC0415
-
         if json_output:
             print(self.to_json())
         else:
@@ -191,6 +216,7 @@ class Rule(ABC):
     category: str = ""
     target: str = ""
     models: list[str] | None = None
+    experimental: bool = False
 
     def is_applicable_for_model(self, model: str | None) -> bool:
         """Check if this rule is applicable for the given model.
@@ -295,55 +321,6 @@ def reset_registry() -> None:
     _REGISTERED_IDS.clear()
 
 
-# ── Lint Context ─────────────────────────────────────────────────────────
-
-
-@dataclass
-class LintContext:
-    """Shared context passed to rules for cross-referencing."""
-
-    project_root: Path
-    app_dir: Path
-    evals_dir: Path
-    model: str | None = None
-    agent_models: dict[str, str] = field(default_factory=dict)
-    all_agent_names: set = field(default_factory=set)
-    all_agent_display_names: set = field(default_factory=set)
-    all_tool_names: set = field(default_factory=set)
-    all_tool_dirs: dict = field(default_factory=dict)
-    platform_tools: set = field(
-        default_factory=lambda: {"end_session", "customize_response"}
-    )
-    options: dict = field(default_factory=dict)
-    bypass_tool_prefixes: set = field(default_factory=set)
-    app_root: Path | None = None
-    env_file: Path | None = None
-    agent_to_parents: dict[str, set[str]] = field(
-        default_factory=lambda: defaultdict(set)
-    )
-
-    @property
-    def all_known_tools(self) -> set:
-        return self.all_tool_names | self.platform_tools
-
-    def get_model_for_agent(self, agent_name: str) -> str | None:
-        """Get agent-configured model (or fallback to app-level model)."""
-        return self.agent_models.get(agent_name, self.model)
-
-    def get_model_for_file(self, file_path: Path) -> str | None:
-        """Resolve the effective model for a specific file."""
-        if self.app_root:
-            try:
-                rel = file_path.resolve().relative_to(self.app_root.resolve())
-                parts = rel.parts
-                if len(parts) >= 2 and parts[0] == "agents":
-                    agent_name = parts[1]
-                    return self.get_model_for_agent(agent_name)
-            except ValueError:
-                pass
-        return self.model
-
-
 # ── Rule Registry ────────────────────────────────────────────────────────
 
 
@@ -407,6 +384,8 @@ class RuleRegistry:
             rules = [r for r in self.all_rules() if r.models]
         else:
             rules = self.all_rules()
+        if not is_profiles_enabled():
+            rules = [r for r in rules if not r.experimental]
 
         for r in rules:
             if r.category != current_cat:
@@ -464,11 +443,10 @@ class LintConfig:
 
         return config
 
-    def get_severity(self, rule_obj: Rule, file_path: str = "") -> Severity:
-        """Get the effective severity for a rule.
-
-        Considers per-file overrides.
-        """
+    def get_severity_override(
+        self, rule_obj: Rule, file_path: str = ""
+    ) -> Severity | None:
+        """Return an explicit configured severity override, or None."""
         for pattern, overrides in self.per_file.items():
             if fnmatch.fnmatch(file_path, pattern):  # noqa: SIM102
                 if rule_obj.id in overrides:
@@ -476,6 +454,17 @@ class LintConfig:
 
         if rule_obj.id in self.rules:
             return self.rules[rule_obj.id]
+
+        return None
+
+    def get_severity(self, rule_obj: Rule, file_path: str = "") -> Severity:
+        """Get the effective severity for a rule.
+
+        Considers per-file overrides.
+        """
+        override = self.get_severity_override(rule_obj, file_path)
+        if override is not None:
+            return override
 
         return rule_obj.default_severity
 
@@ -486,259 +475,6 @@ class LintConfig:
     def get_options(self, rule_id: str) -> dict:
         """Get rule-specific options."""
         return self.options.get(rule_id, {})
-
-
-# ── Discovery ────────────────────────────────────────────────────────────
-
-
-class Discovery:
-    """Discovers agents, tools, callbacks, evals, and configs.
-
-    Scans an app directory for all resources.
-    """
-
-    def __init__(
-        self,
-        app_dir: Path,
-        evals_dir: Path,
-        limit_agents: set[str] | None = None,
-        limit_tools: set[str] | None = None,
-    ) -> None:
-        self.app_dir = app_dir
-        self.evals_dir = evals_dir
-        self.limit_agents = limit_agents
-        self.limit_tools = limit_tools
-        self.app_root = self._find_app_root()
-
-    def _find_app_root(self) -> Path | None:
-        """Find the actual app root directory.
-
-        Handles two layouts:
-        - Direct: ``app_dir`` itself contains ``app.json``/``app.yaml``
-        - Nested: ``app_dir/<name>/`` contains the app (gecx-skills convention)
-        """
-        if not self.app_dir.exists():
-            return None
-        if (self.app_dir / "app.json").exists() or (
-            self.app_dir / "app.yaml"
-        ).exists():
-            return self.app_dir
-        for d in self.app_dir.iterdir():
-            if d.is_dir() and not d.name.startswith("."):  # noqa: SIM102
-                if (d / "app.json").exists() or (d / "app.yaml").exists():
-                    return d
-        return None
-
-    def discover_global_instruction(self) -> Path | None:
-        """Return path to ``global_instruction.txt`` if it exists."""
-        if not self.app_root:
-            return None
-        p = self.app_root / "global_instruction.txt"
-        return p if p.exists() else None
-
-    def discover_agents(self) -> dict[str, Path]:
-        """Return ``{dir_name: instruction_or_config_path}`` for all agents."""
-        if not self.app_root:
-            return {}
-        agents_dir = self.app_root / "agents"
-        if not agents_dir.exists():
-            return {}
-        result = {}
-        for d in sorted(agents_dir.iterdir()):
-            if d.is_dir():
-                if (
-                    self.limit_agents is not None
-                    and d.name not in self.limit_agents
-                ):
-                    continue
-                inst = d / "instruction.txt"
-                if inst.exists():
-                    result[d.name] = inst
-                else:
-                    json_file = d / f"{d.name}.json"
-                    if json_file.exists():
-                        result[d.name] = json_file
-        return result
-
-    def discover_tools(self) -> dict[str, Path]:
-        """Return ``{tool_name: code_path}`` for all tools."""
-        if not self.app_root:
-            return {}
-        tools_dir = self.app_root / "tools"
-        if not tools_dir.exists():
-            return {}
-        result = {}
-        for d in sorted(tools_dir.iterdir()):
-            if d.is_dir():
-                if (
-                    self.limit_tools is not None
-                    and d.name not in self.limit_tools
-                ):
-                    continue
-                code = d / "python_function" / "python_code.py"
-                if code.exists():
-                    result[d.name] = code
-                else:
-                    json_files = list(d.glob("*.json"))
-                    if json_files:
-                        result[d.name] = json_files[0]
-        return result
-
-    def discover_callbacks(self) -> list[tuple[str, str, str, Path]]:
-        """Return ``[(agent_name, cb_type, cb_name, code_path), ...]``."""
-        if not self.app_root:
-            return []
-        agents_dir = self.app_root / "agents"
-        if not agents_dir.exists():
-            return []
-        result = []
-        seen_paths: set[Path] = set()
-        cb_types = [
-            "before_model_callbacks",
-            "after_model_callbacks",
-            "before_agent_callbacks",
-            "after_agent_callbacks",
-            "before_tool_callbacks",
-            "after_tool_callbacks",
-        ]
-        for agent_dir in sorted(agents_dir.iterdir()):
-            if not agent_dir.is_dir():
-                continue
-            if (
-                self.limit_agents is not None
-                and agent_dir.name not in self.limit_agents
-            ):
-                continue
-            for cb_type in cb_types:
-                cb_dir = agent_dir / cb_type
-                if not cb_dir.exists():
-                    continue
-                for cb in sorted(cb_dir.iterdir()):
-                    code = cb / "python_code.py"
-                    if code.exists() and code not in seen_paths:
-                        seen_paths.add(code)
-                        result.append((agent_dir.name, cb_type, cb.name, code))
-            for d in sorted(agent_dir.iterdir()):
-                if not d.is_dir():
-                    continue
-                for cb_type in cb_types:
-                    if d.name.startswith(f"{cb_type}_"):
-                        code = d / "python_code.py"
-                        if code.exists() and code not in seen_paths:
-                            seen_paths.add(code)
-                            result.append(
-                                (agent_dir.name, cb_type, d.name, code)
-                            )
-                        break
-        return result
-
-    def discover_evals(self) -> dict[str, Path]:
-        """Return ``{filename: path}`` for all eval YAMLs."""
-        result = {}
-        if not self.evals_dir.exists():
-            return result
-        for yaml_path in sorted(self.evals_dir.rglob("*.yaml")):
-            rel = str(yaml_path.relative_to(self.evals_dir))
-            result[rel] = yaml_path
-        return result
-
-    def discover_app_config(self) -> Path | None:
-        """Return path to ``app.json`` or ``app.yaml``."""
-        if not self.app_root:
-            return None
-        for name in ("app.json", "app.yaml"):
-            p = self.app_root / name
-            if p.exists():
-                return p
-        return None
-
-    def discover_app_model(self) -> str | None:
-        """Return model specified in app config under ``modelSettings``."""
-        app_cfg = self.discover_app_config()
-        if not app_cfg or not app_cfg.exists():
-            return None
-        try:
-            content = app_cfg.read_text()
-            if app_cfg.suffix == ".json":
-                data = json.loads(content)
-            else:
-                data = yaml.safe_load(content) or {}
-            model_settings = (
-                data.get("modelSettings") or data.get("model_settings") or {}
-            )
-            if isinstance(model_settings, dict):
-                return model_settings.get("model")
-        except Exception:
-            pass
-        return None
-
-    def discover_agent_configs(self) -> dict[str, Path]:
-        """Return ``{agent_name: json_path}`` for all agent configs."""
-        if not self.app_root:
-            return {}
-        agents_dir = self.app_root / "agents"
-        if not agents_dir.exists():
-            return {}
-        result = {}
-        for d in sorted(agents_dir.iterdir()):
-            if d.is_dir():
-                if (
-                    self.limit_agents is not None
-                    and d.name not in self.limit_agents
-                ):
-                    continue
-                json_file = d / f"{d.name}.json"
-                if json_file.exists():
-                    result[d.name] = json_file
-        return result
-
-    def discover_agent_models(self) -> dict[str, str]:
-        """Return ``{agent_name: model}`` for agents with ``modelSettings``."""
-        configs = self.discover_agent_configs()
-        result = {}
-        for name, path in configs.items():
-            try:
-                data = json.loads(path.read_text())
-                model_settings = (
-                    data.get("modelSettings")
-                    or data.get("model_settings")
-                    or {}
-                )
-                if isinstance(model_settings, dict) and model_settings.get(
-                    "model"
-                ):
-                    result[name] = model_settings["model"]
-            except Exception:
-                pass
-        return result
-
-    def _discover_resource_dirs(self, subdir: str) -> dict[str, Path]:
-        """Return ``{name: dir_path}`` for subdirs.
-
-        Scans ``app_root/<subdir>/``.
-        """
-        if not self.app_root:
-            return {}
-        parent = self.app_root / subdir
-        if not parent.exists():
-            return {}
-        return {d.name: d for d in sorted(parent.iterdir()) if d.is_dir()}
-
-    def discover_toolsets(self) -> dict[str, Path]:
-        return self._discover_resource_dirs("toolsets")
-
-    def discover_guardrails(self) -> dict[str, Path]:
-        return self._discover_resource_dirs("guardrails")
-
-    def discover_evaluations(self) -> dict[str, Path]:
-        return self._discover_resource_dirs("evaluations")
-
-    def discover_evaluation_expectations(self) -> dict[str, Path]:
-        return self._discover_resource_dirs("evaluation_expectations")
-
-    def dir_name_to_display(self, dir_name: str) -> str:
-        """Convert directory name to display name."""
-        return dir_name.replace("_", " ")
 
 
 # Maps CLI per-resource flags to their schema rule IDs.
@@ -770,80 +506,6 @@ def build_registry() -> RuleRegistry:
     return registry
 
 
-def get_toolset_tools(
-    app_root: Path,
-    toolset_name: str,
-    allowed_tool_ids: list[str] | None = None,
-) -> ToolsetResolution:
-    """Parses toolset config and resolves its validation behavior and tools.
-
-    Returns a ToolsetResolution object.
-    """
-    # If allowed_tool_ids is explicitly empty, it means NO tools are assigned.
-    # We enforce STRICT validation with an empty tools list (no tools allowed).
-    if allowed_tool_ids is not None and not allowed_tool_ids:
-        return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
-
-    toolset_dir = app_root / "toolsets" / toolset_name
-    json_file = toolset_dir / f"{toolset_name}.json"
-    if not json_file.exists():
-        return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
-
-    try:
-        config = json.loads(json_file.read_text())
-    except Exception:
-        return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
-
-    # Handle OpenAPI toolset strictly
-    if "openApiToolset" in config or "open_api_toolset" in config:
-        schema_file = toolset_dir / "open_api_toolset" / "open_api_schema.yaml"
-        if not schema_file.exists():
-            return ToolsetResolution(behavior=ToolsetValidationBehavior.STRICT)
-
-        http_methods = {
-            "get",
-            "post",
-            "put",
-            "delete",
-            "patch",
-            "options",
-            "head",
-            "trace",
-        }
-        tools = []
-        try:
-            schema = yaml.safe_load(schema_file.read_text()) or {}
-            for path_str, methods in (schema.get("paths") or {}).items():
-                if not isinstance(methods, dict):
-                    continue
-                for method_name, details in methods.items():
-                    if not isinstance(details, dict):
-                        continue
-                    op_id = details.get("operationId")
-                    if not op_id and str(method_name).lower() in http_methods:
-                        sanitized = re.sub(
-                            r"[^A-Za-z0-9_]",
-                            "_",
-                            str(path_str).strip("/"),
-                        )
-                        op_id = f"{str(method_name).upper()}_{sanitized}"
-                    if op_id:
-                        if allowed_tool_ids and op_id not in allowed_tool_ids:
-                            continue
-                        tools.append(f"{toolset_name}_{op_id}")
-        except Exception:
-            pass
-        return ToolsetResolution(
-            behavior=ToolsetValidationBehavior.STRICT, tools=tools
-        )
-
-    # Default for all other toolsets (MCP, Connector, etc.)
-    # where tools cannot be resolved offline.
-    # We return BYPASS to signal that this prefix should bypass
-    # strict operation checks.
-    return ToolsetResolution(behavior=ToolsetValidationBehavior.BYPASS)
-
-
 def build_context(
     project_root: Path,
     config: LintConfig,
@@ -855,49 +517,38 @@ def build_context(
     agents = discovery.discover_agents()
     tools = discovery.discover_tools()
     toolsets = discovery.discover_toolsets()
-
-    all_tool_names = set(tools.keys())
-    bypass_tool_prefixes = set()
     app_root = discovery.app_root
 
-    if app_root:
-        for ts_name in toolsets:
-            res = get_toolset_tools(app_root, ts_name)
-            if res.behavior == ToolsetValidationBehavior.BYPASS:
-                # MCP/Connector toolset -> bypass validation of operation suffix
-                bypass_tool_prefixes.add(f"{ts_name}_")
-            elif res.tools:
-                all_tool_names.update(res.tools)
-
-    # Discover agent configs to build parent-child map
-    agent_configs = discovery.discover_agent_configs()
-    display_to_agent = {
-        discovery.dir_name_to_display(name): name for name in agents
-    }
-    agent_to_parents = defaultdict(set)
-
-    for parent_name, config_path in agent_configs.items():
-        try:
-            content = config_path.read_text()
-            agent_config = json.loads(content)
-            child_agents = agent_config.get("childAgents", [])
-            for child_ref in child_agents:
-                # Resolve child_ref to agent_name
-                child_name = None
-                if child_ref in agents:
-                    child_name = child_ref
-                elif child_ref in display_to_agent:
-                    child_name = display_to_agent[child_ref]
-
-                if child_name:
-                    agent_to_parents[child_name].add(parent_name)
-        except Exception:  # pylint: disable=broad-except
-            pass
-
-    resolved_model = (
-        model_override or config.model or discovery.discover_app_model()
+    # Pre-populate parsed app config and category manifests once per lint run
+    app_cfg_path = discovery.discover_app_config()
+    parsed_app_cfg = (
+        (load_config_dict(app_cfg_path) or {})
+        if app_cfg_path is not None
+        else {}
     )
-    agent_models = discovery.discover_agent_models()
+    resource_manifests = (
+        {
+            cat: scan_category_manifests(app_root, cat)
+            for cat in RESOURCE_CATEGORIES
+        }
+        if app_root is not None
+        else {}
+    )
+
+    all_tool_names, bypass_tool_prefixes = collect_known_tool_names(
+        tools,
+        resource_manifests.get("tools", {}),
+        toolsets,
+        app_root,
+        discovery.limit_tools,
+    )
+
+    agent_to_parents, agent_models = build_agent_graph(
+        agents, resource_manifests.get("agents", {}), discovery.limit_agents
+    )
+    resolved_model = (
+        model_override or config.model or configured_model(parsed_app_cfg)
+    )
 
     return LintContext(
         project_root=project_root,
@@ -906,9 +557,7 @@ def build_context(
         model=resolved_model,
         agent_models=agent_models,
         all_agent_names=set(agents.keys()),
-        all_agent_display_names={
-            discovery.dir_name_to_display(name) for name in agents
-        },
+        all_agent_display_names={dir_name_to_display(name) for name in agents},
         all_tool_names=all_tool_names,
         all_tool_dirs={name: path.parent for name, path in tools.items()},
         options=config.options,
@@ -916,7 +565,135 @@ def build_context(
         app_root=app_root,
         env_file=env_file,
         agent_to_parents=agent_to_parents,
+        app_config=parsed_app_cfg,
+        variable_schema=extract_variable_schema(parsed_app_cfg),
+        resource_manifests=resource_manifests,
     )
+
+
+def _instruction_files(discovery: Discovery) -> dict[str, Path]:
+    files = {
+        k: v
+        for k, v in discovery.discover_agents().items()
+        if v.name == "instruction.txt"
+    }
+    global_inst = discovery.discover_global_instruction()
+    if global_inst:
+        files["global_instruction"] = global_inst
+    return files
+
+
+def _callback_files(discovery: Discovery) -> dict[str, Path]:
+    return {
+        f"{agent}_{cb_type}_{cb_name}": code_path
+        for agent, cb_type, cb_name, code_path in (
+            discovery.discover_callbacks()
+        )
+    }
+
+
+def _config_files(discovery: Discovery) -> dict[str, Path]:
+    files: dict[str, Path] = {}
+    app_cfg = discovery.discover_app_config()
+    if app_cfg:
+        files["app"] = app_cfg
+    files.update(discovery.discover_agent_configs())
+    return files
+
+
+def _should_run(
+    rule_obj: Rule,
+    categories: list[str] | None,
+    specific_rules: set[str] | None,
+    model_only: bool,
+) -> bool:
+    if rule_obj.experimental and not is_profiles_enabled():
+        return False
+    if specific_rules and rule_obj.id not in specific_rules:
+        return False
+    if model_only and not rule_obj.models:
+        return False
+    return not (categories and rule_obj.category not in categories)
+
+
+@dataclass(frozen=True)
+class _RuleRunner:
+    """Applies rules to files, honouring ignores and severity overrides."""
+
+    config: LintConfig
+    context: LintContext
+    report: LintReport
+
+    def lint_files(self, rules: list[Rule], files: dict[str, Path]) -> None:
+        """Apply ``rules`` to discovered files/directories (no-op if empty)."""
+        if not rules:
+            return
+        for file_path in files.values():
+            rel = str(file_path.relative_to(self.context.project_root))
+            if self.config.is_ignored(rel):
+                continue
+            content = ""
+            if file_path.is_file():
+                try:
+                    content = file_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+            self._check_file(rules, file_path, rel, content)
+
+    def _check_file(
+        self, rules: list[Rule], file_path: Path, rel: str, content: str
+    ) -> None:
+        file_model = self.context.get_model_for_file(file_path)
+        for rule_obj in rules:
+            if not rule_obj.is_applicable_for_model(file_model):
+                continue
+            override = self.config.get_severity_override(rule_obj, rel)
+            if (override or rule_obj.default_severity) == Severity.OFF:
+                continue
+            for result in rule_obj.check(file_path, content, self.context):
+                if override is not None:
+                    result.severity = override
+                self.report.add(result)
+
+
+def _target_files(discovery: Discovery) -> dict[str, dict[str, Path]]:
+    """Files per ``Rule.target`` for target-dispatched rules."""
+    files: dict[str, dict[str, Path]] = {
+        "app_config": {},
+        "instruction": _instruction_files(discovery),
+        "agent_config": discovery.discover_agent_configs(),
+        "tool_config": discovery.discover_tool_configs(),
+        "toolset_config": discovery.discover_toolsets(),
+        "guardrail_config": discovery.discover_guardrails(),
+        "evaluation_config": discovery.discover_evaluations(),
+        "eval_expectation_config": discovery.discover_evaluation_expectations(),
+    }
+    app_cfg = discovery.discover_app_config()
+    if app_cfg:
+        files["app_config"] = {"app": app_cfg}
+    return files
+
+
+def _lint_targets(
+    target_dispatched: list[Rule], discovery: Discovery, runner: _RuleRunner
+) -> None:
+    """Run target-dispatched rules (structure, schema, ``target``-ed rules)."""
+    files = _target_files(discovery)
+    by_target: dict[str, list[Rule]] = {}
+    for r in target_dispatched:
+        by_target.setdefault(r.target, []).append(r)
+    for target_name, rules in by_target.items():
+        if target_name == "tool_config":
+            # Schema rules validate whole tool dirs; the rest see the configs.
+            runner.lint_files(
+                [r for r in rules if r.category != "schema"], files[target_name]
+            )
+            runner.lint_files(
+                [r for r in rules if r.category == "schema"],
+                discovery.discover_tool_dirs(),
+            )
+        else:
+            runner.lint_files(rules, files.get(target_name, {}))
 
 
 def run_rules(
@@ -930,102 +707,33 @@ def run_rules(
     model_only: bool = False,
 ) -> None:
     """Run lint rules against discovered files."""
+    runner = _RuleRunner(config, context, report)
 
-    def should_run(rule_obj: typing.Any) -> bool:
-        if specific_rules and rule_obj.id not in specific_rules:
-            return False
-        if model_only and not rule_obj.models:
-            return False
-        return not (categories and rule_obj.category not in categories)
-
-    def _get_severity(rule_obj: typing.Any, file_rel: typing.Any) -> typing.Any:
-        sev = config.get_severity(rule_obj, file_rel)
-        return sev if sev != Severity.OFF else None
-
-    def _lint_files(rules: list[Rule], files: dict[str, Path]) -> None:
-        """Apply rules to a set of discovered files or directories."""
-        for _name, file_path in files.items():
-            rel = str(file_path.relative_to(context.project_root))
-            if config.is_ignored(rel):
-                continue
-            file_model = context.get_model_for_file(file_path)
-            content = file_path.read_text() if file_path.is_file() else ""
-            for rule_obj in rules:
-                if not rule_obj.is_applicable_for_model(file_model):
-                    continue
-                sev = _get_severity(rule_obj, rel)
-                if sev is None:
-                    continue
-                for result in rule_obj.check(file_path, content, context):
-                    result.severity = sev
-                    report.add(result)
-
-    def _get_rules(category: str) -> list[Rule]:
-        if categories and category not in categories:
-            return []
+    def get_rules(category: str) -> list[Rule]:
         return [
-            r for r in registry.rules_for_category(category) if should_run(r)
+            r
+            for r in registry.rules_for_category(category)
+            if _should_run(r, categories, specific_rules, model_only)
         ]
 
-    # Instructions — instruction.txt files + global_instruction.txt
-    instruction_files = {
-        k: v
-        for k, v in discovery.discover_agents().items()
-        if v.name == "instruction.txt"
-    }
-    global_inst = discovery.discover_global_instruction()
-    if global_inst:
-        instruction_files["global_instruction"] = global_inst
-    _lint_files(_get_rules("instructions"), instruction_files)
+    # Plain rules run on their category's files; ``target``-ed ones are
+    # deferred to target dispatch below.
+    target_dispatched: list[Rule] = []
+    plain_sources: list[tuple[str, typing.Callable[[], dict[str, Path]]]] = [
+        ("instructions", lambda: _instruction_files(discovery)),
+        ("callbacks", lambda: _callback_files(discovery)),
+        ("tools", discovery.discover_tools),
+        ("evals", discovery.discover_evals),
+        ("config", lambda: _config_files(discovery)),
+    ]
+    for category, files_fn in plain_sources:
+        cat_rules = get_rules(category)
+        target_dispatched.extend(r for r in cat_rules if r.target)
+        plain_rules = [r for r in cat_rules if not r.target]
+        if plain_rules:
+            runner.lint_files(plain_rules, files_fn())
 
-    # Callbacks
-    cb_files = {
-        f"{agent}_{cb_type}_{cb_name}": code_path
-        for agent, cb_type, cb_name, code_path in discovery.discover_callbacks()
-    }
-    _lint_files(_get_rules("callbacks"), cb_files)
-
-    # Tools
-    _lint_files(_get_rules("tools"), discovery.discover_tools())
-
-    # Evals
-    _lint_files(_get_rules("evals"), discovery.discover_evals())
-
-    # Config — app config + agent configs
-    config_rules = _get_rules("config")
-    if config_rules:
-        app_cfg = discovery.discover_app_config()
-        config_files = {}
-        if app_cfg:
-            config_files["app"] = app_cfg
-        config_files.update(discovery.discover_agent_configs())
-        _lint_files(config_rules, config_files)
-
-    # Target-dispatched rules (structure + schema categories)
-    # Rules with a ``target`` property get matched to discovered files.
-    target_dispatched = _get_rules("structure") + _get_rules("schema")
+    target_dispatched.extend(get_rules("structure"))
+    target_dispatched.extend(get_rules("schema"))
     if target_dispatched:
-        target_files = {
-            "app_config": {},
-            "instruction": instruction_files,
-            "agent_config": discovery.discover_agent_configs(),
-            "tool_config": discovery._discover_resource_dirs("tools"),
-            "toolset_config": discovery.discover_toolsets(),
-            "guardrail_config": discovery.discover_guardrails(),
-            "evaluation_config": discovery.discover_evaluations(),
-            "eval_expectation_config": (
-                discovery.discover_evaluation_expectations()
-            ),
-        }
-        app_cfg = discovery.discover_app_config()
-        if app_cfg:
-            target_files["app_config"] = {"app": app_cfg}
-
-        by_target: dict[str, list[Rule]] = {}
-        for r in target_dispatched:
-            by_target.setdefault(r.target, []).append(r)
-
-        for target_name, rules in by_target.items():
-            files = target_files.get(target_name, {})
-            if files:
-                _lint_files(rules, files)
+        _lint_targets(target_dispatched, discovery, runner)
