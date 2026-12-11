@@ -517,6 +517,14 @@ class BidiSessionHandler:
         self.outputs = []
         self.audio_lock = threading.Lock()
         self.current_turn_outputs = []
+        # Incremental speech-duration state tracks list identity, length, and
+        # first element so _update_estimated_duration resets cleanly if a turn
+        # or caller replaces, shrinks, or clears and refills the list in place.
+        self._duration_word_count = 0
+        self._duration_has_top_level_text = False
+        self._duration_outputs_ref: list[Any] | None = None
+        self._duration_seen_len = 0
+        self._duration_first_output: Any = None
         self.current_agent_turn_idx = 0
         self.turn_audio_buffers = {}
         self.max_server_turn_idx = 0
@@ -1434,7 +1442,13 @@ class BidiSessionHandler:
                             self.current_agent_turn_idx
                         ].extend(response.session_output.audio)
 
-                if self.interactive:
+                # Skip estimation on turn_completed: mark_turn_completed() below
+                # switches AgentTurnManager to exact byte-based timing, so
+                # end-of-turn diagnostic_info here would be discarded.
+                if (
+                    self.interactive
+                    and not response.session_output.turn_completed
+                ):
                     self._update_estimated_duration()
 
                 if response.session_output.turn_completed:
@@ -1556,19 +1570,194 @@ class BidiSessionHandler:
         self.agent_turn_manager.is_welcome_turn = turn_idx <= 1
         return False
 
+    @staticmethod
+    def _extract_top_level_text(output: object) -> str | None:
+        """Extracts non-empty top-level agent text without proto wrapper churn.
+
+        Uses the underlying protobuf (`_pb`) for real `SessionOutput` frames so
+        pure-audio PCM chunks skip proto-plus wrapper allocation. Falls back to
+        `dict` and generic attribute access for callers or tests injecting
+        non-proto outputs, matching `ParsedSessionResponse`.
+        """
+        if output is None:
+            return None
+        if type(output) is types.SessionOutput:
+            pb = getattr(output, "_pb", None)
+            if pb is not None:
+                if pb.WhichOneof("output_type") == "text" and pb.text:
+                    return pb.text
+                return None
+        if isinstance(output, dict):
+            text_val = output.get("text")
+            return text_val if isinstance(text_val, str) and text_val else None
+        text_val = getattr(output, "text", None)
+        return text_val if isinstance(text_val, str) and text_val else None
+
+    @staticmethod
+    def _count_diagnostic_agent_words(output: object) -> int:
+        """Counts non-user diagnostic text/transcript words in one output.
+
+        Mirrors `ParsedSessionResponse` fallback extraction without calling
+        `MessageToDict(root_span._pb)` or building full trace structures.
+        """
+        if output is None:
+            return 0
+        if type(output) is types.SessionOutput:
+            pb = getattr(output, "_pb", None)
+            if pb is not None:
+                if not pb.HasField("diagnostic_info"):
+                    return 0
+                word_count = 0
+                for message in pb.diagnostic_info.messages:
+                    if message.role.lower() == "user":
+                        continue
+                    for chunk in message.chunks:
+                        chunk_type = chunk.WhichOneof("data")
+                        if chunk_type == "text" and chunk.text:
+                            word_count += len(chunk.text.split())
+                        elif chunk_type == "transcript" and chunk.transcript:
+                            word_count += len(chunk.transcript.split())
+                return word_count
+
+        if isinstance(output, dict):
+            diag = output.get("diagnostic_info") or output.get("diagnosticInfo")
+        else:
+            diag = getattr(output, "diagnostic_info", None)
+        if not diag:
+            return 0
+
+        messages = (
+            diag.get("messages")
+            if isinstance(diag, dict)
+            else getattr(diag, "messages", None)
+        ) or []
+        word_count = 0
+        for message in messages:
+            role = (
+                message.get("role", "")
+                if isinstance(message, dict)
+                else getattr(message, "role", "")
+            ) or ""
+            if isinstance(role, str) and role.lower() == "user":
+                continue
+            chunks = (
+                message.get("chunks")
+                if isinstance(message, dict)
+                else getattr(message, "chunks", None)
+            ) or []
+            for chunk in chunks:
+                chunk_pb = getattr(chunk, "_pb", None)
+                chunk_type = (
+                    chunk_pb.WhichOneof("data")
+                    if chunk_pb is not None
+                    else None
+                )
+                if not chunk_type:
+                    for attr in (
+                        "text",
+                        "transcript",
+                        "tool_call",
+                        "function_call",
+                        "tool_response",
+                        "function_response",
+                        "agent_transfer",
+                        "payload",
+                    ):
+                        val = (
+                            chunk.get(attr)
+                            if isinstance(chunk, dict)
+                            else getattr(chunk, attr, None)
+                        )
+                        if val is not None:
+                            chunk_type = attr
+                            break
+                if chunk_type in ("text", "transcript"):
+                    text_val = (
+                        chunk.get("text") or chunk.get("transcript")
+                        if isinstance(chunk, dict)
+                        else (
+                            getattr(chunk, "text", None)
+                            or getattr(chunk, "transcript", None)
+                        )
+                    )
+                    if isinstance(text_val, str) and text_val:
+                        word_count += len(text_val.split())
+        return word_count
+
+    def _reset_duration_estimate_state(
+        self,
+        outputs_ref: list[Any] | None = None,
+        first_output: Any = None,
+    ) -> None:
+        self._duration_word_count = 0
+        self._duration_has_top_level_text = False
+        self._duration_outputs_ref = outputs_ref
+        self._duration_seen_len = 0
+        self._duration_first_output = first_output
+
     def _update_estimated_duration(self) -> None:
-        """Updates the estimated speech duration from text received so far."""
-        parsed = ParsedSessionResponse(self.current_turn_outputs)
-        agent_text = parsed.consolidated_agent_text
-        if agent_text:
-            word_count = len(agent_text.split())
-            # Heuristic: 140 WPM (2.33 words/sec) + 1.5s padding
-            estimated_duration = (word_count / 2.33) + 1.5
-            logging.debug(
-                "Calculated text speech duration: %d words -> %.2f seconds",
-                word_count,
-                estimated_duration,
-            )
+        """Updates estimated speech duration incrementally from new outputs.
+
+        Counts agent words in O(1) per single-frame append (O(M) for batch
+        appends) instead of re-parsing the full `current_turn_outputs` list
+        with `ParsedSessionResponse` on every incoming PCM audio chunk.
+        """
+        outputs = self.current_turn_outputs
+        if not isinstance(outputs, list):
+            self._reset_duration_estimate_state()
+            return
+
+        # Slice [:1] rather than indexing [0] so concurrent in-place clears by
+        # external callers or tests cannot raise IndexError.
+        first_slice = outputs[:1]
+        if not first_slice:
+            self._reset_duration_estimate_state(outputs)
+            return
+
+        first_output = first_slice[0]
+        current_len = len(outputs)
+        if (
+            outputs is not self._duration_outputs_ref
+            or current_len < self._duration_seen_len
+            or first_output is not self._duration_first_output
+        ):
+            self._reset_duration_estimate_state(outputs, first_output)
+            start_idx = 0
+        else:
+            start_idx = self._duration_seen_len
+
+        new_outputs = outputs[start_idx:current_len]
+        word_count_changed = False
+        for output in new_outputs:
+            top_text = self._extract_top_level_text(output)
+            if top_text is not None:
+                self._duration_has_top_level_text = True
+                added_words = len(top_text.split())
+                if added_words:
+                    self._duration_word_count += added_words
+                    word_count_changed = True
+                continue
+            if not self._duration_has_top_level_text:
+                added_words = self._count_diagnostic_agent_words(output)
+                if added_words:
+                    self._duration_word_count += added_words
+                    word_count_changed = True
+        # Advance by the exact slice scanned in case outputs shrank mid-call.
+        self._duration_seen_len = start_idx + len(new_outputs)
+
+        if not word_count_changed or self._duration_word_count <= 0:
+            return
+
+        # Heuristic: 140 WPM (2.33 words/sec) + 1.5s padding
+        estimated_duration = (self._duration_word_count / 2.33) + 1.5
+        logging.debug(
+            "Calculated text speech duration: %d words -> %.2f seconds",
+            self._duration_word_count,
+            estimated_duration,
+        )
+        # Receiver thread updates the estimate while the sender thread reads
+        # and resets it under agent_turn_manager.lock.
+        with self.agent_turn_manager.lock:
             self.agent_turn_manager.expected_duration_seconds = (
                 estimated_duration
             )

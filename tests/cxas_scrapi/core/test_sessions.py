@@ -12,19 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
 import json
 import queue
 import sys
 import threading
 import time
 import typing
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 from google.cloud.ces_v1beta import types
 from google.protobuf import json_format
 
+from cxas_scrapi.core.response_parser import ParsedSessionResponse
 from cxas_scrapi.core.sessions import (
     AgentTurnManager,
     BidiInteractiveSession,
@@ -1672,4 +1674,436 @@ def test_prepare_turn_input_preserves_spoken_text_for_tts(
     assert (
         mock_transformer.text_to_speech_bytes.call_args.kwargs["text"]
         == "  hello there  "
+    )
+
+
+def _make_interactive_handler(
+    session_id: str = "s1",
+    response_queue: queue.Queue[typing.Any] | None = None,
+) -> BidiSessionHandler:
+    """Creates a real interactive BidiSessionHandler for duration tests."""
+    return BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": session_id},
+        input_queue=queue.Queue(),
+        response_queue=(
+            response_queue if response_queue is not None else queue.Queue()
+        ),
+    )
+
+
+def test_update_estimated_duration_skips_audio_frames() -> None:
+    """Pure-audio PCM chunks and streamed text accumulate without re-parsing."""
+    handler = _make_interactive_handler()
+    pcm_chunk = b"\x00\x04" * 320
+
+    with (
+        patch(
+            "cxas_scrapi.core.sessions.ParsedSessionResponse",
+            wraps=ParsedSessionResponse,
+        ) as parse_spy,
+        patch.object(
+            handler,
+            "_extract_top_level_text",
+            wraps=handler._extract_top_level_text,
+        ) as extract_spy,
+    ):
+        handler.current_turn_outputs.append(
+            types.SessionOutput(text="Hello how can I help you today")
+        )
+        handler._update_estimated_duration()
+
+        for _ in range(2000):
+            handler.current_turn_outputs.append(
+                types.SessionOutput(audio=pcm_chunk)
+            )
+            handler._update_estimated_duration()
+
+        # Appending a second text frame across separate calls accumulates
+        # words incrementally rather than replacing with only the new frame.
+        handler.current_turn_outputs.append(
+            types.SessionOutput(text="with your account")
+        )
+        handler._update_estimated_duration()
+
+        # Re-calling with no new outputs is also a no-op (zero extra scans).
+        handler._update_estimated_duration()
+
+    assert parse_spy.call_count == 0
+    assert extract_spy.call_count == 2002
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((10 / 2.33) + 1.5)
+    )
+
+
+def test_on_message_incremental_duration_across_turns() -> None:
+    """Real _on_message skips turn_completed diagnostics and resets per turn."""
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = _make_interactive_handler(response_queue=resp_q)
+    loud_audio_b64 = base64.b64encode(b"\x00\x04" * 320).decode("ascii")
+
+    with (
+        patch(
+            "cxas_scrapi.core.sessions.ParsedSessionResponse",
+            wraps=ParsedSessionResponse,
+        ) as parse_spy,
+        patch.object(
+            handler,
+            "_update_estimated_duration",
+            wraps=handler._update_estimated_duration,
+        ) as update_spy,
+    ):
+        handler._on_message(
+            None,
+            json.dumps({"sessionOutput": {"turnIndex": 1, "text": "Hi there"}}),
+        )
+        for _ in range(10):
+            handler._on_message(
+                None,
+                json.dumps(
+                    {"sessionOutput": {"turnIndex": 1, "audio": loud_audio_b64}}
+                ),
+            )
+        calls_before_complete = update_spy.call_count
+        # Final turnCompleted frame with diagnostic_info and root_span must not
+        # invoke _update_estimated_duration() before mark_turn_completed().
+        handler._on_message(
+            None,
+            json.dumps(
+                {
+                    "sessionOutput": {
+                        "turnIndex": 1,
+                        "turnCompleted": True,
+                        "diagnosticInfo": {
+                            "messages": [
+                                {
+                                    "role": "agent",
+                                    "chunks": [
+                                        {
+                                            "text": (
+                                                "One two three four five six"
+                                            )
+                                        }
+                                    ],
+                                }
+                            ],
+                            "rootSpan": {"name": "turn_1"},
+                        },
+                    }
+                }
+            ),
+        )
+
+        assert update_spy.call_count == calls_before_complete
+        assert parse_spy.call_count == 0
+        assert (
+            handler.agent_turn_manager.expected_duration_seconds
+            == pytest.approx((2 / 2.33) + 1.5)
+        )
+        turn_1_resp = resp_q.get_nowait()
+        assert len(turn_1_resp.outputs) == 12
+
+        handler.agent_turn_manager.prepare_for_turn(expected_turn_index=2)
+        handler._on_message(
+            None,
+            json.dumps(
+                {"sessionOutput": {"turnIndex": 2, "text": "one two three"}}
+            ),
+        )
+        handler._on_message(
+            None,
+            json.dumps(
+                {"sessionOutput": {"turnIndex": 2, "turnCompleted": True}}
+            ),
+        )
+
+    assert parse_spy.call_count == 0
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((3 / 2.33) + 1.5)
+    )
+    assert not resp_q.empty()
+
+
+def test_update_estimated_duration_ignores_empty_and_user_only_diagnostics() -> (
+    None
+):
+    """root_span-only, user-only diagnostic, and blank text leave duration None."""
+    handler = _make_interactive_handler()
+
+    with patch(
+        "cxas_scrapi.core.sessions.ParsedSessionResponse",
+        wraps=ParsedSessionResponse,
+    ) as parse_spy:
+        handler.current_turn_outputs.append(
+            types.SessionOutput(
+                diagnostic_info=types.SessionOutput.DiagnosticInfo(
+                    root_span=types.Span(name="turn_1")
+                )
+            )
+        )
+        handler._update_estimated_duration()
+        assert parse_spy.call_count == 0
+        assert handler.agent_turn_manager.expected_duration_seconds is None
+
+        handler.current_turn_outputs.append(
+            types.SessionOutput(
+                diagnostic_info=types.SessionOutput.DiagnosticInfo(
+                    messages=[
+                        types.Message(
+                            role="user",
+                            chunks=[types.Chunk(text="Hello")],
+                        )
+                    ]
+                )
+            )
+        )
+        handler._update_estimated_duration()
+        handler.current_turn_outputs.append(types.SessionOutput(text="   "))
+        handler._update_estimated_duration()
+
+    assert parse_spy.call_count == 0
+    assert handler.agent_turn_manager.expected_duration_seconds is None
+
+
+def test_update_estimated_duration_diagnostic_fallback_and_precedence() -> None:
+    """Diagnostic messages fall back cleanly and match ParsedSessionResponse."""
+    # Empty top-level text does not suppress fallback diagnostic text.
+    diag_handler = _make_interactive_handler("s-diag")
+    diag_handler.current_turn_outputs.append(types.SessionOutput(text=""))
+    diag_handler._update_estimated_duration()
+    diag_handler.current_turn_outputs.append(
+        types.SessionOutput(
+            diagnostic_info=types.SessionOutput.DiagnosticInfo(
+                messages=[
+                    types.Message(
+                        role="agent",
+                        chunks=[
+                            types.Chunk(text="Please hold on"),
+                            types.Chunk(transcript="just a second"),
+                        ],
+                    )
+                ]
+            )
+        )
+    )
+    diag_handler._update_estimated_duration()
+    expected_diag_words = len(
+        ParsedSessionResponse(
+            diag_handler.current_turn_outputs
+        ).consolidated_agent_text.split()
+    )
+    assert expected_diag_words == 6
+    assert (
+        diag_handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((6 / 2.33) + 1.5)
+    )
+
+    # Top-level text suppresses subsequent diagnostic_info text (distinct word
+    # counts verify diagnostic text neither adds to nor overrides top-level).
+    prec_handler = _make_interactive_handler("s-prec")
+    prec_handler.current_turn_outputs.append(
+        types.SessionOutput(text="Hello world")
+    )
+    prec_handler._update_estimated_duration()
+    prec_handler.current_turn_outputs.append(
+        types.SessionOutput(
+            diagnostic_info=types.SessionOutput.DiagnosticInfo(
+                messages=[
+                    types.Message(
+                        role="agent",
+                        chunks=[types.Chunk(text="One two three four five")],
+                    )
+                ]
+            )
+        )
+    )
+    prec_handler._update_estimated_duration()
+    expected_prec_words = len(
+        ParsedSessionResponse(
+            prec_handler.current_turn_outputs
+        ).consolidated_agent_text.split()
+    )
+    assert expected_prec_words == 2
+    assert (
+        prec_handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((2 / 2.33) + 1.5)
+    )
+
+    # Diagnostic text arriving before top-level text matches
+    # ParsedSessionResponse ordering (pre-text diagnostic kept, post-text
+    # diagnostic suppressed).
+    mixed_handler = _make_interactive_handler("s-mixed")
+    mixed_handler.current_turn_outputs.append(
+        types.SessionOutput(
+            diagnostic_info=types.SessionOutput.DiagnosticInfo(
+                messages=[
+                    types.Message(
+                        role="agent",
+                        chunks=[types.Chunk(text="early fallback")],
+                    )
+                ]
+            )
+        )
+    )
+    mixed_handler._update_estimated_duration()
+    mixed_handler.current_turn_outputs.append(
+        types.SessionOutput(text="top level reply")
+    )
+    mixed_handler._update_estimated_duration()
+    mixed_handler.current_turn_outputs.append(
+        types.SessionOutput(
+            diagnostic_info=types.SessionOutput.DiagnosticInfo(
+                messages=[
+                    types.Message(
+                        role="agent",
+                        chunks=[types.Chunk(text="late ignored diagnostic")],
+                    )
+                ]
+            )
+        )
+    )
+    mixed_handler._update_estimated_duration()
+    expected_mixed_words = len(
+        ParsedSessionResponse(
+            mixed_handler.current_turn_outputs
+        ).consolidated_agent_text.split()
+    )
+    assert expected_mixed_words == 5
+    assert (
+        mixed_handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((5 / 2.33) + 1.5)
+    )
+
+
+def test_update_estimated_duration_resets_on_reassignment_shrink_and_clear() -> (
+    None
+):
+    """Turn text state resets on list replacement, shrink, and clear+refill."""
+    handler = _make_interactive_handler()
+    handler.current_turn_outputs.append(types.SessionOutput(text="first turn"))
+    handler._update_estimated_duration()
+
+    # Reassignment to a new list (4 words total).
+    handler.current_turn_outputs = [
+        types.SessionOutput(text="second new turn"),
+        types.SessionOutput(text="extra"),
+    ]
+    handler._update_estimated_duration()
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((4 / 2.33) + 1.5)
+    )
+
+    # In-place shrink preserving element 0 identity exercises the length guard.
+    handler.current_turn_outputs.pop()
+    handler._update_estimated_duration()
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((3 / 2.33) + 1.5)
+    )
+
+    # In-place clear + same-length replacement (1 -> 1) resets via element id.
+    handler.current_turn_outputs.clear()
+    handler.current_turn_outputs.append(
+        types.SessionOutput(text="a brand new fourth turn")
+    )
+    handler._update_estimated_duration()
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((5 / 2.33) + 1.5)
+    )
+
+
+def test_update_estimated_duration_handles_dict_namespace_and_mocks() -> None:
+    """Dict, SimpleNamespace, MappingProxyType, and spec mocks match parser."""
+    handler = _make_interactive_handler()
+    handler.current_turn_outputs.append({"audio": b"\x00\x04"})
+    handler._update_estimated_duration()
+    assert handler.agent_turn_manager.expected_duration_seconds is None
+
+    # Non-dict Mapping and null dict containers match parser cleanly.
+    handler.current_turn_outputs.append(
+        MappingProxyType({"text": "ignored mapping"})
+    )
+    handler.current_turn_outputs.append({"diagnostic_info": {"messages": None}})
+    handler.current_turn_outputs.append(
+        {"diagnostic_info": {"messages": [{"role": "agent", "chunks": None}]}}
+    )
+    handler._update_estimated_duration()
+    assert handler.agent_turn_manager.expected_duration_seconds is None
+
+    # Dict diagnostic_info filters user messages, ignores tool_call chunks,
+    # and counts both text and transcript chunks; dict top-level text adds too.
+    handler.current_turn_outputs.append(
+        {
+            "diagnosticInfo": {
+                "messages": [
+                    {"role": "user", "chunks": [{"text": "ignored user"}]},
+                    {
+                        "role": "agent",
+                        "chunks": [
+                            {"tool_call": {"name": "lookup"}},
+                            {"text": "one two"},
+                            {"transcript": "three"},
+                        ],
+                    },
+                ]
+            }
+        }
+    )
+    handler._update_estimated_duration()
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((3 / 2.33) + 1.5)
+    )
+
+    handler.current_turn_outputs = [{"text": "direct dict top level reply"}]
+    handler._update_estimated_duration()
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((5 / 2.33) + 1.5)
+    )
+
+    handler.current_turn_outputs = [
+        SimpleNamespace(
+            diagnostic_info=SimpleNamespace(
+                messages=[
+                    SimpleNamespace(
+                        role="agent",
+                        chunks=[types.Chunk(text="a b c d")],
+                    )
+                ]
+            )
+        )
+    ]
+    handler._update_estimated_duration()
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((4 / 2.33) + 1.5)
+    )
+
+    # Class-specced, autospecced, and instance-specced SessionOutput mocks
+    # must not crash or drop text when falling back from _pb.
+    spec_mock = MagicMock(spec=types.SessionOutput)
+    spec_mock.text = "mocked reply text"
+    autospec_mock = create_autospec(types.SessionOutput, instance=True)
+    autospec_mock.text = "extra"
+    inst_mock = MagicMock(spec=types.SessionOutput())
+    inst_mock.text = "final"
+    no_text_mock = MagicMock(spec=types.SessionOutput)
+    no_text_mock.text = None
+    no_text_mock.diagnostic_info = None
+    handler.current_turn_outputs = [
+        no_text_mock,
+        spec_mock,
+        autospec_mock,
+        inst_mock,
+    ]
+    handler._update_estimated_duration()
+    assert (
+        handler.agent_turn_manager.expected_duration_seconds
+        == pytest.approx((5 / 2.33) + 1.5)
     )
