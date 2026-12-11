@@ -949,7 +949,8 @@ class AudioTransformer:
             voice_config.get("language_code") or DEFAULT_TTS_LANGUAGE_CODE
         )
         voice_name = voice_config.get("voice_name") or DEFAULT_TTS_VOICE_NAME
-        model_name = voice_config.get("model_name", DEFAULT_TTS_MODEL_NAME)
+        default_model = DEFAULT_TTS_MODEL_NAME if "-" not in voice_name else ""
+        model_name = voice_config.get("model_name", default_model)
 
         can_route_vertex = (
             not has_prompt

@@ -1,0 +1,72 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+
+# ==============================================================================
+# Vector Steering GitHub Actions Workflow Template for CXAS SCRAPI Workspaces
+# Validates training corpus + CXAS lint on PRs, and syncs committed embeddings
+# + triggers Vertex AI Vector Search re-indexing using OIDC Workload Identity.
+# ==============================================================================
+name: Vector Steering Vector Index & CXAS Lint
+
+on:
+  pull_request:
+    paths:
+      - "vector_steering/**"
+      - "cxas_app/**"
+  push:
+    branches:
+      - develop
+      - main
+    paths:
+      - "vector_steering/**/*.json"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - run: pip install cxas-scrapi
+      - name: Run Vector Steering Strict Corpus & PII Gate
+        run: |
+          python .agents/skills/cxas-vector-steering/scripts/analyze_dataset.py \
+            --config vector_steering/vector_steering.yaml \
+            --strict
+      - name: Run CXAS Full Linter
+        run: |
+          # Replace <YourAgentDir> with your pulled CXAS app folder under cxas_app/
+          cxas lint --app-dir cxas_app/<YourAgentDir>
+
+  sync-vector-index:
+    needs: validate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      TARGET_ENV: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - id: auth
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_CI_SERVICE_ACCOUNT }}
+      - run: pip install cxas-scrapi
+      - run: |
+          python .agents/skills/cxas-vector-steering/scripts/embed_and_sync.py \
+            --config vector_steering/vector_steering.yaml \
+            --env "${TARGET_ENV}" \
+            --upload-and-trigger

@@ -181,7 +181,7 @@ class MigrationService:
         location: str = "global",
         gemini_location: str = "global",
         credentials: typing.Any = None,
-        default_model: str = "gemini-3-flash-preview",
+        default_model: str = "gemini-3.5-flash",
         ps_apps_client: Any = None,
         ps_agents_client: Any = None,
         ps_tools_client: Any = None,

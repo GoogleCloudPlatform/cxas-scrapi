@@ -28,18 +28,20 @@ APP_NAME = "projects/p/locations/us/apps/a"
 
 
 def test_freeze_snapshot_creates_version_and_updates_deployment() -> None:
+    expected_dep = st.snapshot_deployment_id("alice@example.com", run_id="")
+    expected_slug = st._slug("alice@example.com")
     versions = mock.MagicMock()
     versions.create_version.return_value = SimpleNamespace(
         name=f"{APP_NAME}/versions/v-123",
-        display_name="test-snapshot-20261124-120000-alice",
+        display_name=f"test-snapshot-20261124-120000-{expected_slug}",
     )
     versions.list_versions.return_value = []
     deployments = mock.MagicMock()
     deployments.get_deployment.return_value = SimpleNamespace(
-        name=f"{APP_NAME}/deployments/cxas-test-snapshot-alice"
+        name=f"{APP_NAME}/deployments/{expected_dep}"
     )
     deployments.update_deployment.return_value = SimpleNamespace(
-        name=f"{APP_NAME}/deployments/cxas-test-snapshot-alice"
+        name=f"{APP_NAME}/deployments/{expected_dep}"
     )
 
     info = st.freeze_snapshot_info(
@@ -49,9 +51,10 @@ def test_freeze_snapshot_creates_version_and_updates_deployment() -> None:
         versions=versions,
         deployments=deployments,
         keep=None,
+        run_id="",
     )
     assert info.version_id == "v-123"
-    assert info.deployment_id == "cxas-test-snapshot-alice"
+    assert info.deployment_id == expected_dep
     assert info.created_deployment is False
     deployments.update_deployment.assert_called_once()
 
@@ -118,24 +121,26 @@ def test_run_context_goldens_only_gets_pinned_info_not_warning() -> None:
 def test_freeze_snapshot_prunes_before_create_version_at_cap() -> None:
     """Pruning runs BEFORE create_version so apps at CES's 200-version cap succeed."""
     cap = 3
+    slug = st._slug("alice@example.com")
+    dep_id = st.snapshot_deployment_id("alice@example.com", run_id="")
     existing_versions = [
         SimpleNamespace(
             name=f"{APP_NAME}/versions/v1",
-            display_name="test-snapshot-20261124-100000-alice",
+            display_name=f"test-snapshot-20261124-100000-{slug}",
             create_time=datetime.datetime(
                 2026, 11, 24, 10, 0, 0, tzinfo=datetime.timezone.utc
             ),
         ),
         SimpleNamespace(
             name=f"{APP_NAME}/versions/v2",
-            display_name="test-snapshot-20261124-110000-alice",
+            display_name=f"test-snapshot-20261124-110000-{slug}",
             create_time=datetime.datetime(
                 2026, 11, 24, 11, 0, 0, tzinfo=datetime.timezone.utc
             ),
         ),
         SimpleNamespace(
             name=f"{APP_NAME}/versions/v3",
-            display_name="test-snapshot-20261124-120000-alice",
+            display_name=f"test-snapshot-20261124-120000-{slug}",
             create_time=datetime.datetime(
                 2026, 11, 24, 12, 0, 0, tzinfo=datetime.timezone.utc
             ),
@@ -174,11 +179,11 @@ def test_freeze_snapshot_prunes_before_create_version_at_cap() -> None:
 
     deployments = mock.MagicMock()
     deployments.get_deployment.return_value = SimpleNamespace(
-        name=f"{APP_NAME}/deployments/cxas-test-snapshot-alice",
+        name=f"{APP_NAME}/deployments/{dep_id}",
         app_version=f"{APP_NAME}/versions/v3",
     )
     deployments.update_deployment.return_value = SimpleNamespace(
-        name=f"{APP_NAME}/deployments/cxas-test-snapshot-alice",
+        name=f"{APP_NAME}/deployments/{dep_id}",
         app_version=f"{APP_NAME}/versions/v4",
     )
 
@@ -188,6 +193,7 @@ def test_freeze_snapshot_prunes_before_create_version_at_cap() -> None:
         versions=versions,
         deployments=deployments,
         keep=3,
+        run_id="",
     )
     assert info.version_id == "v4"
     assert call_order[0].startswith("delete:")
@@ -216,3 +222,83 @@ def test_freeze_snapshot_locked_app_raises_actionable_error() -> None:
             deployments=deployments,
             keep=5,
         )
+
+
+def test_slug_disambiguates_same_local_part_across_domains() -> None:
+    dep_a = st.snapshot_deployment_id("alice@alpha.com", run_id="")
+    dep_b = st.snapshot_deployment_id("alice@beta.com", run_id="")
+    assert dep_a != dep_b
+    ver_a = st.snapshot_version_display_name(
+        "alice@alpha.com",
+        now=datetime.datetime(
+            2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc
+        ),
+    )
+    ver_b = st.snapshot_version_display_name(
+        "alice@beta.com",
+        now=datetime.datetime(
+            2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc
+        ),
+    )
+    assert ver_a != ver_b
+
+
+def test_ci_env_isolates_snapshot_deployment_per_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_RUN_ID", "1001")
+    dep_1 = st.snapshot_deployment_id("ci@example.com")
+    monkeypatch.setenv("GITHUB_RUN_ID", "1002")
+    dep_2 = st.snapshot_deployment_id("ci@example.com")
+    assert dep_1 != dep_2
+    assert len(dep_1) <= 63
+    assert len(dep_2) <= 63
+
+
+def test_prune_snapshot_versions_rejects_negative_keep() -> None:
+    versions = mock.MagicMock()
+    with pytest.raises(ValueError, match="non-negative"):
+        st.prune_snapshot_versions(versions, user="alice@example.com", keep=-1)
+
+
+def test_run_context_pinned_version_set_for_non_snapshot_deployment() -> None:
+    ctx = st.RunContext(
+        app_name=APP_NAME,
+        frozen=False,
+        app_version=f"{APP_NAME}/versions/v7",
+        deployment_id="staging",
+    )
+    assert ctx.pinned_version == f"{APP_NAME}/versions/v7"
+
+
+def test_pinned_app_version_sets_contextvar_for_grpc_and_rest() -> None:
+    from cxas_scrapi.core.evaluations import (  # noqa: PLC0415
+        _PINNED_APP_VERSION,
+        Evaluations,
+    )
+
+    assert _PINNED_APP_VERSION.get() is None
+    with st.pinned_app_version(f"{APP_NAME}/versions/v9"):
+        assert _PINNED_APP_VERSION.get() == f"{APP_NAME}/versions/v9"
+        # Verify REST path picks up the pinned version too.
+        evals = Evaluations.__new__(Evaluations)
+        evals.app_name = APP_NAME
+        fake_session = mock.MagicMock()
+        fake_session.post.return_value.json.return_value = {"name": "op/1"}
+        evals._get_rest_session = lambda: fake_session  # type: ignore[method-assign]
+        evals._get_rest_base_url = lambda: "https://ces.googleapis.com"  # type: ignore[method-assign]
+        evals._get_rest_headers = lambda: {}  # type: ignore[method-assign]
+        evals.run_evaluation_rest(evaluations=[f"{APP_NAME}/evaluations/e1"])
+        posted = fake_session.post.call_args.kwargs["json"]
+        assert posted["appVersion"] == f"{APP_NAME}/versions/v9"
+    assert _PINNED_APP_VERSION.get() is None
+
+
+def test_parse_iso_handles_z_and_naive_timestamps() -> None:
+    dt_z = st._parse_iso("2026-11-24T12:00:00Z")
+    dt_naive = st._parse_iso("2026-11-24T12:00:00")
+    assert dt_z is not None
+    assert dt_z.tzinfo == datetime.timezone.utc
+    assert dt_naive is not None
+    assert dt_naive.tzinfo == datetime.timezone.utc
+    assert dt_z == dt_naive

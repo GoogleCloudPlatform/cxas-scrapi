@@ -37,7 +37,11 @@ from cxas_scrapi.utils.targets import (
 
 def target_list(args: argparse.Namespace) -> None:
     """Handle `cxas target list`."""
-    summaries = list_targets()
+    try:
+        summaries = list_targets()
+    except TargetError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     active_env = os.environ.get(ENV_TARGET_VAR, "").strip()
 
     if getattr(args, "json", False):
@@ -114,11 +118,15 @@ def target_show(args: argparse.Namespace) -> None:
 
     if getattr(args, "diff", False):
         app_dir = target.app_dir or target.project_root
-        app_diff = render_app_config_diff(app_dir, target)
-        gecx_path = target.project_root / "gecx-config.json"
-        gecx_diff = render_gecx_config_diff(
-            gecx_path if gecx_path.is_file() else None, target
-        )
+        try:
+            app_diff = render_app_config_diff(app_dir, target)
+            gecx_path = target.project_root / "gecx-config.json"
+            gecx_diff = render_gecx_config_diff(
+                gecx_path if gecx_path.is_file() else None, target
+            )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         if app_diff:
             print("\n--- App Config Diff ---")
             print(app_diff, end="")
@@ -136,29 +144,33 @@ def target_validate(args: argparse.Namespace) -> None:
     as_json = getattr(args, "json", False)
 
     targets: list[str] = []
-    if validate_all:
-        targets = [str(s.path) for s in list_targets()]
-        if not targets:
-            if as_json:
-                print(json.dumps({"valid": True, "targets": []}, indent=2))
-            else:
-                print("No targets found to validate.")
-            return
-    elif name:
-        targets = [name]
-    else:
-        env_ref = os.environ.get(ENV_TARGET_VAR, "").strip()
-        if env_ref:
-            targets = [env_ref]
-        else:
+    try:
+        if validate_all:
             targets = [str(s.path) for s in list_targets()]
             if not targets:
-                print(
-                    "Error: No target specified and no targets found in "
-                    ".cxas/targets/.",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
+                if as_json:
+                    print(json.dumps({"valid": True, "targets": []}, indent=2))
+                else:
+                    print("No targets found to validate.")
+                return
+        elif name:
+            targets = [name]
+        else:
+            env_ref = os.environ.get(ENV_TARGET_VAR, "").strip()
+            if env_ref:
+                targets = [env_ref]
+            else:
+                targets = [str(s.path) for s in list_targets()]
+                if not targets:
+                    print(
+                        "Error: No target specified and no targets found in "
+                        ".cxas/targets/.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+    except TargetError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
     results = []
     has_errors = False
@@ -196,17 +208,17 @@ def target_validate(args: argparse.Namespace) -> None:
 
 def register(subparsers: argparse._SubParsersAction) -> None:
     """Register `cxas target` subcommands on the root CLI parser."""
-    parser_profile = subparsers.add_parser(
+    parser_target = subparsers.add_parser(
         "target",
         help="Manage runtime environment targets (.cxas/targets/).",
     )
-    profile_subparsers = parser_profile.add_subparsers(
+    target_subparsers = parser_target.add_subparsers(
         title="Target Commands",
         dest="target_command",
         required=True,
     )
 
-    p_list = profile_subparsers.add_parser(
+    p_list = target_subparsers.add_parser(
         "list", help="List available targets for the active project/repo."
     )
     p_list.add_argument(
@@ -214,7 +226,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     p_list.set_defaults(func=target_list)
 
-    p_show = profile_subparsers.add_parser(
+    p_show = target_subparsers.add_parser(
         "show",
         help="Show resolved CES target, paths, and overrides for a target.",
     )
@@ -234,7 +246,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     p_show.set_defaults(func=target_show)
 
-    p_val = profile_subparsers.add_parser(
+    p_val = target_subparsers.add_parser(
         "validate",
         help="Validate target syntax, inheritance, whitelist, and overrides.",
     )

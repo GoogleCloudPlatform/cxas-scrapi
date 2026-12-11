@@ -92,9 +92,9 @@ class GeminiMetric(BaseModel):
 
 
 class GeminiConfig(BaseModel):
-    # `gemini-3-flash-preview` supports both text and audio Parts and the
+    # `gemini-3.5-flash` supports both text and audio Parts and the
     # ThinkingConfig API. Override per-project via `trace.yaml: gemini.model`.
-    model: str = "gemini-3-flash-preview"
+    model: str = "gemini-3.5-flash"
     # Vertex `ThinkingConfig` budget. Accepts "low" / "medium" / "high"
     # (or None to disable). Audio metric and transcript triage prompts are
     # classification-style, so "low" is a good default trade-off between

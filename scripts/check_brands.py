@@ -69,6 +69,7 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "GECX",
     "CXAS",
     "DFCX",
+    "Cymbal",
     # --- Google products / services this repo legitimately references ---
     "Gemini",
     "Vertex AI",
@@ -84,15 +85,18 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "CCAI",
     "CES",
     "Conversational Agents",
+    "Cloud Functions",
+    "Cloud Run",
+    "ADK",
     # --- Adjacent ecosystem this repo intentionally integrates with ---
     "Anthropic",
     "Claude",
     "GitHub",
     "Apache",  # the licence header of every file
     "GitLab",
+    "Mermaid",
     # CI/CD providers and dependency bots targeted by `cxas init-gitops`.
     "Dependabot",
-    "GitLab",
     "Renovate",
     "Secure Source Manager",
     "SSM",
@@ -119,6 +123,10 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "pydub",
     "AudioSegment",
     "requests",
+    "pandas",
+    "PyYAML",
+    "Docker",
+    "OpenAPI",
 )
 
 

@@ -205,6 +205,9 @@ The `cxas evals report` command runs evaluations across multiple types (simulati
 | `--sim-parallel` | `5` | Concurrency worker count for simulations |
 | `--runs` | `1` | Number of runs per test case |
 | `--audio-analysis` / `--no-audio-analysis` | `None` | Opt-in flag to run comprehensive audio analysis (multimodal audio checks, acoustic metrics, voice drift) and include the Audio Analysis tab. Off by default. |
+| `--trace-config` | `None` | Optional path to a `trace.yaml` config file for audio analysis (custom metrics, `audio.questions_file`, Gemini model/thinking level, or bucket override). |
+| `--audio-analysis-questions` | `None` | Optional path to a JSON/JSON5/YAML scorecard template file with custom audio analysis questions. |
+| `--audio-analysis-metrics` | `None` | Optional comma-separated list of audio analysis metric names to run (built-in or custom). |
 | `--naturalness` / `--no-naturalness` | `None` | Run-level override for the naturalness metric. `--naturalness` grades every simulation; `--no-naturalness` skips grading; omitting it defers to each test case YAML. |
 | `--capture-agent-audio` | `False` | Capture real-time agent output audio as WAV files for turn listening |
 | `--single-bidi-stream` | `False` | Keep one persistent bidi WebSocket open per audio simulation |
@@ -279,11 +282,14 @@ cxas evals report \
   --app-name "$APP" \
   --modality audio \
   --audio-analysis \
+  --trace-config configs/trace.yaml \
+  --audio-analysis-questions configs/audio_questions.json \
+  --audio-analysis-metrics agent_voice_consistency,custom_clarity \
   --output-dir "eval-reports"
 ```
 
 When `--audio-analysis` is enabled (opt-in; off by default):
-1. **Multimodal Audio Checks**: Evaluates 5 Gemini perceptual checks (voice consistency, no long pauses, agent having trouble, agent looping, agent cutoff) directly against conversation turn audio.
+1. **Multimodal Audio Checks**: Evaluates built-in Gemini perceptual checks (voice consistency, no long pauses, agent having trouble, agent looping, agent cutoff) and any custom questions configured via `--trace-config` or `--audio-analysis-questions` (optionally filtered with `--audio-analysis-metrics`), automatically skipping empty (`<= 44`-byte) WAV files and falling back to locally captured WAVs when GCS audio is missing or skipped.
 2. **Signal-Level Acoustic Consistency**: Calculates ITU-R BS.1770 integrated loudness (LUFS), articulation rate (syllables/sec), median pitch (F0 in Hz and semitones), and within-turn loudness range.
 3. **Voice Drift & Seam Detection**: Detects cross-turn timbre and pitch seams, abrupt loudness steps, audio truncation, and cached-versus-fresh TTS boundaries.
 4. **Naturalness Grading**: Automatically activates the 5-point naturalness rubric across all conversation runs.

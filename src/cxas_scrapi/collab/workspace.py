@@ -32,8 +32,10 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime
+import hashlib
 import json
 import logging
+import math
 import re
 import subprocess
 import sys
@@ -54,6 +56,7 @@ from cxas_scrapi.collab.metadata import (
 from cxas_scrapi.utils.targets import (
     TARGETS_REL_DIR,
     ResolvedTarget,
+    guard_protected_mutation,
     load_target,
     resolve_project_root,
 )
@@ -66,6 +69,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_TTL_DAYS = 14.0
 DEFAULT_CI_TTL_HOURS = 24.0
 CI_PR_PREFIX = "[CI] PR-"
+CI_PR_APP_RE = re.compile(r"^\[CI\] PR-\d+(?:\s|$)|^\[CI\] PR Test\s+\S+")
 WS_LOCAL_TARGET_FILENAME = "ws.local.yml"
 SHARED_BRANCHES = frozenset(
     {"main", "master", "dev", "qa", "uat", "prod", "production"}
@@ -89,6 +93,20 @@ class SharedBranchError(ValueError):
 # ---------------------------------------------------------------------------
 
 
+def _validate_positive_finite(value: float, label: str) -> float:
+    """Validate that ``value`` is a positive finite number."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(
+            f"{label} must be a positive finite number, got {value!r}."
+        )
+    return float(value)
+
+
 def utc_now() -> datetime.datetime:
     """Return the current time as a timezone-aware UTC datetime."""
     return datetime.datetime.now(datetime.timezone.utc)
@@ -96,6 +114,8 @@ def utc_now() -> datetime.datetime:
 
 def to_iso(dt: datetime.datetime) -> str:
     """Format a datetime as ``YYYY-MM-DDTHH:MM:SSZ`` (UTC)."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
     return (
         dt.astimezone(datetime.timezone.utc)
         .replace(microsecond=0)
@@ -123,8 +143,14 @@ def expiry_from_ttl(
     ttl_days: float, now: datetime.datetime | None = None
 ) -> str:
     """Return the ISO expiry timestamp ``ttl_days`` from ``now``."""
-    now = now or utc_now()
-    return to_iso(now + datetime.timedelta(days=ttl_days))
+    valid_days = _validate_positive_finite(ttl_days, "ttl_days")
+    ref = now or utc_now()
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=datetime.timezone.utc)
+    try:
+        return to_iso(ref + datetime.timedelta(days=valid_days))
+    except OverflowError as e:
+        raise ValueError(f"ttl_days is too large: {ttl_days!r}.") from e
 
 
 # ---------------------------------------------------------------------------
@@ -154,7 +180,14 @@ def current_git_branch(cwd: str | Path | None = None) -> str | None:
 
 def _slug(value: str, max_len: int = 32) -> str:
     cleaned = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-    return (cleaned or "default")[:max_len].strip("-")
+    if not cleaned:
+        return "default"
+    if len(cleaned) <= max_len:
+        return cleaned
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:6]
+    prefix_len = max(1, max_len - len(digest) - 1)
+    prefix = cleaned[:prefix_len].rstrip("-") or "ws"
+    return f"{prefix}-{digest}"
 
 
 def default_workspace_display_name(user: str, branch: str) -> str:
@@ -165,16 +198,18 @@ def default_workspace_display_name(user: str, branch: str) -> str:
     return f"ws/{user_slug}/{branch_slug}"
 
 
-def default_workspace_target_filename(branch: str | None) -> str:
-    """Return ``ws-<branch-slug>.local.yml`` or ``ws.local.yml``."""
-    if branch and branch.strip():
-        return f"ws-{_slug(branch, max_len=40)}.local.yml"
+def default_workspace_target_filename(branch_or_name: str | None) -> str:
+    """Return ``ws-<slug>.local.yml`` or ``ws.local.yml``."""
+    if branch_or_name and branch_or_name.strip():
+        return f"ws-{_slug(branch_or_name.strip(), max_len=40)}.local.yml"
     return WS_LOCAL_TARGET_FILENAME
 
 
 def is_ci_pr_app_name(display_name: str) -> bool:
-    """True when ``display_name`` matches the ``[CI] PR-*`` convention."""
-    return display_name.startswith(CI_PR_PREFIX)
+    """Return True if ``display_name`` is a ``[CI] PR-*`` / ``PR Test`` app."""
+    if not isinstance(display_name, str):
+        return False
+    return bool(CI_PR_APP_RE.match(display_name))
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +255,14 @@ def _timestamp_to_iso(value: Any) -> str:
     return str(value)
 
 
+def _as_nonempty_str(value: Any) -> str | None:
+    """Return stripped string if ``value`` is a non-empty str, else None."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return None
+
+
 @dataclasses.dataclass
 class WorkspaceInfo:
     """Collaboration & lifecycle view of one CES app."""
@@ -235,11 +278,17 @@ class WorkspaceInfo:
     last_change: str = ""
     create_time: str = ""
     is_ci: bool = False
+    has_workspace_marker: bool = False
 
     @property
     def is_workspace(self) -> bool:
         """True if app has ``cxas.parent``, ``cxas.workspace``, or CI PR."""
-        return bool(self.parent_app or self.owner or self.is_ci)
+        return bool(
+            self.parent_app
+            or self.owner
+            or self.is_ci
+            or self.has_workspace_marker
+        )
 
     def is_expired(
         self,
@@ -249,18 +298,27 @@ class WorkspaceInfo:
     ) -> bool:
         """True if workspace expiry (or CI PR age threshold) has passed."""
         ref = now or utc_now()
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=datetime.timezone.utc)
         expiry_dt = parse_iso(self.expiry)
         if expiry_dt is not None:
             return expiry_dt <= ref
         if self.is_ci:
+            valid_hours = _validate_positive_finite(
+                ci_ttl_hours, "ci_ttl_hours"
+            )
             ts = parse_iso(self.last_change) or parse_iso(self.create_time)
             if ts is not None:
-                return (ref - ts) >= datetime.timedelta(hours=ci_ttl_hours)
+                try:
+                    return (ref - ts) >= datetime.timedelta(hours=valid_hours)
+                except OverflowError:
+                    return False
         return False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize workspace view for ``--json`` output."""
         data = dataclasses.asdict(self)
+        data.pop("has_workspace_marker", None)
         data["is_workspace"] = self.is_workspace
         data["expired"] = self.is_expired()
         return data
@@ -270,39 +328,51 @@ def workspace_info_from_app(app: Any) -> WorkspaceInfo:
     """Build a :class:`WorkspaceInfo` from an ``App`` proto."""
     meta = decode_cxas_metadata(app)
     parent = meta.get("parent") if isinstance(meta.get("parent"), dict) else {}
-    ws = (
-        meta.get(WORKSPACE_KEY)
-        if isinstance(meta.get(WORKSPACE_KEY), dict)
-        else {}
+    raw_ws = meta.get(WORKSPACE_KEY)
+    ws_dict = raw_ws if isinstance(raw_ws, dict) else {}
+    has_marker = bool(
+        raw_ws is True
+        or (isinstance(raw_ws, str) and raw_ws.strip().lower() == "true")
+        or (isinstance(raw_ws, dict) and bool(raw_ws))
     )
     seq = parent.get("changelog_seq")
     try:
-        seq = int(seq) if seq is not None else None
+        seq = (
+            int(seq) if seq is not None and not isinstance(seq, bool) else None
+        )
     except (TypeError, ValueError):
         seq = None
-    team = meta.get(TEAM_KEY)
-    expiry = meta.get(EXPIRY_KEY)
-    display_name = getattr(app, "display_name", "") or ""
+    display_name = getattr(app, "display_name", "")
+    if not isinstance(display_name, str):
+        display_name = ""
+    app_name = getattr(app, "name", "")
+    if not isinstance(app_name, str):
+        app_name = ""
     return WorkspaceInfo(
-        name=getattr(app, "name", "") or "",
+        name=app_name,
         display_name=display_name,
-        parent_app=parent.get("app_name") or None,
+        parent_app=_as_nonempty_str(parent.get("app_name")),
         parent_seq=seq,
-        team=str(team) if team else None,
-        owner=ws.get("owner") or None,
-        branch=ws.get("branch") or None,
-        expiry=str(expiry) if expiry else None,
+        team=_as_nonempty_str(meta.get(TEAM_KEY)),
+        owner=_as_nonempty_str(ws_dict.get("owner")),
+        branch=_as_nonempty_str(ws_dict.get("branch")),
+        expiry=_as_nonempty_str(meta.get(EXPIRY_KEY)),
         last_change=_timestamp_to_iso(getattr(app, "update_time", None)),
         create_time=_timestamp_to_iso(getattr(app, "create_time", None)),
         is_ci=is_ci_pr_app_name(display_name),
+        has_workspace_marker=has_marker,
     )
 
 
 def _user_matches(owner: str | None, user: str | None) -> bool:
     if not owner or not user:
         return False
-    owner_l, user_l = owner.lower(), user.lower()
-    return owner_l == user_l or owner_l.split("@")[0] == user_l.split("@")[0]
+    owner_l, user_l = owner.strip().lower(), user.strip().lower()
+    if not owner_l or not user_l:
+        return False
+    if "@" in owner_l and "@" in user_l:
+        return owner_l == user_l
+    return owner_l.split("@", 1)[0] == user_l.split("@", 1)[0]
 
 
 def list_workspaces(
@@ -349,13 +419,37 @@ def find_app(apps: Apps, identifier: str) -> Any:
     """Resolve an app by resource name, trailing id, or display name."""
     if identifier.startswith("projects/"):
         return apps.get_app(app_name=identifier)
-    app = apps.get_app_by_display_name(identifier)
-    if app:
-        return app
-    for candidate in apps.list_apps():
+    all_apps = list(apps.list_apps())
+    exact = [
+        a for a in all_apps if getattr(a, "display_name", "") == identifier
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        names = ", ".join(getattr(a, "name", "") for a in exact)
+        raise LookupError(
+            f"Multiple apps match display name '{identifier}' ({names}). "
+            "Pass the full app resource name instead."
+        )
+    for candidate in all_apps:
         if getattr(candidate, "name", "").rsplit("/", 1)[-1] == identifier:
             return candidate
     raise LookupError(f"App '{identifier}' not found.")
+
+
+def find_ci_pr_apps(apps: Apps, pr_num: str | int) -> list[Any]:
+    """Return all ``[CI] PR-<num>`` or ``[CI] PR-<num> <agent>`` apps."""
+    pr_str = str(pr_num).strip()
+    if not pr_str.isdigit():
+        raise ValueError(
+            f"Invalid PR number '{pr_num}'; expected a numeric PR id."
+        )
+    pattern = re.compile(rf"^\[CI\] PR-{re.escape(pr_str)}(?:\s|$)")
+    return [
+        a
+        for a in apps.list_apps()
+        if pattern.match(getattr(a, "display_name", "") or "")
+    ]
 
 
 def foreign_owner(info: WorkspaceInfo, user: str | None = None) -> str | None:
@@ -389,15 +483,24 @@ def delete_workspace(
             f"Workspace '{info.display_name}' is owned by {owner}, not you. "
             "Pass --force to delete another user's workspace."
         )
-    app_obj = app
-    # CES ListApps omits App.locked (returning False), so always fetch the
-    # authoritative GetApp view whenever locked is not already True.
-    if getattr(app_obj, "locked", False) is not True:
-        try:
-            app_obj = apps.get_app(app_name=info.name)
-        except Exception:  # noqa: BLE001
-            app_obj = None
-    if getattr(app_obj, "locked", False) is True:
+    # CES ListApps omits App.locked (returning False) and may return stale
+    # metadata; always fetch the authoritative GetApp view and propagate errors.
+    app_obj = apps.get_app(app_name=info.name)
+    auth_info = workspace_info_from_app(app_obj)
+    if not auth_info.is_workspace:
+        raise NotAWorkspaceError(
+            f"'{auth_info.display_name}' ({auth_info.name}) is not a workspace "
+            "(missing cxas.workspace / cxas.parent metadata). "
+            "Use `cxas delete` for regular apps."
+        )
+    auth_owner = foreign_owner(auth_info, user=user)
+    if auth_owner and not force:
+        raise NotOwnerError(
+            f"Workspace '{auth_info.display_name}' is owned by {auth_owner}, "
+            "not you. Pass --force to delete another user's workspace."
+        )
+    auth_meta = decode_cxas_metadata(app_obj)
+    if getattr(app_obj, "locked", False) is True or LOCK_KEY in auth_meta:
         caller = user or current_user()
 
         def _clear_lock(d: dict[str, Any]) -> None:
@@ -406,10 +509,10 @@ def delete_workspace(
         AppMetadataStore(info.name, apps=apps, user=caller).update(
             _clear_lock,
             native_lock=False,
-            check_lock=False,
+            check_lock=not force,
         )
     apps.delete_app(app_name=info.name, force=True)
-    return info
+    return auth_info
 
 
 def expired_workspaces(
@@ -423,8 +526,11 @@ def expired_workspaces(
     now: datetime.datetime | None = None,
 ) -> list[WorkspaceInfo]:
     """Return expired workspaces (and optionally expired ``[CI] PR-*`` apps)."""
+    valid_ci_hours = _validate_positive_finite(ci_ttl_hours, "ci_ttl_hours")
     effective_owner = None if all_users else (owner or current_user())
     ref = now or utc_now()
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=datetime.timezone.utc)
     candidates = list_workspaces(
         apps,
         team=team,
@@ -438,7 +544,7 @@ def expired_workspaces(
                 continue
         elif effective_owner and not _user_matches(info.owner, effective_owner):
             continue
-        if info.is_expired(ref, ci_ttl_hours=ci_ttl_hours):
+        if info.is_expired(ref, ci_ttl_hours=valid_ci_hours):
             expired.append(info)
     return expired
 
@@ -469,6 +575,166 @@ class WorkspaceUpResult:
     team: str | None
     expiry: str
     target_path: Path | None = None
+
+
+def _pin_app_dict_display_name(cfg: dict[str, Any], display_name: str) -> None:
+    """Set ``displayName`` on a flat or ``{'app': {...}}`` app override dict."""
+    if isinstance(cfg.get("app"), dict):
+        cfg["app"]["displayName"] = display_name
+    else:
+        cfg["displayName"] = display_name
+
+
+def _pin_display_name(overrides: dict[str, Any], display_name: str) -> None:
+    """Pin ``displayName`` inside ``app.json`` / ``app.yaml`` overrides.
+
+    Handles both flat ``{"displayName": ...}`` and wrapped
+    ``{"app": {"displayName": ...}}`` schemas used by ``merge_app_config_data``.
+    """
+    updated_cfg = False
+    for cfg_name in ("app.json", "app.yaml"):
+        cfg = overrides.get(cfg_name)
+        if isinstance(cfg, dict):
+            _pin_app_dict_display_name(cfg, display_name)
+            updated_cfg = True
+    if not updated_cfg:
+        overrides["app.json"] = {"displayName": display_name}
+
+
+def _serialize_target_path(path: str | Path, project_root: Path) -> str:
+    """Serialize ``path`` relative to ``project_root`` when inside it."""
+    resolved = Path(path).expanduser().resolve()
+    root = project_root.expanduser().resolve()
+    try:
+        rel = resolved.relative_to(root)
+        return "." if str(rel) == "." else rel.as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def _warn_if_not_gitignored(target_path: Path, project_root: Path) -> None:
+    """Warn on stderr if ``target_path`` is inside Git and not ignored."""
+    try:
+        res = subprocess.run(
+            ["git", "check-ignore", "-q", str(target_path)],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 1:
+            print(
+                f"Warning: '{target_path}' is not ignored by Git. Add "
+                "'*.local.yml' to .gitignore to avoid committing ephemeral "
+                "workspace targets.",
+                file=sys.stderr,
+            )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def cleanup_local_target_files(
+    *,
+    app_name: str,
+    display_name: str,
+    project_root: Path | None = None,
+    extra_path: Path | None = None,
+) -> list[Path]:
+    """Remove generated ``*.local.yml`` files for a deleted workspace."""
+    root = project_root or resolve_project_root()[0]
+    targets_dir = root / TARGETS_REL_DIR
+    candidates: list[Path] = []
+    if targets_dir.is_dir():
+        candidates.extend(sorted(targets_dir.glob("ws*.local.yml")))
+    if (
+        extra_path is not None
+        and extra_path.name.endswith(".local.yml")
+        and extra_path.is_file()
+        and extra_path not in candidates
+    ):
+        candidates.append(extra_path)
+
+    app_id = app_name.rsplit("/", 1)[-1] if app_name else ""
+    app_project: str | None = None
+    app_location: str | None = None
+    if app_name.startswith("projects/"):
+        parts = app_name.split("/")
+        if (
+            len(parts) >= 4
+            and parts[0] == "projects"
+            and parts[2] == "locations"
+        ):
+            app_project = parts[1]
+            app_location = parts[3]
+
+    removed: list[Path] = []
+    for path in candidates:
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        target_cfg = raw.get("target")
+        if not isinstance(target_cfg, dict):
+            continue
+        if (
+            app_project
+            and target_cfg.get("project_id")
+            and target_cfg.get("project_id") != app_project
+        ):
+            continue
+        if (
+            app_location
+            and target_cfg.get("location")
+            and target_cfg.get("location") != app_location
+        ):
+            continue
+        matches_app_id = bool(app_id and target_cfg.get("app_id") == app_id)
+        matches_display = bool(
+            display_name and target_cfg.get("display_name") == display_name
+        )
+        if matches_app_id or matches_display:
+            try:
+                path.unlink()
+                removed.append(path)
+            except OSError:
+                pass
+    return removed
+
+
+def _find_existing_workspace_app(apps_client: Apps, display_name: str) -> Any:
+    """Find an existing app by exact ``display_name``, failing on duplicates."""
+    all_apps = list(apps_client.list_apps())
+    exact = [
+        a for a in all_apps if getattr(a, "display_name", "") == display_name
+    ]
+    if len(exact) > 1:
+        names = ", ".join(getattr(a, "name", "") for a in exact)
+        raise RuntimeError(
+            f"Found {len(exact)} existing apps with display name "
+            f"'{display_name}' ({names}). Remove duplicates before running "
+            "`workspace up`."
+        )
+    if len(exact) == 1:
+        return exact[0]
+    case_variants = [
+        a
+        for a in all_apps
+        if isinstance(getattr(a, "display_name", None), str)
+        and a.display_name.lower() == display_name.lower()
+    ]
+    if case_variants:
+        variants = ", ".join(
+            f"'{a.display_name}' ({getattr(a, 'name', '')})"
+            for a in case_variants
+        )
+        raise RuntimeError(
+            f"Found case-variant app(s) matching '{display_name}': {variants}. "
+            "Use the exact name or choose a distinct --name."
+        )
+    return None
 
 
 def _write_ws_local_target(
@@ -505,15 +771,7 @@ def _write_ws_local_target(
     # Always keep the workspace displayName so subsequent
     # `cxas push --target ws.local` never renames the workspace back to
     # tracked app.json's displayName.
-    updated_cfg = False
-    for cfg_name in ("app.json", "app.yaml"):
-        if cfg_name in inherited_overrides and isinstance(
-            inherited_overrides[cfg_name], dict
-        ):
-            inherited_overrides[cfg_name]["displayName"] = display_name
-            updated_cfg = True
-    if not updated_cfg:
-        inherited_overrides["app.json"] = {"displayName": display_name}
+    _pin_display_name(inherited_overrides, display_name)
     payload["overrides"] = inherited_overrides
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -537,6 +795,7 @@ def workspace_up(
     use_target_env_file: bool = True,
     write_target: bool = True,
     write_target_path: str | Path | None = None,
+    allow_protected: bool = False,
     apps: Apps | None = None,
     user: str | None = None,
 ) -> WorkspaceUpResult:
@@ -544,7 +803,26 @@ def workspace_up(
     from cxas_scrapi.cli.app import _app_push  # noqa: PLC0415
     from cxas_scrapi.core.apps import Apps as AppsClient  # noqa: PLC0415
 
-    resolved_target: ResolvedTarget | None = load_target(profile)
+    # Validate TTL up front before pushing any app to CES.
+    expiry = expiry_from_ttl(ttl_days)
+
+    clean_name: str | None = None
+    if name is not None:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Workspace --name cannot be blank.")
+
+    clean_branch = branch.strip() if branch is not None else None
+
+    resolved_target: ResolvedTarget | None = load_target(
+        profile, start_dir=app_dir
+    )
+    guard_protected_mutation(
+        resolved_target,
+        command="workspace up",
+        allow_protected=allow_protected,
+        print_banner=False,
+    )
     project_root = (
         resolved_target.project_root
         if resolved_target is not None
@@ -563,7 +841,7 @@ def workspace_up(
             "--location or --target)."
         )
 
-    eff_app_dir = (
+    eff_app_dir_raw = (
         app_dir
         or (
             str(resolved_target.app_dir)
@@ -572,11 +850,13 @@ def workspace_up(
         )
         or "."
     )
+    eff_app_dir_path = Path(eff_app_dir_raw).expanduser().resolve()
+    eff_app_dir = str(eff_app_dir_path)
 
     caller = user or current_user()
-    eff_branch = branch or current_git_branch(cwd=eff_app_dir)
+    eff_branch = clean_branch or current_git_branch(cwd=eff_app_dir)
 
-    if not name:
+    if not clean_name:
         if not eff_branch:
             raise SharedBranchError(
                 "Could not detect a Git feature branch. Checkout a feature "
@@ -590,53 +870,69 @@ def workspace_up(
             )
         display_name = default_workspace_display_name(caller, eff_branch)
     else:
-        display_name = name
+        display_name = clean_name
 
     # Resolve env_file with shared-dev isolation guard:
     # --env-file > --no-env-file > envs/env-ws.local.json > profile (warn)
     isolated_ws_env = project_root / "envs" / "env-ws.local.json"
     if env_file:
-        eff_env_file: str | None = env_file
+        eff_env_file_path: Path | None = Path(env_file).expanduser().resolve()
     elif not use_target_env_file:
-        eff_env_file = None
+        eff_env_file_path = None
     elif isolated_ws_env.is_file():
-        eff_env_file = str(isolated_ws_env)
+        eff_env_file_path = isolated_ws_env.resolve()
     elif resolved_target and resolved_target.env_file:
-        eff_env_file = str(resolved_target.env_file)
+        eff_env_file_path = (
+            Path(resolved_target.env_file).expanduser().resolve()
+        )
         print(
             f"Warning: Workspace '{display_name}' is inheriting shared "
-            f"env_file '{eff_env_file}' from target "
+            f"env_file '{eff_env_file_path}' from target "
             f"'{resolved_target.name}'. To avoid writing into shared dev "
             "resources (e.g. BQ/GCS), create 'envs/env-ws.local.json', "
             "pass --env-file <isolated.json>, or pass --no-env-file.",
             file=sys.stderr,
         )
     else:
-        eff_env_file = None
+        eff_env_file_path = None
+
+    eff_env_file = str(eff_env_file_path) if eff_env_file_path else None
 
     apps_client = apps or AppsClient(
         project_id=eff_project_id, location=eff_location
     )
-    existing = apps_client.get_app_by_display_name(display_name)
+    existing = _find_existing_workspace_app(apps_client, display_name)
     created = existing is None
+    if existing is not None:
+        existing_info = workspace_info_from_app(existing)
+        if not existing_info.is_workspace:
+            raise NotAWorkspaceError(
+                f"Refusing to overwrite non-workspace app '{display_name}' "
+                f"({existing_info.name}). Use `cxas push` for permanent apps "
+                "or choose a distinct --name."
+            )
+        existing_owner = foreign_owner(existing_info, user=caller)
+        if existing_owner:
+            raise NotOwnerError(
+                f"Refusing to overwrite workspace '{display_name}' owned by "
+                f"{existing_owner}."
+            )
     target_app_name = getattr(existing, "name", None) if existing else None
 
-    target_filename = default_workspace_target_filename(eff_branch)
+    target_filename = default_workspace_target_filename(
+        clean_name or eff_branch
+    )
 
     # Build a staging profile so app_overrides apply AND displayName is always
     # pinned to the workspace display_name (preventing import_app from renaming
     # the workspace back to tracked app.json on idempotent updates).
     if resolved_target is not None:
         staging_target = copy.deepcopy(resolved_target)
-        updated_cfg = False
-        for cfg_name in ("app.json", "app.yaml"):
-            if cfg_name in staging_target.overrides and isinstance(
-                staging_target.overrides[cfg_name], dict
-            ):
-                staging_target.overrides[cfg_name]["displayName"] = display_name
-                updated_cfg = True
-        if not updated_cfg:
-            staging_target.overrides["app.json"] = {"displayName": display_name}
+        _pin_display_name(staging_target.overrides, display_name)
+        if isinstance(staging_target._app_overrides, dict):
+            _pin_app_dict_display_name(
+                staging_target._app_overrides, display_name
+            )
     else:
         staging_target = ResolvedTarget(
             name=target_filename.removesuffix(".yml"),
@@ -660,7 +956,6 @@ def workspace_up(
             f"Failed to push workspace app '{display_name}' from {eff_app_dir}."
         )
 
-    expiry = expiry_from_ttl(ttl_days)
     now_iso = to_iso(utc_now())
 
     store = AppMetadataStore(pushed_app_name, apps=apps_client, user=caller)
@@ -691,16 +986,25 @@ def workspace_up(
             else project_root / TARGETS_REL_DIR / target_filename
         )
         app_id = pushed_app_name.rsplit("/", 1)[-1]
+        serialized_app_dir = _serialize_target_path(
+            eff_app_dir_path, project_root
+        )
+        serialized_env_file = (
+            _serialize_target_path(eff_env_file_path, project_root)
+            if eff_env_file_path is not None
+            else None
+        )
         written_profile = _write_ws_local_target(
             target_path=target_target_path,
             project_id=eff_project_id,
             location=eff_location,
             app_id=app_id,
             display_name=display_name,
-            app_dir=eff_app_dir,
-            env_file=eff_env_file,
+            app_dir=serialized_app_dir,
+            env_file=serialized_env_file,
             base_profile=resolved_target,
         )
+        _warn_if_not_gitignored(written_profile, project_root)
 
     return WorkspaceUpResult(
         app_name=pushed_app_name,

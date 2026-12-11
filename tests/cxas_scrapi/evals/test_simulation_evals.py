@@ -15,13 +15,20 @@
 
 """Unit tests for the eval conversation utility."""
 
+import io
+import json
 import typing
 import unittest
+import wave
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
 
+from cxas_scrapi.core import traces as traces_mod
+from cxas_scrapi.core.sessions import BidiSessionError, Modality
 from cxas_scrapi.evals.naturalness import (
     NaturalnessConfig,
     NaturalnessFactor,
@@ -39,6 +46,9 @@ from cxas_scrapi.evals.simulation_evals import (
     StepStatus,
     ToolCall,
     Turn,
+    _normalize_modality,
+    actual_caller_turns,
+    expected_caller_turns,
 )
 from cxas_scrapi.utils.eval_utils import (
     ExpectationResult,
@@ -3590,6 +3600,286 @@ def test_run_simulations_plain_cloud_tts_allows_text_or_pinned_model() -> None:
     assert mock_agg.call_count == 2
 
 
+def test_voice_spec_helpers_parse_locales_gemini_and_scripts() -> None:
+    from cxas_scrapi.evals.simulation_evals import (  # noqa: PLC0415
+        _is_gemini_voice,
+        _parse_voice_spec,
+        _voice_language_prefix,
+        _voice_locale,
+    )
+
+    assert _parse_voice_spec("fr-CA:Aoede") == ("fr-CA", "Aoede")
+    assert _parse_voice_spec(" en-US : Puck ") == ("en-US", "Puck")
+    assert _parse_voice_spec("Aoede") == ("", "Aoede")
+    assert _parse_voice_spec("en-US-Chirp3-HD-Aoede") == (
+        "",
+        "en-US-Chirp3-HD-Aoede",
+    )
+
+    assert _is_gemini_voice("Aoede") is True
+    assert _is_gemini_voice("Puck") is True
+    assert _is_gemini_voice("") is False
+    assert _is_gemini_voice("en-US-Chirp3-HD-Aoede") is False
+
+    assert _voice_locale("fr-CA:Aoede") == "fr-CA"
+    assert _voice_locale("fr-ca:Aoede") == "fr-CA"
+    assert _voice_locale("en-US:Puck") == "en-US"
+    assert _voice_locale("Aoede") == ""
+    assert _voice_locale("cmn-Hans-CN-Wavenet-A") == "cmn-CN"
+    assert _voice_locale("cmn-Hans-CN:Charon") == "cmn-CN"
+    assert _voice_locale("es-419-Standard-A") == "es-419"
+    assert _voice_locale("en-US:") == ""
+
+    assert _voice_language_prefix("fr-CA:Aoede") == "fr"
+    assert _voice_language_prefix("cmn-Hans-CN-Wavenet-A") == "cmn"
+    assert _voice_language_prefix("Aoede") == ""
+
+
+def test_scenario_locale_precedence_and_normalization() -> None:
+    from cxas_scrapi.evals.simulation_evals import (  # noqa: PLC0415
+        _scenario_locale,
+    )
+
+    assert (
+        _scenario_locale(
+            {
+                "locale": "de-DE",
+                "language_code": "fr-FR",
+                "language": "es-MX",
+                "user_lang": "ES",
+            },
+            {"language_code": "it-IT"},
+        )
+        == "de-DE"
+    )
+    assert (
+        _scenario_locale(
+            {"locale": "   ", "language_code": "fr-fr", "user_lang": "ES"},
+            {"language_code": "it-IT"},
+        )
+        == "fr-FR"
+    )
+    assert (
+        _scenario_locale(
+            {"language": "es-MX", "user_lang": "ES"},
+            {"language_code": "de-de"},
+        )
+        == "de-DE"
+    )
+    assert _scenario_locale({"language": "fr-ca"}) == "fr-CA"
+    assert _scenario_locale({"locale": "es-419"}) == "es-419"
+    assert _scenario_locale({}, {"language_code": "cmn-Hans-CN"}) == "cmn-CN"
+    assert _scenario_locale({"locale": "es", "user_lang": "S"}) == "es-US"
+    assert (
+        _scenario_locale({"language_code": "es", "user_lang": "ES"}) == "es-US"
+    )
+    assert _scenario_locale({"locale": "es"}) == "en-US"
+    assert _scenario_locale({"language_code": "en"}) == "en-US"
+    assert _scenario_locale({"locale": "foo-bar-baz"}) == "en-US"
+
+
+def test_voice_config_for_gemini_specs_and_bare_language_matching() -> None:
+    evals = _naturalness_evals(
+        sim_user_voices=["en-US:Aoede", "fr-CA:Puck"],
+        sim_user_tts_model="gemini-3.8-flash-lite-tts",
+    )
+
+    assert evals._voice_config_for(
+        {"name": "en_case", "session_parameters": {"language": "en"}}
+    ) == {
+        "voice_name": "Aoede",
+        "language_code": "en-US",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert evals._voice_config_for(
+        {"name": "fr_case", "session_parameters": {"language": "fr"}}
+    ) == {
+        "voice_name": "Puck",
+        "language_code": "fr-CA",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert evals._voice_config_for(
+        {
+            "name": "explicit_en_partial",
+            "session_parameters": {"language": "fr"},
+            "voice_config": {"language_code": "en-US"},
+        }
+    ) == {
+        "voice_name": "Aoede",
+        "language_code": "en-US",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+
+    bare_evals = _naturalness_evals(
+        sim_user_voices=["en-US-Chirp3-HD-Charon", "Puck"],
+        sim_user_tts_model="gemini-3.8-flash-lite-tts",
+    )
+    assert bare_evals._voice_config_for({"name": "us_exact"}) == {
+        "voice_name": "en-US-Chirp3-HD-Charon",
+        "language_code": "en-US",
+    }
+    assert bare_evals._voice_config_for(
+        {"name": "fr_fallback", "session_parameters": {"locale": "fr-CA"}}
+    ) == {
+        "voice_name": "Puck",
+        "language_code": "fr-CA",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert bare_evals._voice_config_for(
+        {"name": "bare_fr_fallback", "session_parameters": {"language": "fr"}}
+    ) == {
+        "voice_name": "Puck",
+        "language_code": "en-US",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+
+    en_only = _naturalness_evals(sim_user_voices=["en-US-Chirp3-HD-Charon"])
+    assert (
+        en_only._voice_config_for(
+            {
+                "name": "bare_fr_no_match",
+                "session_parameters": {"language": "fr"},
+            }
+        )
+        is None
+    )
+
+
+def test_voice_config_for_script_subtag_and_non_default_locale_fallback() -> (
+    None
+):
+    cmn_evals = _naturalness_evals(
+        sim_user_voices=["cmn-Hans-CN-Wavenet-A"],
+        sim_user_tts_model="gemini-3.8-flash-lite-tts",
+    )
+    assert cmn_evals._voice_config_for(
+        {"name": "cmn_case", "language_code": "cmn-Hans-CN"}
+    ) == {
+        "voice_name": "cmn-Hans-CN-Wavenet-A",
+        "language_code": "cmn-CN",
+    }
+
+    en_only_evals = _naturalness_evals(
+        sim_user_voices=["en-US-Chirp3-HD-Aoede"]
+    )
+    assert en_only_evals._voice_config_for(
+        {"name": "de_case", "language_code": "de-DE"}
+    ) == {"language_code": "de-DE"}
+
+    en_only_with_model = _naturalness_evals(
+        sim_user_voices=["en-US-Chirp3-HD-Aoede"],
+        sim_user_tts_model="gemini-3.8-flash-lite-tts",
+    )
+    assert en_only_with_model._voice_config_for(
+        {"name": "de_case_model", "language_code": "de-DE"}
+    ) == {
+        "language_code": "de-DE",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+
+
+def test_voice_config_for_masks_conflicting_raw_session_locale() -> None:
+    evals = _naturalness_evals()
+
+    assert evals._voice_config_for(
+        {
+            "name": "bare_es_user_lang",
+            "session_parameters": {"locale": "es", "user_lang": "S"},
+        }
+    ) == {"language_code": "es-US"}
+    assert evals._voice_config_for(
+        {"name": "bare_es", "session_parameters": {"locale": "es"}}
+    ) == {"language_code": "en-US"}
+    assert evals._voice_config_for(
+        {"name": "empty_locale", "session_parameters": {"locale": ""}}
+    ) == {"language_code": "en-US"}
+    assert evals._voice_config_for(
+        {
+            "name": "bogus_locale",
+            "session_parameters": {"locale": "foo-bar-baz"},
+        }
+    ) == {"language_code": "en-US"}
+    assert (
+        evals._voice_config_for(
+            {"name": "default_lower", "session_parameters": {"locale": "en-us"}}
+        )
+        is None
+    )
+
+
+def test_voice_config_for_tts_model_gating_and_non_default_backfill() -> None:
+    gemini_model_evals = _naturalness_evals(
+        sim_user_tts_model="gemini-3.8-flash-lite-tts"
+    )
+    assert gemini_model_evals._voice_config_for(
+        {
+            "name": "existing_cloud",
+            "voice_config": {"voice_name": "en-US-Chirp3-HD-Aoede"},
+        }
+    ) == {"voice_name": "en-US-Chirp3-HD-Aoede"}
+    assert gemini_model_evals._voice_config_for(
+        {
+            "name": "existing_gemini",
+            "voice_config": {"voice_name": "Aoede"},
+        }
+    ) == {
+        "voice_name": "Aoede",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert gemini_model_evals._voice_config_for(
+        {
+            "name": "partial_vc_de",
+            "language_code": "de-DE",
+            "voice_config": {"voice_name": "Fenrir", "prompt": "speak fast"},
+        }
+    ) == {
+        "voice_name": "Fenrir",
+        "prompt": "speak fast",
+        "language_code": "de-DE",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert gemini_model_evals._voice_config_for(
+        {
+            "name": "partial_vc_bad_locale",
+            "session_parameters": {"locale": "es"},
+            "voice_config": {"voice_name": "Fenrir"},
+        }
+    ) == {
+        "voice_name": "Fenrir",
+        "language_code": "en-US",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+
+
+def test_run_single_simulation_job_omits_empty_sim_user_voice() -> None:
+    evals = _naturalness_evals(sim_user_voices=["en-US-Chirp3-HD-Aoede"])
+    conv = _passing_conv(naturalness_result=None)
+    tc = {
+        "name": "de_audio_case",
+        "language_code": "de-DE",
+        "steps": [{"goal": "Greet agent"}],
+    }
+
+    with patch.object(
+        evals, "simulate_conversation", return_value=conv
+    ) as mock_sim:
+        result = evals._run_single_simulation_job(
+            tc=tc,
+            run_idx=0,
+            runs=1,
+            sim_user_model="sim-m",
+            eval_model="eval-m",
+            modality="audio",
+            verbose=False,
+            parallel=1,
+        )
+
+    assert mock_sim.call_args.kwargs["test_case"]["voice_config"] == {
+        "language_code": "de-DE"
+    }
+    assert "sim_user_voice" not in result
+
+
 def test_inconclusive_reason_detects_zero_caller_turns_and_retries() -> None:
     from cxas_scrapi.evals.simulation_evals import (  # noqa: PLC0415
         actual_caller_turns,
@@ -3954,3 +4244,1116 @@ def test_inconclusive_reason_ignores_skipped_tool_expectations_without_llm_expec
         )
     }
     assert SimulationEvals._inconclusive_reason(res, declared) is None
+
+
+def test_normalize_modality_handles_enums_and_case() -> None:
+    assert _normalize_modality(Modality.AUDIO) == "audio"
+    assert _normalize_modality("  AUDIO ") == "audio"
+    assert _normalize_modality(None) == "text"
+    assert _normalize_modality("  ", default="audio") == "audio"
+    assert _normalize_modality("", default=None) == ""
+    assert _normalize_modality("   ", default=None) == ""
+    assert _normalize_modality(None, default=None) == ""
+    assert SimulationEvals.requires_local_execution(
+        {"modality": Modality.AUDIO}
+    )[0]
+    assert SimulationEvals.requires_local_execution({"modality": "AUDIO"})[0]
+
+    evals = _naturalness_evals(expectations_only=False)
+    with pytest.raises(ValueError, match="needs a Cloud TTS voice"):
+        evals.run_simulations(
+            test_cases=[{"name": "enum_case", "steps": []}],
+            modality=Modality.AUDIO,
+            sim_user_tts_model="",
+        )
+
+    local_calls: list[dict[str, object]] = []
+    orig_run = SimulationEvals.run_simulations
+
+    def fake_run(
+        self: SimulationEvals, *args: object, **kwargs: object
+    ) -> list[dict[str, object]]:
+        if kwargs.get("run_on_platform") is False:
+            local_calls.append(dict(kwargs))
+            return []
+        return orig_run(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    with (
+        patch.object(evals, "run_simulations_on_platform") as mock_plat,
+        patch.object(SimulationEvals, "run_simulations", autospec=True) as spy,
+    ):
+        spy.side_effect = fake_run
+        evals.run_simulations(
+            test_cases=[
+                {"name": "null_mod", "modality": None, "steps": []},
+                {"name": "blank_mod", "modality": "  ", "steps": []},
+                {"name": "explicit_text", "modality": "text", "steps": []},
+            ],
+            modality="AUDIO",
+            run_on_platform=True,
+            sim_user_voices=["en-US-Standard-A"],
+        )
+    assert [tc["name"] for tc in mock_plat.call_args[0][0]] == ["explicit_text"]
+    assert len(local_calls) == 1
+    assert [tc["name"] for tc in local_calls[0]["test_cases"]] == [  # type: ignore[index]
+        "null_mod",
+        "blank_mod",
+    ]
+
+
+def test_llm_user_conversation_preserves_step_inject_variables() -> None:
+    tc = {
+        "session_parameters": {"channel": "voice"},
+        "steps": [
+            {
+                "goal": "greet",
+                "inject_variables": {"locale": "en-US"},
+            },
+            {
+                "goal": "static_step",
+                "static_utterance": "event:PING",
+                "inject_variables": None,
+            },
+        ],
+    }
+    mock_client = MagicMock()
+    mock_client.generate.return_value = LLMUserConversation.Output(
+        next_user_utterance="Hello",
+        step_progresses=[
+            StepProgress(step=Step(goal="greet"), status=StepStatus.COMPLETED),
+            StepProgress(
+                step=Step(goal="static_step", static_utterance="event:PING"),
+                status=StepStatus.NOT_STARTED,
+            ),
+        ],
+    )
+    conv = LLMUserConversation(mock_client, "model", tc)
+    assert conv.steps_progress[0].step.inject_variables == {"locale": "en-US"}
+    assert conv.steps_progress[1].step.inject_variables == {}
+
+    # _prepare_llm_prompt handles inject_variables=None without ValidationError.
+    assert "greet" in conv._prepare_llm_prompt()
+
+    # Post-LLM restore preserves non-empty dict and keeps {} for None.
+    conv.current_turn = 1
+    utterance, _ = conv._next_user_utterance()
+    assert utterance == "Hello"
+    assert conv.steps_progress[0].step.inject_variables == {"locale": "en-US"}
+    assert conv.steps_progress[1].step.inject_variables == {}
+
+    # Static utterance step with inject_variables=None merges cleanly.
+    static_utt, merged = conv._next_user_utterance()
+    assert static_utt == "event:PING"
+    assert merged == {"channel": "voice"}
+
+
+def test_actual_caller_turns_handles_events_trace_chunks_and_booleans() -> None:
+    transcript = (
+        "User: event: welcome\n"
+        "Agent: How can I help you today?\n"
+        "User: event: user_inactive\n"
+        "Agent: Are you still there?\n"
+        "User: event: user_inactive\n"
+        "Agent: Goodbye."
+    )
+    assert actual_caller_turns({"transcript": transcript}) == 2
+
+    trace_row = {
+        "detailed_trace": [
+            "User: event: welcome\nAgent Text: Hi\nUser: event: user_inactive"
+        ]
+    }
+    assert actual_caller_turns(trace_row) == 1
+
+    # Welcome events at idx > 0 are excluded regardless of casing/spacing.
+    welcome_only_row = {
+        "transcript": (
+            "User: event: welcome\n"
+            "Agent: Hi\n"
+            "User: EVENT:WELCOME\n"
+            "Agent: Still here\n"
+            "User: event:  welcome"
+        )
+    }
+    assert actual_caller_turns(welcome_only_row) == 0
+
+    # Bare "event" is only excluded as a legacy Turn-0 marker, not spoken turns.
+    bare_spoken_row = {
+        "transcript": ("User: event\nAgent: Event or reminder?\nUser: Event")
+    }
+    assert actual_caller_turns(bare_spoken_row) == 1
+
+    # Boolean turns values must not be treated as integer turn counts.
+    assert actual_caller_turns({"turns": True}) == 0
+
+
+def test_goal_driven_user_inactive_runs_are_not_retried() -> None:
+    tc = {
+        "name": "silence_case",
+        "steps": [
+            {
+                "goal": "Stay silent until the agent closes the call",
+                "response_guide": "Emit event: user_inactive on each prompt",
+            }
+        ],
+    }
+    assert expected_caller_turns(tc) == 1
+
+    passing_row = {
+        "name": "silence_case",
+        "run": 1,
+        "passed": True,
+        "goals": "1/1",
+        "expectations": "1/1",
+        "transcript": (
+            "User: event: welcome\n"
+            "Agent: How can I help?\n"
+            "User: event: user_inactive\n"
+            "Agent: Goodbye."
+        ),
+    }
+    failing_row = {**passing_row, "passed": False, "expectations": "0/1"}
+
+    evals = _naturalness_evals(expectations_only=True)
+    for row, expected_pass in ((passing_row, True), (failing_row, False)):
+        assert (
+            SimulationEvals._inconclusive_reason(
+                row=row,
+                declared_by_name={"silence_case": 1},
+                expected_turns_by_name={"silence_case": 1},
+            )
+            is None
+        )
+        with patch.object(
+            evals, "_aggregate_simulation_results", return_value=[dict(row)]
+        ) as mock_agg:
+            results = evals.run_simulations(
+                test_cases=[tc],
+                runs=1,
+                parallel=1,
+                infra_retries=1,
+                retry_cooldown=0,
+            )
+        assert mock_agg.call_count == 1
+        assert results[0]["passed"] is expected_pass
+
+
+def test_turn_zero_end_session_text_run_not_inconclusive() -> None:
+    tc = {
+        "name": "outage_case",
+        "steps": [
+            {
+                "goal": "Hear outage notice",
+                "success_criteria": "Caller is transferred or call ends.",
+            }
+        ],
+        "expectations": ["Agent announces temporary outage"],
+    }
+    evals = _naturalness_evals(expectations_only=True)
+    with (
+        patch.object(
+            evals, "_send_request_with_retry", return_value=MagicMock()
+        ),
+        patch.object(
+            evals,
+            "_parse_agent_response",
+            return_value=(
+                "We are currently closed.",
+                ["Agent Text: We are currently closed."],
+                True,
+                [],
+            ),
+        ),
+        patch.object(evals, "_evaluate_expectations", return_value=None),
+        patch(
+            "cxas_scrapi.evals.simulation_evals.ParsedSessionResponse"
+            ".extract_root_span",
+            return_value=None,
+        ),
+        patch.object(
+            LLMUserConversation,
+            "_next_user_utterance",
+            side_effect=[("event: welcome", {}), ("", {})],
+        ),
+    ):
+        conv = evals.simulate_conversation(
+            test_case=tc,
+            session_id="sess-outage-text",
+            console_logging=False,
+            modality="text",
+        )
+
+    assert conv.session_ended is True
+    assert conv.steps_progress[0].status == StepStatus.COMPLETED
+
+    conv.expectation_results = [
+        ExpectationResult(
+            expectation="Agent announces temporary outage",
+            status=ExpectationStatus.MET,
+            justification="Announced.",
+        )
+    ]
+    with patch.object(evals, "simulate_conversation", return_value=conv):
+        pass_row = evals._run_single_simulation_job(
+            tc=tc,
+            run_idx=0,
+            runs=1,
+            sim_user_model="fake",
+            eval_model="fake",
+            modality="text",
+            verbose=False,
+            parallel=1,
+        )
+    assert pass_row["session_ended"] is True
+    assert pass_row["passed"] is True
+
+    fail_row = {**pass_row, "passed": False, "expectations": "0/1"}
+    for row, expected_pass in ((pass_row, True), (fail_row, False)):
+        assert (
+            SimulationEvals._inconclusive_reason(
+                row=row,
+                declared_by_name={"outage_case": 1},
+                expected_turns_by_name={"outage_case": 1},
+            )
+            is None
+        )
+        with patch.object(
+            evals, "_aggregate_simulation_results", return_value=[dict(row)]
+        ) as mock_agg:
+            results = evals.run_simulations(
+                test_cases=[tc],
+                runs=1,
+                parallel=1,
+                infra_retries=1,
+                retry_cooldown=0,
+            )
+        assert mock_agg.call_count == 1
+        assert results[0]["passed"] is expected_pass
+
+
+def test_turn_zero_bidi_end_session_vs_connection_closed() -> None:
+    tc = {
+        "name": "bidi_turn0_case",
+        "steps": [
+            {
+                "goal": "Ask for help",
+                "success_criteria": "Caller is transferred.",
+            }
+        ],
+        "expectations": ["Agent does not repeat itself"],
+    }
+    evals = _naturalness_evals(expectations_only=True)
+
+    # Clean bidi end_session sets session_ended=True and reconciles transfer.
+    mock_clean = MagicMock()
+    mock_clean.send_turn.return_value = {
+        "session_ended": True,
+        "end_session": {},
+    }
+    evals.sessions_client = MagicMock()
+    evals.sessions_client.create_interactive_session.return_value = mock_clean
+    with patch.object(evals, "_evaluate_expectations", return_value=None):
+        clean_conv = evals.simulate_conversation(
+            test_case=tc,
+            session_id="sess-bidi-clean",
+            console_logging=False,
+            modality="audio",
+            single_bidi_stream=True,
+        )
+    assert clean_conv.session_ended is True
+    assert clean_conv.steps_progress[0].status == StepStatus.COMPLETED
+
+    # Abnormal WebSocket close (connection_closed=True) must NOT set
+    # session_ended, must NOT reconcile, and must still trigger zero-turn retry.
+    mock_drop = MagicMock()
+    mock_drop.send_turn.return_value = {
+        "session_ended": True,
+        "connection_closed": True,
+        "close_status_code": 1006,
+        "close_msg": "",
+    }
+    evals.sessions_client.create_interactive_session.return_value = mock_drop
+    with patch.object(evals, "_evaluate_expectations", return_value=None):
+        drop_conv = evals.simulate_conversation(
+            test_case=tc,
+            session_id="sess-bidi-drop",
+            console_logging=False,
+            modality="audio",
+            single_bidi_stream=True,
+        )
+    assert drop_conv.session_ended is False
+    assert drop_conv.steps_progress[0].status == StepStatus.NOT_STARTED
+
+    drop_conv.expectation_results = [
+        ExpectationResult(
+            expectation="Agent does not repeat itself",
+            status=ExpectationStatus.MET,
+            justification="No repetition.",
+        )
+    ]
+    with patch.object(evals, "simulate_conversation", return_value=drop_conv):
+        drop_row = evals._run_single_simulation_job(
+            tc=tc,
+            run_idx=0,
+            runs=1,
+            sim_user_model="fake",
+            eval_model="fake",
+            modality="audio",
+            verbose=False,
+            parallel=1,
+        )
+    assert "session_ended" not in drop_row
+    assert (
+        SimulationEvals._inconclusive_reason(
+            row=drop_row,
+            declared_by_name={"bidi_turn0_case": 1},
+            expected_turns_by_name={"bidi_turn0_case": 1},
+        )
+        == "caller turns never reached agent (0 turns)"
+    )
+
+    # Empty-string connection_error still raises BidiSessionError.
+    with pytest.raises(BidiSessionError, match="WebSocket error"):
+        SimulationEvals._handle_bidi_session_ended(
+            {"session_ended": True, "connection_error": ""},
+            drop_conv,
+        )
+
+
+def test_mock_llm_conversation_loop_exit_does_not_set_session_ended() -> None:
+    evals = _naturalness_evals()
+    transfer_prog = StepProgress(
+        step=Step(goal="Ask for agent", success_criteria="Transfer to human"),
+        status=StepStatus.IN_PROGRESS,
+        justification="Still waiting",
+    )
+    ready_prog = StepProgress(
+        step=Step(goal="Confirm", success_criteria="Confirmed"),
+        status=StepStatus.IN_PROGRESS,
+        justification="Criteria met, ready for completion",
+    )
+
+    with (
+        patch(
+            "cxas_scrapi.evals.simulation_evals.LLMUserConversation"
+        ) as mock_cls,
+        patch.object(evals, "_evaluate_expectations", return_value=None),
+    ):
+        mock_conv = mock_cls.return_value
+        mock_conv.steps_progress = [transfer_prog, ready_prog]
+        mock_conv.next_user_utterance.return_value = ("", {})
+        conv = evals.simulate_conversation(
+            test_case={"steps": []},
+            session_id="sess-mock-exit",
+            console_logging=False,
+            modality="text",
+        )
+
+    assert conv.session_ended is False
+    assert transfer_prog.status == StepStatus.IN_PROGRESS
+    assert ready_prog.status == StepStatus.COMPLETED
+    assert "on conversation completion" in ready_prog.justification
+    assert "on session end" not in ready_prog.justification
+
+    # MagicMock conv returned directly to _run_single_simulation_job also
+    # omits "session_ended".
+    uninit_mock_conv = _passing_conv()
+    with patch.object(
+        evals, "simulate_conversation", return_value=uninit_mock_conv
+    ):
+        res = evals._run_single_simulation_job(
+            tc={"name": "mock_case", "steps": [{"goal": "g"}]},
+            run_idx=0,
+            runs=1,
+            sim_user_model="fake",
+            eval_model="fake",
+            modality="text",
+            verbose=False,
+            parallel=1,
+        )
+    assert "session_ended" not in res
+
+
+def test_expectations_only_dead_session_still_flagged_inconclusive() -> None:
+    tc = {
+        "name": "dead_session_case",
+        "steps": [{"goal": "Ask about order"}],
+        "expectations": ["Agent does not disclose internal errors"],
+    }
+    evals = _naturalness_evals(expectations_only=True)
+    for goals_val in ("0/1", "1/1"):
+        row = {
+            "name": "dead_session_case",
+            "run": 1,
+            "passed": True,
+            "goals": goals_val,
+            "expectations": "1/1",
+            "turns": 0,
+            "transcript": "User: event: welcome\nAgent: Hello, how can I help?",
+        }
+        assert (
+            SimulationEvals._inconclusive_reason(
+                row=row,
+                declared_by_name={"dead_session_case": 1},
+                expected_turns_by_name={"dead_session_case": 1},
+            )
+            == "caller turns never reached agent (0 turns)"
+        )
+        with patch.object(
+            evals, "_aggregate_simulation_results", return_value=[dict(row)]
+        ):
+            results = evals.run_simulations(
+                test_cases=[tc],
+                runs=1,
+                parallel=1,
+                infra_retries=0,
+                retry_cooldown=0,
+            )
+        assert results[0]["passed"] is False
+
+
+def test_case_insensitive_directives_in_conversation_and_dispatch() -> None:
+    tc = {
+        "steps": [
+            {"static_utterance": "  Event: order  "},
+            {"static_utterance": "  DTMF: 1  "},
+        ]
+    }
+    conv = LLMUserConversation(MagicMock(), "model", tc)
+    assert conv._opens_with_event() is True
+    first_utt, _ = conv._next_user_utterance()
+    assert first_utt == "Event: order"
+    conv.current_turn = 1
+    second_utt, _ = conv._next_user_utterance()
+    assert second_utt == "DTMF: 1"
+
+    evals = _naturalness_evals()
+    evals.sessions_client = MagicMock()
+    evals.sessions_client.run.return_value = MagicMock()
+    for utterance, expected_kwarg in (
+        ("  EVENT: user_inactive  ", {"event": "user_inactive"}),
+        ("EVENT:WELCOME", {"event": "WELCOME"}),
+        ("  DTMF: 1  ", {"dtmf": "1"}),
+    ):
+        evals.sessions_client.run.reset_mock()
+        evals._send_request_with_retry(
+            session_id="s1",
+            user_utterance=utterance,
+            variables={},
+            modality="audio",
+            console_logging=False,
+        )
+        call_kwargs = evals.sessions_client.run.call_args.kwargs
+        for k, v in expected_kwarg.items():
+            assert call_kwargs[k] == v
+        assert "text" not in call_kwargs
+
+
+def test_audio_lost_turn_and_event_step_symmetry() -> None:
+    ces_conv = {
+        "turns": [{"messages": []}],
+        "inputTypes": ["INPUT_TYPE_EVENT"],
+        "turnCount": 2,
+    }
+    event_row = {
+        "transcript": (
+            "User: event: welcome\nAgent: Hello\nUser: EVENT: user_inactive"
+        )
+    }
+    assert SimulationEvals._ends_unanswered(event_row) is False
+    assert SimulationEvals._lost_turn(event_row, ces_conv) is None
+
+    for spoken_turn in ("eventually I got through", "Event"):
+        spoken_row = {
+            "transcript": (
+                f"User: event: welcome\nAgent: Hello\nUser: {spoken_turn}"
+            )
+        }
+        assert SimulationEvals._ends_unanswered(spoken_row) is True
+        assert (
+            SimulationEvals._lost_turn(spoken_row, ces_conv)
+            == "caller audio never reached CES"
+        )
+
+    mixed_event = {
+        "name": "order_event_case",
+        "steps": [
+            {"static_utterance": "event: order"},
+            {"static_utterance": "event: user_inactive"},
+        ],
+    }
+    assert expected_caller_turns(mixed_event) == 1
+
+    aborted_row = {
+        "name": "order_event_case",
+        "passed": True,
+        "transcript": "User: event: order\nAgent: Welcome.",
+    }
+    assert actual_caller_turns(aborted_row) == 0
+    assert (
+        SimulationEvals._inconclusive_reason(
+            row=aborted_row,
+            declared_by_name={"order_event_case": 1},
+            expected_turns_by_name={"order_event_case": 1},
+        )
+        == "caller turns never reached agent (0 turns)"
+    )
+
+    completed_row = {
+        "name": "order_event_case",
+        "passed": True,
+        "transcript": (
+            "User: event: order\n"
+            "Agent: Welcome.\n"
+            "User: event: user_inactive\n"
+            "Agent: Still there?"
+        ),
+    }
+    assert actual_caller_turns(completed_row) == 1
+    assert (
+        SimulationEvals._inconclusive_reason(
+            row=completed_row,
+            declared_by_name={"order_event_case": 1},
+            expected_turns_by_name={"order_event_case": 1},
+        )
+        is None
+    )
+
+
+def _write_test_wav(path: Path, nframes: int) -> Path:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x01\x02" * nframes)
+    path.write_bytes(buf.getvalue())
+    return path
+
+
+def test_init_audio_analysis_config_validation_and_normalization() -> None:
+    default_evals = _naturalness_evals()
+    assert default_evals.trace_config_path is None
+    assert default_evals.audio_analysis_questions_path is None
+    assert default_evals.audio_analysis_metrics is None
+
+    configured = _naturalness_evals(
+        trace_config_path=Path("/tmp/trace.yaml"),
+        audio_analysis_questions_path="  /tmp/questions.json  ",
+        audio_analysis_metrics=[
+            " agent_cutoff ",
+            "",
+            "agent_cutoff",
+            "cymbal_check",
+        ],
+    )
+    assert configured.trace_config_path == "/tmp/trace.yaml"
+    assert configured.audio_analysis_questions_path == "/tmp/questions.json"
+    assert configured.audio_analysis_metrics == (
+        "agent_cutoff",
+        "cymbal_check",
+    )
+
+    blank = _naturalness_evals(
+        trace_config_path="   ",
+        audio_analysis_questions_path="",
+        audio_analysis_metrics=["", "  "],
+    )
+    assert blank.trace_config_path is None
+    assert blank.audio_analysis_questions_path is None
+    assert blank.audio_analysis_metrics is None
+
+    with pytest.raises(TypeError, match="trace_config_path"):
+        _naturalness_evals(trace_config_path=123)
+    with pytest.raises(TypeError, match="audio_analysis_questions_path"):
+        _naturalness_evals(audio_analysis_questions_path=b"/tmp/q.json")
+    with pytest.raises(TypeError, match="audio_analysis_metrics"):
+        _naturalness_evals(audio_analysis_metrics="agent_cutoff")
+    with pytest.raises(TypeError, match="audio_analysis_metrics"):
+        _naturalness_evals(audio_analysis_metrics=b"agent_cutoff")
+    with pytest.raises(TypeError, match="audio_analysis_metrics"):
+        _naturalness_evals(audio_analysis_metrics=["agent_cutoff", 99])
+
+
+def test_resolve_agent_audio_skips_empty_local_wavs(tmp_path: Path) -> None:
+    empty_wav = _write_test_wav(tmp_path / "turn_0.wav", 0)
+    valid_wav = _write_test_wav(tmp_path / "turn_1.wav", 320)
+
+    evals = _naturalness_evals()
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(empty_wav), 1: str(valid_wav)}
+
+    with patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces:
+        mock_traces.return_value.get_agent_audio_uris.return_value = {}
+        paths = evals._resolve_agent_audio(
+            conv, "sess-1", None, NaturalnessConfig()
+        )
+
+    assert paths == {1: str(valid_wav)}
+
+
+def test_resolve_agent_audio_falls_back_when_gcs_has_only_empty_wavs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    valid_wav = _write_test_wav(tmp_path / "turn_0.wav", 320)
+    trace_yaml = tmp_path / "trace.yaml"
+    trace_yaml.write_text("audio:\n  bucket_override: gs://cymbal-bucket\n")
+
+    evals = _naturalness_evals(trace_config_path=trace_yaml)
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(valid_wav)}
+
+    marker = SimpleNamespace(
+        name="evaluations/sess-empty/METADATA.json", size=120
+    )
+    empty_gcs_wav = SimpleNamespace(
+        name="evaluations/sess-empty/agent-turn-1.wav", size=44
+    )
+    mock_storage = MagicMock()
+
+    def _list_blobs(
+        _bucket: str, prefix: str = "", max_results: int = 5000
+    ) -> list[typing.Any]:
+        if prefix == "evaluations/sess-empty/":
+            return [marker] if max_results == 1 else [marker, empty_gcs_wav]
+        return []
+
+    mock_storage.list_blobs.side_effect = _list_blobs
+    monkeypatch.setattr(
+        "cxas_scrapi.utils.gcs_utils.storage.Client",
+        MagicMock(return_value=mock_storage),
+    )
+    monkeypatch.setattr(
+        "cxas_scrapi.core.traces.ConversationHistory", MagicMock()
+    )
+
+    paths = evals._resolve_agent_audio(
+        conv, "sess-empty", None, NaturalnessConfig(audio_source="auto")
+    )
+
+    assert paths == {0: str(valid_wav)}
+
+
+def test_evaluate_audio_analysis_forwards_custom_config_and_reuses_traces(
+    tmp_path: Path,
+) -> None:
+    trace_yaml = tmp_path / "trace.yaml"
+    questions_json = tmp_path / "questions.json"
+    evals = _naturalness_evals(
+        trace_config_path=trace_yaml,
+        audio_analysis_questions_path=questions_json,
+        audio_analysis_metrics=["agent_cutoff", "cymbal_tone"],
+    )
+    conv = MagicMock()
+    conv.agent_audio_paths = {}
+
+    with patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces_cls:
+        mock_traces = mock_traces_cls.return_value
+        mock_traces.analyze_audio.return_value = {
+            "agent_cutoff": {
+                "result": "PASS",
+                "justification": "ok",
+                "files_analyzed": ["gs://b/agent-turn-1.wav"],
+            },
+            "cymbal_tone": {
+                "result": "PASS",
+                "justification": "warm",
+                "files_analyzed": ["gs://b/agent-turn-1.wav"],
+            },
+        }
+        mock_traces.measure_audio.return_value = {"error": "no audio"}
+
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-1",
+            modality="audio",
+        )
+
+    mock_traces_cls.assert_called_once_with(
+        app_name=evals.app_name,
+        creds=evals.creds,
+        trace_config_path=str(trace_yaml),
+    )
+    mock_traces.analyze_audio.assert_called_once_with(
+        "sess-1",
+        metrics=["agent_cutoff", "cymbal_tone"],
+        questions_path=str(questions_json),
+        model_name="gemini-3.5-flash-lite",
+    )
+    mock_traces.measure_audio.assert_called_once_with("sess-1")
+    assert conv.audio_analysis_result["cymbal_tone"]["result"] == "PASS"
+
+
+def test_evaluate_audio_analysis_merges_skipped_gcs_checks_from_local_wavs(
+    tmp_path: Path,
+) -> None:
+    empty_wav = _write_test_wav(tmp_path / "turn_0.wav", 0)
+    valid_wav = _write_test_wav(tmp_path / "turn_1.wav", 320)
+
+    evals = _naturalness_evals(
+        audio_analysis_metrics=["no_long_pauses", "agent_cutoff"]
+    )
+    evals.genai_client.generate_with_parts.return_value = (
+        "PASS - no abrupt cutoff"
+    )
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(empty_wav), 1: str(valid_wav)}
+
+    with patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces_cls:
+        mock_traces = mock_traces_cls.return_value
+        mock_traces.analyze_audio.return_value = {
+            "no_long_pauses": {
+                "result": "PASS",
+                "justification": "smooth",
+                "files_analyzed": ["gs://b/full-session.wav"],
+            },
+            "agent_cutoff": {
+                "result": "SKIP",
+                "justification": "No audio files matched this analysis filter.",
+                "files_analyzed": [],
+            },
+        }
+        mock_traces.measure_audio.return_value = {"error": "no audio"}
+
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-partial",
+            modality="audio",
+        )
+
+    assert conv.audio_analysis_result["no_long_pauses"]["result"] == "PASS"
+    assert conv.audio_analysis_result["agent_cutoff"]["result"] == "PASS"
+    assert conv.audio_analysis_result["agent_cutoff"]["files_analyzed"] == [
+        "turn_1.wav"
+    ]
+    evals.genai_client.generate_with_parts.assert_called_once()
+
+
+def test_evaluate_audio_analysis_does_not_read_local_wavs_when_no_skipped_eligible(
+    tmp_path: Path,
+) -> None:
+    evals = _naturalness_evals()
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(tmp_path / "turn_0.wav")}
+
+    with (
+        patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces_cls,
+        patch(
+            "cxas_scrapi.evals.simulation_evals._load_local_audio_parts"
+        ) as mock_load,
+    ):
+        mock_traces = mock_traces_cls.return_value
+        mock_traces.analyze_audio.return_value = {
+            "agent_cutoff": {
+                "result": "PASS",
+                "justification": "ok",
+                "files_analyzed": ["gs://b/agent-turn-1.wav"],
+            },
+            "no_long_pauses": {
+                "result": "SKIP",
+                "justification": "No audio files matched this analysis filter.",
+                "files_analyzed": [],
+            },
+        }
+        mock_traces.measure_audio.return_value = {"error": "no audio"}
+
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-ineligible",
+            modality="audio",
+        )
+
+    mock_load.assert_not_called()
+    assert conv.audio_analysis_result["no_long_pauses"]["result"] == "SKIP"
+
+
+def test_evaluate_audio_analysis_full_local_fallback_uses_custom_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    q_file = cfg_dir / "custom_questions.json"
+    q_file.write_text(
+        json.dumps(
+            {
+                "qaScorecard": {"displayName": "Cymbal Custom"},
+                "qaQuestions": [
+                    {
+                        "abbreviation": "cymbal_warmth",
+                        "questionBody": "Did the Cymbal agent sound warm?",
+                        "fileFilter": "agent-turn",
+                    }
+                ],
+            }
+        )
+    )
+    trace_yaml = cfg_dir / "trace.yaml"
+    trace_yaml.write_text(
+        "audio:\n"
+        "  questions_file: custom_questions.json\n"
+        "gemini:\n"
+        "  model: gemini-2.5-pro\n"
+        "  thinking_level: high\n"
+    )
+    empty_wav = _write_test_wav(tmp_path / "turn_0.wav", 0)
+    valid_wav = _write_test_wav(tmp_path / "turn_1.wav", 320)
+
+    evals = _naturalness_evals(
+        trace_config_path=trace_yaml,
+        audio_analysis_metrics=["cymbal_warmth", "no_long_pauses"],
+    )
+    evals.genai_client.generate_with_parts.return_value = (
+        "PASS - warm voice delivery"
+    )
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(empty_wav), 1: str(valid_wav)}
+
+    monkeypatch.setattr(
+        "cxas_scrapi.core.traces.ConversationHistory", MagicMock()
+    )
+    with (
+        patch(
+            "cxas_scrapi.core.traces.Traces.analyze_audio",
+            side_effect=RuntimeError("GCS unavailable"),
+        ),
+        patch(
+            "cxas_scrapi.core.traces.Traces.measure_audio",
+            return_value={"error": "no audio"},
+        ),
+        patch(
+            "cxas_scrapi.evals.simulation_evals.measure_call",
+            side_effect=ImportError("optional"),
+        ),
+    ):
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-fallback",
+            modality="audio",
+        )
+
+    assert conv.audio_analysis_result["cymbal_warmth"]["result"] == "PASS"
+    assert conv.audio_analysis_result["cymbal_warmth"]["files_analyzed"] == [
+        "turn_1.wav"
+    ]
+    assert conv.audio_analysis_result["no_long_pauses"]["result"] == "SKIP"
+
+    call_kwargs = evals.genai_client.generate_with_parts.call_args.kwargs
+    assert call_kwargs["model_name"] == "gemini-2.5-pro"
+    assert call_kwargs["thinking_level"] == "high"
+    assert len(call_kwargs["parts"]) == 2
+    assert "Cymbal agent sound warm" in call_kwargs["parts"][-1]
+
+
+def test_evaluate_audio_analysis_local_metrics_turn_mapping_and_agent_text(
+    tmp_path: Path,
+) -> None:
+    empty_wav = _write_test_wav(tmp_path / "capture_0.wav", 0)
+    valid_wav = _write_test_wav(tmp_path / "capture_1.wav", 320)
+
+    evals = _naturalness_evals()
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(empty_wav), 1: str(valid_wav)}
+    detailed_trace = [
+        "User: Hello",
+        "Agent Text: Welcome to Cymbal support.",
+        "User: Check my order",
+        "Agent Text: Your order arrives tomorrow.",
+    ]
+
+    with (
+        patch("cxas_scrapi.evals.simulation_evals.Traces") as mock_traces_cls,
+        patch(
+            "cxas_scrapi.evals.simulation_evals.measure_call"
+        ) as mock_measure_call,
+        patch(
+            "cxas_scrapi.evals.simulation_evals.try_render_join_steps",
+            return_value=[],
+        ) as mock_joins,
+        patch(
+            "cxas_scrapi.evals.simulation_evals.flag_drift",
+            side_effect=lambda rows: [rows[0]],
+        ),
+    ):
+        mock_traces = mock_traces_cls.return_value
+        mock_traces.analyze_audio.return_value = {"error": "none"}
+        mock_traces.measure_audio.return_value = {"error": "none"}
+        mock_measure_call.return_value = (
+            {"n_turns": 1},
+            [
+                {
+                    "path": str(valid_wav),
+                    "turn": 0,
+                    "dur_s": 1.8,
+                    "lufs": -18.0,
+                    "f0_median_hz": 200.0,
+                    "artic_rate": 4.2,
+                    "n_syl": 8,
+                    "seams": [],
+                }
+            ],
+        )
+
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=detailed_trace,
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-drift",
+            modality="audio",
+        )
+
+    mock_measure_call.assert_called_once_with([str(valid_wav)])
+    assert conv.audio_metrics_result["call"]["conversation_id"] == "sess-drift"
+    assert conv.audio_metrics_result["turns"][0]["turn"] == 2
+    assert len(conv.audio_drift_result["rows"]) == 1
+    row = conv.audio_drift_result["rows"][0]
+    assert row["turn"] == 2
+    assert row["agent_text"] == "Your order arrives tomorrow."
+    mock_joins.assert_called_once_with(
+        str(valid_wav), ["Your order arrives tomorrow."]
+    )
+    assert len(conv.audio_drift_result["flagged"]) == 1
+
+
+def test_conversation_latency_passes_bounded_rpc_timeout() -> None:
+    evals = _naturalness_evals()
+    history = MagicMock()
+    history.get_conversation.return_value = "conv"
+
+    with (
+        patch(
+            "cxas_scrapi.evals.simulation_evals.ConversationHistory",
+            return_value=history,
+        ),
+        patch(
+            "cxas_scrapi.evals.simulation_evals.trace_report.normalize",
+            return_value={"turn_metrics": []},
+        ),
+    ):
+        evals._conversation_latency("sess-timeout", timeout_s=60.0)
+
+    call_kwargs = history.get_conversation.call_args.kwargs
+    assert 5.0 <= call_kwargs["timeout"] <= 30.0
+
+
+def test_evaluate_audio_analysis_reuses_naturalness_traces_and_cached_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evals = _naturalness_evals(audio_analysis_metrics=["agent_cutoff"])
+    conv = MagicMock()
+    conv.agent_audio_paths = {}
+
+    monkeypatch.setattr(traces_mod, "ConversationHistory", MagicMock())
+    real_traces = traces_mod.Traces(app_name=evals.app_name, creds=evals.creds)
+    real_traces._last_listed_audio_files["sess-cache"] = [
+        "gs://b/p/sess-cache/agent-turn-1.wav"
+    ]
+    conv._session_traces = real_traces
+
+    with (
+        patch.object(
+            real_traces,
+            "analyze_audio",
+            return_value={
+                "agent_cutoff": {
+                    "result": "PASS",
+                    "justification": "ok",
+                    "files_analyzed": ["gs://b/p/sess-cache/agent-turn-1.wav"],
+                }
+            },
+        ) as mock_analyze,
+        patch.object(
+            real_traces,
+            "measure_audio",
+            return_value={"error": "no audio"},
+        ) as mock_measure,
+    ):
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-cache",
+            modality="audio",
+        )
+
+    mock_analyze.assert_called_once_with(
+        "sess-cache",
+        metrics=["agent_cutoff"],
+        questions_path=None,
+        model_name="gemini-3.5-flash-lite",
+        audio_files=["gs://b/p/sess-cache/agent-turn-1.wav"],
+    )
+    mock_measure.assert_called_once_with(
+        "sess-cache",
+        audio_files=["gs://b/p/sess-cache/agent-turn-1.wav"],
+    )
+
+
+def test_evaluate_audio_analysis_honors_explicit_trace_yaml_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_yaml = tmp_path / "trace.yaml"
+    trace_yaml.write_text("gemini:\n  model: gemini-2.5-pro\n")
+    evals = _naturalness_evals(
+        trace_config_path=trace_yaml,
+        audio_analysis_metrics=["agent_cutoff"],
+    )
+    conv = MagicMock()
+    conv.agent_audio_paths = {}
+
+    monkeypatch.setattr(traces_mod, "ConversationHistory", MagicMock())
+    real_traces = traces_mod.Traces(
+        app_name=evals.app_name,
+        creds=evals.creds,
+        trace_config_path=str(trace_yaml),
+    )
+    conv._session_traces = real_traces
+
+    with (
+        patch.object(
+            real_traces,
+            "analyze_audio",
+            return_value={
+                "agent_cutoff": {
+                    "result": "PASS",
+                    "justification": "ok",
+                    "files_analyzed": ["gs://b/p/sess-yaml/agent-turn-1.wav"],
+                }
+            },
+        ) as mock_analyze,
+        patch.object(
+            real_traces,
+            "measure_audio",
+            return_value={"error": "no audio"},
+        ),
+    ):
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-yaml",
+            modality="audio",
+        )
+
+    assert "model_name" not in mock_analyze.call_args.kwargs

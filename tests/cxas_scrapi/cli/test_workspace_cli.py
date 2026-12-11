@@ -119,14 +119,8 @@ def test_workspace_list_down_and_cleanup_cli(
 
     fake_apps = mock.MagicMock()
     fake_apps.list_apps.return_value = [ws_app, plain_app, ci_app]
-
-    def _find_by_display(name: str) -> types.App | None:
-        for a in [ws_app, plain_app, ci_app]:
-            if a.display_name == name:
-                return a
-        return None
-
-    fake_apps.get_app_by_display_name.side_effect = _find_by_display
+    by_name = {a.name: a for a in [ws_app, plain_app, ci_app]}
+    fake_apps.get_app.side_effect = lambda app_name: by_name[app_name]
 
     with mock.patch(
         "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
@@ -263,3 +257,147 @@ def test_workspace_up_help_hides_deprecated_no_write_target(
     out = capsys.readouterr().out
     assert "--no-write-target" in out
     assert "--no-write-profile" not in out
+
+
+def test_workspace_down_respects_target_over_current_git_branch_and_cleans_local_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking #2: `workspace down --target <ws>` inside a Git repo deletes the target workspace, not current branch."""
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    pdir = tmp_path / ".cxas" / "targets"
+    pdir.mkdir(parents=True)
+    old_target = pdir / "ws-feat-old.local.yml"
+    old_target.write_text(
+        yaml.safe_dump(
+            {
+                "protected": False,
+                "target": {
+                    "project_id": "test-proj",
+                    "location": "us",
+                    "app_id": "ws-old",
+                    "display_name": "ws/alice/feat-old",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+
+    old_app = types.App(
+        name=f"{APP_PREFIX}/ws-old",
+        display_name="ws/alice/feat-old",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/old"}
+            )
+        },
+    )
+    active_app = types.App(
+        name=f"{APP_PREFIX}/ws-active",
+        display_name="ws/alice/feat-active",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/active"}
+            )
+        },
+    )
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = [old_app, active_app]
+    fake_apps.get_app.side_effect = lambda app_name: (
+        old_app if app_name == old_app.name else active_app
+    )
+
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
+        ),
+        mock.patch(
+            "cxas_scrapi.collab.workspace.current_git_branch",
+            return_value="feat/active",
+        ),
+    ):
+        workspace_cli.workspace_down_cmd(
+            argparse.Namespace(
+                name=None,
+                branch=None,
+                pr=None,
+                force=False,
+                yes=True,
+                project_id=None,
+                location=None,
+                target="ws-feat-old.local",
+            )
+        )
+
+    fake_apps.delete_app.assert_called_once_with(
+        app_name=old_app.name, force=True
+    )
+    assert not old_target.exists()
+
+
+def test_workspace_down_pr_matches_agent_suffix_and_cleanup_exits_nonzero_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Follow-ups: `--pr` matches `[CI] PR-<num> <agent>` and cleanup exits 1 on deletion failure."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    ci_app = types.App(
+        name=f"{APP_PREFIX}/ci-42",
+        display_name="[CI] PR-42 billing-agent",
+        metadata={},
+        update_time=ws.utc_now() - datetime.timedelta(hours=48),
+    )
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = [ci_app]
+    fake_apps.get_app.return_value = ci_app
+
+    with mock.patch(
+        "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
+    ):
+        workspace_cli.workspace_down_cmd(
+            argparse.Namespace(
+                name=None,
+                branch=None,
+                pr="42",
+                force=False,
+                yes=True,
+                project_id="test-proj",
+                location="us",
+                target=None,
+            )
+        )
+    fake_apps.delete_app.assert_called_once_with(
+        app_name=ci_app.name, force=True
+    )
+
+    # Cleanup exits non-zero when a deletion fails
+    fake_apps.delete_app.side_effect = RuntimeError("permission denied")
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        workspace_cli.workspace_cleanup_cmd(
+            argparse.Namespace(
+                team=None,
+                all_users=True,
+                include_ci=True,
+                ci_ttl_hours=24.0,
+                dry_run=False,
+                yes=True,
+                project_id="test-proj",
+                location="us",
+                target=None,
+            )
+        )
+    assert excinfo.value.code == 1
+
+
+def test_confirm_handles_eof_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    with mock.patch("builtins.input", side_effect=EOFError):
+        assert workspace_cli._confirm("Delete?", assume_yes=False) is False

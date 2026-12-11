@@ -40,29 +40,39 @@ if TYPE_CHECKING:
 
 def _resolve_lock_target(
     args: argparse.Namespace,
+    *,
+    command: str | None = None,
+    quiet_banner: bool = False,
 ) -> tuple[Apps, str]:
     """Resolve ``(apps_client, app_name)`` from CLI args and/or --target."""
     from cxas_scrapi.cli.app import _resolve_app_args
 
-    profile = None
+    target = None
     try:
-        profile = load_target(getattr(args, "target", None))
+        target = load_target(getattr(args, "target", None))
+        if command is not None:
+            guard_protected_mutation(
+                target,
+                command=command,
+                allow_protected=getattr(args, "allow_protected", False),
+            )
     except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if profile is not None:
-        print_target_warnings(profile.warnings)
-        print(profile.format_banner())
-        if not getattr(args, "project_id", None) and profile.target.project_id:
-            args.project_id = profile.target.project_id
-        if not getattr(args, "location", None) and profile.target.location:
-            args.location = profile.target.location
+    if target is not None:
+        print_target_warnings(target.warnings)
+        if not quiet_banner:
+            print(target.format_banner())
+        if not getattr(args, "project_id", None) and target.target.project_id:
+            args.project_id = target.target.project_id
+        if not getattr(args, "location", None) and target.target.location:
+            args.location = target.target.location
 
     identifier = getattr(args, "app", None) or getattr(args, "app_name", None)
-    if not identifier and profile is not None:
+    if not identifier and target is not None:
         identifier = (
-            profile.target.app_resource_name or profile.target.display_name
+            target.target.app_resource_name or target.target.display_name
         )
     if not identifier:
         print(
@@ -78,7 +88,7 @@ def _resolve_lock_target(
 
 def cmd_lock(args: argparse.Namespace) -> None:
     """Handle `cxas app-lock`."""
-    apps_client, app_name = _resolve_lock_target(args)
+    apps_client, app_name = _resolve_lock_target(args, command="app-lock")
     user = getattr(args, "user", None) or current_user()
     store = AppMetadataStore(app_name, apps=apps_client, user=user)
     try:
@@ -107,7 +117,7 @@ def cmd_lock(args: argparse.Namespace) -> None:
 
 def cmd_unlock(args: argparse.Namespace) -> None:
     """Handle `cxas app-unlock`."""
-    apps_client, app_name = _resolve_lock_target(args)
+    apps_client, app_name = _resolve_lock_target(args, command="app-unlock")
     user = getattr(args, "user", None) or current_user()
     store = AppMetadataStore(app_name, apps=apps_client, user=user)
     try:
@@ -126,7 +136,9 @@ def cmd_unlock(args: argparse.Namespace) -> None:
 
 def cmd_lock_status(args: argparse.Namespace) -> None:
     """Handle `cxas app-lock-status`."""
-    apps_client, app_name = _resolve_lock_target(args)
+    apps_client, app_name = _resolve_lock_target(
+        args, quiet_banner=bool(getattr(args, "json", False))
+    )
     store = AppMetadataStore(app_name, apps=apps_client)
     state = store.lock_state()
 
@@ -157,14 +169,15 @@ def cmd_lock_status(args: argparse.Namespace) -> None:
 
 def cmd_rollback(args: argparse.Namespace) -> None:
     """Handle `cxas rollback` — flip a deployment to a previous app version."""
+    from cxas_scrapi.cli.app import _resolve_app_args
     from cxas_scrapi.core.deployments import Deployments
     from cxas_scrapi.core.versions import Versions
 
-    profile = None
+    target = None
     try:
-        profile = load_target(getattr(args, "target", None))
+        target = load_target(getattr(args, "target", None))
         guard_protected_mutation(
-            profile,
+            target,
             command="rollback",
             allow_protected=getattr(args, "allow_protected", False),
         )
@@ -172,13 +185,19 @@ def cmd_rollback(args: argparse.Namespace) -> None:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if profile is not None:
-        print_target_warnings(profile.warnings)
+    if target is not None:
+        print_target_warnings(target.warnings)
+        if not getattr(args, "project_id", None) and target.target.project_id:
+            args.project_id = target.target.project_id
+        if not getattr(args, "location", None) and target.target.location:
+            args.location = target.target.location
 
-    app_name = getattr(args, "app_name", None)
-    if not app_name and profile is not None:
-        app_name = profile.target.app_resource_name
-    if not app_name:
+    app_identifier = getattr(args, "app_name", None)
+    if not app_identifier and target is not None:
+        app_identifier = (
+            target.target.app_resource_name or target.target.display_name
+        )
+    if not app_identifier:
         print(
             "Error: --app-name is required (or configure 'target' in a "
             "--target / CXAS_TARGET).",
@@ -186,9 +205,14 @@ def cmd_rollback(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
+    if app_identifier.startswith("projects/"):
+        app_name = app_identifier
+    else:
+        _, app_name, _ = _resolve_app_args(app_identifier, args)
+
     deployment_id = getattr(args, "deployment", None)
-    if not deployment_id and profile is not None:
-        deployment_id = profile.target.deployment_id
+    if not deployment_id and target is not None:
+        deployment_id = target.target.deployment_id
     if not deployment_id:
         print(
             "Error: --deployment is required (or set target.deployment_id in "
@@ -324,6 +348,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=False,
         help="Write cxas.lock metadata without setting platform App.locked.",
     )
+    p_lock.add_argument(
+        "--allow-protected",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow mutating a target marked protected: true "
+            "(or set CXAS_ALLOW_PROTECTED=1)."
+        ),
+    )
     p_lock.set_defaults(func=cmd_lock)
 
     p_unlock = subparsers.add_parser(
@@ -336,6 +369,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         default=False,
         help="Force-release a lock held by another user.",
+    )
+    p_unlock.add_argument(
+        "--allow-protected",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow mutating a target marked protected: true "
+            "(or set CXAS_ALLOW_PROTECTED=1)."
+        ),
     )
     p_unlock.set_defaults(func=cmd_unlock)
 
@@ -389,8 +431,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         default=False,
         help=(
-            "Allow rolling back a target marked protected: true from a local "
-            "workstation (not needed when CI=true)."
+            "Allow rolling back a target marked protected: true "
+            "(or set CXAS_ALLOW_PROTECTED=1)."
         ),
     )
     p_rollback.add_argument(
