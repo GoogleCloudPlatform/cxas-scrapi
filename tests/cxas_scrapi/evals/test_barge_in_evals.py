@@ -427,6 +427,79 @@ def test_send_barge_in_pair_closed_socket_does_not_mark_triggered(
     assert observed_triggered_on_n1 == [False]
 
 
+@patch("cxas_scrapi.core.sessions.time.time")
+@patch("cxas_scrapi.core.sessions.time.sleep")
+def test_send_barge_in_pair_ignored_barge_in_does_not_duplicate_metadata(
+    mock_sleep: typing.Any,
+    mock_time: typing.Any,
+) -> None:
+    """Empty trailing turn_n1 should not repeat turn_n's barge_in_metadata."""
+    clock = [1000.0]
+
+    def fake_time() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    def fake_send_silence(_chunks: int = 1) -> None:
+        clock[0] += 0.5
+
+    mock_time.side_effect = fake_time
+    mock_sleep.side_effect = fake_sleep
+
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="token",
+        config={"session": "sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    handler.ws_app = MagicMock()
+    handler.ws_app.sock.connected = True
+
+    def fake_stream(
+        input_item: dict[str, typing.Any],
+        turn_index: int,
+        leading_silence: bool = True,
+        trailing_silence: bool = True,
+    ) -> None:
+        if turn_index == 0:
+            handler.agent_turn_manager.add_audio(b"\x01\x00" * 16000)
+            handler.agent_turn_manager.first_audio_received_time = (
+                clock[0] - 2.0
+            )
+            handler.current_turn_outputs.append(
+                types.SessionOutput(
+                    turn_index=1, text="Non-interruptible", turn_completed=True
+                )
+            )
+            handler.agent_turn_manager.mark_turn_completed()
+
+    handler._stream_input_payload = MagicMock(side_effect=fake_stream)  # type: ignore[method-assign]
+    handler._send_silence = MagicMock(side_effect=fake_send_silence)  # type: ignore[method-assign]
+
+    handler._send_barge_in_pair(
+        {
+            "turn": {"audio": b"turn_n"},
+            "barge_in_next": {"audio": b"turn_n1"},
+            "barge_in_after_ms": 500,
+        },
+        idx=0,
+    )
+
+    resp_n = resp_q.get_nowait()
+    resp_n1 = resp_q.get_nowait()
+    assert resp_n.barge_in_metadata is not None
+    assert resp_n.barge_in_metadata.barge_in_attempted is True
+    assert resp_n.barge_in_metadata.interrupted is False
+    assert resp_n.barge_in_metadata.barge_in_ignored is True
+    assert list(resp_n1.outputs) == []
+    assert resp_n1.barge_in_metadata is None
+    assert ParsedSessionResponse(resp_n1).detailed_trace == []
+
+
 def test_bidi_session_handler_comfort_noise_rejection() -> None:
     handler = BidiSessionHandler(
         location="us",

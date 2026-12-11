@@ -660,3 +660,51 @@ def test_build_agent_config_context_resolves_child_display_name_and_deep_yaml_va
         "Declared App Variables: customer, customer.billing, customer.billing.address"
         in ctx
     )
+
+
+def test_llm_lint_inferred_agent_dir_prints_resolved_path_not_none(
+    tmp_path: typing.Any,
+    monkeypatch: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    """When agent_dir is inferred from --target, messages print resolved path."""
+    import pytest  # noqa: PLC0415
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    agent_dir = tmp_path / "src" / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    # Empty instruction.txt triggers the warning path that previously printed 'None'.
+    (agent_dir / "instruction.txt").write_text("   \n", encoding="utf-8")
+
+    targets_dir = tmp_path / ".cxas" / "targets"
+    targets_dir.mkdir(parents=True)
+    (targets_dir / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {"project_id": "dev-proj", "location": "us"},
+                "app_dir": "src",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+
+    args = argparse.Namespace(
+        agent_dir=None,
+        project_id=None,
+        location=None,
+        model="gemini-2.5-flash",
+        output=None,
+        target="dev",
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        llm_lint(args)
+
+    assert excinfo.value.code == 0
+    err = capsys.readouterr().err
+    assert str(agent_dir) in err
+    assert "'None'" not in err

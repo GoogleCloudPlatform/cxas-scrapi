@@ -23,7 +23,7 @@ import json
 import subprocess
 import zipfile
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 if TYPE_CHECKING:
@@ -1114,3 +1114,371 @@ def test_push_without_baseline_fail_allows_freshly_created_app(
         cli_app.app_push(_push_args(app_dir, on_console_diff="fail"))
     fake_apps.import_app.assert_called_once()
     mock_rec.assert_called_once()
+
+
+def _make_stateful_apps(state: dict[str, Any]) -> mock.MagicMock:
+    """Create a stateful mock Apps client backed by ``state``."""
+    fake_apps = mock.MagicMock()
+
+    def _get_app(_name: str) -> types.App:
+        return types.App(
+            name=APP_NAME,
+            locked=bool(state["locked"]),
+            metadata=dict(state["metadata"]),
+            etag=str(state["etag"]),
+        )
+
+    def _update_app(request: types.UpdateAppRequest) -> types.App:
+        paths = set(request.update_mask.paths)
+        if "metadata" in paths:
+            state["metadata"] = dict(request.app.metadata)
+        if "locked" in paths:
+            state["locked"] = bool(request.app.locked)
+        state["etag"] = f"e{int(str(state['etag'])[1:]) + 1}"
+        return _get_app(APP_NAME)
+
+    fake_apps.get_app.side_effect = _get_app
+    fake_apps.client.update_app.side_effect = _update_app
+    lro = mock.MagicMock()
+    lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
+    fake_apps.import_app.return_value = lro
+    return fake_apps
+
+
+def test_atomic_push_lock_refuses_concurrent_forced_lock_and_preserves_in_finally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking #1: CAS acquire+unlock refuses foreign lock and finally never clobbers forced lock."""
+    from cxas_scrapi.collab.metadata import (  # noqa: PLC0415
+        AppMetadataStore,
+        LockHeldError,
+    )
+
+    monkeypatch.setenv("CXAS_USER", "alice")
+    future = (
+        datetime.datetime.now(datetime.timezone.utc)
+        + datetime.timedelta(minutes=30)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. If another operator forces a lock before _atomic_push_lock enters, fail closed.
+    state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {
+            "cxas.lock": json.dumps({"by": "mallory", "until": future})
+        },
+        "etag": "e1",
+    }
+    fake_apps = _make_stateful_apps(state)
+    store = AppMetadataStore(
+        APP_NAME, apps=fake_apps, retry_backoff=0.0, user="alice"
+    )
+    with (
+        pytest.raises(LockHeldError, match="mallory"),
+        cli_app._atomic_push_lock(
+            meta_store=store,
+            with_lock=True,
+            was_natively_locked=False,
+            active_lock=None,
+            caller="alice",
+        ),
+    ):
+        pass
+    assert state["locked"] is True
+
+    # 2. If another operator forces a lock mid-push, finally must NOT erase it.
+    state2: dict[str, Any] = {"locked": False, "metadata": {}, "etag": "e1"}
+    fake_apps2 = _make_stateful_apps(state2)
+    store2 = AppMetadataStore(
+        APP_NAME, apps=fake_apps2, retry_backoff=0.0, user="alice"
+    )
+    with cli_app._atomic_push_lock(
+        meta_store=store2,
+        with_lock=True,
+        was_natively_locked=False,
+        active_lock=None,
+        caller="alice",
+    ):
+        # Simulate another operator forcing a lock while import_app runs.
+        state2["metadata"]["cxas.lock"] = json.dumps(
+            {"by": "ops@example.com", "until": future, "reason": "incident"}
+        )
+        state2["locked"] = True
+        state2["etag"] = "e99"
+
+    assert (
+        json.loads(state2["metadata"]["cxas.lock"])["by"] == "ops@example.com"
+    )
+
+
+def test_safe_existing_app_state_fails_closed_on_non_not_found_error() -> None:
+    """Blocking #2: transient 503/403 errors must fail closed, not return empty state."""
+    from google.api_core import exceptions as gexc  # noqa: PLC0415
+
+    apps_503 = mock.MagicMock()
+    apps_503.get_app.side_effect = gexc.ServiceUnavailable("503")
+    with pytest.raises(gexc.ServiceUnavailable):
+        cli_app._safe_existing_app_state(apps_503, APP_NAME)
+
+    apps_404 = mock.MagicMock()
+    apps_404.get_app.side_effect = gexc.NotFound("404")
+    assert cli_app._safe_existing_app_state(apps_404, APP_NAME) == (
+        {},
+        False,
+        None,
+    )
+
+
+def test_push_without_with_lock_as_lock_owner_restores_native_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking #3: pushing without --with-lock as lock owner restores App.locked=True."""
+    monkeypatch.setenv("CXAS_USER", "alice")
+    future = (
+        datetime.datetime.now(datetime.timezone.utc)
+        + datetime.timedelta(minutes=30)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {
+            "cxas.lock": json.dumps(
+                {"by": "alice", "until": future, "reason": "my work"}
+            )
+        },
+        "etag": "e1",
+    }
+    fake_apps = _make_stateful_apps(state)
+
+    def _import_clears_native(**_kwargs: Any) -> Any:
+        # Simulate CES import_app(ignore_app_lock=True) resetting App.locked=False.
+        state["locked"] = False
+        lro = mock.MagicMock()
+        lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
+        return lro
+
+    fake_apps.import_app.side_effect = _import_clears_native
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Test", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
+    ):
+        cli_app.app_push(_push_args(app_dir, with_lock=False))
+    assert state["locked"] is True
+    assert json.loads(state["metadata"]["cxas.lock"])["by"] == "alice"
+
+
+def test_create_version_runs_before_record_last_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Important #5: create_version must run BEFORE record_last_push."""
+    monkeypatch.setenv("CXAS_USER", "alice")
+    call_order: list[str] = []
+    app_dir, fake_apps = _baselined_app_dir_and_apps(tmp_path)
+    fake_versions = mock.MagicMock()
+    fake_versions.list_versions.return_value = []
+
+    def _create_ver(**_kwargs: Any) -> Any:
+        call_order.append("create_version")
+        return SimpleNamespace(
+            name=f"{APP_NAME}/versions/v2", display_name="v2"
+        )
+
+    fake_versions.create_version.side_effect = _create_ver
+
+    def _rec(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        call_order.append("record_last_push")
+        return {"seq": 10}
+
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch("cxas_scrapi.cli.app.Versions", return_value=fake_versions),
+        mock.patch("cxas_scrapi.cli.app.record_last_push", side_effect=_rec),
+    ):
+        cli_app.app_push(
+            _push_args(
+                app_dir,
+                create_version=True,
+                version_name="v2",
+                on_console_diff="overwrite",
+            )
+        )
+    assert call_order == ["create_version", "record_last_push"]
+
+
+def test_lock_and_unlock_enforce_protected_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Important #6: app-lock and app-unlock must refuse protected targets without --allow-protected."""
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    targets = tmp_path / ".cxas" / "targets"
+    targets.mkdir(parents=True)
+    (targets / "prod.yml").write_text(
+        yaml.safe_dump(
+            {
+                "protected": True,
+                "target": {
+                    "project_id": "p",
+                    "location": "us",
+                    "app_id": "a",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    parser = get_parser()
+    for cmd in (
+        ["app-lock", "--target", "prod"],
+        ["app-unlock", "--target", "prod"],
+    ):
+        args = parser.parse_args(cmd)
+        with pytest.raises(SystemExit) as excinfo:
+            args.func(args)
+        assert excinfo.value.code == 1
+        assert "protected" in capsys.readouterr().err
+
+
+def test_corrupted_last_push_fails_closed_under_on_console_diff_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Important #9: malformed cxas.last_push fails closed under --on-console-diff=fail."""
+    monkeypatch.setenv("CXAS_USER", "alice")
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Test", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    state: dict[str, Any] = {
+        "locked": False,
+        "metadata": {"cxas.last_push": "corrupted-not-json"},
+        "etag": "e1",
+    }
+    fake_apps = _make_stateful_apps(state)
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(_push_args(app_dir, on_console_diff="fail"))
+    assert excinfo.value.code == 1
+    assert "Corrupted cxas.last_push" in capsys.readouterr().err
+    fake_apps.import_app.assert_not_called()
+
+
+def test_inject_preserved_cxas_metadata_strips_stale_local_keys_when_server_has_none(
+    tmp_path: Path,
+) -> None:
+    """Minor #14: stale local cxas.* keys are stripped even when server has no cxas.* keys."""
+    app_json = tmp_path / "app.json"
+    app_json.write_text(
+        json.dumps(
+            {
+                "displayName": "Bot",
+                "metadata": {
+                    "cxas.lock": '{"by":"stale"}',
+                    "user_key": "keep",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cli_app._inject_preserved_cxas_metadata(str(tmp_path), {})
+    data = json.loads(app_json.read_text(encoding="utf-8"))
+    assert data["metadata"] == {"user_key": "keep"}
+
+
+def test_lock_status_json_suppresses_target_banner_on_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Minor #15: app-lock-status --target <name> --json emits pure JSON on stdout."""
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    targets = tmp_path / ".cxas" / "targets"
+    targets.mkdir(parents=True)
+    (targets / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "p",
+                    "location": "us",
+                    "app_id": "a",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    state: dict[str, Any] = {"locked": False, "metadata": {}, "etag": "e1"}
+    fake_apps = _make_stateful_apps(state)
+
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    args = get_parser().parse_args(
+        ["app-lock-status", "--target", "dev", "--json"]
+    )
+    with mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps):
+        args.func(args)
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["app_name"] == "projects/p/locations/us/apps/a"
+    assert parsed["native_locked"] is False
+
+
+def test_rollback_supports_display_name_with_project_and_location(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Minor #18b: rollback resolves display names using --project-id and --location."""
+    fake_versions = mock.MagicMock()
+    fake_versions.resolve_version_name.return_value = f"{APP_NAME}/versions/v1"
+    fake_deps = mock.MagicMock()
+    fake_deps.get_deployment.return_value = SimpleNamespace(
+        app_version=f"{APP_NAME}/versions/v2"
+    )
+    fake_deps.list_deployments.return_value = []
+
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.app._resolve_app_args",
+            return_value=(mock.MagicMock(), APP_NAME, "My Bot"),
+        ) as mock_resolve,
+        mock.patch(
+            "cxas_scrapi.core.versions.Versions", return_value=fake_versions
+        ),
+        mock.patch(
+            "cxas_scrapi.core.deployments.Deployments", return_value=fake_deps
+        ),
+    ):
+        lock_cli.cmd_rollback(
+            argparse.Namespace(
+                app_name="My Bot",
+                deployment="live",
+                version="v1",
+                target=None,
+                allow_protected=False,
+                project_id="p",
+                location="us",
+            )
+        )
+    mock_resolve.assert_called_once()
+    fake_deps.update_deployment.assert_called_once_with(
+        deployment_id="live", app_version=f"{APP_NAME}/versions/v1"
+    )
+    assert "Successfully rolled back" in capsys.readouterr().out

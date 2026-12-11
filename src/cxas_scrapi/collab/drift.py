@@ -23,11 +23,16 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import itertools
 import re
 import subprocess
 from typing import Any
 
-from cxas_scrapi.collab.metadata import AppMetadataStore, current_user
+from cxas_scrapi.collab.metadata import (
+    LAST_PUSH_KEY,
+    AppMetadataStore,
+    current_user,
+)
 
 _NON_CONFIG_SEGMENTS = (
     "/evaluations/",
@@ -78,6 +83,7 @@ class DriftReport:
     baseline_at: str | None = None
     latest_seq: int = 0
     entries: list[DriftEntry] = dataclasses.field(default_factory=list)
+    corrupted_baseline: bool = False
 
     @property
     def has_drift(self) -> bool:
@@ -200,12 +206,35 @@ def _short_git_sha(cwd: str | None = None) -> str | None:
     return None
 
 
-def _get_changelogs_client(app_name: str, changelogs: Any = None) -> Any:
+def _get_changelogs_client(
+    app_name: str,
+    changelogs: Any = None,
+    *,
+    creds: Any = None,
+) -> Any:
     if changelogs is not None:
         return changelogs
     from cxas_scrapi.core.changelogs import Changelogs  # noqa: PLC0415
 
-    return Changelogs(app_name=app_name)
+    kwargs: dict[str, Any] = {"app_name": app_name}
+    if creds is not None:
+        kwargs["creds"] = creds
+    return Changelogs(**kwargs)
+
+
+def _iter_changelog_entries(
+    cl_client: Any, *, page_size: int = 200
+) -> tuple[Any, bool]:
+    """Return ``(iterable, is_newest_first)`` for ``cl_client``.
+
+    Real ``Changelogs`` clients expose ``iter_changelogs`` on their class (lazy
+    newest-first pager); test doubles (including ``MagicMock``) that only
+    implement ``list_changelogs`` fall back to scanning the returned list
+    without assuming descending order.
+    """
+    if callable(getattr(type(cl_client), "iter_changelogs", None)):
+        return cl_client.iter_changelogs(page_size=page_size), True
+    return cl_client.list_changelogs(), False
 
 
 def check_drift(
@@ -213,33 +242,56 @@ def check_drift(
     *,
     store: AppMetadataStore | None = None,
     changelogs: Any = None,
+    creds: Any = None,
 ) -> DriftReport:
     """Compare live CES changelogs against ``cxas.last_push``."""
     meta_store = store or AppMetadataStore(app_name)
     baseline = meta_store.get_last_push()
-    if not baseline or "seq" not in baseline:
+    if baseline is None:
+        if (
+            isinstance(meta_store, AppMetadataStore)
+            and meta_store.get(LAST_PUSH_KEY) is not None
+        ):
+            return DriftReport(
+                app_name=app_name, has_baseline=False, corrupted_baseline=True
+            )
         return DriftReport(app_name=app_name, has_baseline=False)
+    if not isinstance(baseline, dict) or "seq" not in baseline:
+        return DriftReport(
+            app_name=app_name, has_baseline=False, corrupted_baseline=True
+        )
 
     try:
+        if isinstance(baseline["seq"], bool):
+            raise ValueError("boolean seq")
         baseline_seq = int(baseline["seq"])
     except (TypeError, ValueError):
-        return DriftReport(app_name=app_name, has_baseline=False)
+        return DriftReport(
+            app_name=app_name, has_baseline=False, corrupted_baseline=True
+        )
 
-    cl_client = _get_changelogs_client(app_name, changelogs)
-    all_entries = list(cl_client.list_changelogs())
-    latest_seq = max(
-        (
-            int(c.sequence_number)
-            for c in all_entries
-            if isinstance(getattr(c, "sequence_number", None), int)
-        ),
-        default=baseline_seq,
+    effective_creds = (
+        creds
+        if creds is not None
+        else getattr(getattr(meta_store, "apps", None), "creds", None)
+    )
+    cl_client = _get_changelogs_client(
+        app_name, changelogs, creds=effective_creds
+    )
+    entries_iter, is_newest_first = _iter_changelog_entries(
+        cl_client, page_size=200
     )
 
+    latest_seq = baseline_seq
     drift_entries: list[DriftEntry] = []
-    for entry in all_entries:
+    for entry in entries_iter:
         seq = getattr(entry, "sequence_number", None)
-        if not isinstance(seq, int) or seq <= baseline_seq:
+        if not isinstance(seq, int):
+            continue
+        latest_seq = max(latest_seq, seq)
+        if seq <= baseline_seq:
+            if is_newest_first:
+                break
             continue
         if not is_drift_entry(entry):
             continue
@@ -281,16 +333,18 @@ def changes_since_creation(
     app_name: str,
     *,
     changelogs: Any = None,
+    creds: Any = None,
 ) -> DriftReport:
     """Config changes since app creation, for apps with no ``cxas.last_push``.
 
     The returned report has ``has_baseline=False`` (so ``has_drift`` stays
     False); callers inspect ``entries`` to decide how to gate the push.
     """
-    cl_client = _get_changelogs_client(app_name, changelogs)
+    cl_client = _get_changelogs_client(app_name, changelogs, creds=creds)
+    entries_iter, _ = _iter_changelog_entries(cl_client, page_size=200)
     entries: list[DriftEntry] = []
     latest_seq = 0
-    for entry in cl_client.list_changelogs():
+    for entry in entries_iter:
         seq = getattr(entry, "sequence_number", None)
         if not isinstance(seq, int):
             continue
@@ -315,15 +369,30 @@ def record_last_push(
     git_sha: str | None = None,
     user: str | None = None,
     app_dir: str | None = None,
+    creds: Any = None,
 ) -> dict[str, Any]:
     """Record the current CES changelog sequence as ``cxas.last_push``."""
     meta_store = store or AppMetadataStore(app_name)
-    cl_client = _get_changelogs_client(app_name, changelogs)
-    all_entries = list(cl_client.list_changelogs())
+    effective_creds = (
+        creds
+        if creds is not None
+        else getattr(getattr(meta_store, "apps", None), "creds", None)
+    )
+    cl_client = _get_changelogs_client(
+        app_name, changelogs, creds=effective_creds
+    )
+    entries_iter, is_newest_first = _iter_changelog_entries(
+        cl_client, page_size=20
+    )
+    # ListChangelogs is newest-first on CES, so reading only the first small
+    # page finds the latest sequence without scanning the entire history.
+    sample = (
+        itertools.islice(entries_iter, 20) if is_newest_first else entries_iter
+    )
     latest_seq = max(
         (
             int(c.sequence_number)
-            for c in all_entries
+            for c in sample
             if isinstance(getattr(c, "sequence_number", None), int)
         ),
         default=0,

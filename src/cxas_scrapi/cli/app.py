@@ -16,6 +16,7 @@
 
 import argparse
 import contextlib
+import datetime
 import io
 import json
 import logging
@@ -25,12 +26,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import yaml
+from google.api_core import exceptions as gexc
 
 from cxas_scrapi.collab.drift import (
     DriftDetectedError,
@@ -44,6 +47,8 @@ from cxas_scrapi.collab.metadata import (
     AppMetadataStore,
     LockHeldError,
     _decode_cxas,
+    _now,
+    _to_iso,
     current_user,
     preserve_cxas_keys,
 )
@@ -60,15 +65,17 @@ from cxas_scrapi.utils.env_vars import (
     resolve_tool_and_toolset_env_vars_in_dir,
 )
 from cxas_scrapi.utils.targets import (
+    ENV_TARGET_VAR,
+    ResolvedRuntimeConfig,
     ResolvedTarget,
     TargetError,
     apply_app_overrides_in_dir,
     guard_env_target_conflict,
     guard_protected_mutation,
-    load_target,
     print_target_warnings,
     render_app_config_diff,
     render_gecx_config_diff,
+    resolve_runtime_config,
     restore_overridden_app_values,
     snapshot_overridden_app_values,
 )
@@ -181,9 +188,22 @@ def _handle_import_result(result: Any, success_verb: str) -> str | None:
     return app_name
 
 
-def _prepare_pull_branch(branch_name: str, cwd: str | None = None) -> None:
-    """Create a clean Git branch before pulling Console edits."""
-    work_dir = cwd if (cwd and os.path.isdir(cwd)) else os.getcwd()
+def _resolve_existing_dir(cwd: str | None) -> str:
+    """Walk up from ``cwd`` until an existing directory is found."""
+    if not cwd:
+        return os.getcwd()
+    candidate = Path(cwd).resolve()
+    while not candidate.is_dir():
+        parent = candidate.parent
+        if parent == candidate:
+            return os.getcwd()
+        candidate = parent
+    return str(candidate)
+
+
+def _validate_pull_branch(branch_name: str, cwd: str | None = None) -> str:
+    """Validate Git repo, clean tree, and branch availability before pulling."""
+    work_dir = _resolve_existing_dir(cwd)
     check_git = subprocess.run(
         ["git", "rev-parse", "--is-inside-work-tree"],
         cwd=work_dir,
@@ -205,6 +225,13 @@ def _prepare_pull_branch(branch_name: str, cwd: str | None = None) -> None:
         text=True,
         check=False,
     )
+    if status.returncode != 0:
+        err = status.stderr.strip() or status.stdout.strip()
+        print(
+            f"Error: Could not inspect git working tree status: {err}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if status.stdout.strip():
         print(
             "Error: Working tree has uncommitted changes. Commit or stash "
@@ -213,6 +240,24 @@ def _prepare_pull_branch(branch_name: str, cwd: str | None = None) -> None:
         )
         sys.exit(1)
 
+    check_ref = subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if check_ref.returncode == 0:
+        print(
+            f"Error: Git branch '{branch_name}' already exists.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return work_dir
+
+
+def _checkout_pull_branch(branch_name: str, work_dir: str) -> None:
+    """Create and switch to ``branch_name`` in ``work_dir``."""
     checkout = subprocess.run(
         ["git", "checkout", "-b", branch_name],
         cwd=work_dir,
@@ -230,28 +275,164 @@ def _prepare_pull_branch(branch_name: str, cwd: str | None = None) -> None:
     print(f"Switched to new git branch '{branch_name}'.")
 
 
+def _prepare_pull_branch(branch_name: str, cwd: str | None = None) -> None:
+    """Create a clean Git branch before pulling Console edits."""
+    work_dir = _validate_pull_branch(branch_name, cwd=cwd)
+    _checkout_pull_branch(branch_name, work_dir)
+
+
+def _has_target_configured(args: argparse.Namespace) -> bool:
+    """Return True when ``--target`` or ``CXAS_TARGET`` is set."""
+    return bool(
+        getattr(args, "target", None)
+        or os.environ.get(ENV_TARGET_VAR, "").strip()
+    )
+
+
+def _pin_staged_app_display_name(staged_dir: str, display_name: str) -> None:
+    """Pin ``displayName`` in staged ``app.json`` / ``app.yaml`` for CI runs.
+
+    Prevents ``overrides.app.json.displayName`` (or ``app.yaml``) from renaming
+    ephemeral ``[CI] PR-*`` apps on re-runs.
+    """
+    import yaml  # noqa: PLC0415
+
+    root = Path(staged_dir)
+    for name in ("app.json", "app.yaml"):
+        cfg_path = root / name
+        if not cfg_path.is_file():
+            continue
+        try:
+            raw = cfg_path.read_text(encoding="utf-8")
+            data = (
+                yaml.safe_load(raw)
+                if cfg_path.suffix == ".yaml"
+                else json.loads(raw)
+            )
+        except (OSError, ValueError, yaml.YAMLError):
+            return
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("app"), dict):
+            data["app"]["displayName"] = display_name
+        else:
+            data["displayName"] = display_name
+        if cfg_path.suffix == ".yaml":
+            cfg_path.write_text(
+                yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
+            )
+        else:
+            cfg_path.write_text(
+                json.dumps(data, indent=2) + "\n", encoding="utf-8"
+            )
+        return
+
+
+def _check_patch_target_compatibility(
+    app_dir: str,
+    identifier: str | None,
+    target: ResolvedTarget,
+    env_file: str | None,
+) -> None:
+    """Guard ``cxas push --patch`` against target overrides/env_file gaps."""
+    if env_file:
+        print(
+            f"Warning: Target '{target.name}' configures env_file "
+            f"('{env_file}'), which is not applied by 'cxas push --patch'. "
+            f"Run a full 'cxas push --target {target.name}' to apply "
+            "environment.json changes.",
+            file=sys.stderr,
+        )
+
+    if not target.app_overrides:
+        return
+
+    app_root = Path(app_dir)
+    if not app_root.is_dir():
+        return
+
+    from cxas_scrapi.core.hot_patch import (  # noqa: PLC0415
+        StateManifest,
+        scan_workspace_hashes,
+    )
+
+    current = scan_workspace_hashes(app_root)
+    present_cfgs = [c for c in ("app.json", "app.yaml") if c in current]
+    if not present_cfgs:
+        return
+
+    manifest = (
+        StateManifest.load(app_root, identifier)
+        if identifier and identifier.startswith("projects/")
+        else None
+    )
+    if manifest is not None:
+        changed_cfgs = [
+            cfg
+            for cfg in present_cfgs
+            if current[cfg]["sha256"]
+            != (manifest.files.get(cfg) or {}).get("sha256")
+        ]
+        if changed_cfgs:
+            print(
+                f"Error: 'cxas push --patch' detected changes to "
+                f"{', '.join(changed_cfgs)}, but target '{target.name}' "
+                "defines app overrides (overrides.app.json / app.yaml) that "
+                "--patch does not apply. Run a full "
+                f"'cxas push --target {target.name}' instead.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    else:
+        print(
+            f"Warning: Target '{target.name}' defines app overrides "
+            "(overrides.app.json / app.yaml), which 'cxas push --patch' does "
+            f"not apply. Run a full 'cxas push --target {target.name}' if "
+            f"{', '.join(present_cfgs)} changed.",
+            file=sys.stderr,
+        )
+
+
 def app_pull(args: argparse.Namespace) -> None:
     """Handles the 'pull' command."""
-    profile: ResolvedTarget | None = None
-    try:
-        profile = load_target(getattr(args, "target", None))
-    except TargetError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    explicit_app = getattr(args, "app", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+    runtime: ResolvedRuntimeConfig | None = None
+    target: ResolvedTarget | None = None
+    if _has_target_configured(args):
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "target", None),
+                cli_overrides={
+                    "project_id": explicit_project_id,
+                    "location": explicit_location,
+                },
+            )
+            target = runtime.target
+            guard_env_target_conflict(
+                target,
+                explicit_selectors={
+                    "app": explicit_app,
+                    "--project-id": explicit_project_id,
+                    "--location": explicit_location,
+                },
+            )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
-    if profile is not None:
-        print_target_warnings(profile.warnings)
-        print(profile.format_banner())
-        if not getattr(args, "project_id", None) and profile.target.project_id:
-            args.project_id = profile.target.project_id
-        if not getattr(args, "location", None) and profile.target.location:
-            args.location = profile.target.location
+    if target is not None and runtime is not None:
+        print_target_warnings(runtime.warnings)
+        print(target.format_banner())
+        if not getattr(args, "project_id", None) and runtime.project_id:
+            args.project_id = runtime.project_id
+        if not getattr(args, "location", None) and runtime.location:
+            args.location = runtime.location
 
-    app_identifier = getattr(args, "app", None)
-    if not app_identifier and profile is not None:
-        app_identifier = (
-            profile.target.app_resource_name or profile.target.display_name
-        )
+    app_identifier = explicit_app
+    if not app_identifier and runtime is not None:
+        app_identifier = runtime.app_name or runtime.display_name
 
     if not app_identifier:
         print(
@@ -268,17 +449,18 @@ def app_pull(args: argparse.Namespace) -> None:
     if (
         target_dir is None
         and app_dir_name is None
-        and profile is not None
-        and profile.app_dir is not None
+        and runtime is not None
+        and runtime.app_dir is not None
     ):
-        target_dir = str(profile.app_dir.parent)
-        app_dir_name = profile.app_dir.name
+        resolved_app_dir = Path(runtime.app_dir)
+        target_dir = str(resolved_app_dir.parent)
+        app_dir_name = resolved_app_dir.name
     target_dir = target_dir or "."
 
     branch_name = getattr(args, "branch", None)
+    branch_work_dir: str | None = None
     if branch_name:
-        _prepare_pull_branch(branch_name, cwd=target_dir)
-
+        branch_work_dir = _validate_pull_branch(branch_name, cwd=target_dir)
     print(f"Pulling app: {app_identifier}")
 
     apps_client, app_name, _ = _resolve_app_args(app_identifier, args)
@@ -300,8 +482,10 @@ def app_pull(args: argparse.Namespace) -> None:
         getattr(args, "overwrite", False),
         app_version=app_version,
         app_dir_name=app_dir_name,
-        profile=profile,
+        target=target,
         accept_target_overrides=getattr(args, "accept_target_overrides", False),
+        branch_name=branch_name,
+        branch_work_dir=branch_work_dir,
     )
 
 
@@ -370,8 +554,10 @@ def _app_pull(
     overwrite: bool = False,
     app_version: str | None = None,
     app_dir_name: str | None = None,
-    profile: ResolvedTarget | None = None,
+    target: ResolvedTarget | None = None,
     accept_target_overrides: bool = False,
+    branch_name: str | None = None,
+    branch_work_dir: str | None = None,
 ) -> None:
     """Helper to pull an app from CXAS."""
     try:
@@ -400,6 +586,11 @@ def _app_pull(
         print("Exporting app from CXAS...")
         lro = apps_client.export_app(app_name=app_name, app_version=app_version)
         response = lro.result()
+
+        # Only create/switch the Git branch after export succeeds so a failed
+        # pull never leaves the user on an empty new branch.
+        if branch_name and branch_work_dir:
+            _checkout_pull_branch(branch_name, branch_work_dir)
 
         # Determine the target directory
         if not os.path.exists(target_dir):
@@ -434,12 +625,12 @@ def _app_pull(
             )
             prev_overridden_snapshot: dict[str, Any] = {}
             if (
-                profile is not None
-                and profile.app_overrides
+                target is not None
+                and target.app_overrides
                 and not accept_target_overrides
             ):
                 prev_overridden_snapshot = snapshot_overridden_app_values(
-                    pulled_app_root, profile
+                    pulled_app_root, target
                 )
             prev_env_defaults: dict[str, Any] = {}
             prev_env_data: dict[str, Any] | None = None
@@ -593,9 +784,9 @@ def _app_pull(
                     "updated environment.json."
                 )
 
-        if prev_overridden_snapshot and profile is not None:
+        if prev_overridden_snapshot and target is not None:
             restored_keys = restore_overridden_app_values(
-                pulled_app_root, prev_overridden_snapshot, profile
+                pulled_app_root, prev_overridden_snapshot, target
             )
             if restored_keys:
                 print(
@@ -615,33 +806,84 @@ def _app_pull(
 
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
-    # Resolve --target / CXAS_TARGET at the top (ahead of staging/lint/patch).
-    profile: ResolvedTarget | None = None
-    try:
-        profile = load_target(getattr(args, "target", None))
-        guard_env_target_conflict(
-            profile, explicit_to=getattr(args, "to", None)
-        )
-    except TargetError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    explicit_to = getattr(args, "to", None)
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_display_name = getattr(args, "display_name", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+    explicit_app_dir = getattr(args, "app_dir", None)
+    is_ephemeral = bool(getattr(args, "_ci_test_ephemeral", False))
+    already_guarded = bool(getattr(args, "_target_already_guarded", False))
 
-    if profile is not None:
-        print_target_warnings(profile.warnings)
+    # Resolve --target / CXAS_TARGET at the top (ahead of staging/lint/patch).
+    runtime: ResolvedRuntimeConfig | None = None
+    target: ResolvedTarget | None = None
+    if _has_target_configured(args):
+        start_dir = (
+            explicit_app_dir
+            if explicit_app_dir and Path(explicit_app_dir).is_dir()
+            else None
+        )
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "target", None),
+                start_dir=start_dir,
+                cli_overrides={
+                    "project_id": explicit_project_id,
+                    "location": explicit_location,
+                    "app_name": explicit_app_name,
+                    "display_name": explicit_display_name,
+                    "app_dir": explicit_app_dir,
+                    "env_file": getattr(args, "env_file", None),
+                },
+            )
+            target = runtime.target
+            if not already_guarded and not is_ephemeral:
+                guard_env_target_conflict(
+                    target,
+                    explicit_selectors={
+                        "--to": explicit_to,
+                        "--app-name": explicit_app_name,
+                        "--display-name": explicit_display_name,
+                        "--project-id": explicit_project_id,
+                        "--location": explicit_location,
+                    },
+                )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    if target is not None and runtime is not None and not already_guarded:
+        print_target_warnings(runtime.warnings)
 
     app_dir = (
-        getattr(args, "app_dir", None)
-        or (str(profile.app_dir) if profile and profile.app_dir else None)
+        explicit_app_dir
+        or (runtime.app_dir if runtime and runtime.app_dir else None)
         or "."
     )
     env_file = getattr(args, "env_file", None) or (
-        str(profile.env_file) if profile and profile.env_file else None
+        runtime.env_file if runtime and runtime.env_file else None
     )
-    if profile is not None:
-        if not getattr(args, "project_id", None) and profile.target.project_id:
-            args.project_id = profile.target.project_id
-        if not getattr(args, "location", None) and profile.target.location:
-            args.location = profile.target.location
+    if runtime is not None:
+        if not getattr(args, "project_id", None) and runtime.project_id:
+            args.project_id = runtime.project_id
+        if not getattr(args, "location", None) and runtime.location:
+            args.location = runtime.location
+
+    target_app = explicit_to
+    app_name_arg = explicit_app_name
+    display_name_arg = explicit_display_name
+
+    if not is_ephemeral and runtime is not None:
+        if not target_app and not app_name_arg:
+            if runtime.app_name:
+                app_name_arg = runtime.app_name
+            elif runtime.display_name and not display_name_arg:
+                target_app = runtime.display_name
+        if not display_name_arg and runtime.display_name:
+            display_name_arg = runtime.display_name
+
+    identifier = target_app or app_name_arg
 
     if getattr(args, "patch", False):
         from cxas_scrapi.cli.hot_patch_cli import (  # noqa: PLC0415
@@ -649,64 +891,85 @@ def app_push(args: argparse.Namespace) -> str | None:
             run_hot_patch_cli,
         )
 
+        # Propagate resolved target fields onto args before invoking hot-patch.
+        args.app_dir = app_dir
+        if not getattr(args, "to", None) and target_app:
+            args.to = target_app
+        if not getattr(args, "app_name", None) and app_name_arg:
+            args.app_name = app_name_arg
+
+        if target is not None:
+            _check_patch_target_compatibility(
+                app_dir, identifier, target, env_file
+            )
+
         if getattr(args, "dry_run", False):
             return run_hot_patch_cli(args)
 
         # --patch mutates CES too: apply the same protected, lock and
         # console-diff gates as a full push before hot-patching.
-        try:
-            guard_protected_mutation(
-                profile,
-                command="push",
-                allow_protected=getattr(args, "allow_protected", False),
-            )
-        except TargetError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
+        if not already_guarded:
+            try:
+                guard_protected_mutation(
+                    target,
+                    command="push",
+                    allow_protected=getattr(args, "allow_protected", False),
+                )
+            except TargetError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(1)
         scoped_client, patch_app_name = resolve_patch_target(args)
         parts = patch_app_name.split("/")
         gate_apps = Apps(project_id=parts[1], location=parts[3])
         caller = current_user()
+        patch_with_lock = bool(getattr(args, "with_lock", False))
         existing_meta, is_natively_locked, active_lock = (
             _safe_existing_app_state(gate_apps, patch_app_name)
         )
+        patch_meta_store = AppMetadataStore(
+            patch_app_name, apps=gate_apps, user=caller
+        )
         _enforce_push_gates(
             target_app_name=patch_app_name,
-            meta_store=AppMetadataStore(
-                patch_app_name, apps=gate_apps, user=caller
-            ),
+            meta_store=patch_meta_store,
             existing_meta=existing_meta,
             is_natively_locked=is_natively_locked,
             active_lock=active_lock,
             caller=caller,
-            with_lock=False,  # --patch has no unlock/re-lock lease.
+            with_lock=patch_with_lock,
             on_console_diff=getattr(args, "on_console_diff", None) or "warn",
         )
-        return run_hot_patch_cli(
-            args, apps_client=scoped_client, target_app_name=patch_app_name
-        )
-
-    target_app = getattr(args, "to", None)
-    app_name_arg = getattr(args, "app_name", None)
-    display_name_arg = getattr(args, "display_name", None)
-
-    is_ephemeral = bool(getattr(args, "_ci_test_ephemeral", False))
-    if not is_ephemeral and profile is not None:
-        if not target_app and not app_name_arg:
-            if profile.target.app_resource_name:
-                app_name_arg = profile.target.app_resource_name
-            elif profile.target.display_name and not display_name_arg:
-                target_app = profile.target.display_name
-        if not display_name_arg and profile.target.display_name:
-            display_name_arg = profile.target.display_name
-
-    identifier = target_app or app_name_arg
+        with _atomic_push_lock(
+            meta_store=patch_meta_store,
+            with_lock=patch_with_lock,
+            was_natively_locked=is_natively_locked,
+            active_lock=active_lock,
+            caller=caller,
+            unlock_for_owner=True,
+        ):
+            patch_result = run_hot_patch_cli(
+                args, apps_client=scoped_client, target_app_name=patch_app_name
+            )
+            try:
+                record_last_push(
+                    patch_app_name,
+                    store=patch_meta_store,
+                    user=caller,
+                    app_dir=app_dir,
+                )
+            except Exception as rec_err:  # noqa: BLE001
+                print(
+                    "Warning: Could not record cxas.last_push baseline after "
+                    f"--patch: {rec_err}",
+                    file=sys.stderr,
+                )
+            return patch_result
 
     if getattr(args, "dry_run", False):
         print("[DRY RUN] Resolved push configuration (no CES API calls):")
-        if profile is not None:
-            print(f"  {profile.format_banner()}")
-            print(f"  Protected : {'true' if profile.protected else 'false'}")
+        if target is not None:
+            print(f"  {target.format_banner()}")
+            print(f"  Protected : {'true' if target.protected else 'false'}")
         print(f"  App Dir   : {app_dir}")
         print(f"  Project   : {getattr(args, 'project_id', None) or '(unset)'}")
         print(f"  Location  : {getattr(args, 'location', None) or '(unset)'}")
@@ -714,12 +977,12 @@ def app_push(args: argparse.Namespace) -> str | None:
             f"  Target    : {identifier or display_name_arg or 'Pushed Agent'}"
         )
         print(f"  Env File  : {env_file or '(none)'}")
-        if profile is not None:
+        if target is not None:
             try:
-                app_diff = render_app_config_diff(app_dir, profile)
-                gecx_path = profile.project_root / "gecx-config.json"
+                app_diff = render_app_config_diff(app_dir, target)
+                gecx_path = target.project_root / "gecx-config.json"
                 gecx_diff = render_gecx_config_diff(
-                    gecx_path if gecx_path.is_file() else None, profile
+                    gecx_path if gecx_path.is_file() else None, target
                 )
             except TargetError as e:
                 print(f"Error: {e}", file=sys.stderr)
@@ -732,15 +995,16 @@ def app_push(args: argparse.Namespace) -> str | None:
                 print(gecx_diff, end="")
         return None
 
-    try:
-        guard_protected_mutation(
-            profile,
-            command="push",
-            allow_protected=getattr(args, "allow_protected", False),
-        )
-    except TargetError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    if not already_guarded:
+        try:
+            guard_protected_mutation(
+                target,
+                command="push",
+                allow_protected=getattr(args, "allow_protected", False),
+            )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
     print(f"Pushing app from {app_dir}...")
 
@@ -763,20 +1027,29 @@ def app_push(args: argparse.Namespace) -> str | None:
         display_name=display_name_arg or display_name,
         env_file=env_file,
         args=args,
-        profile=profile,
+        target=target,
     )
+
+
+class _LockOwnershipLost(Exception):
+    """Internal signal that another operator took the lock during push."""
 
 
 def _safe_existing_app_state(
     apps_client: Apps | None,
     target_app_name: str | None,
 ) -> tuple[dict[str, str], bool, dict[str, Any] | None]:
-    """Best-effort fetch of ``(metadata, native_locked, active_cxas_lock)``."""
+    """Fetch ``(metadata, native_locked, active_cxas_lock)`` fail-closed.
+
+    Only ``google.api_core.exceptions.NotFound`` is treated as a non-existent
+    app; transient network/auth/permission errors propagate so push gates and
+    ``cxas.*`` metadata preservation never silently fail open.
+    """
     if not apps_client or not target_app_name:
         return {}, False, None
     try:
         existing = apps_client.get_app(target_app_name)
-    except Exception:  # noqa: BLE001
+    except gexc.NotFound:
         return {}, False, None
 
     raw_meta = getattr(existing, "metadata", None)
@@ -799,10 +1072,12 @@ def _inject_preserved_cxas_metadata(
     staged_dir: str,
     existing_meta: Mapping[str, str],
 ) -> None:
-    """Preserve server-side ``cxas.*`` metadata in staged ``app.json``/``app.yaml``."""
-    has_cxas = any(k.startswith(METADATA_PREFIX) for k in existing_meta)
-    if not has_cxas:
-        return
+    """Preserve server-side ``cxas.*`` metadata in staged ``app.json``/``app.yaml``.
+
+    Also strips any stale local ``cxas.*`` keys from staged config even when
+    the target app currently has no server-side ``cxas.*`` keys.
+    """
+    has_server_cxas = any(k.startswith(METADATA_PREFIX) for k in existing_meta)
 
     root = Path(staged_dir)
     app_cfg = next(
@@ -830,10 +1105,20 @@ def _inject_preserved_cxas_metadata(
 
     target_dict = data["app"] if isinstance(data.get("app"), dict) else data
     current_meta = target_dict.get("metadata")
-    target_dict["metadata"] = preserve_cxas_keys(
+    has_local_cxas = isinstance(current_meta, Mapping) and any(
+        str(k).startswith(METADATA_PREFIX) for k in current_meta
+    )
+    if not has_server_cxas and not has_local_cxas:
+        return
+
+    merged = preserve_cxas_keys(
         existing_meta,
         current_meta if isinstance(current_meta, Mapping) else None,
     )
+    if merged:
+        target_dict["metadata"] = merged
+    else:
+        target_dict.pop("metadata", None)
 
     if app_cfg.suffix in (".yaml", ".yml"):
         app_cfg.write_text(
@@ -841,6 +1126,19 @@ def _inject_preserved_cxas_metadata(
         )
     else:
         app_cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _same_lock(a: Any, b: Any) -> bool:
+    """Return True if ``a`` and ``b`` represent the same lock lease."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    if a.get("by") != b.get("by"):
+        return False
+    if b.get("nonce") is not None:
+        return a.get("nonce") == b.get("nonce")
+    return a.get("until") == b.get("until") and a.get("reason") == b.get(
+        "reason"
+    )
 
 
 @contextlib.contextmanager
@@ -851,14 +1149,15 @@ def _atomic_push_lock(
     was_natively_locked: bool,
     active_lock: dict[str, Any] | None,
     caller: str,
+    unlock_for_owner: bool = False,
 ) -> Iterator[tuple[bool, dict[str, Any] | None]]:
-    """Context manager for ``--with-lock``: unlock -> push -> guaranteed re-lock.
+    """Context manager for lock-safe pushes: CAS check/unlock -> push -> re-lock.
 
     Yields ``(ignore_app_lock, active_push_lock)`` so callers can inject the
     in-flight ``cxas.lock`` into the staged ``app.json``/``app.yaml`` before
     ``Apps.import_app()`` runs.
     """
-    if not with_lock or meta_store is None:
+    if meta_store is None:
         yield (
             bool(
                 was_natively_locked
@@ -869,26 +1168,94 @@ def _atomic_push_lock(
         )
         return
 
-    # Track whether we acquired a temporary lock solely for this push window.
-    acquired_for_push = not (active_lock and active_lock.get("by") == caller)
-    held_lock = active_lock
-    if acquired_for_push:
-        held_lock = meta_store.acquire_lock(
-            user=caller,
-            reason="cxas push --with-lock",
-            native=True,
+    if not with_lock:
+        caller_owns_native = bool(
+            was_natively_locked
+            and active_lock
+            and active_lock.get("by") == caller
         )
+        if not caller_owns_native:
+            yield False, active_lock
+            return
 
-    # Temporarily clear native App.locked while keeping cxas.lock intact, then
-    # ALWAYS re-lock in finally — even if import_app fails! If we acquired the
-    # lock solely for this push, clear cxas.lock while keeping native_lock=True
-    # so we don't leave a 60-minute lease blocking subsequent CI runs/engineers.
-    meta_store.update(lambda _d: None, native_lock=False, check_lock=False)
+        if unlock_for_owner:
+
+            def _verify_and_unlock(d: dict[str, Any]) -> None:
+                existing = AppMetadataStore._active_lock(d.get(LOCK_KEY))
+                if existing and existing.get("by") != caller:
+                    raise LockHeldError(existing)
+
+            meta_store.update(
+                _verify_and_unlock, native_lock=False, check_lock=False
+            )
+
+        try:
+            yield True, active_lock
+        finally:
+
+            def _restore_owner_native(d: dict[str, Any]) -> None:
+                current_lock = AppMetadataStore._active_lock(d.get(LOCK_KEY))
+                if current_lock is not None and not _same_lock(
+                    current_lock, active_lock
+                ):
+                    raise _LockOwnershipLost
+                if active_lock is not None:
+                    d[LOCK_KEY] = active_lock
+
+            try:
+                meta_store.update(
+                    _restore_owner_native, native_lock=True, check_lock=False
+                )
+            except _LockOwnershipLost:
+                logger.warning(
+                    "Lock ownership changed during push; skipping native lock "
+                    "restoration to avoid clobbering the new lock."
+                )
+            except Exception as relock_err:  # noqa: BLE001
+                logger.warning(
+                    "Could not restore native lock after push: %s",
+                    relock_err,
+                )
+                meta_store._relock_best_effort()
+        return
+
+    # ``--with-lock``: combine ownership check/acquisition AND clearing native
+    # ``App.locked`` into a single CAS ``update()`` with a unique nonce, then
+    # enter ``try ... finally`` immediately so a transient error can never leak
+    # a 60-minute lease or steal a concurrent forced operator lock.
+    nonce = uuid.uuid4().hex
+    acquired_for_push = False
+    held_lock: dict[str, Any] | None = None
+
+    def _acquire_and_unlock(d: dict[str, Any]) -> None:
+        nonlocal acquired_for_push, held_lock
+        existing = AppMetadataStore._active_lock(d.get(LOCK_KEY))
+        if existing and existing.get("by") != caller:
+            raise LockHeldError(existing)
+        if existing and existing.get("by") == caller:
+            acquired_for_push = False
+            held_lock = dict(existing)
+        else:
+            acquired_for_push = True
+            held_lock = {
+                "by": caller,
+                "until": _to_iso(_now() + datetime.timedelta(minutes=60)),
+                "reason": "cxas push --with-lock",
+                "nonce": nonce,
+            }
+            d[LOCK_KEY] = held_lock
+
+    meta_store.update(_acquire_and_unlock, native_lock=False, check_lock=False)
     try:
         yield True, held_lock
     finally:
 
         def _restore_lock(d: dict[str, Any]) -> None:
+            current_lock = AppMetadataStore._active_lock(d.get(LOCK_KEY))
+            if current_lock is not None and not _same_lock(
+                current_lock, held_lock
+            ):
+                raise _LockOwnershipLost
             if acquired_for_push:
                 d.pop(LOCK_KEY, None)
             elif held_lock is not None:
@@ -896,6 +1263,11 @@ def _atomic_push_lock(
 
         try:
             meta_store.update(_restore_lock, native_lock=True, check_lock=False)
+        except _LockOwnershipLost:
+            logger.warning(
+                "Lock ownership changed during --with-lock push; skipping "
+                "lock restoration to avoid clobbering the new lock."
+            )
         except Exception as relock_err:  # noqa: BLE001
             logger.warning(
                 "Could not restore native lock after --with-lock push: %s",
@@ -968,6 +1340,23 @@ def _enforce_push_gates(
             )
             drift_report = None
         if drift_report is not None and (
+            getattr(drift_report, "corrupted_baseline", False)
+            or (has_baseline and not drift_report.has_baseline)
+        ):
+            msg = (
+                f"Corrupted cxas.last_push metadata on {target_app_name}; "
+                "cannot verify console drift."
+            )
+            if on_console_diff == "fail":
+                print(
+                    f"Error: {msg} Refusing to push with "
+                    "--on-console-diff=fail; re-run with "
+                    "--on-console-diff=overwrite to reset the baseline.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(f"Warning: {msg}", file=sys.stderr)
+        elif drift_report is not None and (
             drift_report.has_drift
             or (not drift_report.has_baseline and drift_report.entries)
         ):
@@ -988,7 +1377,7 @@ def _app_push(
     display_name: str | None = None,
     env_file: str | None = None,
     args: argparse.Namespace | None = None,
-    profile: ResolvedTarget | None = None,
+    target: ResolvedTarget | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
     with_lock = bool(args and getattr(args, "with_lock", False))
@@ -1096,19 +1485,27 @@ def _app_push(
                     f"'{env_file}' not found. Skipping."
                 )
 
-        # Apply profile overrides to staged app.json / app.yaml BEFORE
+        # Apply target overrides to staged app.json / app.yaml BEFORE
         # $env_var and boolean env-override resolvers run.
-        if profile is not None and profile.app_overrides:
+        if target is not None and target.app_overrides:
             staged_cfg, overlay_warnings = apply_app_overrides_in_dir(
-                inner_dir, profile
+                inner_dir, target
             )
             print_target_warnings(overlay_warnings)
             if staged_cfg is not None:
                 print(
-                    f"Applied target '{profile.name}' overrides to staged "
+                    f"Applied target '{target.name}' overrides to staged "
                     f"{staged_cfg.name}"
                 )
 
+        # Prevent overrides.app.json.displayName (or app.yaml) from renaming
+        # ephemeral [CI] PR-* apps on re-runs.
+        if (
+            args is not None
+            and getattr(args, "_ci_test_ephemeral", False)
+            and display_name
+        ):
+            _pin_staged_app_display_name(inner_dir, display_name)
         from cxas_scrapi.utils.tracing.app_config import (  # noqa: PLC0415
             has_bool_env_var_placeholders,
             resolve_env_booleans_in_dir,
@@ -1151,15 +1548,14 @@ def _app_push(
             caller=caller,
         ) as (ignore_app_lock, active_push_lock):
             # Preserve server-side cxas.* metadata keys (including any lock
-            # acquired for this --with-lock window) so import_app never wipes
-            # lock, last_push, workspace, or expiry state.
+            # acquired for this --with-lock window) and strip stale local
+            # cxas.* keys so import_app never wipes or pollutes collab state.
             staged_meta = dict(existing_meta)
             if active_push_lock is not None:
                 staged_meta[f"{METADATA_PREFIX}{LOCK_KEY}"] = json.dumps(
                     active_push_lock, separators=(",", ":"), sort_keys=True
                 )
-            if staged_meta:
-                _inject_preserved_cxas_metadata(inner_dir, staged_meta)
+            _inject_preserved_cxas_metadata(inner_dir, staged_meta)
 
             # ZIP does not support timestamps before 1980.
             # Touch files and directories in temp_dir with timestamps < 1980.
@@ -1206,28 +1602,8 @@ def _app_push(
                 result, "pushed to" if identifier else "pushed"
             )
 
-            # Record stateless CES-side drift baseline (cxas.last_push).
-            if app_name and apps_client is not None:
-                try:
-                    post_store = (
-                        meta_store
-                        if meta_store is not None
-                        and app_name == target_app_name
-                        else AppMetadataStore(
-                            app_name, apps=apps_client, user=caller
-                        )
-                    )
-                    record_last_push(
-                        app_name,
-                        store=post_store,
-                        user=caller,
-                        app_dir=app_dir,
-                    )
-                except Exception as rec_err:  # noqa: BLE001
-                    logger.debug(
-                        "Could not record cxas.last_push baseline: %s", rec_err
-                    )
-
+            # Create version BEFORE recording cxas.last_push so the metadata
+            # update does not dirty the draft and defeat CES version dedup.
             if create_version and app_name:
                 print(f"Creating version for {app_name}...")
                 versions_client = Versions(
@@ -1266,6 +1642,30 @@ def _app_push(
                 )
                 args.created_version_name = version_name
 
+            # Record stateless CES-side drift baseline (cxas.last_push).
+            if app_name and apps_client is not None:
+                try:
+                    post_store = (
+                        meta_store
+                        if meta_store is not None
+                        and app_name == target_app_name
+                        else AppMetadataStore(
+                            app_name, apps=apps_client, user=caller
+                        )
+                    )
+                    record_last_push(
+                        app_name,
+                        store=post_store,
+                        user=caller,
+                        app_dir=app_dir,
+                    )
+                except Exception as rec_err:  # noqa: BLE001
+                    print(
+                        "Warning: Could not record cxas.last_push baseline: "
+                        f"{rec_err}",
+                        file=sys.stderr,
+                    )
+
         return app_name
 
     except Exception as e:
@@ -1296,32 +1696,56 @@ def app_create(args: argparse.Namespace) -> None:
 
 def app_delete(args: argparse.Namespace) -> None:
     """Handles the 'delete' command."""
-    profile: ResolvedTarget | None = None
-    try:
-        profile = load_target(getattr(args, "target", None))
-        guard_protected_mutation(
-            profile,
-            command="delete",
-            allow_protected=getattr(args, "allow_protected", False),
-        )
-    except TargetError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_display_name = getattr(args, "display_name", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+    runtime: ResolvedRuntimeConfig | None = None
+    target: ResolvedTarget | None = None
+    if _has_target_configured(args):
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "target", None),
+                cli_overrides={
+                    "project_id": explicit_project_id,
+                    "location": explicit_location,
+                    "app_name": explicit_app_name,
+                    "display_name": explicit_display_name,
+                },
+            )
+            target = runtime.target
+            guard_env_target_conflict(
+                target,
+                explicit_selectors={
+                    "--app-name": explicit_app_name,
+                    "--display-name": explicit_display_name,
+                    "--project-id": explicit_project_id,
+                    "--location": explicit_location,
+                },
+            )
+            guard_protected_mutation(
+                target,
+                command="delete",
+                allow_protected=getattr(args, "allow_protected", False),
+            )
+        except TargetError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
-    if profile is not None:
-        print_target_warnings(profile.warnings)
-        if not getattr(args, "project_id", None) and profile.target.project_id:
-            args.project_id = profile.target.project_id
-        if not getattr(args, "location", None) and profile.target.location:
-            args.location = profile.target.location
+    if target is not None and runtime is not None:
+        print_target_warnings(runtime.warnings)
+        if not getattr(args, "project_id", None) and runtime.project_id:
+            args.project_id = runtime.project_id
+        if not getattr(args, "location", None) and runtime.location:
+            args.location = runtime.location
 
-    app_name_arg = getattr(args, "app_name", None)
-    display_name_arg = getattr(args, "display_name", None)
-    if not app_name_arg and not display_name_arg and profile is not None:
-        if profile.target.app_resource_name:
-            app_name_arg = profile.target.app_resource_name
-        elif profile.target.display_name:
-            display_name_arg = profile.target.display_name
+    app_name_arg = explicit_app_name
+    display_name_arg = explicit_display_name
+    if not app_name_arg and not display_name_arg and runtime is not None:
+        if runtime.app_name:
+            app_name_arg = runtime.app_name
+        elif runtime.display_name:
+            display_name_arg = runtime.display_name
             args.display_name = display_name_arg
 
     if app_name_arg:

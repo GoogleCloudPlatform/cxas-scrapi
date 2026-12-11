@@ -37,7 +37,7 @@ from cxas_scrapi.utils.arc_events import (
     parse_option_questions,
 )
 
-_TESTDATA = pathlib.Path(__file__).resolve().parents[2] / "testdata" / "arc"
+_TESTDATA = pathlib.Path(__file__).absolute().parents[2] / "testdata" / "arc"
 
 
 def load_sse(name: str) -> list[dict[str, Any]]:

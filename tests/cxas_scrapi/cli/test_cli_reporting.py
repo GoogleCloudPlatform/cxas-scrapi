@@ -499,6 +499,55 @@ def test_combined_evals_report_cmd_audio_analysis_passthrough(
         assert mock_report.call_args[1].get("audio_analysis") is flag_value
 
 
+def test_combined_evals_report_cmd_custom_audio_analysis_flags(
+    tmp_path: typing.Any,
+) -> None:
+    evals_dir = tmp_path / "evals"
+    evals_dir.mkdir()
+
+    class Args(argparse.Namespace):
+        def __init__(self) -> None:
+            self.output_dir = str(evals_dir)
+            self.output = None
+            self.gcs_path = None
+            self.golden_run = None
+            self.app_name = "projects/p/locations/l/apps/a"
+            self.run = True
+            self.app_dir = None
+            self.tool_test_file = None
+            self.goldens_dir = None
+            self.simulation_dir = None
+            self.include = "sims"
+            self.input_dir = None
+            self.modality = "audio"
+            self.runs = 1
+            self.use_tool_fakes = False
+            self.sim_user_model = None
+            self.eval_model = None
+            self.audio_analysis = True
+            self.trace_config = str(tmp_path / "trace.yaml")
+            self.audio_analysis_questions = str(tmp_path / "questions.json")
+            self.audio_analysis_metrics = "agent_cutoff, cymbal_tone, "
+
+    args = Args()
+    with patch(
+        "cxas_scrapi.utils.reporting.generate_combined_report_from_dir"
+    ) as mock_report:
+        combined_evals_report_cmd(args)
+
+        mock_report.assert_called_once()
+        kwargs = mock_report.call_args[1]
+        assert kwargs["audio_analysis"] is True
+        assert kwargs["trace_config_path"] == str(tmp_path / "trace.yaml")
+        assert kwargs["audio_analysis_questions_path"] == str(
+            tmp_path / "questions.json"
+        )
+        assert kwargs["audio_analysis_metrics"] == [
+            "agent_cutoff",
+            "cymbal_tone",
+        ]
+
+
 def test_combined_evals_report_cmd_exits_nonzero_when_gate_fails(
     tmp_path: typing.Any,
 ) -> None:

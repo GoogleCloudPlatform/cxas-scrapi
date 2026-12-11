@@ -215,3 +215,64 @@ def test_changes_since_creation_fresh_app_has_no_entries() -> None:
     report = changes_since_creation(APP_NAME, changelogs=cl_client)
     assert report.entries == []
     assert "No cxas.last_push baseline" in report.format_summary()
+
+
+def test_check_drift_stops_early_on_iter_changelogs() -> None:
+    """Lazy iter_changelogs stops as soon as seq <= baseline_seq."""
+    yielded: list[int] = []
+
+    class _LazyChangelogs:
+        def iter_changelogs(self, *, page_size: int = 200):  # noqa: ANN202
+            assert page_size == 200
+            for seq in (12, 11, 10, 9, 8, 7):
+                yielded.append(seq)
+                yield _cl(
+                    seq,
+                    resource_type="Agent",
+                    action="Update",
+                    resource=f"{APP_NAME}/agents/a1",
+                    description="Update agent",
+                )
+
+    store = mock.MagicMock()
+    store.get_last_push.return_value = {"seq": 10, "by": "alice"}
+
+    report = check_drift(APP_NAME, store=store, changelogs=_LazyChangelogs())
+    assert report.has_drift is True
+    assert [e.seq for e in report.entries] == [11, 12]
+    # Stopped immediately upon encountering seq=10; never fetched 9, 8, 7.
+    assert yielded == [12, 11, 10]
+
+
+def test_record_last_push_reads_only_first_page_on_iter_changelogs() -> None:
+    """record_last_push reads at most one small page on newest-first iterators."""
+    yielded = 0
+
+    class _LazyChangelogs:
+        def iter_changelogs(self, *, page_size: int = 200):  # noqa: ANN202
+            nonlocal yielded
+            for seq in range(500, 0, -1):
+                yielded += 1
+                yield _cl(seq)
+
+    store = mock.MagicMock()
+    store.set_last_push.return_value = {"seq": 500}
+    record_last_push(
+        APP_NAME,
+        store=store,
+        changelogs=_LazyChangelogs(),
+        git_sha="abc1234",
+        user="alice",
+    )
+    store.set_last_push.assert_called_once_with(
+        seq=500, git_sha="abc1234", by="alice"
+    )
+    assert yielded <= 20
+
+
+def test_check_drift_flags_corrupted_last_push_metadata() -> None:
+    store = mock.MagicMock()
+    store.get_last_push.return_value = {"seq": "not-an-int"}
+    report = check_drift(APP_NAME, store=store)
+    assert report.has_baseline is False
+    assert report.corrupted_baseline is True

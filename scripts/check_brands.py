@@ -69,6 +69,7 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "GECX",
     "CXAS",
     "DFCX",
+    "Cymbal",
     # --- Google products / services this repo legitimately references ---
     "Gemini",
     "Vertex AI",
@@ -84,12 +85,16 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "CCAI",
     "CES",
     "Conversational Agents",
+    "Cloud Functions",
+    "Cloud Run",
+    "ADK",
     # --- Adjacent ecosystem this repo intentionally integrates with ---
     "Anthropic",
     "Claude",
     "GitHub",
     "Apache",  # the licence header of every file
     "GitLab",
+    "Mermaid",
     # --- Standard Python ecosystem libraries ---
     "Jinja",
     "Jinja2",
@@ -105,6 +110,10 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "pydub",
     "AudioSegment",
     "requests",
+    "pandas",
+    "PyYAML",
+    "Docker",
+    "OpenAPI",
 )
 
 
