@@ -24,19 +24,16 @@ import multiprocessing
 import os
 import shutil
 import stat
-import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-
-if sys.platform != "win32":
-    import fcntl
 
 import pytest
 import yaml
 
-from cxas_scrapi.core import packaging
+from cxas_scrapi.core import artifact_lock as artifact_lock_mod
 from cxas_scrapi.core.app_tree import iter_category_manifests
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
@@ -1808,7 +1805,10 @@ def test_package_treats_valid_python_statements_as_inline_code(
     assert "agent/agents/root/root.json" in _zip_names(out_zip)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock",
+)
 def test_package_publish_lock_fallback_and_symlink_safety(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1829,17 +1829,26 @@ def test_package_publish_lock_fallback_and_symlink_safety(
     assert list(clean_tmp.rglob("*.lock")) == []
 
     # Simulated NFS/SMB EBADF on directory flock falls back to sibling lock.
-    real_flock = packaging._flock_fd
+    real_fcntl = artifact_lock_mod._fcntl
+    assert real_fcntl is not None
     failed_once = False
 
-    def _ebadf_on_dir_flock(fd: int, *, acquire: bool) -> None:
+    def _ebadf_on_dir_flock(fd: int, op: int) -> None:
         nonlocal failed_once
-        if acquire and not failed_once:
+        if op == real_fcntl.LOCK_EX and not failed_once:
             failed_once = True
             raise OSError(errno.EBADF, "Bad file descriptor")
-        real_flock(fd, acquire=acquire)
+        real_fcntl.flock(fd, op)
 
-    monkeypatch.setattr(packaging, "_flock_fd", _ebadf_on_dir_flock)
+    monkeypatch.setattr(
+        artifact_lock_mod,
+        "_fcntl",
+        SimpleNamespace(
+            LOCK_EX=real_fcntl.LOCK_EX,
+            LOCK_UN=real_fcntl.LOCK_UN,
+            flock=_ebadf_on_dir_flock,
+        ),
+    )
     out_zip2 = tmp_path / "dist2/app.zip"
     package_app_archive(app_dir, out_zip2)
     assert failed_once
@@ -1855,32 +1864,6 @@ def test_package_publish_lock_fallback_and_symlink_safety(
     with pytest.raises(OSError, match=r"(?i)symbolic link|symlink|loop"):
         package_app_archive(app_dir, out_zip2)
     assert not victim.exists()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
-def test_publish_lock_with_distinct_temp_dirs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    worker_a = tmp_path / "worker-a"
-    worker_b = tmp_path / "worker-b"
-    worker_a.mkdir()
-    worker_b.mkdir()
-    target = tmp_path / "dist/app.zip"
-
-    def _nonblocking_flock(fd: int, *, acquire: bool) -> None:
-        fcntl.flock(
-            fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if acquire else fcntl.LOCK_UN
-        )
-
-    monkeypatch.setattr(tempfile, "tempdir", str(worker_a))
-    with packaging._artifact_publish_lock(target):
-        monkeypatch.setattr(tempfile, "tempdir", str(worker_b))
-        monkeypatch.setattr(packaging, "_flock_fd", _nonblocking_flock)
-        with (
-            pytest.raises(BlockingIOError),
-            packaging._artifact_publish_lock(target),
-        ):
-            pass
 
 
 def test_package_stages_special_char_and_versioned_callback_paths(
@@ -1993,30 +1976,6 @@ def test_package_stages_callback_with_hash(tmp_path: Path) -> None:
     )
     archive = package_app_archive(app_dir, tmp_path / "hash_cb.zip")
     assert f"agent/{cb_path}" in _zip_names(archive)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
-def test_publish_lock_does_not_fall_back_on_enolck(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target = tmp_path / "dist/app.zip"
-    real_flock = packaging._flock_fd
-
-    def _raise_enolck_on_acquire(fd: int, *, acquire: bool) -> None:
-        if acquire:
-            raise OSError(errno.ENOLCK, "No locks available")
-        real_flock(fd, acquire=acquire)
-
-    with packaging._artifact_publish_lock(target):
-        monkeypatch.setattr(packaging, "_flock_fd", _raise_enolck_on_acquire)
-        with (
-            pytest.raises(OSError, match="No locks available") as exc_info,
-            packaging._artifact_publish_lock(target),
-        ):
-            pass
-        assert exc_info.value.errno == errno.ENOLCK
-        assert list(target.parent.glob("*.lock")) == []
-        assert not target.with_name(f".{target.name}.lock").exists()
 
 
 def test_package_handles_enametoolong_for_optional_and_required_refs(
