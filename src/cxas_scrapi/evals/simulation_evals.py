@@ -326,7 +326,9 @@ class LLMUserConversation(Conversation):
         """Prepares the prompt for the LLM user."""
         step_list = self.test_case["steps"]
         json_step_list = json.dumps(
-            [Step(**s).model_dump() for s in step_list], indent=2
+            [Step(**s).model_dump() for s in step_list],
+            indent=2,
+            ensure_ascii=False,
         )
         prompt = llm_user_prompts.LLM_USER_PROMPT.replace(
             "{input_user_config}",
@@ -337,7 +339,11 @@ class LLMUserConversation(Conversation):
             self.get_transcript(),
         )
         step_progress_list = [step.model_dump() for step in self.steps_progress]
-        json_step_progress_list = json.dumps(step_progress_list, indent=2)
+        json_step_progress_list = json.dumps(
+            step_progress_list,
+            indent=2,
+            ensure_ascii=False,
+        )
         prompt = prompt.replace(
             "{current_step_progress}",
             json_step_progress_list,
@@ -421,33 +427,15 @@ class LLMUserConversation(Conversation):
         )
 
         if output:
-            orig_steps = self.test_case.get("steps", [])
-            for i, prog in enumerate(output.step_progresses):
-                if i < len(orig_steps):
-                    orig = orig_steps[i]
-                    if isinstance(orig, dict):
-                        if (
-                            "barge_in_after_ms" in orig
-                            and prog.step.barge_in_after_ms is None
-                        ):
-                            prog.step.barge_in_after_ms = orig[
-                                "barge_in_after_ms"
-                            ]
-                        if (
-                            "static_utterance" in orig
-                            and not prog.step.static_utterance
-                        ):
-                            prog.step.static_utterance = orig[
-                                "static_utterance"
-                            ]
-                        if (
-                            orig.get("inject_variables")
-                            and not prog.step.inject_variables
-                        ):
-                            prog.step.inject_variables = orig[
-                                "inject_variables"
-                            ]
-            self.steps_progress = output.step_progresses
+            # Keep immutable Step definitions (goal, response_guide,
+            # success_criteria, static_utterance, max_turns,
+            # barge_in_after_ms, inject_variables) intact; only update status
+            # and justification from the LLM output.
+            for orig_prog, new_prog in zip(
+                self.steps_progress, output.step_progresses
+            ):
+                orig_prog.status = new_prog.status
+                orig_prog.justification = new_prog.justification
             return output.next_user_utterance, {}
 
         return "", {}

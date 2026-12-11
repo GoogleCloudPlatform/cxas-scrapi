@@ -17,6 +17,7 @@
 """Utility functions for processing and exporting CXAS Evaluation Results."""
 
 import contextlib
+import difflib
 import enum
 import glob
 import json
@@ -2215,7 +2216,10 @@ def evaluate_expectations(
 
     prompt_text = llm_user_prompts.EVALUATE_EXPECTATIONS_PROMPT.replace(
         "{trace}", trace_text
-    ).replace("{expectations}", json.dumps(prompt_expectations, indent=2))
+    ).replace(
+        "{expectations}",
+        json.dumps(prompt_expectations, indent=2, ensure_ascii=False),
+    )
 
     if audio_paths and requires_audio:
         contents = [prompt_text, "\n\nCONVERSATION TRACE AND RAW AUDIO:\n"]
@@ -2258,7 +2262,24 @@ def evaluate_expectations(
             response_schema=ExpectationOutput,
         )
         if output:
-            return output.results
+            results = output.results
+            # Restore original expectation text so LLM output corruption
+            # (e.g. accented characters mutated into escapes/control chars)
+            # cannot pollute reported expectation strings.
+            if len(results) == len(prompt_expectations):
+                for res, orig_exp in zip(results, prompt_expectations):
+                    res.expectation = orig_exp
+            elif prompt_expectations:
+                for res in results:
+                    matches = difflib.get_close_matches(
+                        res.expectation,
+                        prompt_expectations,
+                        n=1,
+                        cutoff=0.6,
+                    )
+                    if matches:
+                        res.expectation = matches[0]
+            return results
         return []
     except Exception as e:
         logging.getLogger(__name__).error(f"Error evaluating expectations: {e}")
