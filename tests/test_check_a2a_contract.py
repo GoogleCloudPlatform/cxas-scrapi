@@ -19,7 +19,12 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _SCRIPT_PATH = (
     Path(__file__).resolve().parents[1]
@@ -67,7 +72,8 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def test_valid_orchestrator_and_specialists_pass(tmp_path: Path) -> None:
+def _build_valid_apps(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A valid orchestrator + payment + schedule system (shared by tests)."""
     orch = tmp_path / "orchestrator"
     pay = tmp_path / "payment_app"
     sched = tmp_path / "schedule_app"
@@ -145,6 +151,11 @@ def test_valid_orchestrator_and_specialists_pass(tmp_path: Path) -> None:
             },
         )
 
+    return orch, pay, sched
+
+
+def test_valid_orchestrator_and_specialists_pass(tmp_path: Path) -> None:
+    orch, pay, sched = _build_valid_apps(tmp_path)
     findings = _MOD.validate(orch, [pay], {"call_sched": sched})
     assert findings == []
 
@@ -234,3 +245,83 @@ def test_detects_contract_errors_and_warnings(tmp_path: Path) -> None:
         "A2A013",  # stateless tool without inputVariableMapping
         "A2A014",  # async twin outputVariableMapping drift
     }.issubset(codes)
+
+
+def _edit(path: Path, change: Callable[[dict[str, Any]], Any]) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _drop_var(name: str) -> Callable[[dict[str, Any]], Any]:
+    return lambda d: d.update(
+        variableDeclarations=[
+            v for v in d["variableDeclarations"] if v["name"] != name
+        ]
+    )
+
+
+def _tool(orch: Path, name: str) -> Path:
+    return orch / "tools" / name / f"{name}.json"
+
+
+# One break at a time on the valid system; each must be caught, and only by
+# its own code.
+_BREAKS = {
+    "orchestrator output variable undeclared": (
+        lambda o, p, s: _edit(o / "app.json", _drop_var("a2a_out_pay")),
+        {"A2A007"},
+    ),
+    "specialist input variable undeclared": (
+        lambda o, p, s: _edit(p / "app.json", _drop_var("a2a_in")),
+        {"A2A008"},
+    ),
+    "two specialists share one output variable": (
+        lambda o, p, s: _edit(
+            _tool(o, "call_sched"),
+            lambda d: d["remoteAgentTool"].update(
+                outputVariableMapping={"a2a_out": "a2a_out_pay"}
+            ),
+        ),
+        {"A2A009"},
+    ),
+    "remote tool not registered on any agent": (
+        lambda o, p, s: _edit(
+            o / "agents" / "root" / "root.json",
+            lambda d: d.update(tools=["call_pay_async", "call_sched"]),
+        ),
+        {"A2A006"},
+    ),
+    "agent card missing": (
+        lambda o, p, s: _edit(
+            _tool(o, "call_sched"),
+            lambda d: d["remoteAgentTool"].pop("agentCard"),
+        ),
+        {"A2A003"},
+    ),
+    "agent card without skills": (
+        lambda o, p, s: _edit(
+            _tool(o, "call_sched"),
+            lambda d: d["remoteAgentTool"]["agentCard"].update(skills=[]),
+        ),
+        {"A2A005"},
+    ),
+    "plain-HTTP specialist URL": (
+        lambda o, p, s: _edit(
+            _tool(o, "call_sched"),
+            lambda d: d["remoteAgentTool"]["agentCard"]["supportedInterfaces"][
+                0
+            ].update(url="http://example.com/apps/sched"),
+        ),
+        {"A2A011"},
+    ),
+}
+
+
+@pytest.mark.parametrize("label", sorted(_BREAKS))
+def test_each_break_is_caught_on_its_own(tmp_path: Path, label: str) -> None:
+    orch, pay, sched = _build_valid_apps(tmp_path)
+    breaker, expected = _BREAKS[label]
+    breaker(orch, pay, sched)
+    codes = {f.code for f in _MOD.validate(orch, [pay], {"call_sched": sched})}
+    assert codes == expected, (label, codes)

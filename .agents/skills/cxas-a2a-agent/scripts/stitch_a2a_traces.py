@@ -43,7 +43,7 @@ from typing import Any
 class Anomaly:
     """Single cross-app trace integrity finding."""
 
-    severity: str  # "ERROR" or "WARNING"
+    severity: str  # "ERROR", "WARNING" or "INFO"
     code: str
     specialist: str
     message: str
@@ -388,22 +388,6 @@ def stitch(
         orch_trace, set(specialist_traces), spec_conv_ids
     )
 
-    # Check 1: Session-ID collision between orchestrator and specialist.
-    for label, cid in spec_conv_ids.items():
-        if orch_id and cid and orch_id == cid:
-            anomalies.append(
-                Anomaly(
-                    severity="WARNING",
-                    code="COLLISION_SHARED_ID",
-                    specialist=label,
-                    message=(
-                        f"Orchestrator and specialist '{label}' share the same "
-                        f"conversation_id '{cid}'; parallel turns (e.g. turn-1 "
-                        "[warm-up]) can overwrite stored turns."
-                    ),
-                )
-            )
-
     # Check 2: Session-ID collision across two distinct specialists.
     seen_cids: dict[str, str] = {}
     for label, cid in spec_conv_ids.items():
@@ -511,6 +495,38 @@ def stitch(
                         f"'{label}', but specialist trace has {recorded} "
                         "recorded turn(s) (possible storage overwrite or "
                         "context_id reuse)."
+                    ),
+                )
+            )
+
+    # Check 1: Session-ID shared by the orchestrator and a specialist. In
+    # CES-to-CES (remoteAgentTool) the platform gives the specialist the
+    # orchestrator's session ID, so a shared ID alone is expected (INFO). It
+    # matters when stored turns are missing: with a turn-count mismatch on the
+    # same specialist it is raised to WARNING.
+    drifted = {
+        a.specialist for a in anomalies if a.code == "TURN_COUNT_MISMATCH"
+    }
+    for label, cid in spec_conv_ids.items():
+        if orch_id and cid and orch_id == cid:
+            lost = label in drifted
+            anomalies.append(
+                Anomaly(
+                    severity="WARNING" if lost else "INFO",
+                    code="COLLISION_SHARED_ID",
+                    specialist=label,
+                    message=(
+                        f"Orchestrator and specialist '{label}' share the same "
+                        f"conversation_id '{cid}'"
+                        + (
+                            "; with the turn-count mismatch above, stored "
+                            "turns were likely overwritten (same turn number "
+                            "written by both apps, e.g. the specialist's "
+                            "turn-1 [warm-up])."
+                            if lost
+                            else " (expected for CES-to-CES remoteAgentTool; "
+                            "a problem only if stored turns go missing)."
+                        )
                     ),
                 )
             )

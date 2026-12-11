@@ -34,11 +34,21 @@ bugs:
      turn even though the caller heard it on the audio recording.
    - The specialist trace shows fewer turns than the orchestrator's
      `remoteAgentTool` call count.
+   **How it happens:** stored turns are keyed by session and turn number, not
+   by app. When two apps store the same turn number, the first writer keeps it
+   and the second write is dropped. Normally the orchestrator writes its turn 1
+   first, so the specialist's turn-1 warm-up is the one lost; a slowdown in
+   conversation storage can reverse the race and drop the orchestrator's opening
+   turn instead. The loss is in the stored conversation history only: Cloud
+   Logging and BigQuery exports keep every turn, so they are the source to trust
+   when the transcript view and the export disagree.
    **Mitigation:** Use distinct, app-prefixed `contextId` values per specialist
-   wherever the client controls `contextId`. When CES-to-CES shares a session
-   ID, cross-check turn counts against orchestrator tool spans and Cloud
-   Logging, and request per-source-action storage keying from Google Cloud
-   support if overwrites occur.
+   wherever the client controls `contextId` (ADK). In CES-to-CES the shared ID is
+   set by the platform: `stitch_a2a_traces.py` reports it as `INFO`, raised to
+   `WARNING` only when the same specialist also shows a turn-count mismatch.
+   Cross-check turn counts against orchestrator tool spans and Cloud Logging,
+   and request per-app storage keying from Google Cloud support if overwrites
+   occur.
 2. **ADK-to-GECX `contextId` reuse across specialists or runs:**
    - **Never** pass the raw ADK `session.id` as `contextId` to two different
      GECX specialist apps (for example Payment and PTP). Always prefix by

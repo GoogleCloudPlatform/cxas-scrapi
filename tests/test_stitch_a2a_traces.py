@@ -199,3 +199,62 @@ def test_ces_orchestrator_trace_extracts_hops_by_tool_name() -> None:
     assert len(result["hops"]) == 1
     matched = result["hops"][0]["matched_specialist_turn"]
     assert matched["conversation_id"] == "ces-pay-456"
+
+
+def _ces_shared_orch(turns: int) -> dict:
+    """A CES orchestrator trace whose specialist hops reuse its session ID."""
+    entries = []
+    for t in range(1, turns + 1):
+        entries += [
+            {
+                "kind": "tool_call",
+                "turn": t,
+                "name": "call_payment_specialist",
+                "args": {"task": f"turn {t}", "a2a_in": {"nonce": f"n{t}"}},
+            },
+            {
+                "kind": "tool_response",
+                "turn": t,
+                "name": "call_payment_specialist",
+                "response": {
+                    "message": {
+                        "context_id": "ces-shared-1",
+                        "parts": [{"text": "ok"}],
+                    },
+                    "a2a_out": {"nonce": f"n{t}"},
+                },
+            },
+        ]
+    return {
+        "conversation_id": "ces-shared-1",
+        "entries": entries,
+        "turn_metrics": [],
+    }
+
+
+def test_ces_to_ces_shared_session_id_alone_is_info() -> None:
+    # CES remoteAgentTool hands the specialist the orchestrator's session ID.
+    result = _MOD.stitch(
+        _ces_shared_orch(1),
+        {"payment": _spec_trace("ces-shared-1", nonce_in="n1", nonce_out="n1")},
+    )
+    shared = [
+        a for a in result["anomalies"] if a["code"] == "COLLISION_SHARED_ID"
+    ]
+    assert [a["severity"] for a in shared] == ["INFO"]
+    assert not any(
+        a["severity"] in ("ERROR", "WARNING") for a in result["anomalies"]
+    )
+
+
+def test_ces_to_ces_shared_session_id_with_missing_turns_is_warning() -> None:
+    # Two hops dispatched, one specialist turn stored: a lost turn.
+    result = _MOD.stitch(
+        _ces_shared_orch(2),
+        {"payment": _spec_trace("ces-shared-1", nonce_in="n1", nonce_out="n1")},
+    )
+    shared = [
+        a for a in result["anomalies"] if a["code"] == "COLLISION_SHARED_ID"
+    ]
+    assert [a["severity"] for a in shared] == ["WARNING"]
+    assert any(a["code"] == "TURN_COUNT_MISMATCH" for a in result["anomalies"])

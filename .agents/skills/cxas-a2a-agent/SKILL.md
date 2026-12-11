@@ -99,8 +99,9 @@ native audio-to-audio streaming models.
      by `max_hops_per_turn = 2`).
 
 3. **Carry full specialist state explicitly on every hop via variable
-   mappings.** In CES A2A invocations, a specialist's session state can reset on
-   turns after the first, while the orchestrator retains its own declared
+   mappings.** In CES A2A invocations, a specialist's **declared** variables go
+   back to their defaults on every turn after the first (undeclared keys, such
+   as `_resume`, survive), while the orchestrator retains its own declared
    variables. Do not rely on hidden specialist memory or cram serialized JSON
    into the natural-language `task` string:
    - Keep `task` as the bare customer utterance (or an explicit sentinel such as
@@ -121,13 +122,19 @@ native audio-to-audio streaming models.
    its own downstream API credential (via its own toolset/auth config or token
    tool). Passing bearer tokens inside `a2a_in` exposes credentials in cross-app
    session histories/logs and widens blast radius if tokens are valid across
-   accounts.
+   accounts. Mint once per call in the specialist's own callback, keep the token
+   in an **undeclared** key (declared ones reset each turn) and restore it at the
+   start of every turn. Without a warm-up call, the first specialist turn pays
+   the mint round trip (a few hundred milliseconds).
 
 5. **Design for the 10-second A2A timeout wall and mid-hop disconnects.**
    - **Pre-warm early:** During the opening turn (in parallel with disclosure
      delivery), dispatch a lightweight `"[warm-up]"` call to the primary
      specialist so it resolves its `contextId` and primes any read cache (such
-     as saved payment methods) before the caller answers.
+     as saved payment methods) before the caller answers. Warm only the
+     specialist the caller most likely needs (each warm-up creates a session and
+     uses quota), and note that in CES-to-CES the warm-up is the specialist's
+     turn 1, the turn most exposed to the shared-session-ID overwrite (rule 9).
    - **Never call a timed-out write "failed" immediately:** A backend mutation
      that crosses the 10-second A2A wall may still commit downstream after the
      hop returns an error. Trigger idempotency checks or warm reads before
@@ -177,9 +184,20 @@ native audio-to-audio streaming models.
 
 9. **Debug across app boundaries with session-ID collision awareness.** Every
    GECX specialist turns the incoming `contextId` into its own
-   `conversation_id`. Allocate a distinct, app-prefixed `contextId` per
-   specialist per call (for example `adk-pay-<uuid16>`, `adk-ptp-<uuid16>`) —
-   never share one `contextId` across two specialists or reuse it across calls.
+   `conversation_id`.
+   - **ADK (you control `contextId`):** allocate a distinct, app-prefixed
+     `contextId` per specialist per call (for example `adk-pay-<uuid16>`,
+     `adk-ptp-<uuid16>`); never share one across two specialists or reuse it
+     across calls.
+   - **CES-to-CES (`remoteAgentTool`):** the platform gives the specialist the
+     orchestrator's session ID on the first call, so the orchestrator and every
+     specialist share it. Whether a caller-supplied `contextId` changes that is
+     not verified. When two apps store the same turn number, the first writer
+     keeps it; usually the specialist's turn 1 (the warm-up) is lost, but a
+     storage slowdown can make the orchestrator's opening turn the casualty.
+     Cloud Logging and BigQuery exports keep every turn; only the stored
+     conversation history (console, Conversations API, Insights) loses it.
+     Per-app storage keying is a platform-side fix; ask Google Cloud support.
    When debugging, pull traces and Cloud Logging from the orchestrator **and**
    every invoked specialist (`cxas trace get <ID> --format json --include-raw
    --with-logs`) and chain them via `scripts/stitch_a2a_traces.py` to detect
@@ -239,6 +257,9 @@ native audio-to-audio streaming models.
 8. **Deploy specialists before the orchestrator (and verify mappings).** Push
    or import all participating apps together as one release slice: specialists
    first (backward-compatible on new optional `a2a_in` keys), orchestrator last.
+   A specialist whose `remoteAgentTool` URL points at the app (not a pinned
+   version or deployment) serves its **draft**, so its push is live at once:
+   push in a quiet window, or pin the URL beyond dev.
    Re-fetch each deployed `remoteAgentTool` resource right after push to confirm
    `supportedInterfaces[0].url`, `inputVariableMapping`, and
    `outputVariableMapping` are intact.
@@ -313,8 +334,9 @@ Before declaring an A2A build or change ready:
 - [ ] Delegated turns use deterministic routing + direct verbatim response
   relay (zero extra orchestrator LLM calls), and any `next_cue` allowlist is
   small (`<= 8`) and exact whole-utterance match only.
-- [ ] Each specialist gets a distinct, app-prefixed `contextId` per call
-  (no cross-specialist or cross-call `contextId` collisions).
+- [ ] ADK: each specialist gets a distinct, app-prefixed `contextId` per call
+  (no cross-specialist or cross-call collisions). CES-to-CES: the shared
+  session ID is expected; stitched traces show no turn-count mismatch.
 - [ ] `cxas lint` is clean on every modified CES app (ignoring only the
   expected predefined-variable notice on `current_date` if used).
 - [ ] Deployed `remoteAgentTool` or ADK target URLs point to the intended
