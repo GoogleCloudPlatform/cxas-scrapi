@@ -228,6 +228,46 @@ class TestAudioTransformer:
         )
 
     @patch("cxas_scrapi.core.audio_transformer.texttospeech")
+    def test_text_to_speech_bytes_regional_voice_omitted_model_uses_cloud_tts(
+        self, mock_tts: typing.Any
+    ) -> None:
+        mock_client = MagicMock()
+        mock_tts.TextToSpeechClient.return_value = mock_client
+
+        with io.BytesIO() as wav_io:
+            with wave.open(wav_io, "wb") as wav_file:
+                wav_file.setnchannels(1)
+                wav_file.setsampwidth(2)
+                wav_file.setframerate(16000)
+                wav_file.writeframes(b"audio_data")
+            wav_bytes = wav_io.getvalue()
+
+        mock_response = MagicMock()
+        mock_response.audio_content = wav_bytes
+        mock_client.synthesize_speech.return_value = mock_response
+
+        with patch.object(
+            self.transformer, "_synthesize_vertex_gemini_tts"
+        ) as mock_vertex:
+            result = self.transformer.text_to_speech_bytes(
+                text="Hello",
+                credentials=MagicMock(),
+                project_id="test-project",
+                voice_config={
+                    "language_code": "en-US",
+                    "voice_name": "en-US-Chirp3-HD-Charon",
+                },
+            )
+
+        assert result["text"] == "Hello"
+        assert result["audio_bytes"] == b"audio_data"
+        mock_vertex.assert_not_called()
+        mock_tts.VoiceSelectionParams.assert_called_once_with(
+            language_code="en-US",
+            name="en-US-Chirp3-HD-Charon",
+        )
+
+    @patch("cxas_scrapi.core.audio_transformer.texttospeech")
     def test_text_to_speech_bytes_with_prompt(
         self, mock_tts: typing.Any
     ) -> None:

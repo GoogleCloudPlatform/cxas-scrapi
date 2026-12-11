@@ -3599,6 +3599,286 @@ def test_run_simulations_plain_cloud_tts_allows_text_or_pinned_model() -> None:
     assert mock_agg.call_count == 2
 
 
+def test_voice_spec_helpers_parse_locales_gemini_and_scripts() -> None:
+    from cxas_scrapi.evals.simulation_evals import (  # noqa: PLC0415
+        _is_gemini_voice,
+        _parse_voice_spec,
+        _voice_language_prefix,
+        _voice_locale,
+    )
+
+    assert _parse_voice_spec("fr-CA:Aoede") == ("fr-CA", "Aoede")
+    assert _parse_voice_spec(" en-US : Puck ") == ("en-US", "Puck")
+    assert _parse_voice_spec("Aoede") == ("", "Aoede")
+    assert _parse_voice_spec("en-US-Chirp3-HD-Aoede") == (
+        "",
+        "en-US-Chirp3-HD-Aoede",
+    )
+
+    assert _is_gemini_voice("Aoede") is True
+    assert _is_gemini_voice("Puck") is True
+    assert _is_gemini_voice("") is False
+    assert _is_gemini_voice("en-US-Chirp3-HD-Aoede") is False
+
+    assert _voice_locale("fr-CA:Aoede") == "fr-CA"
+    assert _voice_locale("fr-ca:Aoede") == "fr-CA"
+    assert _voice_locale("en-US:Puck") == "en-US"
+    assert _voice_locale("Aoede") == ""
+    assert _voice_locale("cmn-Hans-CN-Wavenet-A") == "cmn-CN"
+    assert _voice_locale("cmn-Hans-CN:Charon") == "cmn-CN"
+    assert _voice_locale("es-419-Standard-A") == "es-419"
+    assert _voice_locale("en-US:") == ""
+
+    assert _voice_language_prefix("fr-CA:Aoede") == "fr"
+    assert _voice_language_prefix("cmn-Hans-CN-Wavenet-A") == "cmn"
+    assert _voice_language_prefix("Aoede") == ""
+
+
+def test_scenario_locale_precedence_and_normalization() -> None:
+    from cxas_scrapi.evals.simulation_evals import (  # noqa: PLC0415
+        _scenario_locale,
+    )
+
+    assert (
+        _scenario_locale(
+            {
+                "locale": "de-DE",
+                "language_code": "fr-FR",
+                "language": "es-MX",
+                "user_lang": "ES",
+            },
+            {"language_code": "it-IT"},
+        )
+        == "de-DE"
+    )
+    assert (
+        _scenario_locale(
+            {"locale": "   ", "language_code": "fr-fr", "user_lang": "ES"},
+            {"language_code": "it-IT"},
+        )
+        == "fr-FR"
+    )
+    assert (
+        _scenario_locale(
+            {"language": "es-MX", "user_lang": "ES"},
+            {"language_code": "de-de"},
+        )
+        == "de-DE"
+    )
+    assert _scenario_locale({"language": "fr-ca"}) == "fr-CA"
+    assert _scenario_locale({"locale": "es-419"}) == "es-419"
+    assert _scenario_locale({}, {"language_code": "cmn-Hans-CN"}) == "cmn-CN"
+    assert _scenario_locale({"locale": "es", "user_lang": "S"}) == "es-US"
+    assert (
+        _scenario_locale({"language_code": "es", "user_lang": "ES"}) == "es-US"
+    )
+    assert _scenario_locale({"locale": "es"}) == "en-US"
+    assert _scenario_locale({"language_code": "en"}) == "en-US"
+    assert _scenario_locale({"locale": "foo-bar-baz"}) == "en-US"
+
+
+def test_voice_config_for_gemini_specs_and_bare_language_matching() -> None:
+    evals = _naturalness_evals(
+        sim_user_voices=["en-US:Aoede", "fr-CA:Puck"],
+        sim_user_tts_model="gemini-3.8-flash-lite-tts",
+    )
+
+    assert evals._voice_config_for(
+        {"name": "en_case", "session_parameters": {"language": "en"}}
+    ) == {
+        "voice_name": "Aoede",
+        "language_code": "en-US",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert evals._voice_config_for(
+        {"name": "fr_case", "session_parameters": {"language": "fr"}}
+    ) == {
+        "voice_name": "Puck",
+        "language_code": "fr-CA",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert evals._voice_config_for(
+        {
+            "name": "explicit_en_partial",
+            "session_parameters": {"language": "fr"},
+            "voice_config": {"language_code": "en-US"},
+        }
+    ) == {
+        "voice_name": "Aoede",
+        "language_code": "en-US",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+
+    bare_evals = _naturalness_evals(
+        sim_user_voices=["en-US-Chirp3-HD-Charon", "Puck"],
+        sim_user_tts_model="gemini-3.8-flash-lite-tts",
+    )
+    assert bare_evals._voice_config_for({"name": "us_exact"}) == {
+        "voice_name": "en-US-Chirp3-HD-Charon",
+        "language_code": "en-US",
+    }
+    assert bare_evals._voice_config_for(
+        {"name": "fr_fallback", "session_parameters": {"locale": "fr-CA"}}
+    ) == {
+        "voice_name": "Puck",
+        "language_code": "fr-CA",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert bare_evals._voice_config_for(
+        {"name": "bare_fr_fallback", "session_parameters": {"language": "fr"}}
+    ) == {
+        "voice_name": "Puck",
+        "language_code": "en-US",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+
+    en_only = _naturalness_evals(sim_user_voices=["en-US-Chirp3-HD-Charon"])
+    assert (
+        en_only._voice_config_for(
+            {
+                "name": "bare_fr_no_match",
+                "session_parameters": {"language": "fr"},
+            }
+        )
+        is None
+    )
+
+
+def test_voice_config_for_script_subtag_and_non_default_locale_fallback() -> (
+    None
+):
+    cmn_evals = _naturalness_evals(
+        sim_user_voices=["cmn-Hans-CN-Wavenet-A"],
+        sim_user_tts_model="gemini-3.8-flash-lite-tts",
+    )
+    assert cmn_evals._voice_config_for(
+        {"name": "cmn_case", "language_code": "cmn-Hans-CN"}
+    ) == {
+        "voice_name": "cmn-Hans-CN-Wavenet-A",
+        "language_code": "cmn-CN",
+    }
+
+    en_only_evals = _naturalness_evals(
+        sim_user_voices=["en-US-Chirp3-HD-Aoede"]
+    )
+    assert en_only_evals._voice_config_for(
+        {"name": "de_case", "language_code": "de-DE"}
+    ) == {"language_code": "de-DE"}
+
+    en_only_with_model = _naturalness_evals(
+        sim_user_voices=["en-US-Chirp3-HD-Aoede"],
+        sim_user_tts_model="gemini-3.8-flash-lite-tts",
+    )
+    assert en_only_with_model._voice_config_for(
+        {"name": "de_case_model", "language_code": "de-DE"}
+    ) == {
+        "language_code": "de-DE",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+
+
+def test_voice_config_for_masks_conflicting_raw_session_locale() -> None:
+    evals = _naturalness_evals()
+
+    assert evals._voice_config_for(
+        {
+            "name": "bare_es_user_lang",
+            "session_parameters": {"locale": "es", "user_lang": "S"},
+        }
+    ) == {"language_code": "es-US"}
+    assert evals._voice_config_for(
+        {"name": "bare_es", "session_parameters": {"locale": "es"}}
+    ) == {"language_code": "en-US"}
+    assert evals._voice_config_for(
+        {"name": "empty_locale", "session_parameters": {"locale": ""}}
+    ) == {"language_code": "en-US"}
+    assert evals._voice_config_for(
+        {
+            "name": "bogus_locale",
+            "session_parameters": {"locale": "foo-bar-baz"},
+        }
+    ) == {"language_code": "en-US"}
+    assert (
+        evals._voice_config_for(
+            {"name": "default_lower", "session_parameters": {"locale": "en-us"}}
+        )
+        is None
+    )
+
+
+def test_voice_config_for_tts_model_gating_and_non_default_backfill() -> None:
+    gemini_model_evals = _naturalness_evals(
+        sim_user_tts_model="gemini-3.8-flash-lite-tts"
+    )
+    assert gemini_model_evals._voice_config_for(
+        {
+            "name": "existing_cloud",
+            "voice_config": {"voice_name": "en-US-Chirp3-HD-Aoede"},
+        }
+    ) == {"voice_name": "en-US-Chirp3-HD-Aoede"}
+    assert gemini_model_evals._voice_config_for(
+        {
+            "name": "existing_gemini",
+            "voice_config": {"voice_name": "Aoede"},
+        }
+    ) == {
+        "voice_name": "Aoede",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert gemini_model_evals._voice_config_for(
+        {
+            "name": "partial_vc_de",
+            "language_code": "de-DE",
+            "voice_config": {"voice_name": "Fenrir", "prompt": "speak fast"},
+        }
+    ) == {
+        "voice_name": "Fenrir",
+        "prompt": "speak fast",
+        "language_code": "de-DE",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+    assert gemini_model_evals._voice_config_for(
+        {
+            "name": "partial_vc_bad_locale",
+            "session_parameters": {"locale": "es"},
+            "voice_config": {"voice_name": "Fenrir"},
+        }
+    ) == {
+        "voice_name": "Fenrir",
+        "language_code": "en-US",
+        "model_name": "gemini-3.8-flash-lite-tts",
+    }
+
+
+def test_run_single_simulation_job_omits_empty_sim_user_voice() -> None:
+    evals = _naturalness_evals(sim_user_voices=["en-US-Chirp3-HD-Aoede"])
+    conv = _passing_conv(naturalness_result=None)
+    tc = {
+        "name": "de_audio_case",
+        "language_code": "de-DE",
+        "steps": [{"goal": "Greet agent"}],
+    }
+
+    with patch.object(
+        evals, "simulate_conversation", return_value=conv
+    ) as mock_sim:
+        result = evals._run_single_simulation_job(
+            tc=tc,
+            run_idx=0,
+            runs=1,
+            sim_user_model="sim-m",
+            eval_model="eval-m",
+            modality="audio",
+            verbose=False,
+            parallel=1,
+        )
+
+    assert mock_sim.call_args.kwargs["test_case"]["voice_config"] == {
+        "language_code": "de-DE"
+    }
+    assert "sim_user_voice" not in result
+
+
 def test_inconclusive_reason_detects_zero_caller_turns_and_retries() -> None:
     from cxas_scrapi.evals.simulation_evals import (  # noqa: PLC0415
         actual_caller_turns,

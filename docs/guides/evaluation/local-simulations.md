@@ -61,7 +61,7 @@ evals:
 | `expectations` | list | Post-conversation quality assertions evaluated by Gemini |
 | `tool_expectations` | list | Deterministic assertions on tool calls, inputs, outputs, ordering, and termination (see [Tool Expectations](tool-expectations.md)) |
 | `exclude_common_expectations` | bool | When `true`, skips merging file-level `common_expectations` into this test case |
-| `voice_config` | dict | Optional per-case TTS voice override (`{"voice_name": "...", "language_code": "...", "model_name": "..."}`; `model_name: ""` is plain Cloud TTS); otherwise selected deterministically from `--sim-user-voices`, with `--sim-user-tts-model` as the model |
+| `voice_config` | dict | Optional per-case TTS voice override (`{"voice_name": "...", "language_code": "...", "model_name": "..."}`; `model_name: ""` is plain Cloud TTS); otherwise selected deterministically from `--sim-user-voices` (regional Cloud TTS, `<locale>:<voice>`, or bare Gemini voices), with `--sim-user-tts-model` as the model |
 
 ### Step fields
 
@@ -357,6 +357,26 @@ eval_conv = sim_evals.simulate_conversation(
 ```
 
 In audio mode, SCRAPI uses the Sessions API's audio streaming endpoint. The simulated user's messages are still text internally, but they're processed by the agent's audio pipeline, which exercises TTS/STT and any audio-specific callbacks.
+
+### Sim-user TTS voice & locale resolution
+
+When running multi-scenario audio suites, pass `--sim-user-voices` (or `sim_user_voices=[...]`) and optionally `--sim-user-tts-model` (or `sim_user_tts_model=...`) to assign simulated caller voices deterministically per scenario name via CRC32 hashing:
+
+- **Voice specs**:
+  - **Regional Cloud TTS names**: e.g. `en-US-Journey-D`, `es-US-Chirp3-HD-Aoede`, or script-tagged names such as `cmn-Hans-CN-Wavenet-A` (normalized to `cmn-CN`).
+  - **Locale-tagged Gemini voices (`<locale>:<voice>`)**: e.g. `fr-CA:Aoede`, `en-US:Puck`. Selects the bare Gemini voice name with the declared `language_code`.
+  - **Bare multilingual Gemini voices**: e.g. `Aoede`, `Puck`. Act as locale-agnostic fallbacks when no exact-locale voice exists in the pool.
+- **Locale resolution precedence**:
+  1. `session_parameters.locale`
+  2. `session_parameters.language_code`
+  3. `test_case.language_code`
+  4. `session_parameters.language`
+  5. `session_parameters.user_lang` (`S` / `ES*` → `es-US`)
+  6. Default `en-US`
+
+  Only regional BCP-47 tags (`<lang>-<REGION>` or `<lang>-<Script>-<REGION>`, canonicalized to `<lang>-<REGION>`) are accepted in steps 1–4; bare 2-letter codes such as `es` or `fr` fall through so `user_lang` or language-prefix matching (`session_parameters.language: "fr"` → `fr-CA:Aoede`) can run.
+- **No silent locale mismatch**: If no pool voice matches a non-default locale (for example `de-DE` with an `en-US`-only pool), or if `session_parameters.locale` contains a non-BCP-47 value, SCRAPI emits `{"language_code": locale}` rather than assigning a wrong-locale voice.
+- **TTS model attachment**: A non-empty `sim_user_tts_model` (such as `gemini-3.8-flash-lite-tts`) attaches only to Gemini voices (or when no `voice_name` is set) and is not attached to regional Cloud TTS voices. Passing `sim_user_tts_model=""` explicitly selects plain Cloud TTS. A test case's own `voice_config.model_name` always takes precedence.
 
 ---
 

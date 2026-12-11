@@ -668,25 +668,90 @@ def cleanup_session_dir(func: typing.Any) -> typing.Any:
     return wrapper
 
 
-def _voice_locale(voice_name: str) -> str:
-    """Extracts the BCP-47 locale prefix from a TTS voice name."""
+_DEFAULT_LOCALE = "en-US"
+_SPANISH_LOCALE = "es-US"
+_REGIONAL_BCP47_LOCALE_RE = re.compile(
+    r"\A([A-Za-z]{2,3})(?:-[A-Za-z]{4})?-([A-Za-z]{2}|[0-9]{3})\Z"
+)
+_BARE_LANG_RE = re.compile(r"\A[a-z]{2,3}\Z")
+
+
+def _normalize_bcp47_locale(raw: Any) -> str | None:
+    """Canonicalizes a regional BCP-47 tag to `<lang>-<REGION>`, else None."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    match = _REGIONAL_BCP47_LOCALE_RE.fullmatch(cleaned)
+    if not match:
+        return None
+    return f"{match.group(1).lower()}-{match.group(2).upper()}"
+
+
+def _parse_voice_spec(voice_spec: str) -> tuple[str, str]:
+    """Splits optional `<locale>:<voice_name>` into `(locale, voice_name)`."""
+    if ":" in voice_spec:
+        locale_part, voice_part = voice_spec.split(":", 1)
+        return locale_part.strip(), voice_part.strip()
+    return "", voice_spec.strip()
+
+
+def _is_gemini_voice(voice_name: str) -> bool:
+    """Returns True for bare multilingual Gemini voice names (e.g. 'Aoede')."""
+    cleaned = voice_name.strip()
+    return bool(cleaned) and "-" not in cleaned
+
+
+def _voice_locale(voice_spec: str) -> str:
+    """Extracts the BCP-47 locale prefix from a TTS voice specification."""
+    explicit_locale, voice_name = _parse_voice_spec(voice_spec)
+    if not voice_name:
+        return ""
+    if explicit_locale:
+        return _normalize_bcp47_locale(explicit_locale) or explicit_locale
+    if _is_gemini_voice(voice_name):
+        return ""
     parts = voice_name.split("-")
+    if len(parts) >= 3:
+        normalized = _normalize_bcp47_locale("-".join(parts[:3]))
+        if normalized:
+            return normalized
     if len(parts) >= 2:
-        return f"{parts[0]}-{parts[1]}"
-    return "en-US"
+        normalized = _normalize_bcp47_locale("-".join(parts[:2]))
+        if normalized:
+            return normalized
+    return ""
 
 
-def _scenario_locale(session_parameters: Mapping[str, Any] | None) -> str:
-    """Determines the target locale from scenario session_parameters."""
-    if not session_parameters:
-        return "en-US"
-    explicit_locale = str(session_parameters.get("locale") or "").strip()
-    if explicit_locale and "-" in explicit_locale:
-        return explicit_locale
-    user_lang = str(session_parameters.get("user_lang") or "").strip().upper()
+def _voice_language_prefix(voice_spec: str) -> str:
+    """Returns the primary language subtag of a TTS voice, e.g. 'fr'."""
+    loc = _voice_locale(voice_spec)
+    return loc.split("-", 1)[0].lower() if loc else ""
+
+
+def _scenario_locale(
+    session_parameters: Mapping[str, Any] | None,
+    test_case: Mapping[str, Any] | None = None,
+) -> str:
+    """Determines the target BCP-47 locale from scenario params or test case."""
+    params = (
+        session_parameters if isinstance(session_parameters, Mapping) else {}
+    )
+    candidates = (
+        params.get("locale"),
+        params.get("language_code"),
+        test_case.get("language_code")
+        if isinstance(test_case, Mapping)
+        else None,
+        params.get("language"),
+    )
+    for raw in candidates:
+        normalized = _normalize_bcp47_locale(raw)
+        if normalized:
+            return normalized
+    user_lang = str(params.get("user_lang") or "").strip().upper()
     if user_lang in {"S", "ES"} or user_lang.startswith("ES"):
-        return "es-US"
-    return "en-US"
+        return _SPANISH_LOCALE
+    return _DEFAULT_LOCALE
 
 
 def _extract_directive(text: Any, prefix: str) -> str | None:
@@ -853,41 +918,116 @@ class SimulationEvals(Apps):
     ) -> dict[str, Any] | None:
         """Deterministically selects a TTS voice_config for a test case."""
         model = self.sim_user_tts_model
+        raw_session_params = test_case.get("session_parameters")
+        session_params = (
+            raw_session_params
+            if isinstance(raw_session_params, Mapping)
+            else {}
+        )
+        locale = _scenario_locale(session_params, test_case)
+        raw_session_locale = session_params.get("locale")
+        has_conflicting_raw_locale = (
+            raw_session_locale is not None
+            and str(raw_session_locale).lower() != locale.lower()
+        )
+        needs_locale_override = (
+            locale.lower() != _DEFAULT_LOCALE.lower()
+            or has_conflicting_raw_locale
+        )
         raw_existing = test_case.get("voice_config")
         existing = (
             dict(raw_existing) if isinstance(raw_existing, Mapping) else {}
         )
-        if existing.get("voice_name"):
+        existing_voice_name = str(existing.get("voice_name") or "").strip()
+        if existing_voice_name:
             config = dict(existing)
+            if (
+                not str(config.get("language_code") or "").strip()
+                and needs_locale_override
+            ):
+                voice_prefix = _normalize_bcp47_locale(
+                    _voice_locale(existing_voice_name)
+                )
+                config["language_code"] = voice_prefix or locale
+            if model is not None and (
+                model == "" or _is_gemini_voice(existing_voice_name)
+            ):
+                config.setdefault("model_name", model)
+            return config
+
+        existing_lang_raw = str(existing.get("language_code") or "").strip()
+        existing_lang = (
+            _normalize_bcp47_locale(existing_lang_raw) or existing_lang_raw
+        )
+        target_locale = existing_lang or locale
+
+        candidates: list[str] = []
+        has_bare_non_en_lang = False
+        if self.sim_user_voices:
+            if (
+                not existing_lang_raw
+                and target_locale.lower() == _DEFAULT_LOCALE.lower()
+            ):
+                bare_lang = (
+                    str(session_params.get("language") or "").strip().lower()
+                )
+                if _BARE_LANG_RE.fullmatch(bare_lang) and bare_lang != "en":
+                    has_bare_non_en_lang = True
+                    candidates = [
+                        v
+                        for v in self.sim_user_voices
+                        if _voice_language_prefix(v) == bare_lang
+                    ]
+            if not candidates and not has_bare_non_en_lang:
+                candidates = [
+                    v
+                    for v in self.sim_user_voices
+                    if _voice_locale(v).lower() == target_locale.lower()
+                ]
+            if not candidates:
+                candidates = [
+                    v
+                    for v in self.sim_user_voices
+                    if not _voice_locale(v)
+                    and _is_gemini_voice(_parse_voice_spec(v)[1])
+                ]
+
+        if candidates:
+            name = str(test_case.get("name") or "")
+            picked = candidates[
+                zlib.crc32(name.encode("utf-8")) % len(candidates)
+            ]
+            _, voice_name = _parse_voice_spec(picked)
+            resolved_locale = _voice_locale(picked) or target_locale
+            config = {
+                **existing,
+                "voice_name": voice_name,
+                "language_code": existing_lang or resolved_locale,
+            }
+            if model is not None and (
+                model == "" or _is_gemini_voice(voice_name)
+            ):
+                config.setdefault("model_name", model)
+            return config
+
+        if existing:
+            config = dict(existing)
+            if (
+                not str(config.get("language_code") or "").strip()
+                and needs_locale_override
+            ):
+                config["language_code"] = locale
             if model is not None:
                 config.setdefault("model_name", model)
             return config
-        if not self.sim_user_voices:
-            if existing:
-                config = dict(existing)
-                if model is not None:
-                    config.setdefault("model_name", model)
-                return config
-            return None if model is None else {"model_name": model}
-        locale = _scenario_locale(test_case.get("session_parameters"))
-        candidates = [
-            v
-            for v in self.sim_user_voices
-            if _voice_locale(v).lower() == locale.lower()
-        ]
-        if not candidates:
-            candidates = list(self.sim_user_voices)
-        name = str(test_case.get("name") or "")
-        idx = zlib.crc32(name.encode("utf-8")) % len(candidates)
-        voice_name = candidates[idx]
-        config = {
-            "voice_name": voice_name,
-            "language_code": _voice_locale(voice_name),
-            **existing,
-        }
-        if model is not None:
-            config.setdefault("model_name", model)
-        return config
+
+        if needs_locale_override:
+            config = {"language_code": locale}
+            if model is not None:
+                config.setdefault("model_name", model)
+            return config
+
+        return None if model is None else {"model_name": model}
 
     @staticmethod
     def requires_local_execution(
@@ -2512,10 +2652,12 @@ class SimulationEvals(Apps):
                 result["burst_noise_snr"] = noise_cfg["burst_noise_snr"]
                 result["burst_noise_level"] = noise_cfg["burst_noise_level"]
 
-            if voice_config and isinstance(result, dict):
-                result.setdefault(
-                    "sim_user_voice", voice_config.get("voice_name", "")
-                )
+            if (
+                voice_config
+                and voice_config.get("voice_name")
+                and isinstance(result, dict)
+            ):
+                result.setdefault("sim_user_voice", voice_config["voice_name"])
 
             failed_checks = []
             if tc.get("tool_expectations") and isinstance(result, dict):
@@ -2557,10 +2699,8 @@ class SimulationEvals(Apps):
                 "expectations": (f"0/{self._declared_expectations_count(tc)}"),
                 "turns": 0,
             }
-            if voice_config:
-                err_result["sim_user_voice"] = voice_config.get(
-                    "voice_name", ""
-                )
+            if voice_config and voice_config.get("voice_name"):
+                err_result["sim_user_voice"] = voice_config["voice_name"]
             return err_result
 
     @staticmethod
@@ -2860,9 +3000,13 @@ class SimulationEvals(Apps):
             run_on_platform: If True, executes platform-compatible cases via
                 CES Milestone evals.
             platform_timeout: Max seconds to wait for platform evaluation run.
-            sim_user_voices: TTS voice pool for simulated callers.
+            sim_user_voices: TTS voice pool for simulated callers. Accepts
+                regional Cloud TTS voices (e.g. ``en-US-Journey-D``),
+                locale-tagged Gemini voices (e.g. ``fr-CA:Aoede``), or bare
+                multilingual Gemini voices (e.g. ``Aoede``).
             sim_user_tts_model: TTS model for simulated callers. Leave as
                 None for the default; "" uses plain Cloud TTS (no model).
+                Non-empty Gemini TTS models attach only to Gemini voices.
         """
         modality = _normalize_modality(modality, default=None)
         if expectations_only is not None:
