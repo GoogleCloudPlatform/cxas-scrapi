@@ -193,6 +193,10 @@
          <lastmod>2026-12-11</lastmod>
     </url>
     <url>
+         <loc>https://googlecloudplatform.github.io/cxas-scrapi/latest/cli/redaction/</loc>
+         <lastmod>2026-12-11</lastmod>
+    </url>
+    <url>
          <loc>https://googlecloudplatform.github.io/cxas-scrapi/latest/cli/run/</loc>
          <lastmod>2026-12-11</lastmod>
     </url>
@@ -342,6 +346,10 @@
     </url>
     <url>
          <loc>https://googlecloudplatform.github.io/cxas-scrapi/latest/guides/evaluation/platform-goldens/</loc>
+         <lastmod>2026-12-11</lastmod>
+    </url>
+    <url>
+         <loc>https://googlecloudplatform.github.io/cxas-scrapi/latest/guides/evaluation/redaction-checks/</loc>
          <lastmod>2026-12-11</lastmod>
     </url>
     <url>
