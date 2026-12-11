@@ -231,3 +231,203 @@ def test_watch_mode_detects_file_save_and_applies_patch(
         writer.join(timeout=2.0)
 
     assert backend.agent.instruction == "Live hot-reloaded via cxas watch!"
+
+
+def _patch_args(workspace: Path, *extra: str) -> object:
+    return cli_main.get_parser().parse_args(
+        [
+            "push",
+            "--patch",
+            "--app-dir",
+            str(workspace),
+            "--to",
+            APP_NAME,
+            *extra,
+        ]
+    )
+
+
+def _edit_billing(workspace: Path) -> None:
+    (workspace / "agents" / "billing_agent" / "instruction.txt").write_text(
+        "Hot-patched billing prompt via cxas CLI!", encoding="utf-8"
+    )
+
+
+def test_cxas_push_patch_refuses_protected_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K2: --patch against a protected target needs --allow-protected/CI."""
+    import yaml  # noqa: PLC0415
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    (tmp_path / ".git").mkdir()
+    targets = tmp_path / ".cxas" / "targets"
+    targets.mkdir(parents=True)
+    (targets / "qa.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "demo-proj",
+                    "location": "us-central1",
+                    "app_id": "support-app",
+                },
+                "protected": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "agent_dir_root").mkdir()
+    workspace = _setup_cli_workspace(tmp_path / "agent_dir_root")
+    _edit_billing(workspace)
+    monkeypatch.chdir(tmp_path)
+    backend = _CliFakeBackend()
+    args = _patch_args(workspace, "--target", "qa")
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(_CliClientAdapter(backend), APP_NAME),
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        args.func(args)
+    assert excinfo.value.code == 1
+    assert "protected" in capsys.readouterr().err
+    assert backend.agent.instruction == "Original billing instruction."
+
+
+def test_cxas_push_patch_resolves_target_app_and_app_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking #1: `cxas push --patch --target <name>` uses target's app & app_dir."""
+    import yaml  # noqa: PLC0415
+
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "my_bot").mkdir()
+    workspace = _setup_cli_workspace(tmp_path / "my_bot")
+    _edit_billing(workspace)
+
+    targets = tmp_path / ".cxas" / "targets"
+    targets.mkdir(parents=True)
+    (targets / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "demo-proj",
+                    "location": "us-central1",
+                    "app_id": "support-app",
+                },
+                "app_dir": "my_bot",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    backend = _CliFakeBackend()
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    parser = get_parser()
+    # Neither --app-dir nor --to is passed on CLI; both come from target.
+    args = parser.parse_args(["push", "--patch", "--target", "dev"])
+
+    captured: dict[str, object] = {}
+
+    def _fake_resolve(
+        parsed_args: object, **_kwargs: object
+    ) -> tuple[object, str]:
+        captured["app_dir"] = getattr(parsed_args, "app_dir", None)
+        captured["app_name"] = getattr(parsed_args, "app_name", None)
+        captured["project_id"] = getattr(parsed_args, "project_id", None)
+        captured["location"] = getattr(parsed_args, "location", None)
+        return _CliClientAdapter(backend), APP_NAME
+
+    with mock.patch(
+        "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+        side_effect=_fake_resolve,
+    ):
+        args.func(args)
+
+    assert captured["app_dir"] == str(workspace)
+    assert captured["app_name"] == APP_NAME
+    assert captured["project_id"] == "demo-proj"
+    assert captured["location"] == "us-central1"
+    assert (
+        backend.agent.instruction == "Hot-patched billing prompt via cxas CLI!"
+    )
+
+
+def test_cxas_push_patch_fails_on_app_json_delta_with_target_overrides_and_warns_env_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--patch` fails cleanly if app.json changed under a target with app_overrides."""
+    import json as json_mod  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    from cxas_scrapi.core.hot_patch import (  # noqa: PLC0415
+        StateManifest,
+        scan_workspace_hashes,
+    )
+
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "my_bot").mkdir()
+    workspace = _setup_cli_workspace(tmp_path / "my_bot")
+    env_path = tmp_path / "dev.env.json"
+    env_path.write_text("{}", encoding="utf-8")
+
+    # Save a synced StateManifest, then mutate app.json so it has a delta.
+    StateManifest(
+        app_name=APP_NAME, files=scan_workspace_hashes(workspace)
+    ).save(workspace)
+    app_json = workspace / "app.json"
+    app_data = json_mod.loads(app_json.read_text(encoding="utf-8"))
+    app_data["description"] = "Changed locally"
+    app_json.write_text(json_mod.dumps(app_data), encoding="utf-8")
+
+    targets = tmp_path / ".cxas" / "targets"
+    targets.mkdir(parents=True)
+    (targets / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "demo-proj",
+                    "location": "us-central1",
+                    "app_id": "support-app",
+                },
+                "app_dir": "my_bot",
+                "env_file": "dev.env.json",
+                "overrides": {"app.json": {"displayName": "Dev Override"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    parser = get_parser()
+    args = parser.parse_args(["push", "--patch", "--target", "dev"])
+
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.run_hot_patch_cli"
+        ) as mock_hot_patch,
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        args.func(args)
+
+    assert excinfo.value.code == 1
+    mock_hot_patch.assert_not_called()
+    err = capsys.readouterr().err
+    assert "env_file" in err
+    assert "app.json" in err
+    assert "overrides.app.json" in err

@@ -32,11 +32,11 @@ Usage:
     config = load_config()                         # full config dict
     evals_dir = get_project_path("evals", "goldens")  # /workspace/<project>/evals/goldens
 """
-import typing
-
+import argparse
 import json
 import os
 import sys
+import typing
 
 
 _project_dir = None
@@ -129,13 +129,81 @@ def get_project_path(*parts: typing.Any) -> typing.Any:
     return os.path.join(resolve_project_dir(), *parts)
 
 
-def load_config() -> typing.Any:
+def add_target_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_default: bool = False,
+) -> None:
+    """Register ``--target`` on a foundry script's argument parser.
+
+    Pass ``suppress_default=True`` on subparsers so a subparser does not
+    overwrite a ``--target`` value supplied on the parent parser.
+    """
+    parser.add_argument(
+        "--target",
+        default=argparse.SUPPRESS if suppress_default else None,
+        help=(
+            "Runtime target name (.cxas/targets/<name>.yml) or file path "
+            "(defaults to $CXAS_TARGET)."
+        ),
+    )
+
+
+def _extract_cli_target_arg() -> typing.Optional[str]:
+    """Extract ``--target <val>`` or ``--target=<val>`` from ``sys.argv``."""
+    argv = sys.argv[1:]
+    for idx, tok in enumerate(argv):
+        if tok == "--target" and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if tok.startswith("--target="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _is_full_app_resource_name(app_id: str) -> bool:
+    """Return True if ``app_id`` is already a full CES app resource name."""
+    parts = app_id.strip("/").split("/")
+    return (
+        len(parts) == 6
+        and parts[0] == "projects"
+        and parts[2] == "locations"
+        and parts[4] == "apps"
+        and bool(parts[1])
+        and bool(parts[3])
+        and bool(parts[5])
+    )
+
+
+def format_app_name(config: typing.Mapping[str, typing.Any]) -> str:
+    """Format the full app resource name from a loaded config dict.
+
+    Returns ``deployed_app_id`` directly when it is already a full resource
+    name (``projects/{project}/locations/{location}/apps/{app_id}``) to avoid
+    double-prefixing.
+    """
+    app_id = str(config["deployed_app_id"]).strip()
+    if _is_full_app_resource_name(app_id):
+        return app_id.strip("/")
+    return (
+        f"projects/{config['gcp_project_id']}"
+        f"/locations/{config.get('location', 'us')}"
+        f"/apps/{app_id}"
+    )
+
+
+def load_config(target: typing.Optional[str] = None) -> typing.Any:
     """Load gecx-config.json from the active project and return the full config dict.
+
+    Respects ``--target`` and ``CXAS_TARGET`` via
+    ``cxas_scrapi.utils.targets.resolve_runtime_config``. Fails closed (exits
+    non-zero) when a target is explicitly requested and
+    ``cxas_scrapi.utils.targets`` cannot be imported.
 
     Required keys: gcp_project_id, deployed_app_id
     Optional keys: location (default: "us"), modality, default_channel, app_dir
     """
-    config_file = get_project_path("gecx-config.json")
+    project_dir = resolve_project_dir()
+    config_file = os.path.join(project_dir, "gecx-config.json")
     if not os.path.exists(config_file):
         print(f"Error: {config_file} not found. Create gecx-config.json with your project settings.")
         sys.exit(1)
@@ -143,26 +211,56 @@ def load_config() -> typing.Any:
     with open(config_file) as f:
         config = json.load(f)
 
+    effective_target = (
+        target
+        or _extract_cli_target_arg()
+        or os.environ.get("CXAS_TARGET", "").strip()
+        or None
+    )
+    if effective_target:
+        try:
+            from cxas_scrapi.utils.targets import (
+                TargetError,
+                resolve_runtime_config,
+            )
+        except ImportError as e:
+            print(
+                f"Error: target '{effective_target}' requested, but "
+                f"cxas_scrapi.utils.targets could not be imported ({e}). "
+                "Install cxas-scrapi (or unset --target / CXAS_TARGET) before continuing.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        try:
+            runtime = resolve_runtime_config(
+                effective_target,
+                start_dir=project_dir,
+                base_gecx_config=config,
+            )
+        except TargetError as e:
+            print(f"Error resolving target '{effective_target}': {e}", file=sys.stderr)
+            sys.exit(1)
+        config = dict(runtime.gecx_config)
+        if runtime.target is not None:
+            config["_target"] = runtime.target.name
+
     project = config.get("gcp_project_id")
     app_id = config.get("deployed_app_id")
-    if not project or not app_id:
-        print(f"Error: gecx-config.json missing 'gcp_project_id' or 'deployed_app_id'.")
+    if not app_id or (not project and not _is_full_app_resource_name(str(app_id))):
+        print("Error: gecx-config.json missing 'gcp_project_id' or 'deployed_app_id'.")
         sys.exit(1)
 
     config.setdefault("location", "us")
     # Store the resolved project dir in config for convenience
-    config["_project_dir"] = resolve_project_dir()
+    config["_project_dir"] = project_dir
     return config
 
 
-def load_app_name() -> typing.Any:
-    """Load the full app resource name from gecx-config.json.
+def load_app_name(target: typing.Optional[str] = None) -> str:
+    """Load the full app resource name from gecx-config.json (with optional target).
 
     Returns: "projects/{project}/locations/{location}/apps/{app_id}"
     """
-    config = load_config()
-    return (
-        f"projects/{config['gcp_project_id']}"
-        f"/locations/{config['location']}"
-        f"/apps/{config['deployed_app_id']}"
-    )
+    config = load_config(target=target)
+    return format_app_name(config)

@@ -41,7 +41,7 @@ from rich.progress import track
 console = Console()
 from cxas_scrapi.core.evaluations import Evaluations
 from cxas_scrapi.utils.eval_utils import EvalUtils
-from config import load_app_name, get_project_path
+from config import add_target_arg, load_app_name, get_project_path
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/scrapi-eval-runner"
 
@@ -625,20 +625,24 @@ def main() -> typing.Any:
         sys.exit(1)
 
     parser = argparse.ArgumentParser(description="Eval runner using cxas-scrapi")
+    add_target_arg(parser)
     sub = parser.add_subparsers(dest="command")
 
     # status
     p_status = sub.add_parser("status", help="Show sync status")
+    add_target_arg(p_status, suppress_default=True)
     p_status.add_argument("--priority", default=None)
     p_status.add_argument("--tag", default=None, help="Filter by tag (e.g. outage, escalation)")
 
     # push
     p_push = sub.add_parser("push", help="Push evals to platform")
+    add_target_arg(p_push, suppress_default=True)
     p_push.add_argument("--priority", default=None)
     p_push.add_argument("--tag", default=None, help="Filter by tag")
 
     # run
     p_run = sub.add_parser("run", help="Trigger eval run")
+    add_target_arg(p_run, suppress_default=True)
     p_run.add_argument("--priority", default=None)
     p_run.add_argument("--tag", default=None, help="Filter by tag")
     p_run.add_argument("--channel", default="text", choices=["text", "audio"])
@@ -646,6 +650,7 @@ def main() -> typing.Any:
 
     # push-goldens
     p_push_g = sub.add_parser("push-goldens", help="Push golden evals from YAML (diff-aware upsert)")
+    add_target_arg(p_push_g, suppress_default=True)
     p_push_g.add_argument("source", nargs="?", default=None,
                            help="YAML file or directory (default: evals/goldens/)")
     p_push_g.add_argument("--force-recreate", action="store_true", default=False,
@@ -654,17 +659,20 @@ def main() -> typing.Any:
 
     # run-goldens
     p_run_g = sub.add_parser("run-goldens", help="Run all golden evals")
+    add_target_arg(p_run_g, suppress_default=True)
     p_run_g.add_argument("--channel", default="text", choices=["text", "audio"])
     p_run_g.add_argument("--runs", type=int, default=1)
 
     # results
     p_results = sub.add_parser("results", help="Fetch and score results")
+    add_target_arg(p_results, suppress_default=True)
     p_results.add_argument("run_id", help="Run ID or full resource name")
     p_results.add_argument("--audio", action="store_true",
                            help="Use audio scoring (goal+expectations, skip taskCompleted)")
 
     # report
     p_report = sub.add_parser("report", help="Generate markdown report")
+    add_target_arg(p_report, suppress_default=True)
     p_report.add_argument("run_id", help="Run ID or full resource name")
 
     args = parser.parse_args()
