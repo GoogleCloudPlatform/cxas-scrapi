@@ -71,7 +71,8 @@ def write_build_manifest(ctx: StagingContext) -> Path:
             profile_id=ctx.profile.profile_id,
             channel=ctx.channel,
             environment=ctx.environment,
-        )
+        ),
+        python_lib=ctx.python_lib,
     )
     manifest_path = ctx.staging_dir / BUILD_MANIFEST_FILENAME
     manifest.save_json(manifest_path)
