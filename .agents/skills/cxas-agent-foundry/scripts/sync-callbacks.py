@@ -46,7 +46,7 @@ import os
 import shutil
 import sys
 
-from config import get_project_path, load_app_name
+from config import add_target_arg, get_project_path, load_app_name
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/sync-callbacks"
 
@@ -328,6 +328,7 @@ def main() -> typing.Any:
         action="store_true",
         help="Show what would be synced without writing files",
     )
+    add_target_arg(parser)
     args = parser.parse_args()
 
     if args.from_local:

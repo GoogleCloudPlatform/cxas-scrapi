@@ -19,7 +19,7 @@ Targets let developers and CI pipelines target different CXAS environments
 
 Discovery order:
 1. Explicit file path (ends in .yml/.yaml/.json, contains a path separator,
-   or exists on disk).
+   or starts with ``.`` / ``~``).
 2. ``<project_or_repo_root>/.cxas/targets/<name>.{yml,yaml,json}``
    (respecting ``GECX_PROJECT`` and ``.active-project`` so sibling projects
    never leak into each other).
@@ -33,6 +33,7 @@ import difflib
 import json
 import logging
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 ENV_TARGET_VAR = "CXAS_TARGET"
 ENV_PROJECT_VAR = "GECX_PROJECT"
+ENV_ALLOW_PROTECTED_VAR = "CXAS_ALLOW_PROTECTED"
 TARGETS_REL_DIR = Path(".cxas") / "targets"
 TARGET_EXTENSIONS = (".yml", ".yaml", ".json")
 
@@ -79,6 +81,7 @@ GECX_TARGET_KEYS = frozenset(
         "gcp_project_id",
         "location",
         "deployed_app_id",
+        "app_dir",
     }
 )
 REQUIRED_APP_CONFIG_KEYS = frozenset(
@@ -89,13 +92,16 @@ REQUIRED_APP_CONFIG_KEYS = frozenset(
 )
 SECRET_KEY_SUBSTRINGS = (
     "api_key",
+    "api-key",
     "apikey",
     "token",
     "secret",
     "password",
     "passwd",
     "private_key",
+    "privatekey",
     "credential",
+    "authorization",
 )
 # Keys that are safe despite containing a secret-like substring.
 _SAFE_KEY_ALLOWLIST = frozenset(
@@ -106,6 +112,14 @@ _SAFE_KEY_ALLOWLIST = frozenset(
         "token_limit",
         "tokenLimit",
     }
+)
+_SAFE_KEY_SUFFIXES = (
+    "secretversion",
+    "secret_version",
+    "secret-version",
+)
+_ENV_PLACEHOLDER_RE = re.compile(
+    r"^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$"
 )
 
 
@@ -188,20 +202,15 @@ class ResolvedTarget:
     overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     description: str | None = None
+    workspace_root: Path | None = None
+    _app_overrides: dict[str, Any] | None = field(default=None, repr=False)
 
     @property
     def app_overrides(self) -> dict[str, Any]:
         """Return merged app config overrides (``app.json`` / ``app.yaml``)."""
-        merged: dict[str, Any] = {}
-        for filename in ("app.json", "app.yaml"):
-            if filename in self.overrides:
-                merged = deep_merge(
-                    merged,
-                    self.overrides[filename],
-                    warn_on_list_replace=False,
-                    preserve_nulls=True,
-                )
-        return merged
+        if self._app_overrides is not None:
+            return copy.deepcopy(self._app_overrides)
+        return _merge_single_target_app_overrides(self.overrides)
 
     @property
     def gecx_config_overrides(self) -> dict[str, Any]:
@@ -291,19 +300,33 @@ def is_ci_environment() -> bool:
     return os.environ.get("CI", "").strip().lower() in ("true", "1", "yes")
 
 
-def _find_workspace_root(start_dir: Path) -> Path:
-    """Walk up from ``start_dir`` looking for repo/workspace root markers."""
-    current = start_dir.resolve()
-    markers = (
-        ".git",
-        ".cxas",
-        ".agents",
-        ".claude",
-        ".gemini",
-        ".active-project",
+def is_protected_mutation_allowed_by_env() -> bool:
+    """Return True when ``CXAS_ALLOW_PROTECTED`` is set to a truthy value."""
+    return os.environ.get(ENV_ALLOW_PROTECTED_VAR, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
     )
+
+
+def _find_workspace_root(start_dir: Path) -> Path:
+    """Walk up from ``start_dir`` looking for repo/workspace root markers.
+
+    ``.cxas`` is intentionally excluded because individual sub-projects inside
+    a multi-project workspace can have their own ``.cxas/targets/`` directory.
+    Home-level ``~/.claude`` and ``~/.gemini`` directories are ignored unless
+    ``start_dir`` itself is ``$HOME``.
+    """
+    current = start_dir.resolve()
+    home = Path.home().resolve()
+    primary_markers = (".git", ".active-project", ".agents")
+    home_ambiguous_markers = (".claude", ".gemini")
     for candidate in (current, *current.parents):
-        if any((candidate / m).exists() for m in markers):
+        if any((candidate / m).exists() for m in primary_markers):
+            return candidate
+        if (candidate != home or current == home) and any(
+            (candidate / m).exists() for m in home_ambiguous_markers
+        ):
             return candidate
     return current
 
@@ -321,11 +344,17 @@ def resolve_project_root(
     """
     base = Path(start_dir).resolve() if start_dir else Path.cwd().resolve()
     workspace = _find_workspace_root(base)
+    workspace_resolved = workspace.resolve()
 
     # 1. GECX_PROJECT env var
     env_project = os.environ.get(ENV_PROJECT_VAR, "").strip()
     if env_project:
         candidate = (workspace / env_project).resolve()
+        if not candidate.is_relative_to(workspace_resolved):
+            raise TargetError(
+                f"{ENV_PROJECT_VAR}='{env_project}' escapes workspace root "
+                f"'{workspace_resolved}'."
+            )
         if candidate.is_dir():
             return candidate, workspace
         raise TargetError(
@@ -339,6 +368,11 @@ def resolve_project_root(
         active_name = pointer.read_text(encoding="utf-8").strip()
         if active_name:
             candidate = (workspace / active_name).resolve()
+            if not candidate.is_relative_to(workspace_resolved):
+                raise TargetError(
+                    f".active-project='{active_name}' escapes workspace root "
+                    f"'{workspace_resolved}'."
+                )
             if candidate.is_dir():
                 return candidate, workspace
 
@@ -361,6 +395,28 @@ def _expand_path(raw: str, base_dir: Path) -> Path:
     else:
         path = path.resolve()
     return path
+
+
+def _resolve_contained_path(
+    raw: str,
+    *,
+    base_dir: Path,
+    workspace_root: Path,
+    field_name: str,
+) -> Path:
+    """Resolve ``raw`` without env-var expansion within workspace bounds."""
+    expanded = os.path.expanduser(raw)
+    path = Path(expanded)
+    resolved = (
+        path.resolve() if path.is_absolute() else (base_dir / path).resolve()
+    )
+    workspace_resolved = workspace_root.resolve()
+    if not resolved.is_relative_to(workspace_resolved):
+        raise TargetError(
+            f"Target '{field_name}' path '{raw}' resolves outside workspace "
+            f"root '{workspace_resolved}'."
+        )
+    return resolved
 
 
 def _looks_like_explicit_path(target_ref: str) -> bool:
@@ -392,42 +448,102 @@ def find_target_file(
     project_root: Path,
     workspace_root: Path,
     relative_to: Path | None = None,
+    restrict_to_targets_dir: bool = False,
 ) -> Path:
-    """Locate a target file by explicit path or logical name."""
+    """Locate a target file by explicit path or logical name.
+
+    When ``restrict_to_targets_dir=True`` (used for ``extends:``), the resolved
+    path MUST stay inside one of the ``.cxas/targets/`` search directories.
+    """
     ref = target_ref.strip()
     if not ref:
         raise TargetNotFoundError("Target name cannot be empty.")
 
-    expanded = os.path.expanduser(os.path.expandvars(ref))
-    direct = Path(expanded)
-
-    # 1. Explicit file path or existing file on disk
-    if direct.is_file():
-        return direct.resolve()
-    if relative_to is not None:
-        rel_candidate = (relative_to / expanded).resolve()
-        if rel_candidate.is_file():
-            return rel_candidate
-    proj_candidate = (project_root / expanded).resolve()
-    if proj_candidate.is_file():
-        return proj_candidate
-
     search_dirs = _target_search_dirs(project_root, workspace_root)
+    resolved_search_dirs = [d.resolve() for d in search_dirs]
 
-    # If user passed a filename like "dev.yml", also check .cxas/targets/
+    if restrict_to_targets_dir:
+        raw_path = Path(ref)
+        if raw_path.is_absolute() or ref.startswith("~"):
+            raise TargetError(
+                f"Target 'extends' path '{target_ref}' must be relative to "
+                ".cxas/targets/ (absolute paths are not allowed)."
+            )
+
+        def _is_within_targets_dir(candidate: Path) -> bool:
+            return any(
+                candidate.is_relative_to(tdir) for tdir in resolved_search_dirs
+            )
+
+        # Check relative to extending file's dir first (inside .cxas/targets/)
+        if relative_to is not None:
+            rel_base = relative_to.resolve()
+            if _is_within_targets_dir(rel_base):
+                rel_candidate = (rel_base / ref).resolve()
+                if not _is_within_targets_dir(rel_candidate):
+                    raise TargetError(
+                        f"Target 'extends' path '{target_ref}' escapes "
+                        ".cxas/targets/."
+                    )
+                if rel_candidate.is_file():
+                    return rel_candidate
+                if not _looks_like_explicit_path(ref):
+                    for ext in TARGET_EXTENSIONS:
+                        ext_candidate = (rel_base / f"{ref}{ext}").resolve()
+                        if (
+                            _is_within_targets_dir(ext_candidate)
+                            and ext_candidate.is_file()
+                        ):
+                            return ext_candidate
+
+        for pdir in resolved_search_dirs:
+            if _looks_like_explicit_path(ref):
+                candidate = (pdir / ref).resolve()
+                if not candidate.is_relative_to(pdir):
+                    raise TargetError(
+                        f"Target 'extends' path '{target_ref}' escapes "
+                        ".cxas/targets/."
+                    )
+                if candidate.is_file():
+                    return candidate
+            else:
+                for ext in TARGET_EXTENSIONS:
+                    candidate = (pdir / f"{ref}{ext}").resolve()
+                    if candidate.is_relative_to(pdir) and candidate.is_file():
+                        return candidate
+
+        searched = ", ".join(str(d) for d in search_dirs)
+        raise TargetNotFoundError(
+            f"Target '{target_ref}' not found. Searched: {searched}"
+        )
+
+    # 1. Explicit file path (only when target_ref looks like a path/filename)
     if _looks_like_explicit_path(ref):
-        for pdir in search_dirs:
-            candidate = pdir / ref
-            if candidate.is_file():
-                return candidate.resolve()
+        expanded = os.path.expanduser(os.path.expandvars(ref))
+        direct = Path(expanded)
+        if direct.is_file():
+            return direct.resolve()
+        if relative_to is not None:
+            rel_candidate = (relative_to / expanded).resolve()
+            if rel_candidate.is_file():
+                return rel_candidate
+        proj_candidate = (project_root / expanded).resolve()
+        if proj_candidate.is_file():
+            return proj_candidate
+
+        # If user passed a filename like "dev.yml", also check .cxas/targets/
+        for pdir in resolved_search_dirs:
+            candidate = (pdir / ref).resolve()
+            if candidate.is_relative_to(pdir) and candidate.is_file():
+                return candidate
         raise TargetNotFoundError(f"Target file not found: '{target_ref}'.")
 
     # 2. Named target inside <root>/.cxas/targets/<name>.{yml,yaml,json}
-    for pdir in search_dirs:
+    for pdir in resolved_search_dirs:
         for ext in TARGET_EXTENSIONS:
-            candidate = pdir / f"{ref}{ext}"
-            if candidate.is_file():
-                return candidate.resolve()
+            candidate = (pdir / f"{ref}{ext}").resolve()
+            if candidate.is_relative_to(pdir) and candidate.is_file():
+                return candidate
 
     searched = ", ".join(str(d) for d in search_dirs)
     raise TargetNotFoundError(
@@ -437,7 +553,10 @@ def find_target_file(
 
 def _load_structured_file(path: Path) -> Any:
     """Parse a YAML or JSON file."""
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise TargetError(f"Failed to read '{path}': {e}") from e
     if path.suffix.lower() == ".json":
         try:
             return json.loads(text)
@@ -458,6 +577,13 @@ def _write_structured_file(path: Path, data: dict[str, Any]) -> None:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _is_env_placeholder(value: Any) -> bool:
+    """Return True if ``value`` is a ``$VAR`` / ``${VAR}`` placeholder."""
+    return isinstance(value, str) and bool(
+        _ENV_PLACEHOLDER_RE.match(value.strip())
+    )
+
+
 def _scan_secret_like_keys(
     data: Any,
     *,
@@ -470,11 +596,17 @@ def _scan_secret_like_keys(
             key_str = str(key)
             key_path = f"{prefix}.{key_str}" if prefix else key_str
             lower = key_str.lower()
+            is_safe_key = (
+                key_str in _SAFE_KEY_ALLOWLIST
+                or lower in _SAFE_KEY_ALLOWLIST
+                or lower.endswith(_SAFE_KEY_SUFFIXES)
+            )
             if (
-                key_str not in _SAFE_KEY_ALLOWLIST
-                and lower not in _SAFE_KEY_ALLOWLIST
+                not is_safe_key
                 and any(tok in lower for tok in SECRET_KEY_SUBSTRINGS)
                 and value is not None
+                and not isinstance(value, (dict, list))
+                and not _is_env_placeholder(value)
             ):
                 msg = (
                     f"Potential secret key '{key_path}' found in target "
@@ -532,7 +664,7 @@ def deep_merge(
             )
         elif isinstance(value, dict):
             # Strip null tombstones unless preserving them for a later merge.
-            result[key] = deep_merge(
+            merged_child = deep_merge(
                 {},
                 value,
                 warn_on_list_replace=warn_on_list_replace,
@@ -540,6 +672,8 @@ def deep_merge(
                 warnings_out=warnings_out,
                 _path=key_path,
             )
+            if merged_child or not value:
+                result[key] = merged_child
         elif isinstance(value, list):
             if (
                 warn_on_list_replace
@@ -644,10 +778,11 @@ def _validate_raw_target(
                 dup_keys = sorted(set(file_overlay.keys()) & GECX_TARGET_KEYS)
                 if dup_keys:
                     raise TargetError(
-                        f"Target '{path}': do not set target key(s) "
+                        f"Target '{path}': do not set reserved key(s) "
                         f"{', '.join(dup_keys)} inside "
                         "overrides['gecx-config.json']; declare them under "
-                        "'target:' (project_id, location, app_id) instead."
+                        "'target:' (project_id, location, app_id) or "
+                        "top-level 'app_dir:' instead."
                     )
             if isinstance(file_overlay, dict):
                 _scan_secret_like_keys(
@@ -668,6 +803,52 @@ def _target_name_from_path(path: Path) -> str:
     return path.stem
 
 
+def _merge_single_target_app_overrides(
+    overrides: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge ``app.json`` then ``app.yaml`` overrides for a single target."""
+    merged: dict[str, Any] = {}
+    for filename in ("app.json", "app.yaml"):
+        file_overlay = overrides.get(filename)
+        if isinstance(file_overlay, dict):
+            merged = deep_merge(
+                merged,
+                file_overlay,
+                warn_on_list_replace=False,
+                preserve_nulls=True,
+            )
+    return merged
+
+
+def _fold_app_override_layers(
+    layers: list[dict[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Fold per-target app override layers along the inheritance chain."""
+    merged: dict[str, Any] = {}
+    for layer in layers:
+        layer_app = _merge_single_target_app_overrides(layer)
+        if layer_app:
+            merged = deep_merge(
+                merged,
+                layer_app,
+                warn_on_list_replace=False,
+                preserve_nulls=True,
+            )
+    return merged
+
+
+def _extract_app_override_layer(
+    overrides: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Extract dict-valued ``app.json`` / ``app.yaml`` overrides."""
+    layer: dict[str, dict[str, Any]] = {}
+    for filename in ("app.json", "app.yaml"):
+        file_overlay = overrides.get(filename)
+        if isinstance(file_overlay, dict):
+            layer[filename] = copy.deepcopy(file_overlay)
+    return layer
+
+
 def _load_target_chain(
     target_ref: str,
     *,
@@ -675,13 +856,20 @@ def _load_target_chain(
     workspace_root: Path,
     seen: list[Path],
     relative_to: Path | None = None,
-) -> tuple[dict[str, Any], list[Path], list[str]]:
+    restrict_to_targets_dir: bool = False,
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, dict[str, Any]]],
+    list[Path],
+    list[str],
+]:
     """Recursively load a target and its ``extends`` parent (cycle-checked)."""
     path = find_target_file(
         target_ref,
         project_root=project_root,
         workspace_root=workspace_root,
         relative_to=relative_to,
+        restrict_to_targets_dir=restrict_to_targets_dir,
     )
     if path in seen:
         cycle_paths = [*seen[seen.index(path) :], path]
@@ -692,17 +880,25 @@ def _load_target_chain(
 
     warnings_out: list[str] = []
     raw = _validate_raw_target(_load_structured_file(path), path, warnings_out)
+    own_overrides = raw.get("overrides") or {}
+    own_app_layer = _extract_app_override_layer(own_overrides)
 
     parent_ref = raw.get("extends")
     if not parent_ref:
-        return raw, [path], warnings_out
+        return raw, [own_app_layer], [path], warnings_out
 
-    parent_merged, parent_chain, parent_warnings = _load_target_chain(
+    (
+        parent_merged,
+        parent_app_layers,
+        parent_chain,
+        parent_warnings,
+    ) = _load_target_chain(
         parent_ref,
         project_root=project_root,
         workspace_root=workspace_root,
         seen=[*seen, path],
         relative_to=path.parent,
+        restrict_to_targets_dir=True,
     )
 
     merged: dict[str, Any] = copy.deepcopy(parent_merged)
@@ -724,6 +920,7 @@ def _load_target_chain(
             warn_on_list_replace=False,
         )
 
+    app_layers = copy.deepcopy(parent_app_layers)
     if "overrides" in raw and raw["overrides"] is not None:
         merged_overrides: dict[str, dict[str, Any]] = copy.deepcopy(
             merged.get("overrides") or {}
@@ -731,6 +928,9 @@ def _load_target_chain(
         for fname, foverlay in raw["overrides"].items():
             if foverlay is None:
                 merged_overrides.pop(fname, None)
+                if fname in ("app.json", "app.yaml"):
+                    for prev_layer in app_layers:
+                        prev_layer.pop(fname, None)
             else:
                 merged_overrides[fname] = deep_merge(
                     merged_overrides.get(fname, {}),
@@ -740,35 +940,32 @@ def _load_target_chain(
                     _path=f"overrides.{fname}",
                 )
         merged["overrides"] = merged_overrides
+        if own_app_layer:
+            app_layers.append(own_app_layer)
 
-    return merged, [*parent_chain, path], [*parent_warnings, *warnings_out]
+    return (
+        merged,
+        app_layers,
+        [*parent_chain, path],
+        [*parent_warnings, *warnings_out],
+    )
 
 
-def load_target(
-    target_ref: str | None = None,
+def _load_target_with_roots(
+    effective_ref: str,
     *,
-    start_dir: str | Path | None = None,
-) -> ResolvedTarget | None:
-    """Resolve and load a target from CLI arg or ``CXAS_TARGET`` env var.
-
-    Returns ``None`` when neither ``target_ref`` nor ``CXAS_TARGET`` is set.
-    """
-    source_kind = "cli"
-    effective_ref = target_ref
-    if not effective_ref:
-        env_ref = os.environ.get(ENV_TARGET_VAR, "").strip()
-        if not env_ref:
-            return None
-        effective_ref = env_ref
-        source_kind = "env"
-
-    project_root, workspace_root = resolve_project_root(start_dir)
-    merged, chain, warnings_out = _load_target_chain(
+    project_root: Path,
+    workspace_root: Path,
+    source_kind: str,
+) -> ResolvedTarget:
+    """Resolve and build a ``ResolvedTarget`` with precomputed roots."""
+    merged, app_layers, chain, warnings_out = _load_target_chain(
         effective_ref,
         project_root=project_root,
         workspace_root=workspace_root,
         seen=[],
     )
+    merged_app_overrides = _fold_app_override_layers(app_layers)
 
     leaf_path = chain[-1]
     target_raw = merged.get("target") or {}
@@ -782,14 +979,24 @@ def load_target(
 
     app_dir_raw = merged.get("app_dir")
     app_dir = (
-        _expand_path(app_dir_raw, project_root)
+        _resolve_contained_path(
+            app_dir_raw.strip(),
+            base_dir=project_root,
+            workspace_root=workspace_root,
+            field_name="app_dir",
+        )
         if isinstance(app_dir_raw, str) and app_dir_raw.strip()
         else None
     )
 
     env_file_raw = merged.get("env_file")
     env_file = (
-        _expand_path(env_file_raw, project_root)
+        _resolve_contained_path(
+            env_file_raw.strip(),
+            base_dir=project_root,
+            workspace_root=workspace_root,
+            field_name="env_file",
+        )
         if isinstance(env_file_raw, str) and env_file_raw.strip()
         else None
     )
@@ -812,6 +1019,35 @@ def load_target(
         overrides=overrides,
         warnings=warnings_out,
         description=merged.get("description"),
+        workspace_root=workspace_root,
+        _app_overrides=merged_app_overrides,
+    )
+
+
+def load_target(
+    target_ref: str | None = None,
+    *,
+    start_dir: str | Path | None = None,
+) -> ResolvedTarget | None:
+    """Resolve and load a target from CLI arg or ``CXAS_TARGET`` env var.
+
+    Returns ``None`` when neither ``target_ref`` nor ``CXAS_TARGET`` is set.
+    """
+    source_kind = "cli"
+    effective_ref = target_ref
+    if not effective_ref:
+        env_ref = os.environ.get(ENV_TARGET_VAR, "").strip()
+        if not env_ref:
+            return None
+        effective_ref = env_ref
+        source_kind = "env"
+
+    project_root, workspace_root = resolve_project_root(start_dir)
+    return _load_target_with_roots(
+        effective_ref,
+        project_root=project_root,
+        workspace_root=workspace_root,
+        source_kind=source_kind,
     )
 
 
@@ -822,14 +1058,14 @@ def list_targets(start_dir: str | Path | None = None) -> list[TargetSummary]:
     for pdir in _target_search_dirs(project_root, workspace_root):
         if not pdir.is_dir():
             continue
-        for entry in sorted(pdir.iterdir()):
-            if not entry.is_file():
-                continue
-            if not entry.name.endswith(TARGET_EXTENSIONS):
-                continue
-            name = _target_name_from_path(entry)
-            if name not in seen_names:
-                seen_names[name] = entry.resolve()
+        entries = sorted(pdir.iterdir())
+        for ext in TARGET_EXTENSIONS:
+            for entry in entries:
+                if not entry.is_file() or not entry.name.endswith(ext):
+                    continue
+                name = _target_name_from_path(entry)
+                if name not in seen_names:
+                    seen_names[name] = entry.resolve()
 
     summaries: list[TargetSummary] = []
     for name in sorted(seen_names):
@@ -837,8 +1073,12 @@ def list_targets(start_dir: str | Path | None = None) -> list[TargetSummary]:
         try:
             raw = _load_structured_file(path)
             extends = raw.get("extends") if isinstance(raw, dict) else None
-            resolved = load_target(str(path), start_dir=project_root)
-            assert resolved is not None
+            resolved = _load_target_with_roots(
+                str(path),
+                project_root=project_root,
+                workspace_root=workspace_root,
+                source_kind="cli",
+            )
             summaries.append(
                 TargetSummary(
                     name=name,
@@ -903,29 +1143,52 @@ def guard_protected_mutation(
     *,
     command: str,
     allow_protected: bool = False,
+    print_banner: bool = True,
 ) -> None:
-    """Print target banner and block local mutations on ``protected: true``."""
+    """Print target banner and block mutations on ``protected: true``."""
     if target is None:
         return
 
-    print(target.format_banner())
-    if target.protected and not allow_protected and not is_ci_environment():
+    if print_banner:
+        print(target.format_banner())
+    if (
+        target.protected
+        and not allow_protected
+        and not is_protected_mutation_allowed_by_env()
+    ):
         raise ProtectedTargetError(
             f"Refusing to run '{command}' against protected target "
             f"'{target.name}' ({target.target.target_label}). "
-            "Pass --allow-protected or run in CI (CI=true) to proceed."
+            f"Pass --allow-protected or set {ENV_ALLOW_PROTECTED_VAR}=1 "
+            "to proceed."
         )
 
 
 def guard_env_target_conflict(
     target: ResolvedTarget | None,
     *,
-    explicit_to: str | None,
+    explicit_to: str | None = None,
+    explicit_selectors: dict[str, str | None] | None = None,
 ) -> None:
-    """Fail fast if ``--to`` is passed with a ``CXAS_TARGET`` env target."""
-    if target is not None and target.source_kind == "env" and explicit_to:
+    """Fail fast if explicit target selectors conflict with ``CXAS_TARGET``."""
+    if target is None or target.source_kind != "env":
+        return
+
+    conflicts: list[str] = []
+    seen_selectors: set[str] = set()
+    if explicit_to:
+        seen_selectors.add("--to")
+        conflicts.append(f"--to '{explicit_to}'")
+    if explicit_selectors:
+        for selector, value in explicit_selectors.items():
+            if value and selector not in seen_selectors:
+                seen_selectors.add(selector)
+                conflicts.append(f"{selector} '{value}'")
+
+    if conflicts:
+        joined = ", ".join(conflicts)
         raise TargetError(
-            f"Refusing to run with explicit --to '{explicit_to}' while "
+            f"Refusing to run with explicit {joined} while "
             f"target '{target.name}' is active via {ENV_TARGET_VAR}. "
             "Pass --target explicitly or unset "
             f"{ENV_TARGET_VAR} to avoid silently injecting target overrides "
@@ -1115,11 +1378,16 @@ def _extract_overridden_snapshot(
     base_dict: dict[str, Any],
     overlay: dict[str, Any],
 ) -> dict[str, Any]:
-    """Capture base values at the exact paths touched by ``overlay``."""
+    """Capture base values at the exact leaf paths touched by ``overlay``."""
     snap: dict[str, Any] = {}
     for key, oval in overlay.items():
-        if isinstance(oval, dict) and isinstance(base_dict.get(key), dict):
-            snap[key] = _extract_overridden_snapshot(base_dict[key], oval)
+        if isinstance(oval, dict):
+            if isinstance(base_dict.get(key), dict):
+                snap[key] = _extract_overridden_snapshot(base_dict[key], oval)
+            elif key not in base_dict:
+                snap[key] = _extract_overridden_snapshot({}, oval)
+            else:
+                snap[key] = copy.deepcopy(base_dict[key])
         elif key in base_dict:
             snap[key] = copy.deepcopy(base_dict[key])
         else:
@@ -1143,23 +1411,36 @@ def _restore_from_snapshot(
             continue
         key_path = f"{prefix}.{key}" if prefix else str(key)
         sval = snap[key]
-        if (
-            isinstance(oval, dict)
-            and isinstance(sval, dict)
-            and isinstance(pulled_dict.get(key), dict)
-        ):
-            _restore_from_snapshot(
-                pulled_dict[key],
-                sval,
-                oval,
-                prefix=key_path,
-                restored_paths=restored_paths,
-            )
+        if isinstance(oval, dict) and isinstance(sval, dict):
+            if isinstance(pulled_dict.get(key), dict):
+                had_keys_before = bool(pulled_dict[key])
+                _restore_from_snapshot(
+                    pulled_dict[key],
+                    sval,
+                    oval,
+                    prefix=key_path,
+                    restored_paths=restored_paths,
+                )
+                if had_keys_before and not pulled_dict[key]:
+                    pulled_dict.pop(key, None)
+            else:
+                # Reconstruct only non-_MISSING base values without leaking
+                # sentinel objects into pulled_dict.
+                rebuilt: dict[str, Any] = {}
+                _restore_from_snapshot(
+                    rebuilt,
+                    sval,
+                    oval,
+                    prefix=key_path,
+                    restored_paths=restored_paths,
+                )
+                if rebuilt:
+                    pulled_dict[key] = rebuilt
         elif sval is _MISSING:
             if key in pulled_dict:
                 pulled_dict.pop(key, None)
                 restored_paths.append(key_path)
-        elif pulled_dict.get(key) != sval:
+        elif key not in pulled_dict or pulled_dict[key] != sval:
             pulled_dict[key] = copy.deepcopy(sval)
             restored_paths.append(key_path)
 
@@ -1182,16 +1463,17 @@ def snapshot_overridden_app_values(
         return {}
 
     overrides = target.app_overrides
-    if isinstance(base_data.get("app"), dict) and not isinstance(
-        overrides.get("app"), dict
-    ):
-        inner = _extract_overridden_snapshot(base_data["app"], overrides)
-        return {"app": inner}
-    if isinstance(overrides.get("app"), dict) and not isinstance(
-        base_data.get("app"), dict
-    ):
-        return _extract_overridden_snapshot(base_data, overrides["app"])
-    return _extract_overridden_snapshot(base_data, overrides)
+    base_inner = (
+        base_data["app"]
+        if isinstance(base_data.get("app"), dict)
+        else base_data
+    )
+    overlay_inner = (
+        overrides["app"]
+        if isinstance(overrides.get("app"), dict)
+        else overrides
+    )
+    return _extract_overridden_snapshot(base_inner, overlay_inner)
 
 
 def restore_overridden_app_values(
@@ -1215,34 +1497,29 @@ def restore_overridden_app_values(
     overrides = target.app_overrides
     restored_paths: list[str] = []
 
-    if (
-        isinstance(pulled_data.get("app"), dict)
-        and isinstance(snapshot.get("app"), dict)
-        and not isinstance(overrides.get("app"), dict)
-    ):
-        _restore_from_snapshot(
-            pulled_data["app"],
-            snapshot["app"],
-            overrides,
-            prefix="app",
-            restored_paths=restored_paths,
-        )
-    elif isinstance(overrides.get("app"), dict) and not isinstance(
-        pulled_data.get("app"), dict
-    ):
-        _restore_from_snapshot(
-            pulled_data,
-            snapshot,
-            overrides["app"],
-            restored_paths=restored_paths,
-        )
-    else:
-        _restore_from_snapshot(
-            pulled_data,
-            snapshot,
-            overrides,
-            restored_paths=restored_paths,
-        )
+    pulled_has_wrapper = isinstance(pulled_data.get("app"), dict)
+    pulled_inner = pulled_data["app"] if pulled_has_wrapper else pulled_data
+    overlay_inner = (
+        overrides["app"]
+        if isinstance(overrides.get("app"), dict)
+        else overrides
+    )
+    snap_inner = (
+        snapshot["app"]
+        if isinstance(snapshot.get("app"), dict)
+        and "app" not in overlay_inner
+        and not any(k in snapshot for k in overlay_inner)
+        else snapshot
+    )
+    prefix = "app" if pulled_has_wrapper else ""
+
+    _restore_from_snapshot(
+        pulled_inner,
+        snap_inner,
+        overlay_inner,
+        prefix=prefix,
+        restored_paths=restored_paths,
+    )
 
     if restored_paths:
         _write_structured_file(app_cfg, pulled_data)
@@ -1271,8 +1548,11 @@ def resolve_runtime_config(
     target = load_target(target_name, start_dir=start_dir)
     if target is not None:
         project_root = target.project_root
+        workspace_root = target.workspace_root or _find_workspace_root(
+            project_root
+        )
     else:
-        project_root, _ = resolve_project_root(start_dir)
+        project_root, workspace_root = resolve_project_root(start_dir)
 
     warnings_out: list[str] = list(target.warnings) if target else []
 
@@ -1325,7 +1605,14 @@ def resolve_runtime_config(
         if target and target.app_dir is not None:
             app_dir = str(target.app_dir)
         elif gecx_cfg.get("app_dir"):
-            app_dir = str(_expand_path(str(gecx_cfg["app_dir"]), project_root))
+            app_dir = str(
+                _resolve_contained_path(
+                    str(gecx_cfg["app_dir"]).strip(),
+                    base_dir=project_root,
+                    workspace_root=workspace_root,
+                    field_name="app_dir",
+                )
+            )
 
     env_file: str | None = cli.get("env_file")
     if not env_file and target and target.env_file is not None:

@@ -38,7 +38,7 @@ SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Add scripts dir to path so we can import config
 sys.path.insert(0, SCRIPTS_DIR)
-from config import load_app_name, load_config, get_project_path
+from config import add_target_arg, load_app_name, load_config, get_project_path
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/bootstrap-evals"
 
@@ -343,6 +343,7 @@ def main() -> typing.Any:
     parser.add_argument("--keep-expectations", action="store_true",
                         help="Preserve `expectations` blocks in exported goldens (stripped by default)")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be done")
+    add_target_arg(parser)
 
     args = parser.parse_args()
 

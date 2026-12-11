@@ -34,7 +34,7 @@ import yaml
 from typing import Any, Dict, List, Optional
 
 from cxas_scrapi.core.sessions import Sessions
-from config import load_app_name, get_project_path
+from config import add_target_arg, load_app_name, get_project_path
 
 GOLDENS_DIR = get_project_path("evals", "goldens")
 TRANSCRIPTS_DIR = get_project_path("evals", "goldens", "transcripts")
@@ -182,6 +182,7 @@ def main() -> typing.Any:
     parser.add_argument("--eval", action="append", default=None, help="Specific golden(s) to capture")
     parser.add_argument("--all", action="store_true", help="Capture all goldens")
     parser.add_argument("--channel", default="text", choices=["text", "audio"])
+    add_target_arg(parser)
     args = parser.parse_args()
 
     scripts = load_golden_scripts()

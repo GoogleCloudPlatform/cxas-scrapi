@@ -350,22 +350,22 @@ def resolve_gcp_credentials(
 
 def llm_lint(args: argparse.Namespace) -> None:
     """Executes the main linter flow."""
-    profile = None
+    target = None
     try:
-        profile = load_target(getattr(args, "target", None))
+        target = load_target(getattr(args, "target", None))
     except TargetError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if profile is not None:
-        print_target_warnings(profile.warnings)
-        print(profile.format_banner())
-        if not getattr(args, "project_id", None) and profile.target.project_id:
-            args.project_id = profile.target.project_id
+    if target is not None:
+        print_target_warnings(target.warnings)
+        print(target.format_banner())
+        if not getattr(args, "project_id", None) and target.target.project_id:
+            args.project_id = target.target.project_id
         # Never map CES multi-regions ('us'/'eu') into Vertex AI --location;
         # only honor an explicit vertex_location from gecx-config overrides.
         if not getattr(args, "location", None):
-            vloc = profile.gecx_config_overrides.get("vertex_location")
+            vloc = target.gecx_config_overrides.get("vertex_location")
             if (
                 isinstance(vloc, str)
                 and vloc
@@ -374,8 +374,8 @@ def llm_lint(args: argparse.Namespace) -> None:
                 args.location = vloc
 
     agent_dir_arg = getattr(args, "agent_dir", None)
-    if not agent_dir_arg and profile is not None and profile.app_dir:
-        candidate_dir = profile.app_dir
+    if not agent_dir_arg and target is not None and target.app_dir:
+        candidate_dir = target.app_dir
         if (candidate_dir / "instruction.txt").is_file():
             agent_dir_arg = str(candidate_dir)
         elif (candidate_dir / "agents").is_dir():
@@ -399,7 +399,7 @@ def llm_lint(args: argparse.Namespace) -> None:
 
     if not agent_path.exists():
         print(
-            f"Error: Agent directory '{args.agent_dir}' does not exist.",
+            f"Error: Agent directory '{agent_dir_arg}' does not exist.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -407,7 +407,7 @@ def llm_lint(args: argparse.Namespace) -> None:
     instruction_file = agent_path / "instruction.txt"
     if not instruction_file.exists():
         print(
-            f"Error: Could not find instruction.txt in '{args.agent_dir}'.",
+            f"Error: Could not find instruction.txt in '{agent_dir_arg}'.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -457,7 +457,7 @@ def llm_lint(args: argparse.Namespace) -> None:
 
     if not instruction_content.strip():
         print(
-            f"Warning: instruction.txt in '{args.agent_dir}' is empty.",
+            f"Warning: instruction.txt in '{agent_dir_arg}' is empty.",
             file=sys.stderr,
         )
         sys.exit(0)

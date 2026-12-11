@@ -29,7 +29,7 @@ import os
 import sys
 import textwrap
 
-from config import load_app_name
+from config import add_target_arg, load_app_name
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/inspect-app"
 
@@ -279,6 +279,7 @@ def main() -> typing.Any:
     )
     parser.add_argument("--json", action="store_true", help="Output as JSON")
     parser.add_argument("--save", default=None, help="Save output to file")
+    add_target_arg(parser)
     args = parser.parse_args()
 
     app_name = load_app_name()

@@ -31,7 +31,7 @@ import json
 import os
 import sys
 
-from config import load_app_name, load_config, get_project_path
+from config import add_target_arg, load_app_name, load_config, get_project_path
 
 
 HALLUCINATION_VALUES = {"unspecified": 0, "disabled": 1, "enabled_strict": 2, "enabled": 2}
@@ -206,11 +206,14 @@ def main() -> typing.Any:
     parser = argparse.ArgumentParser(
         description="View and update golden eval scoring thresholds"
     )
+    add_target_arg(parser)
     sub = parser.add_subparsers(dest="command")
 
-    sub.add_parser("show", help="Show current thresholds")
+    p_show = sub.add_parser("show", help="Show current thresholds")
+    add_target_arg(p_show, suppress_default=True)
 
     p_set = sub.add_parser("set", help="Update thresholds")
+    add_target_arg(p_set, suppress_default=True)
     p_set.add_argument("--similarity", type=int, default=None,
                        help="Semantic similarity threshold (1-4). Lower = more lenient.")
     p_set.add_argument("--tool-invocation", type=float, default=None,

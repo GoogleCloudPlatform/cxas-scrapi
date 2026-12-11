@@ -34,7 +34,7 @@ import subprocess
 import sys
 import uuid
 
-from config import load_config, get_project_path
+from config import add_target_arg, format_app_name, load_config, get_project_path
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/gate-check"
 
@@ -577,6 +577,7 @@ def main() -> typing.Any:
         default=None,
         help="Save JSON result to a specific path (default: <project>/eval-reports/gate-check-<timestamp>.json)",
     )
+    add_target_arg(parser)
     args = parser.parse_args()
 
     try:
@@ -588,10 +589,7 @@ def main() -> typing.Any:
         sys.exit(1)
 
     config = load_config()
-    project_id = config["gcp_project_id"]
-    location = config["location"]
-    app_id = config["deployed_app_id"]
-    app_name = f"projects/{project_id}/locations/{location}/apps/{app_id}"
+    app_name = format_app_name(config)
 
     print(f"\nGate-check for: {app_name}")
 

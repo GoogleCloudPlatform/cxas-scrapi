@@ -14,15 +14,15 @@ cxas target validate [NAME] [--all] [--json]
 
 Every target-aware command (`push`, `pull`, `delete`, `ci-test`, `run`, `evals report`, `llm-lint`, `deployments promote`) and foundry eval script resolves targets in this order:
 
-1. **Explicit file path** passed to `--target` (ends in `.yml`/`.yaml`/`.json`, contains a path separator, or exists on disk).
-2. **Named target** at `<project_or_repo_root>/.cxas/targets/<name>.{yml,yaml,json}` — respecting `GECX_PROJECT` and `.active-project` so sibling project targets never leak into each other.
+1. **Explicit file path** passed to `--target` when the argument looks like a file path (ends in `.yml`/`.yaml`/`.json` or contains a path separator) — a plain name like `dev` always resolves under `.cxas/targets/` so a local file cannot shadow a named target.
+2. **Named target** at `<project_or_repo_root>/.cxas/targets/<name>.{yml,yaml,json}` (precedence: `.yml` > `.yaml` > `.json`) — respecting `GECX_PROJECT` and `.active-project` so sibling project targets never leak into each other.
 3. **`CXAS_TARGET` environment variable** when `--target` is omitted.
 
 ## Target Schema
 
 ```yaml
 # .cxas/targets/alice.local.yml (gitignored)
-extends: dev                              # optional single inheritance (cycle-checked)
+extends: dev                              # optional single inheritance inside .cxas/targets/ (cycle-checked)
 protected: false                          # set true on qa.yml / prod.yml
 description: Personal sandbox for v2 testing
 target:
@@ -30,8 +30,8 @@ target:
   location: europe-west2
   app_id: digital-assistant-v2            # or display_name: "DA - Alice v2"
   deployment_id: voice-dev                # optional
-app_dir: src/agent                        # optional (relative to project/repo root)
-env_file: ~/.secrets/db-dev.env.json      # ~ and ${ENV_VAR} expanded
+app_dir: src/agent                        # optional (relative to project/repo root; workspace-contained)
+env_file: .cxas/secrets/db-dev.env.json   # workspace-contained path (no ${ENV_VAR} expansion)
 overrides:
   gecx-config.json:
     model: gemini-2.5-pro
@@ -45,8 +45,9 @@ overrides:
 
 ## Guardrails
 
-- **Protected environments (`protected: true`):** Local mutating commands (`push`, `delete`, `deployments promote`) refuse to run against a `protected: true` target unless `--allow-protected` is passed or `CI=true` is set. Every mutation prints a 1-line banner `Target: <name> -> <project>/<location>/<app>` first.
-- **No silent env-var target hijacking:** Passing `--to` explicitly on the CLI while a target is active only via `CXAS_TARGET` fails fast so personal `app.json` overrides and `env_file` are never silently injected onto another app.
+- **Protected environments (`protected: true`):** Mutating commands (`push`, `delete`, `ci-test`, `deployments promote`) refuse to run against a `protected: true` target unless `--allow-protected` is passed or `CXAS_ALLOW_PROTECTED=1` is set (bare `CI=true` does not bypass protection). Every mutation prints a 1-line banner `Target: <name> -> <project>/<location>/<app>` first.
+- **Workspace containment & safe paths:** `extends:` is restricted to `.cxas/targets/` (absolute paths and `../` traversal are rejected); `app_dir`, `env_file`, `GECX_PROJECT`, and `.active-project` must resolve inside the workspace root; `env_file` does not expand `${ENV_VAR}` references from target YAML.
+- **No silent env-var target hijacking:** Passing an explicit target selector (such as `--to`, `--app-name`, `--display-name`, `--app-resource-name`, `--project-id`, `--location`, or `--deployment-id`) on the CLI while a target is active only via `CXAS_TARGET` fails fast so personal `app.json` overrides and `env_file` are never silently injected onto another app.
 - **Canonical `target`:** `target.{project_id, location, app_id}` is projected into `gecx-config.json` as `{gcp_project_id, location, deployed_app_id}`. Duplicating those keys inside `overrides.gecx-config.json` is rejected.
 - **Strict override whitelist & secret warnings:** Only `app.json`, `app.yaml`, and `gecx-config.json` are permitted under `overrides`. Secret-like keys (`api_key`, `token`, `secret`, `password`) emit warnings recommending `env_file` or Secret Manager.
 - **Safe `cxas pull --target`:** Pull preserves tracked base values for keys overridden by `overrides.app.json`/`app.yaml` unless `--accept-target-overrides` is passed.

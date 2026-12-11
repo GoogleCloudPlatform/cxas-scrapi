@@ -21,7 +21,7 @@ cxas push [--app-dir DIR] [--to TARGET] [--env-file FILE]
 | `--to TARGET` | No | — | Target app to overwrite. Accepts a full resource name or display name. When provided, the existing app is updated in place. |
 | `--env-file FILE` | No | Target `env_file` | Path to a JSON environment file to inject as `environment.json` before uploading. Useful for supplying environment-specific resource bindings and resolving `"$env_var"` placeholders in `app.json` / `app.yaml` `variableDeclarations`, `tools/`, and `toolsets/` without committing secrets or per-stage overrides. |
 | `--target TARGET` | No | `$CXAS_TARGET` | Runtime target name (`.cxas/targets/<name>.yml`) or file path. Supplies target, `app_dir`, `env_file`, and staged `app.json`/`app.yaml` overrides without modifying tracked files. |
-| `--allow-protected` | No | `false` | Allow pushing to a target marked `protected: true` from a local workstation (not needed when `CI=true`). |
+| `--allow-protected` | No | `false` | Allow pushing to a target marked `protected: true` (alternatively set `CXAS_ALLOW_PROTECTED=1`; bare `CI=true` does not bypass protection). |
 | `--dry-run` | No | `false` | Print resolved target, env file, and unified diffs of merged `app.json`/`app.yaml` and `gecx-config.json` without calling CES. |
 | `--app-name APP` | No | — | Explicit app resource name to push to (v1beta API). Use this when you want to overwrite a specific app and already know its full ID. |
 | `--display-name NAME` | No | `"Pushed Agent"` | Display name for the new app when no target is specified and a new app will be created. |
