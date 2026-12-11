@@ -28,7 +28,7 @@ import time
 import typing
 import uuid
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -44,7 +44,11 @@ from cxas_scrapi.core.conversation_history import ConversationHistory
 from cxas_scrapi.core.response_parser import ParsedSessionResponse
 from cxas_scrapi.core.sessions import BidiSessionError, Sessions
 from cxas_scrapi.core.tools import Tools
-from cxas_scrapi.core.traces import Traces, _parse_pass_fail
+from cxas_scrapi.core.traces import (
+    Traces,
+    _parse_pass_fail,
+    resolve_audio_analyses,
+)
 from cxas_scrapi.evals.naturalness import (
     NaturalnessConfig,
     NaturalnessResult,
@@ -69,12 +73,17 @@ from cxas_scrapi.utils.eval_utils import (
 from cxas_scrapi.utils.gemini import GeminiGenerate
 from cxas_scrapi.utils.rate_limiter import RateLimiter
 from cxas_scrapi.utils.tracing import trace_report
-from cxas_scrapi.utils.tracing.audio_analysis import ANALYSIS_REGISTRY
+from cxas_scrapi.utils.tracing.audio_analysis import (
+    AudioAnalysis,
+    is_empty_local_wav,
+    is_empty_wav_bytes,
+)
 from cxas_scrapi.utils.tracing.audio_drift import flag_drift
 from cxas_scrapi.utils.tracing.audio_metrics import (
     measure_call,
     try_render_join_steps,
 )
+from cxas_scrapi.utils.tracing.trace_config import TraceConfig
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +95,79 @@ _DEFAULT_GEMINI_MODEL = _DEFAULT_SIM_USER_MODEL
 # How often to re-check whether a finished conversation has been published,
 # which is what the naturalness metric reads perceived latency from.
 _LATENCY_POLL_INTERVAL_S = 5.0
+
+
+def _normalize_optional_path(
+    value: str | os.PathLike[str] | None, *, name: str
+) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, os.PathLike)):
+        normalized = os.fspath(value)
+        if isinstance(normalized, str):
+            return normalized.strip() or None
+    raise TypeError(
+        f"{name} must be a str, PathLike[str], or None, not "
+        f"{type(value).__name__}."
+    )
+
+
+def _normalize_audio_analysis_metrics(
+    value: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(
+        value, Sequence
+    ):
+        raise TypeError(
+            "audio_analysis_metrics must be a sequence of metric names "
+            f"or None, not {type(value).__name__}."
+        )
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise TypeError(
+                "audio_analysis_metrics items must be str, not "
+                f"{type(item).__name__}."
+            )
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return tuple(normalized) or None
+
+
+def _load_local_audio_parts(
+    eval_conv: "LLMUserConversation",
+) -> tuple[list[genai.types.Part], list[str]]:
+    local_paths_dict = getattr(eval_conv, "agent_audio_paths", None)
+    if not isinstance(local_paths_dict, Mapping) or not local_paths_dict:
+        return [], []
+
+    audio_parts: list[genai.types.Part] = []
+    analyzed_basenames: list[str] = []
+    for turn_idx in sorted(local_paths_dict.keys()):
+        wav_path = local_paths_dict[turn_idx]
+        if not isinstance(wav_path, str) or not wav_path:
+            continue
+        try:
+            with open(wav_path, "rb") as wf:
+                audio_bytes = wf.read()
+        except OSError as read_exc:
+            logger.warning(
+                "Failed to read local WAV %s: %s", wav_path, read_exc
+            )
+            continue
+        if is_empty_wav_bytes(audio_bytes):
+            logger.debug("Skipping empty local WAV %s.", wav_path)
+            continue
+        audio_parts.append(
+            genai.types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
+        )
+        analyzed_basenames.append(os.path.basename(wav_path))
+    return audio_parts, analyzed_basenames
 
 
 def _normalize_modality(modality: Any, default: str | None = "text") -> str:
@@ -711,6 +793,9 @@ class SimulationEvals(Apps):
         vertex_location: str = "global",
         naturalness: bool | dict[str, Any] | None = None,
         audio_analysis: bool = False,
+        trace_config_path: str | os.PathLike[str] | None = None,
+        audio_analysis_questions_path: str | os.PathLike[str] | None = None,
+        audio_analysis_metrics: Sequence[str] | None = None,
         sim_user_voices: Sequence[str] | None = None,
         sim_user_tts_model: str | None = None,
         **kwargs: typing.Any,
@@ -722,6 +807,18 @@ class SimulationEvals(Apps):
         # defaults; a dict is merged over the test case's own block.
         self.naturalness = naturalness
         self.audio_analysis = audio_analysis
+        self.trace_config_path: str | None = _normalize_optional_path(
+            trace_config_path, name="trace_config_path"
+        )
+        self.audio_analysis_questions_path: str | None = (
+            _normalize_optional_path(
+                audio_analysis_questions_path,
+                name="audio_analysis_questions_path",
+            )
+        )
+        self.audio_analysis_metrics: tuple[str, ...] | None = (
+            _normalize_audio_analysis_metrics(audio_analysis_metrics)
+        )
         self.sim_user_voices: list[str] = [
             v.strip() for v in (sim_user_voices or []) if v and v.strip()
         ]
@@ -1318,7 +1415,11 @@ class SimulationEvals(Apps):
 
         if source in ("auto", "gcs") and session_id:
             try:
-                traces = Traces(app_name=self.app_name, creds=self.creds)
+                traces = Traces(
+                    app_name=self.app_name,
+                    creds=self.creds,
+                    trace_config_path=self.trace_config_path,
+                )
                 uris = traces.get_agent_audio_uris(
                     session_id, start_time=start_time
                 )
@@ -1339,7 +1440,13 @@ class SimulationEvals(Apps):
                 )
                 return {}
 
-        local = dict(getattr(eval_conv, "agent_audio_paths", None) or {})
+        local = {
+            turn: path
+            for turn, path in (
+                getattr(eval_conv, "agent_audio_paths", None) or {}
+            ).items()
+            if isinstance(path, str) and path and not is_empty_local_wav(path)
+        }
         if not local or not speech_index_by_turn:
             return local
         return {
@@ -1406,6 +1513,130 @@ class SimulationEvals(Apps):
             latency_ms_by_turn=latencies,
         )
 
+    def _resolve_local_audio_analyses(
+        self,
+        traces: Traces | None,
+    ) -> list[tuple[str, AudioAnalysis]]:
+        registry: dict[str, AudioAnalysis] | None = None
+        if traces is not None:
+            resolver = getattr(traces, "_resolve_audio_analyses", None)
+            if callable(resolver):
+                candidate = resolver(
+                    questions_path=self.audio_analysis_questions_path
+                )
+                if isinstance(candidate, dict) and candidate:
+                    registry = candidate
+        if registry is None:
+            raw_cfg = (
+                getattr(traces, "trace_config", None)
+                if traces is not None
+                else None
+            )
+            trace_cfg = (
+                raw_cfg if isinstance(raw_cfg, TraceConfig) else TraceConfig()
+            )
+            registry = resolve_audio_analyses(
+                trace_cfg,
+                trace_config_path=self.trace_config_path,
+                questions_path=self.audio_analysis_questions_path,
+            )
+
+        if not self.audio_analysis_metrics:
+            return list(registry.items())
+
+        selected = [
+            (name, registry[name])
+            for name in self.audio_analysis_metrics
+            if name in registry
+        ]
+        unknown = [
+            name for name in self.audio_analysis_metrics if name not in registry
+        ]
+        if unknown:
+            logger.warning(
+                "Skipping unknown audio analyses: %s. Available: %s",
+                unknown,
+                sorted(registry),
+            )
+        return selected
+
+    def _evaluate_local_audio_checks(
+        self,
+        traces: Traces | None,
+        eval_conv: LLMUserConversation,
+        *,
+        metric_names: Collection[str] | None = None,
+    ) -> dict[str, Any] | None:
+        selected = self._resolve_local_audio_analyses(traces)
+        if metric_names is not None:
+            selected = [
+                (name, analysis)
+                for name, analysis in selected
+                if name in metric_names
+                and name != "no_long_pauses"
+                and analysis.filter_files(["agent-turn-1.wav"])
+            ]
+        if not selected:
+            return None
+
+        audio_parts, analyzed_basenames = _load_local_audio_parts(eval_conv)
+        if not audio_parts:
+            return None
+
+        extra_generate_kwargs: dict[str, Any] = {}
+        if self.trace_config_path and traces is not None:
+            trace_cfg = getattr(traces, "trace_config", None)
+            trace_gemini = (
+                trace_cfg.gemini if isinstance(trace_cfg, TraceConfig) else None
+            )
+            if trace_gemini is not None:
+                if (
+                    "model" in trace_gemini.model_fields_set
+                    and trace_gemini.model
+                ):
+                    extra_generate_kwargs["model_name"] = trace_gemini.model
+                if "thinking_level" in trace_gemini.model_fields_set:
+                    extra_generate_kwargs["thinking_level"] = (
+                        trace_gemini.thinking_level
+                    )
+
+        checks_result: dict[str, Any] = {}
+        for analysis_name, analysis in selected:
+            if analysis_name == "no_long_pauses" or not analysis.filter_files(
+                ["agent-turn-1.wav"]
+            ):
+                justification = (
+                    "Full session audio not available for pause analysis."
+                    if analysis_name == "no_long_pauses"
+                    else "Required audio files not available locally."
+                )
+                checks_result[analysis_name] = {
+                    "result": "SKIP",
+                    "justification": justification,
+                    "files_analyzed": [],
+                }
+                continue
+            try:
+                parts: list[Any] = [*audio_parts, analysis.prompt]
+                resp = self.genai_client.generate_with_parts(
+                    parts=parts, **extra_generate_kwargs
+                )
+                parsed = _parse_pass_fail(resp)
+                checks_result[analysis_name] = {
+                    **parsed,
+                    "files_analyzed": list(analyzed_basenames),
+                }
+            except Exception as check_exc:
+                logger.warning(
+                    "Audio check %s failed: %s", analysis_name, check_exc
+                )
+                checks_result[analysis_name] = {
+                    "result": "ERROR",
+                    "justification": str(check_exc),
+                    "files_analyzed": [],
+                }
+        return checks_result
+
     def _evaluate_audio_analysis(
         self,
         eval_conv: LLMUserConversation,
@@ -1425,130 +1656,102 @@ class SimulationEvals(Apps):
         if console_logging:
             print("\nEvaluating Audio Analysis...")
 
+        traces: Traces | None = None
         # 1. Multimodal Gemini Audio Checks
         try:
-            traces = Traces(app_name=self.app_name, creds=self.creds)
-            res = traces.analyze_audio(session_id)
+            traces = Traces(
+                app_name=self.app_name,
+                creds=self.creds,
+                trace_config_path=self.trace_config_path,
+            )
+            metrics_list = (
+                list(self.audio_analysis_metrics)
+                if self.audio_analysis_metrics
+                else None
+            )
+            try:
+                res = traces.analyze_audio(
+                    session_id,
+                    metrics=metrics_list,
+                    questions_path=self.audio_analysis_questions_path,
+                )
+            except Exception as analyze_exc:
+                logger.warning("GCS audio analysis failed: %s", analyze_exc)
+                res = None
+
             if isinstance(res, dict) and not res.get("error"):
-                eval_conv.audio_analysis_result = res
-            elif getattr(eval_conv, "agent_audio_paths", None):
-                local_paths_dict = eval_conv.agent_audio_paths
-                sorted_turns = sorted(local_paths_dict.keys())
-                local_wavs = [
-                    local_paths_dict[t]
-                    for t in sorted_turns
-                    if os.path.exists(local_paths_dict[t])
-                ]
-                if local_wavs:
-                    audio_parts = []
-                    for wav_path in local_wavs:
-                        try:
-                            with open(wav_path, "rb") as wf:
-                                audio_bytes = wf.read()
-                            audio_parts.append(
-                                genai.types.Part.from_bytes(
-                                    data=audio_bytes, mime_type="audio/wav"
-                                )
-                            )
-                        except Exception as read_exc:
-                            logger.warning(
-                                "Failed to read local WAV %s: %s",
-                                wav_path,
-                                read_exc,
-                            )
-                    if audio_parts:
-                        checks_result = {}
-                        resolved_registry = getattr(
-                            traces,
-                            "_resolve_audio_analyses",
-                            lambda: ANALYSIS_REGISTRY,
-                        )()
-                        if (
-                            not isinstance(resolved_registry, dict)
-                            or not resolved_registry
-                        ):
-                            resolved_registry = ANALYSIS_REGISTRY
-                        for (
-                            analysis_name,
-                            analysis,
-                        ) in resolved_registry.items():
-                            if (
-                                analysis_name == "no_long_pauses"
-                                or not analysis.filter_files(
-                                    ["agent-turn-1.wav"]
-                                )
-                            ):
-                                checks_result[analysis_name] = {
-                                    "result": "SKIP",
-                                    "justification": (
-                                        "Full session audio not available for "
-                                        "pause analysis."
-                                    ),
-                                    "files_analyzed": [],
-                                }
-                                continue
-                            try:
-                                parts = list(audio_parts)
-                                parts.append(analysis.prompt)
-                                resp = self.genai_client.generate_with_parts(
-                                    parts=parts
-                                )
-                                parsed = _parse_pass_fail(resp)
-                                checks_result[analysis_name] = {
-                                    **parsed,
-                                    "files_analyzed": [
-                                        os.path.basename(p) for p in local_wavs
-                                    ],
-                                }
-                            except Exception as check_exc:
-                                logger.warning(
-                                    "Audio check %s failed: %s",
-                                    analysis_name,
-                                    check_exc,
-                                )
-                                checks_result[analysis_name] = {
-                                    "result": "ERROR",
-                                    "justification": str(check_exc),
-                                    "files_analyzed": [],
-                                }
-                        eval_conv.audio_analysis_result = checks_result
+                skipped_metrics = {
+                    name
+                    for name, entry in res.items()
+                    if isinstance(entry, Mapping)
+                    and entry.get("result") == "SKIP"
+                }
+                checks_result: dict[str, Any] | None = res
+                if skipped_metrics:
+                    local_result = self._evaluate_local_audio_checks(
+                        traces, eval_conv, metric_names=skipped_metrics
+                    )
+                    if local_result:
+                        checks_result = {**res, **local_result}
+            else:
+                checks_result = self._evaluate_local_audio_checks(
+                    traces, eval_conv
+                )
+
+            if checks_result is not None:
+                eval_conv.audio_analysis_result = checks_result
         except Exception as exc:
-            logger.warning(f"Multimodal audio checks failed: {exc}")
+            logger.warning("Multimodal audio checks failed: %s", exc)
 
         # 2. Signal-level acoustic metrics and voice drift
         try:
-            measured = None
-            try:
-                traces = Traces(app_name=self.app_name, creds=self.creds)
-                measured_res = traces.measure_audio(session_id)
-                if isinstance(measured_res, dict) and not measured_res.get(
-                    "error"
-                ):
-                    measured = measured_res
-            except Exception:
-                measured = None
+            measured: dict[str, Any] | None = None
+            if traces is not None:
+                try:
+                    measured_res = traces.measure_audio(session_id)
+                    if isinstance(measured_res, dict) and not measured_res.get(
+                        "error"
+                    ):
+                        measured = measured_res
+                except Exception as meas_exc:
+                    logger.debug(
+                        "GCS signal-level audio metrics failed: %s", meas_exc
+                    )
 
-            if not measured and getattr(eval_conv, "agent_audio_paths", None):
-                local_paths_dict = eval_conv.agent_audio_paths
-                sorted_turns = sorted(local_paths_dict.keys())
-                local_wavs = [
-                    local_paths_dict[t]
-                    for t in sorted_turns
-                    if os.path.exists(local_paths_dict[t])
-                ]
-                if local_wavs:
-                    try:
-                        call, turns = measure_call(local_wavs)
-                        call["conversation_id"] = session_id
-                        measured = {"call": call, "turns": turns}
-                    except Exception as meas_exc:
-                        logger.warning(
-                            f"Signal-level measurement failed: {meas_exc}"
-                        )
+            if not measured:
+                local_paths_dict = getattr(eval_conv, "agent_audio_paths", None)
+                if isinstance(local_paths_dict, Mapping) and local_paths_dict:
+                    local_turn_wavs = [
+                        (int(turn) + 1, path)
+                        for turn in sorted(local_paths_dict.keys())
+                        if isinstance((path := local_paths_dict[turn]), str)
+                        and path
+                        and os.path.exists(path)
+                        and not is_empty_local_wav(path)
+                    ]
+                    if local_turn_wavs:
+                        turn_by_path = {
+                            path: turn_num for turn_num, path in local_turn_wavs
+                        }
+                        local_wavs = [path for _, path in local_turn_wavs]
+                        try:
+                            call, turns = measure_call(local_wavs)
+                            for turn_item in turns:
+                                if not turn_item.get("turn"):
+                                    turn_num = turn_by_path.get(
+                                        turn_item.get("path", "")
+                                    )
+                                    if turn_num is not None:
+                                        turn_item["turn"] = turn_num
+                            call["conversation_id"] = session_id
+                            measured = {"call": call, "turns": turns}
+                        except Exception as meas_exc:
+                            logger.warning(
+                                "Signal-level measurement failed: %s", meas_exc
+                            )
 
             if (
-                measured
-                and isinstance(measured, dict)
+                isinstance(measured, dict)
                 and "call" in measured
                 and "turns" in measured
             ):
@@ -1560,7 +1763,7 @@ class SimulationEvals(Apps):
                 agent_text_by_turn: dict[int, list[str]] = {}
                 for t in extract_agent_turns(detailed_trace):
                     agent_text_by_turn.setdefault(t.turn_index, []).append(
-                        t.text
+                        t.agent
                     )
 
                 rows = []
@@ -1581,7 +1784,6 @@ class SimulationEvals(Apps):
                             "agent_text": " | ".join(
                                 agent_text_by_turn.get(conv_turn, [])
                             ),
-                            # each part is a separate TTS render: JUMP
                             "joins": try_render_join_steps(
                                 turn_item.get("path"),
                                 agent_text_by_turn.get(conv_turn, []),
@@ -1595,7 +1797,7 @@ class SimulationEvals(Apps):
                     "flagged": flagged,
                 }
         except Exception as exc:
-            logger.warning(f"Audio metrics and drift analysis failed: {exc}")
+            logger.warning("Audio metrics and drift analysis failed: %s", exc)
 
     def _send_request_with_retry(
         self,

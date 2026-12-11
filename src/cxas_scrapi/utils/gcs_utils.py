@@ -160,6 +160,29 @@ class GCSUtils(Common):
                 return f"gs://{bucket_name}/{blob.name}"
         return None
 
+    def list_with_prefix_and_sizes(
+        self,
+        gcs_bucket_uri: str,
+        prefix: str,
+        max_results: int = 5000,
+    ) -> list[tuple[str, int | None]]:
+        """Lists objects under `prefix` as sorted `(gs://uri, size)` pairs."""
+        bucket_name, _ = self._parse_gcs_uri(gcs_bucket_uri, require_path=False)
+        blobs = self.client.list_blobs(
+            bucket_name, prefix=prefix, max_results=max_results
+        )
+        entries: list[tuple[str, int | None]] = []
+        for blob in blobs:
+            raw_size = getattr(blob, "size", None)
+            size = (
+                raw_size
+                if isinstance(raw_size, int) and not isinstance(raw_size, bool)
+                else None
+            )
+            entries.append((f"gs://{bucket_name}/{blob.name}", size))
+        entries.sort(key=lambda item: item[0])
+        return entries
+
     def list_with_prefix(
         self,
         gcs_bucket_uri: str,
@@ -170,11 +193,12 @@ class GCSUtils(Common):
 
         Returns a sorted list of full `gs://bucket/path` URIs.
         """
-        bucket_name, _ = self._parse_gcs_uri(gcs_bucket_uri, require_path=False)
-        blobs = self.client.list_blobs(
-            bucket_name, prefix=prefix, max_results=max_results
-        )
-        return sorted(f"gs://{bucket_name}/{b.name}" for b in blobs)
+        return [
+            uri
+            for uri, _ in self.list_with_prefix_and_sizes(
+                gcs_bucket_uri, prefix=prefix, max_results=max_results
+            )
+        ]
 
     def find_dir_for_conversation(
         self,

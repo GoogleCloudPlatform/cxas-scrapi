@@ -76,10 +76,14 @@ In `audio` modality the agent's recordings are attached to the grading call auto
 sim = SimulationEvals(
     app_name=app_name,
     audio_analysis=True,  # Opt-in audio evaluation
+    trace_config_path="configs/trace.yaml",  # Optional custom trace.yaml
+    audio_analysis_questions_path="configs/audio_questions.json",  # Optional scorecard template
+    audio_analysis_metrics=["agent_voice_consistency", "custom_clarity"],  # Optional metric subset
 )
 ```
 
-- **Perceptual Audio Checks**: Runs 5 Gemini checks (voice consistency, pauses, looping, cutoff, agent trouble).
+- **Perceptual Audio Checks**: Runs built-in Gemini checks (voice consistency, pauses, looping, cutoff, agent trouble) plus any custom scorecard questions from `trace_config_path` (`audio.questions_file` resolved relative to the `trace.yaml` directory, or `gemini.audio_metrics`) and `audio_analysis_questions_path`, optionally filtered via `audio_analysis_metrics`. When GCS audio is missing or a GCS check returns `SKIP`, eligible checks automatically fall back to non-empty locally captured turn WAVs.
+- **Empty-WAV Filtering**: `Traces.list_audio_files` and `SimulationEvals` automatically filter out empty or header-only (`<= 44`-byte / zero-frame) WAV recordings in both GCS and local captures so Gemini audio grading and acoustic measurements never fail on silent placeholder files.
 - **Acoustic Consistency**: Measures ITU-R BS.1770 LUFS loudness, articulation rate, and F0 pitch stability.
 - **Voice Drift Detection**: Identifies cross-turn timbre and pitch seams, audio truncation, and loudness steps.
 - **Multi-Voice Caller Pool (`sim_user_voices`)**: Pass `sim_user_voices=["en-US-Journey-D", "es-US-Journey-F", ...]` to `SimulationEvals` or `run_simulations()` to deterministically assign locale-matched (`en-US` / `es-US`) TTS voices across scenarios via CRC32 hashing.

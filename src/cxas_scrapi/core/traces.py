@@ -37,6 +37,7 @@ import subprocess
 import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +59,7 @@ from cxas_scrapi.utils.tracing.audio_analysis import (
     ANALYSIS_REGISTRY,
     AudioAnalysis,
     ScorecardAudioAnalysis,
+    filter_nonempty_wav_entries,
     load_audio_questions,
 )
 from cxas_scrapi.utils.tracing.audio_drift import (
@@ -83,6 +85,7 @@ from cxas_scrapi.utils.tracing.cloud_logging import CloudLogsClient
 from cxas_scrapi.utils.tracing.trace_config import TraceConfig
 
 logger = logging.getLogger(__name__)
+_GCS_UTILS_CLS = GCSUtils
 
 
 REPROCESSED_TRANSCRIPTS_SCHEMA = [
@@ -100,6 +103,60 @@ REPROCESSED_TRANSCRIPTS_SCHEMA = [
     bigquery.SchemaField("model", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("reprocessed_at", "TIMESTAMP", mode="NULLABLE"),
 ]
+
+
+def resolve_audio_analyses(
+    trace_config: TraceConfig,
+    *,
+    trace_config_path: str | None = None,
+    questions_path: str | None = None,
+    questions: list[dict[str, Any]] | None = None,
+) -> dict[str, AudioAnalysis]:
+    """Merges built-in analyses, custom files, and config metrics."""
+    registry: dict[str, AudioAnalysis] = dict(ANALYSIS_REGISTRY)
+
+    cfg_questions_file: str | None = None
+    if questions_path:
+        cfg_questions_file = questions_path
+    elif trace_config.audio.questions_file:
+        cleaned = trace_config.audio.questions_file.strip()
+        if cleaned:
+            if trace_config_path:
+                sibling = Path(trace_config_path).parent / cleaned
+                cfg_questions_file = (
+                    str(sibling) if sibling.is_file() else cleaned
+                )
+            else:
+                cfg_questions_file = cleaned
+    if cfg_questions_file:
+        registry.update(load_audio_questions(cfg_questions_file))
+
+    if questions:
+        for q in questions:
+            analysis = ScorecardAudioAnalysis.from_question(q)
+            registry[str(analysis.name)] = analysis
+
+    for name, override in trace_config.gemini.audio_metrics.items():
+        override_dict = override.to_question_dict(name)
+        if name in registry:
+            existing = registry[name]
+            if isinstance(existing, ScorecardAudioAnalysis):
+                merged_q = {**existing.to_question_dict(), **override_dict}
+                registry[name] = ScorecardAudioAnalysis.from_question(merged_q)
+            else:
+                merged_q = {
+                    "abbreviation": str(existing.name),
+                    "prompt": existing.prompt,
+                    **override_dict,
+                }
+                registry[name] = ScorecardAudioAnalysis(
+                    question=merged_q,
+                    fallback_filter=existing.filter_files,
+                )
+        else:
+            registry[name] = ScorecardAudioAnalysis.from_question(override_dict)
+
+    return registry
 
 
 class Traces(Common):
@@ -145,6 +202,9 @@ class Traces(Common):
             **kwargs,
         )
         self.trace_config = TraceConfig.load(trace_config_path)
+        self._trace_config_path: str | None = (
+            trace_config_path or TraceConfig._pick_path(None)
+        )
         # AppConfig is optional — `cxas trace list` works without a pulled app.
         self.app_config: AppConfig | None
         try:
@@ -741,7 +801,18 @@ class Traces(Common):
                     prefix_hints=hints,
                 )
                 if prefix:
-                    files = gcs.list_with_prefix(bucket, prefix=prefix)
+                    if (
+                        isinstance(gcs, _GCS_UTILS_CLS)
+                        and getattr(type(gcs), "list_with_prefix", None)
+                        is _GCS_UTILS_CLS.list_with_prefix
+                        and "list_with_prefix" not in vars(gcs)
+                    ):
+                        entries = gcs.list_with_prefix_and_sizes(
+                            bucket, prefix=prefix
+                        )
+                        files = filter_nonempty_wav_entries(entries)
+                    else:
+                        files = gcs.list_with_prefix(bucket, prefix=prefix)
                     if files:
                         return files
             except Exception as exc:
@@ -1315,44 +1386,12 @@ class Traces(Common):
         questions: list[dict[str, Any]] | None = None,
     ) -> dict[str, AudioAnalysis]:
         """Merges built-in analyses, custom files, and config metrics."""
-        registry: dict[str, AudioAnalysis] = dict(ANALYSIS_REGISTRY)
-
-        cfg_questions_file = (
-            questions_path or self.trace_config.audio.questions_file
+        return resolve_audio_analyses(
+            self.trace_config,
+            trace_config_path=self._trace_config_path,
+            questions_path=questions_path,
+            questions=questions,
         )
-        if cfg_questions_file:
-            registry.update(load_audio_questions(cfg_questions_file))
-
-        if questions:
-            for q in questions:
-                analysis = ScorecardAudioAnalysis.from_question(q)
-                registry[str(analysis.name)] = analysis
-
-        for name, override in self.trace_config.gemini.audio_metrics.items():
-            override_dict = override.to_question_dict(name)
-            if name in registry:
-                existing = registry[name]
-                if isinstance(existing, ScorecardAudioAnalysis):
-                    merged_q = {**existing.to_question_dict(), **override_dict}
-                    registry[name] = ScorecardAudioAnalysis.from_question(
-                        merged_q
-                    )
-                else:
-                    merged_q = {
-                        "abbreviation": str(existing.name),
-                        "prompt": existing.prompt,
-                        **override_dict,
-                    }
-                    registry[name] = ScorecardAudioAnalysis(
-                        question=merged_q,
-                        fallback_filter=existing.filter_files,
-                    )
-            else:
-                registry[name] = ScorecardAudioAnalysis.from_question(
-                    override_dict
-                )
-
-        return registry
 
     def analyze_audio(
         self,

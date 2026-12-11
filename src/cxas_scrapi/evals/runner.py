@@ -129,6 +129,9 @@ def run_all_evals(
     vertex_location: str = "global",
     naturalness: bool | dict[str, typing.Any] | None = None,
     audio_analysis: bool = False,
+    trace_config_path: str | None = None,
+    audio_analysis_questions_path: str | None = None,
+    audio_analysis_metrics: list[str] | None = None,
     infra_retries: int = 2,
     retry_parallel: int | None = None,
     retry_cooldown: float = 60.0,
@@ -397,6 +400,16 @@ def run_all_evals(
                     sim_eval_kwargs["sim_user_voices"] = sim_user_voices
                 if sim_user_tts_model is not None:
                     sim_eval_kwargs["sim_user_tts_model"] = sim_user_tts_model
+                if trace_config_path:
+                    sim_eval_kwargs["trace_config_path"] = trace_config_path
+                if audio_analysis_questions_path:
+                    sim_eval_kwargs["audio_analysis_questions_path"] = (
+                        audio_analysis_questions_path
+                    )
+                if audio_analysis_metrics:
+                    sim_eval_kwargs["audio_analysis_metrics"] = (
+                        audio_analysis_metrics
+                    )
                 sim_evals = SimulationEvals(**sim_eval_kwargs)
                 test_cases = []
                 for sf in sim_files:
