@@ -2446,8 +2446,10 @@ def get_parser() -> argparse.ArgumentParser:
         "--sim-user-voices",
         default=None,
         help=(
-            "Optional: Comma-separated list of Google Cloud TTS voice names "
-            "for simulated callers (e.g. en-US-Journey-D,es-US-Journey-F)."
+            "Optional: Comma-separated list of TTS voice specs for simulated "
+            "callers: regional Cloud TTS names (en-US-Journey-D), "
+            "locale-tagged Gemini voices (fr-CA:Aoede), or bare multilingual "
+            "Gemini voices (Puck)."
         ),
     )
     parser_report.add_argument(
