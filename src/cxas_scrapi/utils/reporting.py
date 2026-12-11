@@ -220,7 +220,7 @@ def _render_turn_latency_drawer(turn_pl: dict[str, Any]) -> str:
         else ""
     )
 
-    wf_rows_html = ""
+    wf_rows: list[str] = []
     if first_audio_pct is not None:
         pin_tx = (
             "translateX(0%)"
@@ -243,7 +243,7 @@ def _render_turn_latency_drawer(turn_pl: dict[str, Any]) -> str:
             if first_audio_pct <= 68
             else ""
         )
-        wf_rows_html += (
+        wf_rows.append(
             '<div class="wf-row wf-header-row">'
             '<div class="wf-header-col">Execution Stage</div>'
             '<div class="wf-axis-track">'
@@ -305,7 +305,7 @@ def _render_turn_latency_drawer(turn_pl: dict[str, Any]) -> str:
         wf_dur = _fmt_ms(wf.get("dur_ms", 0))
         cbs = wf.get("callbacks") or []
         if wf_kind == "cb" and cbs:
-            sub_rows_html = ""
+            sub_rows: list[str] = []
             for cb in cbs:
                 cb_seq = cb.get("seq", 1)
                 cb_nm = _escape(cb.get("cb_name", "callback"))
@@ -348,7 +348,7 @@ def _render_turn_latency_drawer(turn_pl: dict[str, Any]) -> str:
                 cb_left = cb.get("left_pct", left_p)
                 cb_width = cb.get("width_pct", 1.5)
                 cb_dur = _fmt_ms(cb.get("dur_ms", 0))
-                sub_rows_html += (
+                sub_rows.append(
                     '<div class="wf-row wf-sub-row">'
                     f'<div><span class="cb-seq-badge">#{cb_seq}</span> '
                     f"<code>{cb_nm}</code>"
@@ -360,7 +360,8 @@ def _render_turn_latency_drawer(turn_pl: dict[str, Any]) -> str:
                     f'<div class="wf-dur">{cb_dur}</div>'
                     "</div>\n"
                 )
-            wf_rows_html += (
+            sub_rows_html = "".join(sub_rows)
+            wf_rows.append(
                 '<details class="wf-cb-details">'
                 '<summary class="wf-row wf-cb-summary">'
                 f'<div>{idx}. <span class="pl-arrow">&#9654;</span>'
@@ -377,7 +378,7 @@ def _render_turn_latency_drawer(turn_pl: dict[str, Any]) -> str:
                 "</details>\n"
             )
         else:
-            wf_rows_html += (
+            wf_rows.append(
                 '<div class="wf-row">'
                 f"<div>{idx}. <code>{_escape(wf.get('label', ''))}</code> "
                 f'<span class="meta">({_escape(wf.get("detail", ""))})'
@@ -389,6 +390,8 @@ def _render_turn_latency_drawer(turn_pl: dict[str, Any]) -> str:
                 f'<div class="wf-dur {dur_cls}">{wf_dur}</div>'
                 "</div>\n"
             )
+
+    wf_rows_html = "".join(wf_rows)
 
     return (
         f'<details class="pl-turn-details {drawer_cls} latency-drawer">'
@@ -416,7 +419,7 @@ def _render_conv_latency_drawer(
     total_turns = conv_pl.get("total_turns", len(conv_pl["turns"]))
     lbl_suffix = f" ({_escape(run_label)})" if run_label else ""
 
-    rows_html = ""
+    rows: list[str] = []
     for t in conv_pl["turns"]:
         t_pl = t.get("pl_ms")
         t_cls = _pl_status_cls(t_pl)
@@ -433,7 +436,7 @@ def _render_conv_latency_drawer(
             )
         else:
             mask_cell = _escape(t.get("bottleneck_label", "-"))
-        rows_html += (
+        rows.append(
             "<tr>"
             f"<td>Turn {t.get('turn_num', '?')}</td>"
             f"<td>{_escape(t.get('category_label', ''))}</td>"
@@ -445,6 +448,7 @@ def _render_conv_latency_drawer(
             f"<td>{mask_cell}</td>"
             "</tr>\n"
         )
+    rows_html = "".join(rows)
 
     avg_cls = _pl_status_cls(avg_ms)
     return (
@@ -892,6 +896,32 @@ def _collect_spans(node: Any) -> list[dict[str, Any]]:
     return collected
 
 
+_NAT_SCORE_RE = re.compile(r"(\d+(\.\d+)?)")
+_EARLY_ACK_RE = re.compile(
+    r"^(sure|certainly|of course|absolutely|i understand|"
+    r"i'd be happy to|i can help with that|no problem)[,.]?",
+    re.IGNORECASE,
+)
+_SUBAGENT_TRANSFER_RE = re.compile(
+    r"\b(transferring to|routing to|calling|handing off to|transfer to)"
+    r"\s+([a-zA-Z0-9_-]+_(agent|subagent|flow)|dialogflow|nga)\b"
+    r"|\b(routing agent|subagent)\b",
+    re.IGNORECASE,
+)
+_DIRECTIVE_LEAK_RE = re.compile(
+    r"(<no[ _-]?speech>|<thought>|\[pause\]|<silent>|\[internal\]|"
+    r"\bsystem:\s*|\binstruction:\s*)",
+    re.IGNORECASE,
+)
+_MARKDOWN_LINK_RE = re.compile(
+    r"\[[^\]]+\]\((https?://[^\)]+|\/[^\)]+)\)|\bhttps?://[^\s<>]+",
+    re.IGNORECASE,
+)
+_TRANSFER_LOOP_RE = re.compile(
+    r"\b(?:transfer|routing|handoff)\b", re.IGNORECASE
+)
+
+
 def _aggregate_suite_audio_analysis(
     sim_results: Sequence[Mapping[str, Any]] | None = None,
     golden_results: Sequence[Mapping[str, Any]] | None = None,
@@ -1118,6 +1148,19 @@ def _aggregate_suite_audio_analysis(
         "noches",
     }
 
+    tmp_evals_dirs: list[tuple[str, str]] = []
+    if os.path.isdir("/tmp/scrapi_evals"):
+        with (
+            contextlib.suppress(OSError),
+            os.scandir("/tmp/scrapi_evals") as it,
+        ):
+            tmp_evals_dirs = [
+                (entry.name, entry.path)
+                for entry in it
+                if not entry.name.startswith(".") and entry.is_dir()
+            ]
+    has_cxas_audio_dir = os.path.isdir(".cxas/audio")
+
     for idx, r in enumerate(all_runs):
         is_graded = False
         run_issues: list[str] = []
@@ -1215,7 +1258,7 @@ def _aggregate_suite_audio_analysis(
 
         if nat_score is None and r.get("naturalness"):
             raw_nat = str(r["naturalness"])
-            m_s = re.search(r"(\d+(\.\d+)?)", raw_nat)
+            m_s = _NAT_SCORE_RE.search(raw_nat)
             if m_s:
                 nat_score = float(m_s.group(1))
                 is_graded = True
@@ -1688,10 +1731,27 @@ def _aggregate_suite_audio_analysis(
                         if os.path.exists(p)
                     ]
                 if not local_wavs:
-                    candidates = sorted(
-                        glob.glob(f"/tmp/scrapi_evals/*{sess_id}*/*agent*.wav")
-                        + glob.glob(f".cxas/audio/{sess_id}/*agent*.wav")
-                    )
+                    candidates: list[str] = []
+                    if tmp_evals_dirs:
+                        sess_str = str(sess_id)
+                        for dir_name, dir_path in tmp_evals_dirs:
+                            if sess_str in dir_name:
+                                candidates.extend(
+                                    glob.glob(
+                                        os.path.join(dir_path, "*agent*.wav")
+                                    )
+                                )
+                    if has_cxas_audio_dir:
+                        cxas_sess_dir = os.path.join(
+                            ".cxas", "audio", str(sess_id)
+                        )
+                        if os.path.isdir(cxas_sess_dir):
+                            candidates.extend(
+                                glob.glob(
+                                    os.path.join(cxas_sess_dir, "*agent*.wav")
+                                )
+                            )
+                    candidates.sort()
                     local_wavs = [p for p in candidates if os.path.exists(p)]
                 if local_wavs:
                     try:
@@ -2085,38 +2145,18 @@ def _aggregate_suite_audio_analysis(
                         agent_utterances.append(str(c["actual"]).strip())
 
         early_ack_count = 0
-        early_ack_regex = re.compile(
-            r"^(sure|certainly|of course|absolutely|i understand|"
-            r"i'd be happy to|i can help with that|no problem)[,.]?",
-            re.IGNORECASE,
-        )
-        subagent_transfer_regex = re.compile(
-            r"\b(transferring to|routing to|calling|handing off to|transfer to)"
-            r"\s+([a-zA-Z0-9_-]+_(agent|subagent|flow)|dialogflow|nga)\b"
-            r"|\b(routing agent|subagent)\b",
-            re.IGNORECASE,
-        )
-        directive_leak_regex = re.compile(
-            r"(<no[ _-]?speech>|<thought>|\[pause\]|<silent>|\[internal\]|"
-            r"\bsystem:\s*|\binstruction:\s*)",
-            re.IGNORECASE,
-        )
-        markdown_link_regex = re.compile(
-            r"\[[^\]]+\]\((https?://[^\)]+|\/[^\)]+)\)|\bhttps?://[^\s<>]+",
-            re.IGNORECASE,
-        )
 
         for u in agent_utterances:
             words = u.split()
             if len(words) > 80:
                 run_issues.append("wall_of_text")
-            if early_ack_regex.match(u.strip()):
+            if _EARLY_ACK_RE.match(u.strip()):
                 early_ack_count += 1
-            if subagent_transfer_regex.search(u):
+            if _SUBAGENT_TRANSFER_RE.search(u):
                 run_issues.append("subagent_transfer_verbalization")
-            if directive_leak_regex.search(u):
+            if _DIRECTIVE_LEAK_RE.search(u):
                 run_issues.append("prompt_or_directive_leakage")
-            if markdown_link_regex.search(u):
+            if _MARKDOWN_LINK_RE.search(u):
                 run_issues.append("markdown_link_tts_leakage")
 
         if early_ack_count >= 2:
@@ -2127,9 +2167,7 @@ def _aggregate_suite_audio_analysis(
             + " "
             + str(r.get("transcript") or "")
         )
-        transfer_matches = re.findall(
-            r"\b(?:transfer|routing|handoff)\b", trace_str, re.IGNORECASE
-        )
+        transfer_matches = _TRANSFER_LOOP_RE.findall(trace_str)
         if (
             len(transfer_matches) >= 3
             or r.get("subagent_ping_pong_loop")
@@ -3291,11 +3329,44 @@ def _render_suite_audio_analysis(audio_data: dict[str, Any] | None) -> str:
     return str(mod.render_suite_audio(audio_data))
 
 
+def _candidate_trace_dirs(
+    output_path: str = "",
+    traces_dir: str | None = None,
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Return ordered `(directory, filename_templates)` trace lookup specs."""
+    specs: list[tuple[str, tuple[str, ...]]] = [
+        ("/tmp/scrapi_traces", ("{sid}.json",)),
+    ]
+    if traces_dir:
+        specs.append((traces_dir, ("{sid}_trace.json", "{sid}.json")))
+    if output_path and not output_path.startswith("gs://"):
+        abs_out = os.path.abspath(output_path)
+        out_dir = os.path.dirname(abs_out)
+        parent_dir = os.path.dirname(out_dir)
+        specs.extend(
+            [
+                (os.path.join(out_dir, "traces"), ("{sid}_trace.json",)),
+                (os.path.join(parent_dir, "traces"), ("{sid}_trace.json",)),
+                (os.path.join(out_dir, "scratch"), ("{sid}_trace.json",)),
+                (os.path.join(parent_dir, "scratch"), ("{sid}_trace.json",)),
+            ]
+        )
+    specs.extend(
+        [
+            (os.path.join("reports", "traces"), ("{sid}_trace.json",)),
+            ("scratch", ("{sid}_trace.json",)),
+        ]
+    )
+    return specs
+
+
 def _resolve_conv_trace_dict(
     r: dict[str, Any],
     output_path: str = "",
     remote_traces: dict[str, Any] | None = None,
     traces_dir: str | None = None,
+    *,
+    existing_dirs: Sequence[tuple[str, tuple[str, ...]]] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve conversation trace dict with per-turn root_span."""
     if not isinstance(r, dict):
@@ -3333,42 +3404,24 @@ def _resolve_conv_trace_dict(
     if not sid:
         return None
 
-    candidate_paths = [f"/tmp/scrapi_traces/{sid}.json"]
-    if traces_dir:
-        candidate_paths.extend(
-            [
-                os.path.join(traces_dir, f"{sid}_trace.json"),
-                os.path.join(traces_dir, f"{sid}.json"),
-            ]
+    dir_specs = (
+        existing_dirs
+        if existing_dirs is not None
+        else _candidate_trace_dirs(
+            output_path=output_path, traces_dir=traces_dir
         )
-    if output_path and not output_path.startswith("gs://"):
-        abs_out = os.path.abspath(output_path)
-        out_dir = os.path.dirname(abs_out)
-        parent_dir = os.path.dirname(out_dir)
-        candidate_paths.extend(
-            [
-                os.path.join(out_dir, "traces", f"{sid}_trace.json"),
-                os.path.join(parent_dir, "traces", f"{sid}_trace.json"),
-                os.path.join(out_dir, "scratch", f"{sid}_trace.json"),
-                os.path.join(parent_dir, "scratch", f"{sid}_trace.json"),
-            ]
-        )
-    candidate_paths.extend(
-        [
-            os.path.join("reports", "traces", f"{sid}_trace.json"),
-            os.path.join("scratch", f"{sid}_trace.json"),
-        ]
     )
-
-    for cp in candidate_paths:
-        if os.path.isfile(cp):
-            with contextlib.suppress(Exception):
-                with _ORIG_OPEN(cp, encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict) and isinstance(
-                    data.get("turns"), list
-                ):
-                    return data
+    for base_dir, templates in dir_specs:
+        for tmpl in templates:
+            cp = os.path.join(base_dir, tmpl.format(sid=sid))
+            if os.path.isfile(cp):
+                with contextlib.suppress(Exception):
+                    with _ORIG_OPEN(cp, encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict) and isinstance(
+                        data.get("turns"), list
+                    ):
+                        return data
 
     if remote_traces and sid in remote_traces:
         rem = remote_traces[sid]
@@ -3390,17 +3443,29 @@ def _attach_perceived_latency(
     if not results_list:
         return []
 
-    # Check if any results need remote fetching from ConversationHistory
+    existing_dirs = [
+        spec
+        for spec in _candidate_trace_dirs(
+            output_path=output_path, traces_dir=traces_dir
+        )
+        if os.path.isdir(spec[0])
+    ]
+
+    # Resolve local traces once and collect session IDs needing remote fetch.
+    resolved_traces: dict[int, dict[str, Any]] = {}
     missing_sids: list[str] = []
-    for r in results_list:
+    for idx, r in enumerate(results_list):
         if not isinstance(r, dict):
             continue
-        if (
-            _resolve_conv_trace_dict(
-                r, output_path=output_path, traces_dir=traces_dir
-            )
-            is None
-        ):
+        conv_dict = _resolve_conv_trace_dict(
+            r,
+            output_path=output_path,
+            traces_dir=traces_dir,
+            existing_dirs=existing_dirs,
+        )
+        if conv_dict is not None:
+            resolved_traces[idx] = conv_dict
+        else:
             sid = str(r.get("session_id", "") or "").strip()
             if sid:
                 missing_sids.append(sid)
@@ -3413,7 +3478,9 @@ def _attach_perceived_latency(
     ):
         with contextlib.suppress(Exception):
             ch = conversation_history.ConversationHistory(app_name=app_name)
-            for sid in set(missing_sids):
+            unique_sids = list(dict.fromkeys(missing_sids))
+
+            def _fetch_remote(sid: str) -> tuple[str, dict[str, Any] | None]:
                 with contextlib.suppress(Exception):
                     conv_obj = ch.get_conversation(sid)
                     conv_d = (
@@ -3424,21 +3491,34 @@ def _attach_perceived_latency(
                     if isinstance(conv_d, dict) and isinstance(
                         conv_d.get("turns"), list
                     ):
-                        remote_traces[sid] = conv_d
+                        return sid, conv_d
+                return sid, None
+
+            if len(unique_sids) == 1:
+                sid, conv_d = _fetch_remote(unique_sids[0])
+                if conv_d is not None:
+                    remote_traces[sid] = conv_d
+            else:
+                workers = min(16, len(unique_sids))
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=workers
+                ) as pool:
+                    for sid, conv_d in pool.map(_fetch_remote, unique_sids):
+                        if conv_d is not None:
+                            remote_traces[sid] = conv_d
 
     callback_catalog = LatencyParser.discover_callback_catalog(
         [output_path, traces_dir or ""]
     )
     conv_analyses: list[dict[str, Any]] = []
-    for r in results_list:
+    for run_idx, r in enumerate(results_list):
         if not isinstance(r, dict):
             continue
-        conv_dict = _resolve_conv_trace_dict(
-            r,
-            output_path=output_path,
-            remote_traces=remote_traces,
-            traces_dir=traces_dir,
-        )
+        conv_dict = resolved_traces.get(run_idx)
+        if conv_dict is None and remote_traces:
+            sid = str(r.get("session_id", "") or "").strip()
+            if sid:
+                conv_dict = remote_traces.get(sid)
         if not conv_dict:
             continue
         r_eval_type = str(r.get("type", "") or eval_type or "")
@@ -3553,11 +3633,13 @@ def _get_summary_block(
 
 def _get_results_table(eval_stats: typing.Any) -> typing.Any:
     """Return the HTML results table."""
-    html = """
+    parts: list[str] = [
+        """
 <h2>Results by Eval</h2>
 <table>
   <tr><th>Score</th><th>Eval</th><th>Runs</th></tr>
 """
+    ]
     for name, s in sorted(
         eval_stats.items(), key=lambda x: x[1]["pass"] / max(x[1]["total"], 1)
     ):
@@ -3566,22 +3648,22 @@ def _get_results_table(eval_stats: typing.Any) -> typing.Any:
         cls = "pass" if is_all_pass else "fail"
         passed_str = "true" if is_all_pass else "false"
         safe_name = name.replace("'", "\\'")
-        dots = ""
-        for i, r in enumerate(s["runs"]):
-            dot_cls = "p" if r.get("passed") else ("e" if "error" in r else "f")
-            dots += (
-                f'<span class="run-dot {dot_cls}" title="Run {r["run"]}" '
-                'onclick="event.stopPropagation(); '
-                f"jumpToRun('sim', '{safe_name}', {i})\"></span>"
-            )
-        html += (
+        dots = "".join(
+            f'<span class="run-dot '
+            f'{"p" if r.get("passed") else ("e" if "error" in r else "f")}" '
+            f'title="Run {r["run"]}" '
+            'onclick="event.stopPropagation(); '
+            f"jumpToRun('sim', '{safe_name}', {i})\"></span>"
+            for i, r in enumerate(s["runs"])
+        )
+        parts.append(
             f'  <tr class="clickable" data-passed="{passed_str}" '
             f"onclick=\"jumpTo('sim', '{safe_name}')\">"
             f'<td class="{cls}"><b>{score}</b></td>'
             f"<td>{_escape(name)}</td><td>{dots}</td></tr>\n"
         )
-    html += "</table>\n"
-    return html
+    parts.append("</table>\n")
+    return "".join(parts)
 
 
 def _render_session_link(session_id: typing.Any, ces_base: typing.Any) -> str:
@@ -3621,39 +3703,41 @@ def _render_step_details(step_details: typing.Any) -> typing.Any:
     """Render step details."""
     if not step_details:
         return ""
-    html = ""
+    parts: list[str] = []
     for step in step_details:
         step_cls = "pass" if step["status"] == "Completed" else "fail"
-        html += (
+        badge_cls = step_cls.replace("pass", "met").replace("fail", "not-met")
+        parts.append(
             f'<div class="step"><b>Goal:</b> {_escape(step["goal"])}<br>'
             f"<b>Criteria:</b> {_escape(step['success_criteria'])}<br>"
-        )
-        badge_cls = step_cls.replace("pass", "met").replace("fail", "not-met")
-        html += (
             f'<b>Status:</b> <span class="badge {badge_cls}">'
             f"{_escape(step['status'])}</span><br>"
         )
         if step.get("justification"):
-            html += f"<b>Justification:</b> {_escape(step['justification'])}"
-        html += "</div>\n"
-    return html
+            parts.append(
+                f"<b>Justification:</b> {_escape(step['justification'])}"
+            )
+        parts.append("</div>\n")
+    return "".join(parts)
 
 
 def _render_expectation_details(expectation_details: typing.Any) -> typing.Any:
     """Render expectation details."""
     if not expectation_details:
         return ""
-    html = ""
+    parts: list[str] = []
     for exp in expectation_details:
         exp_cls = "met" if exp["status"] == "Met" else "not-met"
-        html += f'<div class="expectation"><span class="badge {exp_cls}">'
-        html += f"{_escape(exp['status'])}</span> {_escape(exp['expectation'])}"
+        parts.append(
+            f'<div class="expectation"><span class="badge {exp_cls}">'
+            f"{_escape(exp['status'])}</span> {_escape(exp['expectation'])}"
+        )
         if exp.get("justification"):
-            html += (
+            parts.append(
                 f'<br><span class="meta">{_escape(exp["justification"])}</span>'
             )
-        html += "</div>\n"
-    return html
+        parts.append("</div>\n")
+    return "".join(parts)
 
 
 _NATURALNESS_BADGE = {
@@ -3697,63 +3781,65 @@ def _render_naturalness_details(details: typing.Any) -> typing.Any:
     badge = _NATURALNESS_BADGE.get(label, "")
     score = details.get("overall_score", "?")
 
-    html = '<div class="expectation">'
-    html += (
+    parts: list[str] = [
+        '<div class="expectation">'
         f'<b>Naturalness:</b> <span class="badge {badge}">'
         f"{_escape(label)}</span> {_escape(str(score))}/5"
-    )
+    ]
     threshold = details.get("pass_threshold")
     if threshold is not None:
         verdict = "PASS" if details.get("passed") else "FAIL"
-        html += (
+        parts.append(
             f' <span class="meta">(threshold {_escape(str(threshold))} '
             f"&rarr; {verdict})</span>"
         )
     # A hard failure, e.g. a turn past the latency limit, sinks the run on its
     # own, so it is called out rather than left to the factor list.
     for reason in details.get("failure_reasons") or []:
-        html += (
+        parts.append(
             f'<br><span class="badge not-met">FAILED</span> '
             f'<span class="meta">{_escape(str(reason))}</span>'
         )
     if details.get("summary"):
-        html += (
+        parts.append(
             f'<br><span class="meta">{_escape(str(details["summary"]))}</span>'
         )
 
     averages = details.get("factor_averages") or {}
     if averages:
         avg_text = ", ".join(f"{k} {v}/5" for k, v in averages.items())
-        html += f'<br><span class="meta">Averages: {_escape(avg_text)}</span>'
+        parts.append(
+            f'<br><span class="meta">Averages: {_escape(avg_text)}</span>'
+        )
 
     conv_factors = details.get("conversation_factors") or []
     if conv_factors:
-        html += "<br><b>Conversation level:</b>"
-        html += _render_naturalness_factors(conv_factors)
+        parts.append("<br><b>Conversation level:</b>")
+        parts.append(_render_naturalness_factors(conv_factors))
 
     for turn in details.get("turns") or []:
         turn_label = str(turn.get("label", ""))
         turn_badge = _NATURALNESS_BADGE.get(turn_label, "")
-        html += (
+        parts.append(
             f'<details class="run-detail"><summary>Turn '
             f"{_escape(str(turn.get('turn_index', '?')))} &mdash; "
             f'<span class="badge {turn_badge}">{_escape(turn_label)}</span> '
             f"{_escape(str(turn.get('score', '?')))}/5</summary>"
         )
         if turn.get("agent_utterance"):
-            html += (
+            parts.append(
                 f'<div class="meta">'
                 f"{_escape(str(turn['agent_utterance']))}</div>"
             )
         if turn.get("justification"):
-            html += (
+            parts.append(
                 f'<div class="meta">{_escape(str(turn["justification"]))}</div>'
             )
-        html += _render_naturalness_factors(turn.get("factors"))
-        html += "</details>\n"
+        parts.append(_render_naturalness_factors(turn.get("factors")))
+        parts.append("</details>\n")
 
-    html += "</div>\n"
-    return html
+    parts.append("</div>\n")
+    return "".join(parts)
 
 
 def _parse_trace(trace: typing.Any, tools_map: typing.Any) -> typing.Any:
@@ -3822,13 +3908,15 @@ def _merge_trace_lines(parsed_lines: typing.Any) -> typing.Any:
 
 def _render_merged_items(merged: typing.Any) -> typing.Any:
     """Render merged trace items to HTML."""
-    html = ""
+    parts: list[str] = []
     for item in merged:
         kind = item[0]
         if kind == "user":
-            html += f'<div class="user"><b>User:</b> {_escape(item[1])}</div>\n'
+            parts.append(
+                f'<div class="user"><b>User:</b> {_escape(item[1])}</div>\n'
+            )
         elif kind == "agent":
-            html += (
+            parts.append(
                 f'<div class="agent"><b>Agent:</b> {_escape(item[1])}</div>\n'
             )
         elif kind in ("tool_call", "tool_pair"):
@@ -3838,40 +3926,40 @@ def _render_merged_items(merged: typing.Any) -> typing.Any:
                 "Tool Call (Output): ", ""
             )
             lbl = lbl.split("/")[-1] if "/" in lbl else lbl
-            html += (
+            parts.append(
                 '<details class="tool-details"><summary class="tool-summary">'
                 f"&#128295; <b>{_escape(lbl)}</b></summary>"
             )
             if args:
-                html += (
+                parts.append(
                     '<div class="tool-section"><b>Input:</b></div>'
                     f'<pre class="tool-data">{_escape(args)}</pre>'
                 )
             if kind == "tool_pair":
                 _, _, result = item[2].partition(" with result ")
                 if result:
-                    html += (
+                    parts.append(
                         '<div class="tool-section"><b>Output:</b></div>'
                         f'<pre class="tool-data">{_escape(result)}</pre>'
                     )
-            html += "</details>\n"
+            parts.append("</details>\n")
         elif kind == "tool_resp":
             lbl, _, result = item[1].partition(" with result ")
             lbl = lbl.replace("Tool Response: ", "").split("/")[-1]
-            html += (
+            parts.append(
                 '<details class="tool-details"><summary class="tool-summary">'
                 f"&#128228; <b>{_escape(lbl)}</b> response</summary>"
             )
             if result:
-                html += f'<pre class="tool-data">{_escape(result)}</pre>'
-            html += "</details>\n"
+                parts.append(f'<pre class="tool-data">{_escape(result)}</pre>')
+            parts.append("</details>\n")
         elif kind == "agent_transfer":
-            html += (
+            parts.append(
                 '<div class="system">&#128256; <b>Agent Transfer:</b>'
                 f" {_escape(item[1])}</div>\n"
             )
         elif kind == "custom_payload":
-            html += (
+            parts.append(
                 '<details class="tool-details">'
                 '<summary class="tool-summary">'
                 "&#128230; <b>Custom Payload</b></summary>"
@@ -3884,7 +3972,7 @@ def _render_merged_items(merged: typing.Any) -> typing.Any:
                 f'<div class="system">{_escape(cbl)}</div>\n'
                 for cbl in cb_lines
             )
-            html += (
+            parts.append(
                 '<details class="cb-spans-details latency-drawer">'
                 '<summary><span class="pl-arrow">&#9654;</span>'
                 f"&#9201; <b>Callback Spans ({len(cb_lines)})</b></summary>\n"
@@ -3892,10 +3980,10 @@ def _render_merged_items(merged: typing.Any) -> typing.Any:
                 "</details>\n"
             )
         elif kind == "turn_latency":
-            html += item[1]
+            parts.append(item[1])
         else:
-            html += f'<div class="system">{_escape(item[1])}</div>\n'
-    return html
+            parts.append(f'<div class="system">{_escape(item[1])}</div>\n')
+    return "".join(parts)
 
 
 def _render_trace(
@@ -3907,80 +3995,72 @@ def _render_trace(
     """Render the conversation trace."""
     if not trace:
         return ""
-    html = (
-        f"<details open><summary>Conversation Trace "
-        f"({turns} turns)</summary>\n"
-        f'<div class="transcript">\n'
-    )
-
     parsed_lines = _parse_trace(trace, tools_map)
 
     merged = _merge_trace_lines(parsed_lines)
     if turn_latencies:
         merged = _inject_turn_latency_items(merged, turn_latencies)
 
-    html += _render_merged_items(merged)
-
-    html += "</div>\n</details>\n"
-    return html
+    return (
+        f"<details open><summary>Conversation Trace "
+        f"({turns} turns)</summary>\n"
+        f'<div class="transcript">\n'
+        f"{_render_merged_items(merged)}"
+        "</div>\n</details>\n"
+    )
 
 
 def _get_run_detail(
     r: typing.Any, ces_base: typing.Any, tools_map: typing.Any
 ) -> typing.Any:
     """Return the HTML for a single run detail."""
-    html = ""
     run_cls = "pass" if r.get("passed") else "fail"
     failed_str = "false" if r.get("passed") else "true"
     dur_str = (
         f" | {_fmt_duration(r['duration_s'])}" if r.get("duration_s") else ""
     )
     session_id = r.get("session_id", "")
-    html += f'<details class="run-detail" data-failed="{failed_str}">\n'
-    html += (
-        f"<summary>Run {r['run']} — "
-        f'<span class="{run_cls}">'
-        f"{'PASS' if r.get('passed') else 'FAIL'}</span>"
-    )
     naturalness = r.get("naturalness")
     naturalness_note = (
         f" | naturalness: {_escape(str(naturalness))}" if naturalness else ""
     )
-    html += (
+    parts: list[str] = [
+        f'<details class="run-detail" data-failed="{failed_str}">\n',
+        f"<summary>Run {r['run']} — "
+        f'<span class="{run_cls}">'
+        f"{'PASS' if r.get('passed') else 'FAIL'}</span>"
         f" | goals: {r.get('goals', '?')} | "
         f"expectations: {r.get('expectations', '?')} | "
-        f"turns: {r.get('turns', '?')}{dur_str}{naturalness_note}</summary>\n"
-    )
-
-    html += _render_session_link(session_id, ces_base)
-
-    sparams = r.get("session_parameters", {})
-    html += _render_session_parameters(sparams)
+        f"turns: {r.get('turns', '?')}{dur_str}{naturalness_note}</summary>\n",
+        _render_session_link(session_id, ces_base),
+        _render_session_parameters(r.get("session_parameters", {})),
+    ]
 
     if r.get("_conv_latency_html"):
-        html += r["_conv_latency_html"]
+        parts.append(r["_conv_latency_html"])
 
     if "error" in r:
-        html += (
+        parts.append(
             f'<div class="expectation"><b>Error:</b> '
             f"{_escape(r['error'])}</div>\n"
         )
     else:
-        html += _render_step_details(r.get("step_details", []))
-
-        html += _render_expectation_details(r.get("expectation_details", []))
-
-        html += _render_naturalness_details(r.get("naturalness_details"))
-
-        html += _render_trace(
-            r.get("detailed_trace", []),
-            tools_map,
-            r.get("turns", "?"),
-            turn_latencies=r.get("_turn_latencies"),
+        parts.append(_render_step_details(r.get("step_details", [])))
+        parts.append(
+            _render_expectation_details(r.get("expectation_details", []))
+        )
+        parts.append(_render_naturalness_details(r.get("naturalness_details")))
+        parts.append(
+            _render_trace(
+                r.get("detailed_trace", []),
+                tools_map,
+                r.get("turns", "?"),
+                turn_latencies=r.get("_turn_latencies"),
+            )
         )
 
-    html += "</details>\n"
-    return html
+    parts.append("</details>\n")
+    return "".join(parts)
 
 
 def _upload_to_gcs(
@@ -4077,18 +4157,20 @@ def generate_html_report(
         results, [], audio_analysis=audio_analysis
     )
 
-    overview_html = _get_summary_block(
-        passed,
-        total,
-        errors,
-        modality,
-        model,
-        ts,
-        wall_clock_s,
-        suite_pl=suite_pl,
-    )
-    overview_html += _get_results_table(eval_stats)
-    overview_html += '\n<h2 id="section-sims">Eval Details</h2>\n'
+    overview_parts: list[str] = [
+        _get_summary_block(
+            passed,
+            total,
+            errors,
+            modality,
+            model,
+            ts,
+            wall_clock_s,
+            suite_pl=suite_pl,
+        ),
+        _get_results_table(eval_stats),
+        '\n<h2 id="section-sims">Eval Details</h2>\n',
+    ]
 
     for name, s in sorted(
         eval_stats.items(), key=lambda x: x[1]["pass"] / max(x[1]["total"], 1)
@@ -4097,20 +4179,19 @@ def generate_html_report(
         is_all_pass = s["pass"] == s["total"]
         cls = "pass-bg" if is_all_pass else "fail-bg"
         passed_str = "true" if is_all_pass else "false"
-        overview_html += (
+        overview_parts.append(
             f'<div class="eval-card" id="eval-{name}" '
             f'data-passed="{passed_str}">\n'
-        )
-        overview_html += (
             f'<div class="eval-header {cls}">'
             f'<span>{_escape(name)} <span class="badge sim">sim</span></span>'
             f"<span>{score}</span></div>\n"
+            '<div class="eval-body">\n'
         )
-        overview_html += '<div class="eval-body">\n'
-
         for r in s["runs"]:
-            overview_html += _get_run_detail(r, ces_base, tools_map)
-        overview_html += "</div></div>\n"
+            overview_parts.append(_get_run_detail(r, ces_base, tools_map))
+        overview_parts.append("</div></div>\n")
+
+    overview_html = "".join(overview_parts)
 
     mod = _get_combined_template_module()
     scaffold = str(
