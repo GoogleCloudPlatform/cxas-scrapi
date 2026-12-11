@@ -38,6 +38,7 @@ from cxas_scrapi.build.manifest_writer import (
     write_deployment_manifest,
 )
 from cxas_scrapi.build.manifests import Manifests, load_manifests
+from cxas_scrapi.build.model_pins import apply_model_pins
 from cxas_scrapi.build.resource_pruning import (
     PruneResult,
     prune_resource_dir,
@@ -227,6 +228,7 @@ def _run_staging_build(
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
         warnings.extend(render_single_file(fpath, ctx))
+    apply_model_pins(ctx.staging_dir, ctx.env_manifest.models)
     try:
         report = bundle_python_lib(
             ctx.staging_dir, native_python_env=native_python_env
