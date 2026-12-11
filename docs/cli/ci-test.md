@@ -25,7 +25,7 @@ cxas ci-test [--app-dir DIR]
 | `--lint` | No | `false` | Run `cxas lint` pre-flight against `--app-dir` before pushing. |
 | `--evals-dir DIR` | No | — | Sync evaluation YAML files from this directory (e.g. `evals/`, including `evals/contracts/`) to the temp app before running. |
 | `--tags TAG ...` | No | — | Filter evaluations by tag(s) (comma- or space-separated). |
-| `--evals-from-impact FILE` | No | — | Path to `cxas impact --json` output to run only affected evaluations (falls back to full suite on shared/root edits). |
+| `--evals-from-impact FILE` | No | — | Path to a JSON impact manifest (`{"affected_evaluations": [...]}`) to run only affected evaluations (falls back to full suite on shared/root edits). |
 | `--snapshot` | No | `false` | Freeze a snapshot version before executing evaluations to prevent mixed-version draft flakiness. |
 | `--runs COUNT` | No | `1` | Number of batch evaluation runs for k-of-N gating. |
 | `--min-run-passes K` | No | — | Minimum passing runs per evaluation case for k-of-N voting. |

@@ -1276,13 +1276,19 @@ def test_ci_test_batch_gating_and_impact_filter(
     mock_gate.assert_called_once()
 
 
-def test_ci_test_single_run_forwards_snapshot_to_subprocess(
+def test_ci_test_single_run_snapshot_freezes_once_and_finishes_in_finally(
     tmp_path: typing.Any,
 ) -> None:
-    """Single-run `ci-test --snapshot` must forward --snapshot to `cxas run`."""
+    """Single-run `ci-test --snapshot` freezes once (no N+1 subprocess freeze) and calls report_finish."""
+    import cxas_scrapi.utils.reporting as reporting_mod  # noqa: PLC0415
+
     app_name = "projects/p/locations/us/apps/temp-snap"
     eval_id = f"{app_name}/evaluations/e1"
     fake_snap_ctx = mock.MagicMock(pinned_version=f"{app_name}/versions/v1")
+    fake_op = mock.MagicMock()
+    fake_op.result.return_value = mock.MagicMock(
+        evaluation_run=f"{app_name}/evaluationRuns/r1"
+    )
 
     with (
         mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps,
@@ -1293,18 +1299,35 @@ def test_ci_test_single_run_forwards_snapshot_to_subprocess(
         mock.patch(
             "cxas_scrapi.collab.snapshot_testing.begin_run",
             return_value=fake_snap_ctx,
-        ),
-        mock.patch("cxas_scrapi.collab.snapshot_testing.report_finish"),
+        ) as mock_begin,
+        mock.patch(
+            "cxas_scrapi.collab.snapshot_testing.report_finish"
+        ) as mock_finish,
         mock.patch(
             "cxas_scrapi.cli.main.subprocess.run",
             return_value=mock.MagicMock(returncode=0),
         ) as mock_subproc,
+        mock.patch.object(
+            reporting_mod,
+            "load_golden_results",
+            return_value=[{"case": "smoke", "passed": True}],
+        ),
+        mock.patch.object(
+            reporting_mod,
+            "summarize_and_gate_evals",
+            return_value={
+                "gate_passed": True,
+                "passed_cases": 1,
+                "total_cases": 1,
+            },
+        ),
     ):
         mock_apps.return_value.get_app_by_display_name.return_value = None
         mock_evals_cls.return_value.get_evaluations_map.return_value = {
             "goldens": {"smoke": eval_id},
             "scenarios": {},
         }
+        mock_evals_cls.return_value.run_evaluation.return_value = fake_op
         main_cli.ci_test(
             argparse.Namespace(
                 app_dir=str(tmp_path),
@@ -1326,11 +1349,178 @@ def test_ci_test_single_run_forwards_snapshot_to_subprocess(
             )
         )
 
-    mock_subproc.assert_called_once()
-    cmd = mock_subproc.call_args.args[0]
-    assert "--snapshot" in cmd
-    assert "--snapshot-label" in cmd
-    assert "pr-9" in cmd
+    mock_begin.assert_called_once_with(app_name, snapshot=True, label="pr-9")
+    mock_finish.assert_called_once_with(fake_snap_ctx)
+    mock_evals_cls.return_value.run_evaluation.assert_called_once()
+    mock_subproc.assert_not_called()
+
+
+def test_ci_test_validation_and_fail_closed_and_impact_real_keys(
+    tmp_path: typing.Any,
+) -> None:
+    """Verify ci-test rejects invalid flags, fails closed on 0 gated evals, and parses real eval YAML keys."""
+    import json as json_mod  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    # 1. _resolve_impact_eval_display_names parses real golden (`conversation:`) and milestone (`name:`) keys
+    golden_yaml = tmp_path / "golden.yaml"
+    golden_yaml.write_text(
+        yaml.safe_dump({"conversations": [{"conversation": "Golden Refund"}]}),
+        encoding="utf-8",
+    )
+    milestone_yaml = tmp_path / "milestone.yaml"
+    milestone_yaml.write_text(
+        yaml.safe_dump({"evals": [{"name": "Contract Billing"}]}),
+        encoding="utf-8",
+    )
+    impact_file = tmp_path / "impact.json"
+    impact_file.write_text(
+        json_mod.dumps(
+            {
+                "affected_evaluations": [
+                    str(golden_yaml),
+                    str(milestone_yaml),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert main_cli._resolve_impact_eval_display_names(str(impact_file)) == {
+        "Golden Refund",
+        "Contract Billing",
+    }
+
+    base_kwargs = {
+        "app_dir": str(tmp_path),
+        "project_id": "p",
+        "location": "us",
+        "display_name": "[CI] PR-1",
+        "env_file": None,
+        "target": None,
+        "allow_protected": False,
+        "lint": False,
+        "evals_dir": None,
+        "tags": [],
+        "evals_from_impact": None,
+        "snapshot": False,
+        "snapshot_label": None,
+        "runs": 1,
+        "min_run_passes": None,
+        "min_pass_rate": None,
+    }
+
+    # 2. --runs <= 0 exits 1
+    with pytest.raises(SystemExit) as excinfo:
+        main_cli.ci_test(argparse.Namespace(**{**base_kwargs, "runs": 0}))
+    assert excinfo.value.code == 1
+
+    # 3. --snapshot-label without --snapshot exits 1
+    with pytest.raises(SystemExit) as excinfo:
+        main_cli.ci_test(
+            argparse.Namespace(**{**base_kwargs, "snapshot_label": "lbl"})
+        )
+    assert excinfo.value.code == 1
+
+    # 4. nonexistent explicit --evals-dir exits 1
+    with pytest.raises(SystemExit) as excinfo:
+        main_cli.ci_test(
+            argparse.Namespace(
+                **{**base_kwargs, "evals_dir": str(tmp_path / "does-not-exist")}
+            )
+        )
+    assert excinfo.value.code == 1
+
+    # 5. --min-pass-rate with 0 evals fails closed (exit 1)
+    app_name = "projects/p/locations/us/apps/temp-empty"
+    with (
+        mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps,
+        mock.patch("cxas_scrapi.cli.app.app_push", return_value=app_name),
+        mock.patch(
+            "cxas_scrapi.core.evaluations.Evaluations"
+        ) as mock_evals_cls,
+    ):
+        mock_apps.return_value.get_app_by_display_name.return_value = None
+        mock_evals_cls.return_value.get_evaluations_map.return_value = {}
+        with pytest.raises(SystemExit) as excinfo:
+            main_cli.ci_test(
+                argparse.Namespace(**{**base_kwargs, "min_pass_rate": 0.9})
+            )
+    assert excinfo.value.code == 1
+
+
+def test_push_eval_directory_preserves_nested_milestones_and_goldens(
+    tmp_path: typing.Any,
+) -> None:
+    """push_eval on evals/ syncs nested evals/contracts/*.yaml milestones AND co-located goldens."""
+    import yaml  # noqa: PLC0415
+
+    from cxas_scrapi.utils.eval_utils import EvalUtils  # noqa: PLC0415
+
+    evals_dir = tmp_path / "evals"
+    contracts_dir = evals_dir / "contracts"
+    contracts_dir.mkdir(parents=True)
+
+    # Nested milestone eval in evals/contracts/
+    (contracts_dir / "billing.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "evals": [
+                    {
+                        "name": "Billing Contract",
+                        "user_goal": "Check bill",
+                        "expectations": ["Answers clearly"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Co-located golden eval in evals/
+    (evals_dir / "smoke.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "conversations": [
+                    {
+                        "conversation": "Smoke Greeting",
+                        "turns": [{"user": "Hi", "agent": "Hello!"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Verify convert_sim_evals_to_milestone_yaml recursively finds evals/contracts/billing.yaml
+    converted = yaml.safe_load(
+        EvalUtils.convert_sim_evals_to_milestone_yaml(str(evals_dir))
+    )
+    assert [e["name"] for e in converted["evals"]] == ["Billing Contract"]
+
+    # Verify push_eval pushes BOTH milestone evals AND golden evals
+    app_name = "projects/p/locations/us/apps/a1"
+    with (
+        mock.patch("cxas_scrapi.core.evaluations.Evaluations") as mock_evals,
+        mock.patch(
+            "cxas_scrapi.utils.eval_utils.EvalUtils.push_milestone_evals_from_yaml"
+        ) as mock_push_ms,
+        mock.patch(
+            "cxas_scrapi.utils.eval_utils.EvalUtils.load_golden_evals_from_yaml",
+            return_value=[{"display_name": "Smoke Greeting"}],
+        ) as mock_load_golden,
+    ):
+        main_cli.push_eval(
+            argparse.Namespace(
+                app_name=app_name,
+                file=str(evals_dir),
+                prune=False,
+                prune_tag=None,
+                dry_run=False,
+            )
+        )
+    mock_push_ms.assert_called_once()
+    mock_load_golden.assert_called_once()
+    mock_evals.return_value.update_evaluation.assert_called_once()
 
 
 def test_deployments_promote_derives_live_deployment_from_target_and_blocks_env_conflict(
@@ -1600,4 +1790,3 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
     assert cmd[cmd.index("--modality") + 1] == "audio"
     assert env is not None
     assert "CXAS_TARGET" not in env
->>>>>>> feat/ephemeral-workspaces

@@ -176,11 +176,6 @@ def _render_ci_workflow(
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-    paths:
-      - '{app_dir}/**'
-      - 'evals/**'
-      - '.cxas/targets/**'
-      - '{CI_REQUIREMENTS_FILE}'
 
 permissions:
   contents: read
@@ -188,8 +183,6 @@ permissions:
 env:
   PROJECT_ID: "{project_id}"
   LOCATION: "{location}"
-  GCP_WIP: "{wip}"
-  GCP_SERVICE_ACCOUNT: "{sa}"
 
 jobs:
   pr-title-lint:
@@ -236,7 +229,7 @@ jobs:
       - name: Install pinned cxas-scrapi ({CI_REQUIREMENTS_FILE})
         run: {GH_INSTALL_CMD}
 
-      - name: Validate profiles and lint agent
+      - name: Validate targets and lint agent
         run: |
           cxas target validate --all
           cxas lint --app-dir "{app_dir}"
@@ -278,17 +271,26 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@{SHA_GCP_AUTH} # v2.1.7
         with:
-          workload_identity_provider: ${{{{ env.GCP_WIP }}}}
-          service_account: ${{{{ env.GCP_SERVICE_ACCOUNT }}}}
+          workload_identity_provider: {wip}
+          service_account: {sa}
 
       - name: Run ephemeral PR CI test with snapshot evals
+        env:
+          ENV_DEV_JSON: ${{{{ secrets.ENV_DEV_JSON }}}}
         run: |
+          ENV_ARGS=()
+          if [ -n "${{ENV_DEV_JSON:-}}" ]; then
+            mkdir -p envs
+            printf '%s' "${{ENV_DEV_JSON}}" > envs/env-dev.json
+            ENV_ARGS=(--env-file envs/env-dev.json)
+          fi
           PR_NUM="${{{{ github.event.pull_request.number }}}}"
           cxas ci-test \\
             --app-dir "{app_dir}" \\
             --project-id "${{{{ env.PROJECT_ID }}}}" \\
             --location "${{{{ env.LOCATION }}}}" \\
             --display-name "[CI] PR-${{PR_NUM}}" \\
+            "${{ENV_ARGS[@]}}" \\
             --evals-dir evals/ \\
             --snapshot \\
             --runs 3 \\
@@ -310,7 +312,7 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: Target profile (qa or prod)
+        description: Target environment (qa or prod)
         required: true
         type: choice
         options:
@@ -324,10 +326,6 @@ on:
 permissions:
   contents: read
   id-token: write
-
-env:
-  GCP_WIP: "{wip}"
-  GCP_SERVICE_ACCOUNT: "{sa}"
 
 jobs:
   promote:
@@ -356,16 +354,32 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@{SHA_GCP_AUTH} # v2.1.7
         with:
-          workload_identity_provider: ${{{{ env.GCP_WIP }}}}
-          service_account: ${{{{ env.GCP_SERVICE_ACCOUNT }}}}
+          workload_identity_provider: {wip}
+          service_account: {sa}
 
       - name: Atomic locked push, version snapshot, and promote
         env:
           TARGET_ENV: ${{{{ inputs.environment || 'qa' }}}}
           RELEASE_TAG: ${{{{ inputs.version_tag || github.ref_name }}}}
+          ENV_JSON: ${{{{ secrets.ENV_JSON }}}}
+          ENV_QA_JSON: ${{{{ secrets.ENV_QA_JSON }}}}
+          ENV_PROD_JSON: ${{{{ secrets.ENV_PROD_JSON }}}}
         run: |
+          ENV_CONTENT="${{ENV_JSON:-}}"
+          if [ -z "${{ENV_CONTENT}}" ]; then
+            if [ "${{TARGET_ENV}}" = "qa" ]; then
+              ENV_CONTENT="${{ENV_QA_JSON:-}}"
+            elif [ "${{TARGET_ENV}}" = "prod" ]; then
+              ENV_CONTENT="${{ENV_PROD_JSON:-}}"
+            fi
+          fi
+          if [ -n "${{ENV_CONTENT}}" ]; then
+            mkdir -p envs
+            printf '%s' "${{ENV_CONTENT}}" > "envs/env-${{TARGET_ENV}}.json"
+          fi
           cxas push \\
             --target "${{TARGET_ENV}}" \\
+            --allow-protected \\
             --with-lock \\
             --create-version \\
             --version-name "${{RELEASE_TAG}}" \\
@@ -373,6 +387,7 @@ jobs:
             --on-console-diff=fail
           cxas deployments promote \\
             --target "${{TARGET_ENV}}" \\
+            --allow-protected \\
             --version "${{RELEASE_TAG}}"
 """
 
@@ -399,8 +414,6 @@ permissions:
 env:
   PROJECT_ID: "{project_id}"
   LOCATION: "{location}"
-  GCP_WIP: "{wip}"
-  GCP_SERVICE_ACCOUNT: "{sa}"
 
 jobs:
   cleanup:
@@ -434,8 +447,8 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@{SHA_GCP_AUTH} # v2.1.7
         with:
-          workload_identity_provider: ${{{{ env.GCP_WIP }}}}
-          service_account: ${{{{ env.GCP_SERVICE_ACCOUNT }}}}
+          workload_identity_provider: {wip}
+          service_account: {sa}
 
       - name: Tear down PR workspace on PR close
         if: github.event_name == 'pull_request'
@@ -614,20 +627,23 @@ pr_snapshot_evals:
         {GL_IN_TARGET_PROJECT}
   script:
     - |
+      ENV_FLAG=""
       if [ -n "${{ENV_DEV_JSON:-}}" ]; then
         mkdir -p envs
         printf '%s' "$ENV_DEV_JSON" > envs/env-dev.json
+        ENV_FLAG="--env-file envs/env-dev.json"
       fi
-    - >
-      cxas ci-test
-      --app-dir "$APP_DIR"
-      --project-id "$PROJECT_ID"
-      --location "$LOCATION"
-      --display-name "[CI] PR-${{CI_MERGE_REQUEST_IID}}"
-      --evals-dir evals/
-      --snapshot
-      --runs 3
-      --min-pass-rate 0.9
+      # shellcheck disable=SC2086
+      cxas ci-test \\
+        --app-dir "$APP_DIR" \\
+        --project-id "$PROJECT_ID" \\
+        --location "$LOCATION" \\
+        --display-name "[CI] PR-${{CI_MERGE_REQUEST_IID}}" \\
+        $ENV_FLAG \\
+        --evals-dir evals/ \\
+        --snapshot \\
+        --runs 3 \\
+        --min-pass-rate 0.9
 
 fork_mr_notice:
   stage: test
@@ -656,12 +672,17 @@ release_qa:
     - >
       cxas push
       --target qa
+      --allow-protected
       --with-lock
       --create-version
       --version-name "$CI_COMMIT_TAG"
       --fail-if-version-exists
       --on-console-diff=fail
-    - cxas deployments promote --target qa --version "$CI_COMMIT_TAG"
+    - >
+      cxas deployments promote
+      --target qa
+      --allow-protected
+      --version "$CI_COMMIT_TAG"
 
 release_prod:
   stage: release
@@ -669,9 +690,9 @@ release_prod:
   needs: [release_qa]
   environment:
     name: prod
-  when: manual
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/'
+      when: manual
   script:
     - |
       if [ -n "${{ENV_PROD_JSON:-}}" ]; then
@@ -681,12 +702,17 @@ release_prod:
     - >
       cxas push
       --target prod
+      --allow-protected
       --with-lock
       --create-version
       --version-name "$CI_COMMIT_TAG"
       --fail-if-version-exists
       --on-console-diff=fail
-    - cxas deployments promote --target prod --version "$CI_COMMIT_TAG"
+    - >
+      cxas deployments promote
+      --target prod
+      --allow-protected
+      --version "$CI_COMMIT_TAG"
 {promote_job}
 # Runs from a pipeline schedule with variable CXAS_JOB=cleanup.
 nightly_workspace_cleanup:
@@ -719,10 +745,12 @@ substitutions:
   _PR_NUMBER: "0"
   _PR_TITLE: ""
 
-availableSecrets:
-  secretManager:
-    - versionName: projects/$PROJECT_ID/secrets/ENV_DEV_JSON/versions/latest
-      env: ENV_DEV_JSON
+# Optional: uncomment if your agent uses "$env_var" placeholders in app.json.
+# Note: Cloud Build fails before Step 0 if a declared secret does not exist.
+# availableSecrets:
+#   secretManager:
+#     - versionName: projects/$PROJECT_ID/secrets/ENV_DEV_JSON/versions/latest
+#       env: ENV_DEV_JSON
 
 steps:
   - id: pr-title-lint
@@ -748,27 +776,34 @@ steps:
   - id: lint-and-ci-test
     name: python:3.11-slim
     entrypoint: bash
-    secretEnv:
-      - ENV_DEV_JSON
+    # secretEnv:
+    #   - ENV_DEV_JSON
     env:
       - CI=true
+      - APP_DIR=${{_APP_DIR}}
+      - TARGET_PROJECT_ID=${{_PROJECT_ID}}
+      - TARGET_LOCATION=${{_LOCATION}}
+      - PR_NUMBER=${{_PR_NUMBER}}
     args:
       - -euo
       - pipefail
       - -c
       - |
         {PIP_INSTALL_CMD}
+        ENV_ARGS=()
         if [ -n "$${{ENV_DEV_JSON:-}}" ]; then
           mkdir -p envs
           printf '%s' "$$ENV_DEV_JSON" > envs/env-dev.json
+          ENV_ARGS=(--env-file envs/env-dev.json)
         fi
         cxas target validate --all
-        cxas lint --app-dir "${{_APP_DIR}}"
+        cxas lint --app-dir "$$APP_DIR"
         cxas ci-test \\
-          --app-dir "${{_APP_DIR}}" \\
-          --project-id "${{_PROJECT_ID}}" \\
-          --location "${{_LOCATION}}" \\
-          --display-name "[CI] PR-${{_PR_NUMBER}}" \\
+          --app-dir "$$APP_DIR" \\
+          --project-id "$$TARGET_PROJECT_ID" \\
+          --location "$$TARGET_LOCATION" \\
+          --display-name "[CI] PR-$$PR_NUMBER" \\
+          "$${{ENV_ARGS[@]}}" \\
           --evals-dir evals/ \\
           --snapshot \\
           --runs 3 \\
@@ -786,41 +821,63 @@ substitutions:
   _PROJECT_ID: "{project_id}"
   _LOCATION: "{location}"
   _TARGET_ENV: "prod"
-  _TAG_NAME: "v0.0.1"
+  # Leave empty on tag triggers to use Cloud Build's built-in $TAG_NAME.
+  _TAG_NAME: ""
 
-availableSecrets:
-  secretManager:
-    - versionName: projects/$PROJECT_ID/secrets/ENV_PROD_JSON/versions/latest
-      env: ENV_PROD_JSON
+# Optional: uncomment the secret(s) your agent needs for "$env_var" resolution.
+# Note: Cloud Build fails before Step 0 if a declared secret does not exist.
+# availableSecrets:
+#   secretManager:
+#     - versionName: projects/$PROJECT_ID/secrets/ENV_QA_JSON/versions/latest
+#       env: ENV_QA_JSON
+#     - versionName: projects/$PROJECT_ID/secrets/ENV_PROD_JSON/versions/latest
+#       env: ENV_PROD_JSON
 
 steps:
   - id: push-and-promote
     name: python:3.11-slim
     entrypoint: bash
-    secretEnv:
-      - ENV_PROD_JSON
+    # secretEnv:
+    #   - ENV_QA_JSON
+    #   - ENV_PROD_JSON
     env:
       - CI=true
+      - TARGET_ENV=${{_TARGET_ENV}}
+      - TAG_OVERRIDE=${{_TAG_NAME}}
+      - BUILT_IN_TAG=$TAG_NAME
     args:
       - -euo
       - pipefail
       - -c
       - |
         {PIP_INSTALL_CMD}
-        if [ -n "$${{ENV_PROD_JSON:-}}" ]; then
+        RELEASE_TAG="$${{TAG_OVERRIDE:-$$BUILT_IN_TAG}}"
+        if [ -z "$$RELEASE_TAG" ]; then
+          echo "ERROR: Missing tag (set _TAG_NAME or use a tag trigger)." >&2
+          exit 1
+        fi
+        ENV_CONTENT=""
+        if [ "$$TARGET_ENV" = "qa" ]; then
+          ENV_CONTENT="$${{ENV_QA_JSON:-}}"
+        elif [ "$$TARGET_ENV" = "prod" ]; then
+          ENV_CONTENT="$${{ENV_PROD_JSON:-}}"
+        fi
+        if [ -n "$$ENV_CONTENT" ]; then
           mkdir -p envs
-          printf '%s' "$$ENV_PROD_JSON" > "envs/env-${{_TARGET_ENV}}.json"
+          printf '%s' "$$ENV_CONTENT" > "envs/env-$$TARGET_ENV.json"
         fi
         cxas push \\
-          --target "${{_TARGET_ENV}}" \\
+          --target "$$TARGET_ENV" \\
+          --allow-protected \\
           --with-lock \\
           --create-version \\
-          --version-name "${{_TAG_NAME}}" \\
+          --version-name "$$RELEASE_TAG" \\
           --fail-if-version-exists \\
           --on-console-diff=fail
         cxas deployments promote \\
-          --target "${{_TARGET_ENV}}" \\
-          --version "${{_TAG_NAME}}"
+          --target "$$TARGET_ENV" \\
+          --allow-protected \\
+          --version "$$RELEASE_TAG"
 """
 
 
@@ -840,6 +897,8 @@ steps:
     entrypoint: bash
     env:
       - CI=true
+      - TARGET_PROJECT_ID=${{_PROJECT_ID}}
+      - TARGET_LOCATION=${{_LOCATION}}
     args:
       - -euo
       - pipefail
@@ -850,8 +909,8 @@ steps:
           --all-users \\
           --include-ci \\
           --yes \\
-          --project-id "${{_PROJECT_ID}}" \\
-          --location "${{_LOCATION}}"
+          --project-id "$$TARGET_PROJECT_ID" \\
+          --location "$$TARGET_LOCATION"
 """
 
 
@@ -868,13 +927,13 @@ steps:
     entrypoint: bash
     env:
       - CI=true
+      - SRC=${_SOURCE_BRANCH}
+      - DST=${_TARGET_BRANCH}
     args:
       - -euo
       - pipefail
       - -c
       - |
-        SRC="${_SOURCE_BRANCH}"
-        DST="${_TARGET_BRANCH}"
         echo "Running branch promotion: $${SRC} -> $${DST}"
         bash scripts/promote.sh "$${SRC}" "$${DST}"
 """
@@ -897,7 +956,9 @@ import subprocess
 import sys
 
 SEMVER_RE = re.compile(r"^v?(\\d+)\\.(\\d+)\\.(\\d+)$")
+STRICT_V_SEMVER_RE = re.compile(r"^v(\\d+)\\.(\\d+)\\.(\\d+)$")
 BREAKING_SUBJECT_RE = re.compile(r"^[a-z]+(\\([^)]+\\))?!:")
+BREAKING_FOOTER_RE = re.compile(r"(?m)^BREAKING[ -]CHANGE:")
 FEAT_SUBJECT_RE = re.compile(r"^feat(\\([^)]+\\))?:")
 
 
@@ -912,10 +973,14 @@ def _git(args: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
 
 
 def _latest_tag(cwd: str) -> str | None:
-    res = _git(["describe", "--tags", "--abbrev=0", "--match", "v*"], cwd)
+    res = _git(["tag", "--merged", "HEAD", "--sort=-v:refname"], cwd)
     if res.returncode != 0:
         return None
-    return res.stdout.strip() or None
+    for line in res.stdout.splitlines():
+        candidate = line.strip()
+        if STRICT_V_SEMVER_RE.match(candidate):
+            return candidate
+    return None
 
 
 def _commits_since(tag: str | None, cwd: str) -> list[tuple[str, str]]:
@@ -951,12 +1016,13 @@ def compute_next_version(cwd: str = ".") -> str:
         major, minor, patch = 0, 0, 0
 
     commits = _commits_since(tag, cwd)
+    if not commits:
+        return tag if tag else f"v{major}.{minor}.{patch}"
+
     bump = "patch"
     for subject, body in commits:
-        if (
-            BREAKING_SUBJECT_RE.match(subject)
-            or "BREAKING CHANGE" in body
-            or "BREAKING-CHANGE" in body
+        if BREAKING_SUBJECT_RE.match(subject) or BREAKING_FOOTER_RE.search(
+            body
         ):
             bump = "major"
             break
@@ -986,10 +1052,17 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    current_tag = _latest_tag(args.repo)
     next_tag = compute_next_version(args.repo)
     print(next_tag)
 
     if args.apply:
+        if current_tag and next_tag == current_tag:
+            print(
+                f"No new commits since {current_tag}; skipping tag creation.",
+                file=sys.stderr,
+            )
+            return 0
         res = _git(
             ["tag", "-a", next_tag, "-m", f"Release {next_tag}"],
             args.repo,
@@ -1025,7 +1098,9 @@ if [ "${CI:-false}" != "true" ]; then
 fi
 
 echo "Fetching origin/${SOURCE_BRANCH} and origin/${TARGET_BRANCH}..."
-git fetch origin "${SOURCE_BRANCH}" "${TARGET_BRANCH}"
+git fetch origin -- \\
+  "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}" \\
+  "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
 
 if ! git rev-parse --verify "origin/${SOURCE_BRANCH}" >/dev/null 2>&1; then
   echo "ERROR: Remote branch origin/${SOURCE_BRANCH} not found." >&2
@@ -1050,14 +1125,49 @@ fi
 TITLE="chore(release): promote ${SOURCE_BRANCH} to ${TARGET_BRANCH}"
 BODY="Promotion (${AHEAD} commit(s): ${SOURCE_BRANCH} -> ${TARGET_BRANCH})."
 
-if command -v gh >/dev/null 2>&1; then
+ORIGIN_URL="$(git remote get-url origin 2>/dev/null || true)"
+PROVIDER=""
+if [ "${GITLAB_CI:-}" = "true" ] || [[ "${ORIGIN_URL}" == *gitlab* ]]; then
+  PROVIDER="gitlab"
+elif [ "${GITHUB_ACTIONS:-}" = "true" ] \\
+  || [[ "${ORIGIN_URL}" == *github* ]]; then
+  PROVIDER="github"
+fi
+
+if [ "${PROVIDER}" = "gitlab" ] && command -v glab >/dev/null 2>&1; then
+  EXISTING_MR="$(glab mr list --state opened \\
+    --source-branch "${SOURCE_BRANCH}" \\
+    --target-branch "${TARGET_BRANCH}" 2>/dev/null | grep -c '^!' || true)"
+  if [ "${EXISTING_MR}" -gt 0 ]; then
+    echo "Promotion MR already open for ${SOURCE_BRANCH} -> ${TARGET_BRANCH}."
+    exit 0
+  fi
+  glab mr create --yes \\
+    --source-branch "${SOURCE_BRANCH}" \\
+    --target-branch "${TARGET_BRANCH}" \\
+    --title "${TITLE}" \\
+    --description "${BODY}"
+elif [ "${PROVIDER}" = "github" ] && command -v gh >/dev/null 2>&1; then
+  EXISTING_PR="$(gh pr list --state open \\
+    --base "${TARGET_BRANCH}" --head "${SOURCE_BRANCH}" \\
+    --json number --jq 'length')"
+  if [ "${EXISTING_PR}" -gt 0 ]; then
+    echo "Promotion PR already open for ${SOURCE_BRANCH} -> ${TARGET_BRANCH}."
+    exit 0
+  fi
+  gh pr create \\
+    --base "${TARGET_BRANCH}" \\
+    --head "${SOURCE_BRANCH}" \\
+    --title "${TITLE}" \\
+    --body "${BODY}"
+elif command -v gh >/dev/null 2>&1; then
   gh pr create \\
     --base "${TARGET_BRANCH}" \\
     --head "${SOURCE_BRANCH}" \\
     --title "${TITLE}" \\
     --body "${BODY}"
 elif command -v glab >/dev/null 2>&1; then
-  glab mr create \\
+  glab mr create --yes \\
     --source-branch "${SOURCE_BRANCH}" \\
     --target-branch "${TARGET_BRANCH}" \\
     --title "${TITLE}" \\
@@ -1192,7 +1302,7 @@ def _write_if_needed(
     return True
 
 
-def _ensure_gitignore(root: Path) -> Path:
+def _ensure_gitignore(root: Path) -> Path | None:
     gitignore = root / ".gitignore"
     existing = (
         gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
@@ -1204,7 +1314,8 @@ def _ensure_gitignore(root: Path) -> Path:
         gitignore.write_text(
             existing + prefix + "\n".join(missing) + "\n", encoding="utf-8"
         )
-    return gitignore
+        return gitignore
+    return None
 
 
 def scaffold_gitops_repo(
@@ -1251,8 +1362,8 @@ def scaffold_gitops_repo(
     ):
         written.append(root / "evals" / "contracts" / ".gitkeep")
 
-    # 2. Profiles: dev (unprotected), qa & prod (protected: true)
-    profiles_spec = {
+    # 2. Targets: dev (unprotected), qa & prod (protected: true)
+    targets_spec = {
         "dev": {
             "protected": False,
             "description": f"{agent_name} shared dev environment",
@@ -1289,7 +1400,7 @@ def scaffold_gitops_repo(
             "env_file": "envs/env-prod.json",
         },
     }
-    for env_name, data in profiles_spec.items():
+    for env_name, data in targets_spec.items():
         p_path = root / ".cxas" / "targets" / f"{env_name}.yml"
         if _write_if_needed(
             p_path, yaml.safe_dump(data, sort_keys=False), force=force
@@ -1310,7 +1421,9 @@ def scaffold_gitops_repo(
     if _write_if_needed(co_path, _render_codeowners(app_dir), force=force):
         written.append(co_path)
 
-    written.append(_ensure_gitignore(root))
+    gi_written = _ensure_gitignore(root)
+    if gi_written is not None:
+        written.append(gi_written)
 
     contracts_readme = root / "docs" / "contracts" / "README.md"
     if _write_if_needed(

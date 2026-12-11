@@ -41,7 +41,7 @@ the version that ran `init-gitops`. Bump it via the Dependabot PR
 (`.github/dependabot.yml`, GitHub) or Renovate (GitLab), by editing the file,
 or by re-running `cxas init-gitops --force`.
 
-Validate profiles immediately:
+Validate targets immediately:
 
 ```bash
 cxas target validate --all
@@ -84,28 +84,30 @@ cxas ci-test \
 ```
 
 Fork PRs get no OIDC token or secrets: the generated GitHub gate runs
-title lint, `profile validate` and `cxas lint` for everyone, but the `evals`
+title lint, `cxas target validate` and `cxas lint` for everyone, but the `evals`
 job (GCP auth + `ci-test`) only runs for same-repo PRs. GitLab runs
 `pr_snapshot_evals` only when the pipeline runs in the target project.
 
 ### Required GitHub Secrets (`--provider github`)
 
 - `GCP_WORKLOAD_IDENTITY_PROVIDER` & `GCP_SERVICE_ACCOUNT`: Required for GCP OIDC auth in `cxas_ci.yml` (`evals`), `cxas_release.yml`, and `cxas_cleanup.yml` (also add both as Dependabot secrets so bump PRs pass `evals`).
+- `ENV_DEV_JSON` / `ENV_JSON` (or `ENV_QA_JSON` & `ENV_PROD_JSON`): Optional JSON secrets materialized into `envs/env-{dev,qa,prod}.json` for agents that use `"$env_var"` placeholders.
 - `CXAS_PROMOTE_TOKEN` (`--model branches` only): Fine-grained PAT (`Contents: Read`, `Pull requests: Read & write`) or GitHub App token so `cxas_promote.yml` opens promotion PRs that auto-trigger `cxas_ci.yml` (falls back to `GITHUB_TOKEN` with a notice if unset).
 
 ## 4. Protected Release & Instant Rollback
 
 ```bash
-# Tag-driven CI release (CI=true satisfies protected: true)
+# Tag-driven CI release (--allow-protected or CXAS_ALLOW_PROTECTED=1 satisfies protected: true)
 cxas push \
   --target prod \
+  --allow-protected \
   --with-lock \
   --create-version \
   --version-name v1.2.0 \
   --fail-if-version-exists \
   --on-console-diff=fail
 
-cxas deployments promote --target prod --version v1.2.0
+cxas deployments promote --target prod --allow-protected --version v1.2.0
 
 # Instant rollback if production regresses
 cxas rollback --target prod --deployment primary --version v1.1.0 --allow-protected
@@ -113,6 +115,6 @@ cxas rollback --target prod --deployment primary --version v1.1.0 --allow-protec
 
 ## Troubleshooting
 
-- **Protected profile blocked locally:** Pass `--allow-protected` (or preview safely with `--dry-run`).
+- **Protected target blocked locally:** Pass `--allow-protected` (or set `CXAS_ALLOW_PROTECTED=1`, or preview safely with `--dry-run`).
 - **Drift detected (`--on-console-diff=fail`):** Run `cxas pull --target <env> --branch fix/console-drift` to inspect and merge Console edits into Git, or pass `--on-console-diff=overwrite` to overwrite intentionally.
 - **App locked by another user:** Check `cxas app-lock-status --target <env>`. Never bypass another engineer's active lock without coordinating (`cxas app-unlock --force` if truly abandoned).

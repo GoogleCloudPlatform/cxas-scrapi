@@ -72,11 +72,18 @@ def _create_sample_app(
     return app_dir
 
 
-def _run_specific(root: Path, rule_ids: set[str]) -> LintReport:
+def _run_specific(
+    root: Path,
+    rule_ids: set[str],
+    *,
+    limit_agents: set[str] | None = None,
+) -> LintReport:
     config = LintConfig.load(root)
     app_dir = root / config.app_dir
     evals_dir = root / config.evals_dir
-    discovery = Discovery(app_dir=app_dir, evals_dir=evals_dir)
+    discovery = Discovery(
+        app_dir=app_dir, evals_dir=evals_dir, limit_agents=limit_agents
+    )
     context = build_context(root, config, discovery)
     registry = build_registry()
     report = LintReport()
@@ -91,7 +98,7 @@ def _run_specific(root: Path, rule_ids: set[str]) -> LintReport:
     return report
 
 
-def test_s014_silent_by_default(tmp_path: Path) -> None:
+def test_s021_silent_by_default(tmp_path: Path) -> None:
     """S021 emits zero findings when require_agent_contracts is unset/False."""
     _create_sample_app(tmp_path, sub_agents=("billing_agent", "orders_agent"))
     (tmp_path / "cxaslint.yaml").write_text(
@@ -102,7 +109,7 @@ def test_s014_silent_by_default(tmp_path: Path) -> None:
     assert report.results == []
 
 
-def test_s014_flags_missing_subagent_contracts_and_passes_when_present(
+def test_s021_flags_missing_subagent_contracts_and_passes_when_present(
     tmp_path: Path,
 ) -> None:
     """S021 flags non-root sub-agents missing contract docs and ignores root."""
@@ -131,6 +138,10 @@ def test_s014_flags_missing_subagent_contracts_and_passes_when_present(
     assert "orders_agent" in report.results[0].message
     assert "root_agent" not in report.results[0].message
 
+    # --agents filtering scopes S021 to requested agents only
+    filtered = _run_specific(tmp_path, {"S021"}, limit_agents={"billing_agent"})
+    assert filtered.results == []
+
     # Adding orders_agent.md clears all findings
     (contracts_dir / "orders_agent.md").write_text(
         "# Orders\n", encoding="utf-8"
@@ -139,7 +150,7 @@ def test_s014_flags_missing_subagent_contracts_and_passes_when_present(
     assert report_after.results == []
 
 
-def test_v105_silent_by_default(tmp_path: Path) -> None:
+def test_v107_silent_by_default(tmp_path: Path) -> None:
     """V107 emits zero findings when allowed_variable_prefixes is unset/empty."""
     _create_sample_app(
         tmp_path,
@@ -156,7 +167,7 @@ def test_v105_silent_by_default(tmp_path: Path) -> None:
     assert report.results == []
 
 
-def test_v105_enforces_allowed_variable_prefixes(tmp_path: Path) -> None:
+def test_v107_enforces_allowed_variable_prefixes(tmp_path: Path) -> None:
     """V107 flags declared variables that don't start with an allowed prefix."""
     _create_sample_app(
         tmp_path,
@@ -181,7 +192,29 @@ def test_v105_enforces_allowed_variable_prefixes(tmp_path: Path) -> None:
     assert report.results[0].rule_id == "V107"
     assert "bad_var" in report.results[0].message
 
+    # String form of allowed_variable_prefixes is coerced rather than silently ignored
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "app_dir": "src/agent",
+                "allowed_variable_prefixes": "user_",
+            }
+        ),
+        encoding="utf-8",
+    )
+    report_str = _run_specific(tmp_path, {"V107"})
+    assert len(report_str.results) == 2
+
     # Fixing app.json clears all V107 findings
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "app_dir": "src/agent",
+                "allowed_variable_prefixes": ["user_", "session_"],
+            }
+        ),
+        encoding="utf-8",
+    )
     app_json = tmp_path / "src" / "agent" / "app.json"
     data = json.loads(app_json.read_text(encoding="utf-8"))
     data["variableDeclarations"] = [

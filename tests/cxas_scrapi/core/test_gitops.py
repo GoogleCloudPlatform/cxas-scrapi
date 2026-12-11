@@ -234,21 +234,20 @@ def test_scaffold_gitops_repo_ssm_provider(
 
     ci_raw = (tmp_path / "cloudbuild-ci.yaml").read_text(encoding="utf-8")
     ci_data = yaml.safe_load(ci_raw)
-    assert "availableSecrets" in ci_data
-    assert (
-        ci_data["availableSecrets"]["secretManager"][0]["env"] == "ENV_DEV_JSON"
-    )
+    # availableSecrets is commented/opt-in so builds don't hard-fail before Step 0.
+    assert "availableSecrets" not in ci_data
+    assert "--env-file envs/env-dev.json" in ci_raw
     assert "$$ENV_DEV_JSON" in ci_raw
     assert "$${ENV_DEV_JSON:-}" in ci_raw
 
     rel_raw = (tmp_path / "cloudbuild-release.yaml").read_text(encoding="utf-8")
     rel_data = yaml.safe_load(rel_raw)
-    assert (
-        rel_data["availableSecrets"]["secretManager"][0]["env"]
-        == "ENV_PROD_JSON"
-    )
-    assert "$$ENV_PROD_JSON" in rel_raw
-    assert "$${ENV_PROD_JSON:-}" in rel_raw
+    assert "availableSecrets" not in rel_data
+    assert rel_data["substitutions"]["_TAG_NAME"] == ""
+    assert "BUILT_IN_TAG=$TAG_NAME" in rel_raw
+    assert "ENV_QA_JSON" in rel_raw
+    assert "ENV_PROD_JSON" in rel_raw
+    assert "--allow-protected" in rel_raw
     assert "--with-lock" in rel_raw
     assert "--on-console-diff=fail" in rel_raw
     assert "--fail-if-version-exists" in rel_raw
@@ -497,9 +496,10 @@ def test_github_pr_gate_splits_lint_and_same_repo_evals(
 
     # Least privilege: no workflow-wide id-token; only the evals job gets it.
     assert data["permissions"] == {"contents": "read"}
-    # Dependabot bumps of the pin must trigger the PR gate.
+    # No paths filter on pull_request so pr-title-lint never stalls required
+    # checks and cxaslint.yaml / docs/contracts/** / requirements-ci.txt all run.
     on_block = data.get("on", data.get(True))
-    assert "requirements-ci.txt" in on_block["pull_request"]["paths"]
+    assert "paths" not in on_block["pull_request"]
     jobs = data["jobs"]
     assert set(jobs) == {"pr-title-lint", "lint", "evals"}
     assert jobs["lint"]["permissions"] == {"contents": "read"}
@@ -757,3 +757,157 @@ def test_github_promote_workflow_prefers_custom_token_with_fallback(
     )
     out_tags = capsys.readouterr().out
     assert "CXAS_PROMOTE_TOKEN" not in out_tags
+
+
+@pytest.mark.parametrize(("provider", "model"), _ALL_COMBOS)
+def test_generated_ci_templates_pass_provider_schema_invariants(
+    tmp_path: Path, mock_cxas_version: str, provider: str, model: str
+) -> None:
+    """Validate generated CI YAML beyond yaml.safe_load() for provider schemas."""
+    scaffold_gitops_repo(tmp_path, provider=provider, model=model)
+
+    if provider == "github":
+        for wf_path in sorted(
+            (tmp_path / ".github" / "workflows").glob("*.yml")
+        ):
+            data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+            top_env = data.get("env") or {}
+            for k, v in top_env.items():
+                assert "${{ secrets." not in str(v), (
+                    f"{wf_path.name}: top-level env.{k} uses forbidden secrets context"
+                )
+        rel_raw = (
+            tmp_path / ".github" / "workflows" / "cxas_release.yml"
+        ).read_text(encoding="utf-8")
+        assert "--allow-protected" in rel_raw
+        assert "ENV_JSON" in rel_raw
+        ci_raw = (tmp_path / ".github" / "workflows" / "cxas_ci.yml").read_text(
+            encoding="utf-8"
+        )
+        assert "ENV_DEV_JSON" in ci_raw
+        assert "--env-file envs/env-dev.json" in ci_raw
+
+    elif provider == "gitlab":
+        gl_raw = (tmp_path / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        gl_data = yaml.safe_load(gl_raw)
+        for job_name, job_cfg in gl_data.items():
+            if not isinstance(job_cfg, dict):
+                continue
+            if "rules" in job_cfg:
+                assert "when" not in job_cfg, (
+                    f".gitlab-ci.yml job '{job_name}' mixes job-level 'when' with 'rules'"
+                )
+        assert gl_data["release_prod"]["rules"][0]["when"] == "manual"
+        assert "--allow-protected" in gl_raw
+        assert "--env-file envs/env-dev.json" in gl_raw
+
+    elif provider == "ssm":
+        for cb_path in sorted(tmp_path.glob("cloudbuild-*.yaml")):
+            cb_data = yaml.safe_load(cb_path.read_text(encoding="utf-8"))
+            for step in cb_data.get("steps", []):
+                if step.get("entrypoint") == "bash":
+                    for arg in step.get("args", []):
+                        assert "${_" not in str(arg), (
+                            f"{cb_path.name} step {step.get('id')}: unescaped "
+                            "Cloud Build substitution inside bash -c"
+                        )
+
+
+def test_bump_version_handles_zero_commits_rc_tags_and_prose_body(
+    tmp_path: Path,
+) -> None:
+    """bump-version.py handles 0 new commits, non-SemVer tags, and prose body."""
+    scaffold_gitops_repo(tmp_path, provider="github")
+    script = tmp_path / "scripts" / "bump-version.py"
+
+    def _git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return res.stdout.strip()
+
+    _git("init")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test User")
+    (tmp_path / "README.md").write_text("v1\n", encoding="utf-8")
+    _git("add", "README.md")
+    _git("commit", "-m", "fix: initial")
+    _git("tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+    # Non-SemVer tag on same commit must not crash bump-version.py
+    _git("tag", "-a", "v1.0.0-rc.1", "-m", "RC")
+
+    # 0 commits since v1.0.0 returns v1.0.0 without bumping
+    out0 = subprocess.run(
+        [sys.executable, str(script), "--apply"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert out0.stdout.strip() == "v1.0.0"
+
+    # Mentioning "BREAKING CHANGE" in body prose (not footer) is a patch bump
+    (tmp_path / "README.md").write_text("v2\n", encoding="utf-8")
+    _git("add", "README.md")
+    _git(
+        "commit",
+        "-m",
+        "fix: clarify docs",
+        "-m",
+        "Note: this is not a BREAKING CHANGE in the API.",
+    )
+    out_prose = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert out_prose.stdout.strip() == "v1.0.1"
+
+    # Real footer "BREAKING CHANGE: ..." triggers major bump
+    (tmp_path / "README.md").write_text("v3\n", encoding="utf-8")
+    _git("add", "README.md")
+    _git(
+        "commit",
+        "-m",
+        "refactor: drop old endpoint",
+        "-m",
+        "BREAKING CHANGE: removed /v1 endpoint",
+    )
+    out_major = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert out_major.stdout.strip() == "v2.0.0"
+
+
+def test_scaffold_second_run_returns_empty_written_list(tmp_path: Path) -> None:
+    """Second scaffold with force=False must not report unchanged .gitignore."""
+    first = scaffold_gitops_repo(tmp_path, provider="github")
+    assert first
+    second = scaffold_gitops_repo(tmp_path, provider="github", force=False)
+    assert second == []
+
+
+def test_promote_script_uses_explicit_refspecs_and_gitlab_guards(
+    tmp_path: Path,
+) -> None:
+    """scripts/promote.sh uses explicit fetch refspecs and glab --yes/idempotency."""
+    scaffold_gitops_repo(tmp_path, provider="gitlab", model="branches")
+    raw = (tmp_path / "scripts" / "promote.sh").read_text(encoding="utf-8")
+    assert (
+        "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}"
+        in raw
+    )
+    assert "git fetch origin --" in raw
+    assert "glab mr list" in raw
+    assert "glab mr create --yes" in raw
+    assert "git remote get-url origin" in raw

@@ -33,7 +33,7 @@ This creates:
 │   ├── dev.yml                             # Unprotected dev target
 │   ├── qa.yml                              # protected: true
 │   ├── prod.yml                            # protected: true
-│   └── ws-<branch-slug>.local.yml          # Gitignored branch-scoped workspace profile
+│   └── ws-<branch-slug>.local.yml          # Gitignored branch-scoped workspace target
 ├── envs/
 │   ├── env-dev.example.json                # Committed schema template
 │   ├── env-qa.example.json
@@ -79,7 +79,7 @@ Add these under **Settings → Secrets and variables → Actions** (and also und
 
 ## 2. Zero-Stash Developer Loop (`--target` & `workspace`)
 
-Instead of editing tracked `app.json` or `gecx-config.json` to point at a personal sandbox or experiment with a new model, create a gitignored local profile or spin up an ephemeral branch workspace:
+Instead of editing tracked `app.json` or `gecx-config.json` to point at a personal sandbox or experiment with a new model, create a gitignored local target or spin up an ephemeral branch workspace:
 
 ```bash
 git checkout -b feat/billing-handoff
@@ -110,13 +110,13 @@ cxas workspace down --yes
 
 | Action | Command | What It Changes |
 |--------|---------|-----------------|
-| **Push draft + version** | `cxas push --target prod --with-lock --create-version --version-name v1.2.0 --fail-if-version-exists --on-console-diff=fail` | Updates CES draft atomically (unlock → push → re-lock), records `cxas.last_push`, and creates immutable version `v1.2.0`. |
-| **Promote traffic** | `cxas deployments promote --target prod --version v1.2.0` | Resolves `v1.2.0` and flips `Deployment.app_version` to serve live traffic. |
+| **Push draft + version** | `cxas push --target prod --allow-protected --with-lock --create-version --version-name v1.2.0 --fail-if-version-exists --on-console-diff=fail` | Updates CES draft atomically (unlock → push → re-lock), records `cxas.last_push`, and creates immutable version `v1.2.0`. |
+| **Promote traffic** | `cxas deployments promote --target prod --allow-protected --version v1.2.0` | Resolves `v1.2.0` and flips `Deployment.app_version` to serve live traffic. |
 | **Instant rollback** | `cxas rollback --target prod --deployment primary --version v1.1.0 --allow-protected` | Flips `Deployment.app_version` back to `v1.1.0` and warns if other deployments still point to the broken version. |
 
 ### Guardrail Guarantees
 
-- **`protected: true`:** Local mutations (`push`, `delete`, `deployments promote`, `rollback`) refuse to run against `qa`/`prod` unless `--allow-protected` or `CI=true` is set.
+- **`protected: true`:** Mutations (`push`, `delete`, `deployments promote`, `rollback`) refuse to run against `qa`/`prod` unless `--allow-protected` or `CXAS_ALLOW_PROTECTED=1` is set (bare `CI=true` does not bypass `protected: true`).
 - **Native locks (`cxas app-lock` / `--with-lock`):** Foreign edit locks are never overridden by `--force`; `--with-lock` guarantees re-locking in `finally` even if a push fails mid-flight.
 - **Stateless drift gate (`--on-console-diff=fail`):** Compares live CES changelogs against `cxas.last_push` stored in `App.metadata` (ignoring lock/metadata bookkeeping) so stateless CI runners detect out-of-band Console tweaks with zero local state files.
 
@@ -141,7 +141,7 @@ Reference layouts:
 ```yaml
 stages: [validate, test, release]
 
-lint_and_profiles:
+lint_and_targets:
   stage: validate
   image: python:3.11-slim
   script:
@@ -173,8 +173,8 @@ release_tag:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
   script:
     - pip install -r requirements-ci.txt
-    - cxas push --target prod --with-lock --create-version --version-name "$CI_COMMIT_TAG" --fail-if-version-exists --on-console-diff=fail
-    - cxas deployments promote --target prod --version "$CI_COMMIT_TAG"
+    - cxas push --target prod --allow-protected --with-lock --create-version --version-name "$CI_COMMIT_TAG" --fail-if-version-exists --on-console-diff=fail
+    - cxas deployments promote --target prod --allow-protected --version "$CI_COMMIT_TAG"
 ```
 
 ### GCP Secure Source Manager / Cloud Build (`cloudbuild.yaml`)
@@ -183,6 +183,9 @@ release_tag:
 steps:
   - name: python:3.11-slim
     entrypoint: bash
+    env:
+      - TARGET_ENV=${_TARGET_ENV}
+      - RELEASE_TAG=$TAG_NAME
     args:
       - -euo
       - pipefail
@@ -192,15 +195,17 @@ steps:
         cxas target validate --all
         cxas lint --app-dir src/agent
         cxas push \
-          --target "${_TARGET_ENV}" \
+          --target "$$TARGET_ENV" \
+          --allow-protected \
           --with-lock \
           --create-version \
-          --version-name "${TAG_NAME}" \
+          --version-name "$$RELEASE_TAG" \
           --fail-if-version-exists \
           --on-console-diff=fail
         cxas deployments promote \
-          --target "${_TARGET_ENV}" \
-          --version "${TAG_NAME}"
+          --target "$$TARGET_ENV" \
+          --allow-protected \
+          --version "$$RELEASE_TAG"
 substitutions:
   _TARGET_ENV: prod
 ```

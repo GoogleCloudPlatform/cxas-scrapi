@@ -1048,6 +1048,11 @@ class AgentContractDoc(Rule):
         for agent_dir in sorted(agents_dir.iterdir()):
             if not agent_dir.is_dir() or agent_dir.name.startswith("."):
                 continue
+            if (
+                context.limit_agents is not None
+                and agent_dir.name not in context.limit_agents
+            ):
+                continue
             if _is_root_agent_dir(agent_dir, root_identifiers):
                 continue
 

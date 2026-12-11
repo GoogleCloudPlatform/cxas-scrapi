@@ -1933,7 +1933,10 @@ def app_lint(args: argparse.Namespace) -> None:
     requested_dir = Path(getattr(args, "app_dir", ".")).resolve()
     project_root = requested_dir
     found_ancestor_config = False
-    if not (requested_dir / "cxaslint.yaml").exists():
+    if (
+        not (requested_dir / "cxaslint.yaml").exists()
+        and not (requested_dir / ".git").exists()
+    ):
         for ancestor in requested_dir.parents:
             if (ancestor / "cxaslint.yaml").exists():
                 project_root = ancestor

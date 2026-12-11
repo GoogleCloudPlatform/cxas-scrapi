@@ -768,3 +768,55 @@ def test_llm_lint_inferred_agent_dir_prints_resolved_path_not_none(
     err = capsys.readouterr().err
     assert str(agent_dir) in err
     assert "'None'" not in err
+
+
+@mock.patch("cxas_scrapi.cli.llm_lint.GeminiGenerate", autospec=True)
+def test_llm_lint_app_dir_continues_past_empty_instruction_and_handles_single_output_dir(
+    mock_gemini_cls: typing.Any, tmp_path: typing.Any
+) -> None:
+    """Empty instruction.txt in one sub-agent does not abort sweep; single sub-agent honors --output dir."""
+    app_dir = tmp_path / "app"
+    sub_a = app_dir / "agents" / "agent_a"
+    sub_b = app_dir / "agents" / "agent_b"
+    sub_a.mkdir(parents=True)
+    sub_b.mkdir(parents=True)
+    (sub_a / "instruction.txt").write_text("   \n", encoding="utf-8")
+    (sub_b / "instruction.txt").write_text(
+        "Real instructions for B.", encoding="utf-8"
+    )
+    mock_gemini_cls.return_value.generate.return_value = "## OK"
+
+    llm_lint(
+        argparse.Namespace(
+            agent_dir=None,
+            app_dir=str(app_dir),
+            project_id="test-proj",
+            location="us-central1",
+            model="gemini-2.5-flash",
+            output=None,
+            target=None,
+        )
+    )
+    assert mock_gemini_cls.return_value.generate.call_count == 1
+    assert (sub_b / "llm_lint_report.md").is_file()
+
+    # Single sub-agent with --app-dir and --output directory must not raise IsADirectoryError
+    single_app = tmp_path / "single_app"
+    only_sub = single_app / "agents" / "solo"
+    only_sub.mkdir(parents=True)
+    (only_sub / "instruction.txt").write_text("Solo agent.", encoding="utf-8")
+    out_dir = tmp_path / "reports"
+    out_dir.mkdir()
+
+    llm_lint(
+        argparse.Namespace(
+            agent_dir=None,
+            app_dir=str(single_app),
+            project_id="test-proj",
+            location="us-central1",
+            model="gemini-2.5-flash",
+            output=str(out_dir),
+            target=None,
+        )
+    )
+    assert (out_dir / "solo" / "llm_lint_report.md").is_file()

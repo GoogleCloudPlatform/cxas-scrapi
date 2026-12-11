@@ -324,6 +324,7 @@ class LintContext:
     require_agent_contracts: bool = False
     contracts_dir: str = "docs/contracts"
     allowed_variable_prefixes: list[str] = field(default_factory=list)
+    limit_agents: set[str] | None = None
 
     @property
     def all_known_tools(self) -> set:
@@ -467,7 +468,11 @@ class LintConfig:
             if data.get("contracts_dir"):
                 config.contracts_dir = str(data["contracts_dir"])
             raw_prefixes = data.get("allowed_variable_prefixes") or []
-            if isinstance(raw_prefixes, list):
+            if isinstance(raw_prefixes, str):
+                cleaned = raw_prefixes.strip()
+                if cleaned:
+                    config.allowed_variable_prefixes = [cleaned]
+            elif isinstance(raw_prefixes, list):
                 config.allowed_variable_prefixes = [
                     str(p) for p in raw_prefixes if p
                 ]
@@ -937,6 +942,11 @@ def build_context(
         require_agent_contracts=config.require_agent_contracts,
         contracts_dir=config.contracts_dir,
         allowed_variable_prefixes=list(config.allowed_variable_prefixes),
+        limit_agents=(
+            set(discovery.limit_agents)
+            if discovery.limit_agents is not None
+            else None
+        ),
     )
 
 

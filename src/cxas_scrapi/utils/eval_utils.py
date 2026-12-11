@@ -18,7 +18,6 @@
 
 import contextlib
 import enum
-import glob
 import json
 import logging
 import os
@@ -537,11 +536,12 @@ class EvalUtils(Evaluations):
 
         if isinstance(source, str):
             if os.path.isdir(source):
-                yaml_files = sorted(
-                    glob.glob(os.path.join(source, "*.yaml"))
-                    + glob.glob(os.path.join(source, "*.yml"))
-                    + glob.glob(os.path.join(source, "*.json"))
-                )
+                yaml_files: list[str] = []
+                for walk_root, _, walk_files in os.walk(source):
+                    for fname in walk_files:
+                        if fname.endswith((".yaml", ".yml", ".json")):
+                            yaml_files.append(os.path.join(walk_root, fname))
+                yaml_files.sort()
                 for fpath in yaml_files:
                     with open(fpath, encoding="utf-8") as f:
                         content = (

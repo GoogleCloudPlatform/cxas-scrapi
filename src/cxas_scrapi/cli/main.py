@@ -233,27 +233,32 @@ def push_eval(args: argparse.Namespace) -> None:
         target = args.file
         evals = []
         if os.path.isdir(target):
-            # Check if directory contains milestone eval YAML files
-            has_milestone = False
+            # Partition directory YAML files into milestone vs golden evals so
+            # nested evals/contracts/*.yaml AND co-located golden evals both sync.
+            milestone_files: list[str] = []
+            golden_files: list[str] = []
             for root, _, files in os.walk(target):
-                for fname in files:
+                for fname in sorted(files):
                     if fname.endswith((".yaml", ".yml")):
                         fpath = os.path.join(root, fname)
+                        is_milestone = False
                         try:
                             with open(fpath, encoding="utf-8") as f:
                                 if EvalUtils.is_milestone_eval_data(
                                     yaml.safe_load(f)
                                 ):
-                                    has_milestone = True
-                                    break
+                                    is_milestone = True
                         except Exception:
                             pass
-                if has_milestone:
-                    break
+                        if is_milestone:
+                            milestone_files.append(fpath)
+                        else:
+                            golden_files.append(fpath)
 
-            if has_milestone:
+            if milestone_files:
                 print(
-                    "Detected directory. Importing Milestone evaluations via REST..."
+                    "Detected Milestone evaluation(s) in directory. "
+                    "Importing via REST..."
                 )
                 eval_utils.push_milestone_evals_from_yaml(
                     source=target,
@@ -261,15 +266,13 @@ def push_eval(args: argparse.Namespace) -> None:
                     conflict_strategy="OVERWRITE",
                 )
                 print("Milestone evaluations pushed successfully.")
-                return
+                if not golden_files:
+                    return
 
-            for root, _, files in os.walk(target):
-                for fname in sorted(files):
-                    if fname.endswith((".yaml", ".yml")):
-                        fpath = os.path.join(root, fname)
-                        evals.extend(
-                            eval_utils.load_golden_evals_from_yaml(fpath)
-                        )
+            for fpath in golden_files:
+                evals.extend(eval_utils.load_golden_evals_from_yaml(fpath))
+            if not evals and milestone_files:
+                return
         else:
             with open(args.file, encoding="utf-8") as f:
                 raw_data = yaml.safe_load(f)
@@ -1286,7 +1289,7 @@ def test_single_callback(args: argparse.Namespace) -> None:
 def _resolve_impact_eval_display_names(
     impact_json_path: str,
 ) -> set[str] | None:
-    """Parse ``cxas impact --json`` output into affected eval display names.
+    """Parse an impact manifest JSON into affected eval display names.
 
     Returns ``None`` to signal full-suite fallback when the file is missing,
     ``full_suite`` / ``shared_files_changed`` is true, or no eval names can be
@@ -1334,12 +1337,20 @@ def _resolve_impact_eval_display_names(
             if isinstance(items, list):
                 for item in items:
                     if isinstance(item, dict):
-                        dname = item.get("display_name") or item.get(
-                            "displayName"
+                        dname = (
+                            item.get("display_name")
+                            or item.get("displayName")
+                            or item.get("conversation")
+                            or item.get("name")
                         )
                         if isinstance(dname, str) and dname:
                             names.add(dname)
-        top_name = doc.get("display_name") or doc.get("displayName")
+        top_name = (
+            doc.get("display_name")
+            or doc.get("displayName")
+            or doc.get("conversation")
+            or doc.get("name")
+        )
         if isinstance(top_name, str) and top_name:
             names.add(top_name)
     return names or None
@@ -1418,6 +1429,31 @@ def ci_test(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
+    # Validate ci-test flags early before pushing any app
+    raw_runs = getattr(args, "runs", 1)
+    runs = int(raw_runs if raw_runs is not None else 1)
+    if runs <= 0:
+        print("Error: --runs must be >= 1.", file=sys.stderr)
+        sys.exit(1)
+
+    if getattr(args, "snapshot_label", None) and not getattr(
+        args, "snapshot", False
+    ):
+        from cxas_scrapi.collab.snapshot_testing import (
+            LABEL_WITHOUT_SNAPSHOT_ERROR,
+        )
+
+        print(f"Error: {LABEL_WITHOUT_SNAPSHOT_ERROR}", file=sys.stderr)
+        sys.exit(1)
+
+    evals_dir = getattr(args, "evals_dir", None)
+    if evals_dir and not os.path.exists(evals_dir):
+        print(
+            f"Error: Evaluations path '{evals_dir}' does not exist.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     # Pre-flight structural lint gate when --lint is set
     if getattr(args, "lint", False):
         print(f"\n--- Running Pre-flight Lint on {args.app_dir} ---")
@@ -1478,9 +1514,9 @@ def ci_test(args: argparse.Namespace) -> None:
     subproc_env = os.environ.copy()
     subproc_env.pop(ENV_TARGET_VAR, None)
 
+    snap_ctx = None
     try:
         # Optional: sync external evals/ (including evals/contracts/) before running
-        evals_dir = getattr(args, "evals_dir", None)
         if evals_dir and os.path.exists(evals_dir):
             if os.path.isfile(evals_dir) or _has_yaml_files(evals_dir):
                 print(
@@ -1503,8 +1539,8 @@ def ci_test(args: argparse.Namespace) -> None:
                 )
 
         # Optional: freeze snapshot once before running evals
-        snap_ctx = None
-        if getattr(args, "snapshot", False):
+        use_snapshot = bool(getattr(args, "snapshot", False))
+        if use_snapshot:
             from cxas_scrapi.collab.snapshot_testing import begin_run
 
             snap_ctx = begin_run(
@@ -1579,110 +1615,101 @@ def ci_test(args: argparse.Namespace) -> None:
                     evals_map.get("goldens", {}).values()
                 ) + list(evals_map.get("scenarios", {}).values())
 
+        min_pass_rate = getattr(args, "min_pass_rate", None)
+        min_run_passes = getattr(args, "min_run_passes", None)
+
         if not all_eval_ids:
-            print("No evaluations found in the temp app. Skipping run_eval.")
-        else:
-            runs = int(getattr(args, "runs", 1) or 1)
-            min_pass_rate = getattr(args, "min_pass_rate", None)
-            min_run_passes = getattr(args, "min_run_passes", None)
-
             if (
-                runs > 1
-                or min_pass_rate is not None
+                min_pass_rate is not None
                 or min_run_passes is not None
+                or tag_filters
             ):
-                from cxas_scrapi.collab.snapshot_testing import (
-                    pinned_app_version,
-                    report_finish,
+                print(
+                    "Error: No evaluations matched to gate "
+                    "(failing closed because --min-pass-rate, --min-run-passes, "
+                    "or --tags was specified).",
+                    file=sys.stderr,
                 )
-                from cxas_scrapi.utils.reporting import (
-                    load_golden_results,
-                    summarize_and_gate_evals,
+                sys.exit(1)
+            print("No evaluations found in the temp app. Skipping run_eval.")
+        elif (
+            runs > 1
+            or min_pass_rate is not None
+            or min_run_passes is not None
+            or use_snapshot
+        ):
+            from cxas_scrapi.collab.snapshot_testing import (
+                pinned_app_version,
+            )
+            from cxas_scrapi.utils.reporting import (
+                load_golden_results,
+                summarize_and_gate_evals,
+            )
+
+            pinned = snap_ctx.pinned_version if snap_ctx else None
+            run_ids: list[str] = []
+            with pinned_app_version(pinned):
+                for run_idx in range(runs):
+                    op = evals_client.run_evaluation(
+                        evaluations=all_eval_ids,
+                        app_name=temp_app_name,
+                        modality=resolved_modality or "text",
+                    )
+                    print(
+                        f"Batch evaluation run {run_idx + 1}/{runs} triggered."
+                    )
+                    if op is not None:
+                        res_op = op.result(timeout=600)
+                        run_name = getattr(
+                            res_op, "evaluation_run", ""
+                        ) or getattr(
+                            getattr(op, "metadata", None),
+                            "evaluation_run",
+                            "",
+                        )
+                        if run_name:
+                            run_ids.append(run_name)
+
+            golden_results = load_golden_results(
+                run_ids,
+                temp_app_name,
+                min_run_passes=min_run_passes or 1,
+            )
+            gate_summary = summarize_and_gate_evals(
+                golden_results=golden_results,
+                min_run_passes=min_run_passes or 1,
+                min_pass_rate=min_pass_rate,
+            )
+            passed = (
+                gate_summary["gate_passed"]
+                if min_pass_rate is not None
+                else (
+                    gate_summary["passed_cases"] == gate_summary["total_cases"]
+                    and gate_summary["total_cases"] > 0
                 )
-
-                pinned = snap_ctx.pinned_version if snap_ctx else None
-                run_ids: list[str] = []
-                with pinned_app_version(pinned):
-                    for run_idx in range(runs):
-                        op = evals_client.run_evaluation(
-                            evaluations=all_eval_ids,
-                            app_name=temp_app_name,
-                            modality=resolved_modality or "text",
-                        )
-                        print(
-                            f"Batch evaluation run {run_idx + 1}/{runs} "
-                            "triggered."
-                        )
-                        if op is not None:
-                            res_op = op.result(timeout=600)
-                            run_name = getattr(
-                                res_op, "evaluation_run", ""
-                            ) or getattr(
-                                getattr(op, "metadata", None),
-                                "evaluation_run",
-                                "",
-                            )
-                            if run_name:
-                                run_ids.append(run_name)
-
-                if snap_ctx is not None:
-                    with contextlib.suppress(Exception):
-                        report_finish(snap_ctx)
-
-                golden_results = load_golden_results(
-                    run_ids,
+            )
+            if not passed:
+                print("\nFINAL RESULT: FAIL (ci-test batch gate failed)")
+                sys.exit(1)
+        else:
+            for eval_id in all_eval_ids:
+                cmd = [
+                    cxas_bin,
+                    "run",
+                    "--app-name",
                     temp_app_name,
-                    min_run_passes=min_run_passes or 1,
-                )
-                gate_summary = summarize_and_gate_evals(
-                    golden_results=golden_results,
-                    min_run_passes=min_run_passes or 1,
-                    min_pass_rate=min_pass_rate,
-                )
-                passed = (
-                    gate_summary["gate_passed"]
-                    if min_pass_rate is not None
-                    else (
-                        gate_summary["passed_cases"]
-                        == gate_summary["total_cases"]
-                        and gate_summary["total_cases"] > 0
-                    )
-                )
-                if not passed:
-                    print("\nFINAL RESULT: FAIL (ci-test batch gate failed)")
+                    "--evaluation-id",
+                    eval_id,
+                    "--wait",
+                    "--filter-auto-metrics",
+                ]
+                if resolved_modality:
+                    cmd.extend(["--modality", resolved_modality])
+                print(f"Executing: {' '.join(cmd)}")
+                res = subprocess.run(cmd, check=False, env=subproc_env)
+                if res.returncode != 0:
+                    print(f"Evaluation '{eval_id}' failed.")
                     sys.exit(1)
-            else:
-                for eval_id in all_eval_ids:
-                    cmd = [
-                        cxas_bin,
-                        "run",
-                        "--app-name",
-                        temp_app_name,
-                        "--evaluation-id",
-                        eval_id,
-                        "--wait",
-                        "--filter-auto-metrics",
-                    ]
-                    if getattr(args, "snapshot", False):
-                        cmd.append("--snapshot")
-                        if getattr(args, "snapshot_label", None):
-                            cmd.extend(
-                                ["--snapshot-label", args.snapshot_label]
-                            )
-                    if resolved_modality:
-                        cmd.extend(["--modality", resolved_modality])
-                    print(f"Executing: {' '.join(cmd)}")
-                    res = subprocess.run(cmd, check=False, env=subproc_env)
-                    if res.returncode != 0:
-                        print(f"Evaluation '{eval_id}' failed.")
-                        sys.exit(1)
-                if snap_ctx is not None:
-                    from cxas_scrapi.collab.snapshot_testing import (
-                        report_finish,
-                    )
-
-                    with contextlib.suppress(Exception):
-                        report_finish(snap_ctx)
 
         print(
             "\nCI Test Lifecycle Completed Successfully! "
@@ -1692,6 +1719,12 @@ def ci_test(args: argparse.Namespace) -> None:
     except Exception as e:
         print(f"Failed to execute CI Tests: {e}")
         sys.exit(1)
+    finally:
+        if snap_ctx is not None:
+            from cxas_scrapi.collab.snapshot_testing import report_finish
+
+            with contextlib.suppress(Exception):
+                report_finish(snap_ctx)
 
 
 def local_test(args: argparse.Namespace) -> None:
@@ -3589,8 +3622,9 @@ def get_parser() -> argparse.ArgumentParser:
         "--evals-from-impact",
         default=None,
         help=(
-            "Optional path to `cxas impact --json` output to run only "
-            "affected evaluations (falls back to full suite on shared edits)."
+            "Optional path to a JSON impact manifest "
+            "({'affected_evaluations': [...]}) to run only affected "
+            "evaluations (falls back to full suite on shared edits)."
         ),
     )
     parser_ci_test.add_argument(
