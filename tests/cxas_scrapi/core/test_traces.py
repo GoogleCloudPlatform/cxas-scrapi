@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import concurrent.futures
 import datetime
 import json
 import os
@@ -2064,3 +2065,128 @@ def test_measure_audio_checks_optional_deps_before_listing_gcs(
         traces_obj.measure_audio("c1")
 
     traces_obj.list_audio_files.assert_not_called()
+
+
+def test_traces_reuses_gcs_gemini_and_shared_audio_executor(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    gcs_ctor = MagicMock(side_effect=lambda **_kw: MagicMock())
+    monkeypatch.setattr(traces_mod, "GCSUtils", gcs_ctor)
+    first_gcs = traces_obj._get_gcs_utils()
+    second_gcs = traces_obj._get_gcs_utils()
+    assert first_gcs is second_gcs
+    assert gcs_ctor.call_count == 1
+
+    monkeypatch.setattr(
+        traces_mod.genai.types.Part, "from_uri", lambda **kw: kw["file_uri"]
+    )
+    fake_gem = MagicMock()
+    fake_gem.generate_with_parts.return_value = "PASS — ok"
+    gem_ctor = MagicMock(return_value=fake_gem)
+    monkeypatch.setattr(traces_mod, "GeminiGenerate", gem_ctor)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as shared_pool:
+        traces_obj._audio_executor = shared_pool
+        with patch.object(
+            shared_pool, "submit", wraps=shared_pool.submit
+        ) as spy_submit:
+            traces_obj.analyze_audio(
+                "c1",
+                metrics=["agent_voice_consistency", "no_long_pauses"],
+                model_name="gemini-3.5-flash-lite",
+                audio_files=[
+                    "gs://b/p/c1/agent-turn-1.wav",
+                    "gs://b/p/c1/full-session.wav",
+                ],
+            )
+            traces_obj.analyze_audio(
+                "c2",
+                metrics=["agent_voice_consistency", "no_long_pauses"],
+                model_name="gemini-3.5-flash-lite",
+                audio_files=[
+                    "gs://b/p/c2/agent-turn-1.wav",
+                    "gs://b/p/c2/full-session.wav",
+                ],
+            )
+    assert gem_ctor.call_count == 1
+    assert spy_submit.call_count == 4
+
+
+def test_remote_audio_buckets_transient_error_not_cached(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    app_resp = SimpleNamespace(
+        logging_settings=SimpleNamespace(
+            audio_recording_config=SimpleNamespace(gcs_bucket="gs://live-b"),
+            evaluation_audio_recording_config=SimpleNamespace(
+                gcs_bucket="gs://eval-b"
+            ),
+        )
+    )
+    fake_apps = MagicMock()
+    fake_apps.get_app.side_effect = [TimeoutError("transient"), app_resp]
+    monkeypatch.setattr(traces_mod, "Apps", MagicMock(return_value=fake_apps))
+
+    assert traces_obj._get_remote_audio_buckets() == (None, None)
+    assert traces_obj._remote_audio_buckets_cache is None
+
+    assert traces_obj._get_remote_audio_buckets() == (
+        "gs://live-b",
+        "gs://eval-b",
+    )
+    assert traces_obj._get_remote_audio_buckets() == (
+        "gs://live-b",
+        "gs://eval-b",
+    )
+    assert fake_apps.get_app.call_count == 2
+
+
+def test_traces_analyze_audio_falls_back_when_shared_executor_is_shutdown(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    monkeypatch.setattr(
+        traces_mod.genai.types.Part, "from_uri", lambda **kw: kw["file_uri"]
+    )
+    fake_gem = MagicMock()
+    fake_gem.generate_with_parts.return_value = "PASS — ok"
+    monkeypatch.setattr(
+        traces_mod, "GeminiGenerate", MagicMock(return_value=fake_gem)
+    )
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    pool.shutdown(wait=True)
+    traces_obj._audio_executor = pool
+
+    out = traces_obj.analyze_audio(
+        "c1",
+        metrics=["agent_voice_consistency", "no_long_pauses"],
+        model_name="gemini-3.5-flash-lite",
+        audio_files=[
+            "gs://b/p/c1/agent-turn-1.wav",
+            "gs://b/p/c1/full-session.wav",
+        ],
+    )
+    assert out["agent_voice_consistency"]["result"] == "PASS"
+    assert out["no_long_pauses"]["result"] == "PASS"
+
+
+def test_traces_cache_invalidates_on_creds_change(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    gcs_ctor = MagicMock(side_effect=lambda **_kw: MagicMock())
+    gem_ctor = MagicMock(side_effect=lambda **_kw: MagicMock())
+    monkeypatch.setattr(traces_mod, "GCSUtils", gcs_ctor)
+    monkeypatch.setattr(traces_mod, "GeminiGenerate", gem_ctor)
+
+    traces_obj.creds = object()
+    g1 = traces_obj._get_gcs_utils()
+    m1 = traces_obj._get_gemini_client("gemini-3.5-flash-lite")
+
+    traces_obj.creds = object()
+    g2 = traces_obj._get_gcs_utils()
+    m2 = traces_obj._get_gemini_client("gemini-3.5-flash-lite")
+
+    assert g1 is not g2
+    assert m1 is not m2
+    assert gcs_ctor.call_count == 2
+    assert gem_ctor.call_count == 2
