@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+import binascii
 import json
 import logging
 import math
@@ -19,6 +21,7 @@ import mimetypes
 import os
 import queue
 import re
+import ssl
 import sys
 import threading
 import time
@@ -131,6 +134,8 @@ _BIDI_TRACE_RE = re.compile(
 
 # Maximum timeout per WebSocket turn run
 _BIDI_RUN_TIMEOUT_S = 120
+
+_PURE_AUDIO_OUTPUT_KEYS = frozenset({"audio", "turnIndex", "turn_index"})
 
 
 @dataclass
@@ -641,6 +646,23 @@ class BidiSessionHandler:
         )
 
     _static_silence_100ms_json: str | None = None
+    _ws_ssl_contexts: typing.ClassVar[
+        dict[tuple[str, str | None], ssl.SSLContext]
+    ] = {}
+    _ws_ssl_context_lock: typing.ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def _get_ws_ssl_context(cls) -> ssl.SSLContext:
+        ca_certs = certifi.where()
+        key = (ca_certs, os.environ.get("SSLKEYLOGFILE"))
+        ctx = cls._ws_ssl_contexts.get(key)
+        if ctx is None:
+            with cls._ws_ssl_context_lock:
+                ctx = cls._ws_ssl_contexts.get(key)
+                if ctx is None:
+                    ctx = ssl.create_default_context(cafile=ca_certs)
+                    cls._ws_ssl_contexts[key] = ctx
+        return ctx
 
     @classmethod
     def _get_static_silence_100ms_json(cls) -> str:
@@ -816,7 +838,9 @@ class BidiSessionHandler:
                         and self.ws_app.sock.connected
                     ):
                         self.ws_app.send(query_json)
-                if "variables" in input_item:
+                if "variables" in input_item and not input_item.get(
+                    "will_continue"
+                ):
                     time.sleep(0.5)
             except Exception as e:
                 logging.debug(
@@ -1311,12 +1335,114 @@ class BidiSessionHandler:
             else:
                 time.sleep(0.1)
 
-    def _on_message(self, ws: typing.Any, message: typing.Any) -> None:
-        logging.debug("===============")
-        logging.debug("Received message: %s...", message[:100])
+    def _try_handle_pure_audio_output(self, raw_output: dict[str, Any]) -> bool:
+        audio_b64 = raw_output.get("audio")
+        if (
+            not isinstance(audio_b64, str)
+            or not audio_b64
+            or not (raw_output.keys() <= _PURE_AUDIO_OUTPUT_KEYS)
+            or ("turnIndex" in raw_output and "turn_index" in raw_output)
+        ):
+            return False
+
+        raw_turn_idx = raw_output.get(
+            "turnIndex", raw_output.get("turn_index", 0)
+        )
+        if not isinstance(raw_turn_idx, int) or isinstance(raw_turn_idx, bool):
+            return False
+        turn_idx = raw_turn_idx
+
         try:
-            response_pb = types.BidiSessionServerMessage()._pb
+            raw_audio = base64.b64decode(audio_b64, validate=True)
+        except binascii.Error:
+            return False
+        if not raw_audio:
+            return False
+
+        audio_rms: float | None = None
+        if self.interactive or self._barge_in_pair_active:
+            speech_active = (
+                self.agent_turn_manager.has_received_audio()
+                and not self.agent_turn_manager.turn_completed_flag
+            )
+            if not speech_active:
+                audio_rms = self.agent_turn_manager._calculate_rms(raw_audio)
+                if audio_rms < VAD_RMS_THRESHOLD:
+                    logging.debug(
+                        "Ignoring empty/silent server response packet."
+                    )
+                    return True
+
+        self.max_server_turn_idx = max(self.max_server_turn_idx, turn_idx)
+
+        if (
+            self._barge_in_pair_active
+            and self._turn_n_server_idx is None
+            and turn_idx >= (self.agent_turn_manager.current_turn_index or 1)
+        ):
+            self._turn_n_server_idx = turn_idx
+
+        if (
+            self._barge_in_pair_active
+            and self._turn_n_server_idx is not None
+            and turn_idx > self._turn_n_server_idx
+        ):
+            session_output = types.SessionOutput(
+                turn_index=turn_idx, audio=raw_audio
+            )
+            with self._barge_in_lock:
+                self.outputs.append(session_output)
+                self.next_turn_outputs.append(session_output)
+                with self.audio_lock:
+                    next_idx = self.current_agent_turn_idx + 1
+                    if next_idx not in self.turn_audio_buffers:
+                        self.turn_audio_buffers[next_idx] = bytearray()
+                    self.turn_audio_buffers[next_idx].extend(raw_audio)
+                if self._barge_in_phase == "turn_n1":
+                    self.agent_turn_manager.add_audio(raw_audio)
+            return True
+
+        if self.interactive and not self.agent_turn_manager.update_turn_index(
+            turn_idx
+        ):
+            return True
+
+        if self.interactive:
+            self.agent_turn_manager.is_welcome_turn = turn_idx <= 1
+
+        session_output = types.SessionOutput(
+            turn_index=turn_idx, audio=raw_audio
+        )
+        self.outputs.append(session_output)
+        self.current_turn_outputs.append(session_output)
+
+        self.agent_turn_manager.add_audio(raw_audio, rms=audio_rms)
+        with self.audio_lock:
+            if self.current_agent_turn_idx not in self.turn_audio_buffers:
+                self.turn_audio_buffers[self.current_agent_turn_idx] = (
+                    bytearray()
+                )
+            self.turn_audio_buffers[self.current_agent_turn_idx].extend(
+                raw_audio
+            )
+        return True
+
+    def _on_message(self, ws: typing.Any, message: typing.Any) -> None:
+        if logging.getLogger().isEnabledFor(logging.DEBUG):
+            logging.debug("===============")
+            logging.debug("Received message: %s...", message[:100])
+        try:
             message_dict = json.loads(message)
+            if isinstance(message_dict, dict) and len(message_dict) == 1:
+                raw_output = message_dict.get(
+                    "sessionOutput"
+                ) or message_dict.get("session_output")
+                if isinstance(
+                    raw_output, dict
+                ) and self._try_handle_pure_audio_output(raw_output):
+                    return
+
+            response_pb = types.BidiSessionServerMessage()._pb
             if self.interactive:
                 output = message_dict.get("sessionOutput") or message_dict.get(
                     "session_output"
@@ -1815,7 +1941,10 @@ class BidiSessionHandler:
 
         wst = threading.Thread(
             target=self.ws_app.run_forever,
-            kwargs={"sslopt": {"ca_certs": certifi.where()}},
+            kwargs={
+                "sslopt": {"context": self._get_ws_ssl_context()},
+                "skip_utf8_validation": True,
+            },
         )
         wst.daemon = True
         wst.start()

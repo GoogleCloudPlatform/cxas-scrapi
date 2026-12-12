@@ -15,6 +15,7 @@
 
 """Unit tests for the eval conversation utility."""
 
+import concurrent.futures
 import io
 import json
 import typing
@@ -5391,7 +5392,7 @@ def test_evaluate_audio_analysis_ignores_incomplete_user_only_gcs_cache(
             real_traces,
             "measure_audio",
             return_value={"error": "no audio"},
-        ),
+        ) as mock_measure,
     ):
         evals._evaluate_audio_analysis(
             eval_conv=conv,
@@ -5404,6 +5405,7 @@ def test_evaluate_audio_analysis_ignores_incomplete_user_only_gcs_cache(
         )
 
     assert "audio_files" not in mock_analyze.call_args.kwargs
+    assert "audio_files" not in mock_measure.call_args.kwargs
 
 
 def test_simulate_conversation_closes_interactive_session_before_grading() -> (
@@ -5454,3 +5456,110 @@ def test_simulate_conversation_closes_interactive_session_before_grading() -> (
         "audio_analysis",
     ]
     mock_session.close.assert_called_once()
+
+
+def test_simulation_evals_reuses_thread_local_rest_history_and_traces() -> None:
+    evals = _naturalness_evals()
+    evals.creds = MagicMock()
+
+    with patch(
+        "cxas_scrapi.evals.simulation_evals.ConversationHistory",
+        side_effect=lambda **_kw: MagicMock(),
+    ) as mock_ch:
+        h1 = evals._get_rest_history()
+        h2 = evals._get_rest_history()
+    assert h1 is h2
+    assert mock_ch.call_count == 1
+
+    with patch(
+        "cxas_scrapi.evals.simulation_evals.Traces",
+        side_effect=lambda **_kw: MagicMock(),
+    ) as mock_tr:
+        t1 = evals._get_traces()
+        t2 = evals._get_traces()
+    assert t1 is t2
+    assert mock_tr.call_count == 1
+
+
+def test_run_simulations_manages_shared_audio_check_executor_lifecycle() -> (
+    None
+):
+    evals = _naturalness_evals()
+    evals.audio_analysis = True
+    seen_executors: list[typing.Any] = []
+
+    def _fake_aggregate(
+        *_a: typing.Any, **_kw: typing.Any
+    ) -> list[dict[str, typing.Any]]:
+        seen_executors.append(evals._audio_check_executor)
+        return []
+
+    with patch.object(
+        evals, "_aggregate_simulation_results", side_effect=_fake_aggregate
+    ):
+        evals.run_simulations(
+            test_cases=[{"name": "c1", "steps": [{"goal": "g"}]}],
+            runs=1,
+            parallel=2,
+            modality="audio",
+            audio_analysis=True,
+            infra_retries=0,
+        )
+
+    assert len(seen_executors) == 1
+    assert seen_executors[0] is not None
+    assert evals._audio_check_executor is None
+
+
+def test_evaluate_audio_analysis_binds_and_clears_executor_and_reuses_local_pool(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evals = _naturalness_evals(
+        audio_analysis_metrics=["agent_cutoff", "agent_voice_consistency"]
+    )
+    evals.genai_client = MagicMock()
+    evals.genai_client.generate_with_parts.return_value = "PASS — ok"
+    monkeypatch.setattr(traces_mod, "ConversationHistory", MagicMock())
+    real_traces = traces_mod.Traces(app_name=evals.app_name, creds=evals.creds)
+
+    wav_path = tmp_path / "turn_0_agent.wav"
+    wav_path.write_bytes(b"RIFF" + b"\x00" * 100)
+    conv = MagicMock()
+    conv.agent_audio_paths = {0: str(wav_path)}
+    conv._session_traces = real_traces
+
+    seen_during_analyze: list[typing.Any] = []
+
+    def _fake_analyze(*_a: typing.Any, **_kw: typing.Any) -> dict[str, str]:
+        seen_during_analyze.append(real_traces._audio_executor)
+        return {"error": "No audio files found."}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as shared_pool:
+        evals._audio_check_executor = shared_pool
+        with (
+            patch.object(
+                real_traces, "analyze_audio", side_effect=_fake_analyze
+            ),
+            patch.object(
+                real_traces,
+                "measure_audio",
+                return_value={"error": "no audio"},
+            ),
+            patch.object(
+                shared_pool, "submit", wraps=shared_pool.submit
+            ) as spy_submit,
+        ):
+            evals._evaluate_audio_analysis(
+                eval_conv=conv,
+                detailed_trace=[],
+                turn_traces=[],
+                eval_model="gemini-3.5-flash-lite",
+                console_logging=False,
+                session_id="sess-pool",
+                modality="audio",
+            )
+
+    assert seen_during_analyze == [shared_pool]
+    assert real_traces._audio_executor is None
+    assert spy_submit.call_count == 2

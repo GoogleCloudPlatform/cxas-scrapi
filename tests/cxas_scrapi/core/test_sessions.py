@@ -15,6 +15,7 @@
 import base64
 import json
 import queue
+import ssl
 import sys
 import threading
 import time
@@ -2670,3 +2671,211 @@ def test_stream_input_payload_sets_will_continue_on_variables() -> None:
         or '"willContinue":true' in first_sent
     )
     assert all(call.args != (0.5,) for call in mock_sleep.call_args_list)
+
+
+def test_bidi_handler_run_passes_skip_utf8_and_cached_ssl_context() -> None:
+    captured_kwargs: dict[str, typing.Any] = {}
+
+    def _fake_run_forever(**kwargs: typing.Any) -> None:
+        captured_kwargs.update(kwargs)
+
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+    )
+    mock_ws_app = MagicMock()
+    mock_ws_app.run_forever.side_effect = _fake_run_forever
+
+    with patch(
+        "cxas_scrapi.core.sessions.websocket.WebSocketApp",
+        return_value=mock_ws_app,
+    ):
+        wst = handler.run()
+        wst.join(timeout=5)
+
+    assert captured_kwargs["skip_utf8_validation"] is True
+    assert isinstance(captured_kwargs["sslopt"]["context"], ssl.SSLContext)
+    assert (
+        captured_kwargs["sslopt"]["context"]
+        is BidiSessionHandler._get_ws_ssl_context()
+    )
+
+
+def test_on_message_pure_audio_fast_path_bytes_and_barge_in_parity() -> None:
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+        capture_agent_audio=False,
+    )
+    handler.agent_turn_manager.prepare_for_turn(expected_turn_index=1)
+    loud_pcm = b"\xff\x0f" * 400
+    quiet_pcm = b"\x00\x00" * 400
+    loud_b64 = base64.b64encode(loud_pcm).decode("ascii")
+    quiet_b64 = base64.b64encode(quiet_pcm).decode("ascii")
+
+    with patch(
+        "cxas_scrapi.core.sessions.json_format.ParseDict",
+        side_effect=AssertionError("pure audio frames should use fast path"),
+    ):
+        handler._on_message(
+            None,
+            json.dumps(
+                {"sessionOutput": {"turnIndex": 1, "audio": quiet_b64}}
+            ).encode("utf-8"),
+        )
+        assert handler.outputs == []
+        assert handler.agent_turn_manager.len_audio_bytes_received == 0
+
+        handler._on_message(
+            None,
+            json.dumps(
+                {"sessionOutput": {"turnIndex": 1, "audio": loud_b64}}
+            ).encode("utf-8"),
+        )
+        assert len(handler.outputs) == 1
+        assert handler.outputs[0].turn_index == 1
+        assert handler.outputs[0].audio == loud_pcm
+        assert handler.turn_audio_buffers[0] == bytearray(loud_pcm)
+
+        handler._on_message(
+            None,
+            json.dumps(
+                {"sessionOutput": {"turnIndex": 1, "audio": quiet_b64}}
+            ).encode("utf-8"),
+        )
+        assert len(handler.outputs) == 2
+        assert len(handler.turn_audio_buffers[0]) == len(loud_pcm) + len(
+            quiet_pcm
+        )
+
+        handler._on_message(
+            None,
+            json.dumps(
+                {"sessionOutput": {"turnIndex": 2, "audio": loud_b64}}
+            ).encode("utf-8"),
+        )
+        assert len(handler.outputs) == 2
+
+        handler._barge_in_pair_active = True
+        handler._turn_n_server_idx = 1
+        handler._barge_in_phase = "turn_n1"
+        handler._on_message(
+            None,
+            json.dumps(
+                {"sessionOutput": {"turnIndex": 2, "audio": loud_b64}}
+            ).encode("utf-8"),
+        )
+        assert len(handler.next_turn_outputs) == 1
+        assert handler.next_turn_outputs[0].turn_index == 2
+        assert handler.turn_audio_buffers[1] == bytearray(loud_pcm)
+
+    handler._barge_in_pair_active = False
+    handler._on_message(
+        None,
+        json.dumps(
+            {
+                "sessionOutput": {
+                    "turnIndex": 1,
+                    "text": "hello",
+                }
+            }
+        ).encode("utf-8"),
+    )
+    assert handler.outputs[-1].text == "hello"
+
+    handler._on_message(
+        None,
+        json.dumps(
+            {
+                "sessionOutput": {
+                    "turnIndex": 1,
+                    "audio": loud_b64,
+                    "turnCompleted": True,
+                }
+            }
+        ).encode("utf-8"),
+    )
+    assert handler.agent_turn_manager.turn_completed_flag is True
+
+
+@patch("cxas_scrapi.core.sessions.time.sleep")
+def test_send_silence_uses_background_noise_chunk(
+    mock_sleep: typing.Any,
+) -> None:
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake_token",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        inputs=[],
+        background_noise_file="call_center",
+        bg_noise_snr=12.0,
+    )
+    handler.ws_app = MagicMock()
+    handler.ws_app.sock.connected = True
+
+    handler._send_silence(1)
+
+    handler.ws_app.send.assert_called_once()
+    sent_json = handler.ws_app.send.call_args[0][0]
+    assert sent_json != BidiSessionHandler._get_static_silence_100ms_json()
+    assert "realtimeInput" in json.loads(sent_json)
+    mock_sleep.assert_called_once()
+
+
+@patch("cxas_scrapi.core.sessions.time.sleep")
+def test_stream_input_payload_skips_variables_sleep_when_will_continue(
+    mock_sleep: typing.Any,
+) -> None:
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake_token",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        inputs=[],
+    )
+    handler.ws_app = MagicMock()
+    handler.ws_app.sock.connected = True
+
+    handler._stream_input_payload(
+        {"variables": {"k": "v"}, "will_continue": True}, turn_index=0
+    )
+    mock_sleep.assert_not_called()
+
+    handler._stream_input_payload({"variables": {"k": "v"}}, turn_index=0)
+    mock_sleep.assert_called_once_with(0.5)
+
+
+def test_pure_audio_fast_path_bails_out_on_dual_turn_index_keys() -> None:
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+    )
+    loud_b64 = base64.b64encode(b"\xff\x0f" * 400).decode("ascii")
+    assert (
+        handler._try_handle_pure_audio_output(
+            {"audio": loud_b64, "turnIndex": 1, "turn_index": 2}
+        )
+        is False
+    )
+
+
+def test_ws_ssl_context_cache_keys_on_sslkeylogfile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(BidiSessionHandler, "_ws_ssl_contexts", {})
+    monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
+    ctx_default = BidiSessionHandler._get_ws_ssl_context()
+    assert BidiSessionHandler._get_ws_ssl_context() is ctx_default
+
+    monkeypatch.setenv("SSLKEYLOGFILE", "/tmp/test_ssl_keylog.txt")
+    ctx_keylog = BidiSessionHandler._get_ws_ssl_context()
+    assert ctx_keylog is not ctx_default
+    assert BidiSessionHandler._get_ws_ssl_context() is ctx_keylog
