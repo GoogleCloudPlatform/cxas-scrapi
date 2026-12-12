@@ -176,10 +176,11 @@ class Rule(ABC):
     - default_severity: severity when not overridden by config
     - category: set by the @rule decorator
     - target: which file type this rule operates on (used by the
-      ``structure`` category to dispatch rules to the right files).
-      Values: ``"app_config"``, ``"instruction"``, ``"agent_config"``.
-      Rules that don't set ``target`` receive the default files for
-      their category.
+      ``structure``, ``schema``, and targeted ``tools`` rules to
+      dispatch rules to the right files). Values include
+      ``"app_config"``, ``"instruction"``, ``"agent_config"``,
+      ``"toolset_config"``, etc. Rules that don't set ``target``
+      receive the default files for their category.
     - models: optional list of model names/patterns this rule applies to.
       If None or empty, the rule is model-agnostic and applies to all models.
     """
@@ -985,8 +986,12 @@ def run_rules(
     }
     _lint_files(_get_rules("callbacks"), cb_files)
 
-    # Tools
-    _lint_files(_get_rules("tools"), discovery.discover_tools())
+    # Tools — default rules run on tools/; targeted rules (e.g. toolset_config,
+    # instruction) dispatch via target_dispatched below.
+    tool_rules = _get_rules("tools")
+    default_tool_rules = [r for r in tool_rules if not r.target]
+    targeted_tool_rules = [r for r in tool_rules if r.target]
+    _lint_files(default_tool_rules, discovery.discover_tools())
 
     # Evals
     _lint_files(_get_rules("evals"), discovery.discover_evals())
@@ -1001,9 +1006,11 @@ def run_rules(
         config_files.update(discovery.discover_agent_configs())
         _lint_files(config_rules, config_files)
 
-    # Target-dispatched rules (structure + schema categories)
+    # Target-dispatched rules (structure + schema + targeted tools rules)
     # Rules with a ``target`` property get matched to discovered files.
-    target_dispatched = _get_rules("structure") + _get_rules("schema")
+    target_dispatched = (
+        _get_rules("structure") + _get_rules("schema") + targeted_tool_rules
+    )
     if target_dispatched:
         target_files = {
             "app_config": {},

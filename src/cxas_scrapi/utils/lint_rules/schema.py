@@ -351,6 +351,8 @@ def _strip_v1main_only_fields(data: typing.Any, target: str) -> None:
             types.Evaluation.Scenario,
             ("milestones", "initialEvent", "initial_event"),
         )
+    elif target == "toolset_config":
+        _pop_missing_descriptor_fields(data, types.Toolset, ("timeout",))
 
 
 # ── Schema validation rule ───────────────────────────────────────────────
