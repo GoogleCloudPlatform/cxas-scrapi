@@ -40,6 +40,18 @@ from cxas_scrapi.core.common import DEFAULT_API_ENDPOINT, Common
 from cxas_scrapi.core.tools import Tools
 
 
+def _get_field(mapping: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """Returns the first present non-None value across key aliases.
+
+    Preserves falsy values such as ``""``, ``{}``, ``[]``, ``0``, and
+    ``False`` so explicit empty fields are not confused with absent keys.
+    """
+    for key in keys:
+        if (value := mapping.get(key)) is not None:
+            return value
+    return default
+
+
 class ExportFormat(Enum):
     YAML = "yaml"
     JSON = "json"
@@ -250,7 +262,12 @@ class Evaluations(Common):
         eval_dict: typing.Any, tools_map: dict[str, str] | None = None
     ) -> typing.Any:
         """Parses a CXAS Evaluation dictionary into the target FDE YAML
-        format."""
+        format.
+
+        Supports both snake_case gRPC/proto dicts and camelCase REST payloads
+        without mutating user-defined keys inside ``variables``, ``args``,
+        ``response``, or ``session_parameters``.
+        """
         # Check if this is a Scenario Milestone Evaluation
         scenario = eval_dict.get("scenario") or {}
         milestones = (
@@ -388,13 +405,20 @@ class Evaluations(Common):
             out_yaml["evals"] = [eval_entry]
             return out_yaml
 
-        golden = eval_dict.get("golden", {})
-        turns = golden.get("turns", [])
+        golden = eval_dict.get("golden")
+        if not isinstance(golden, dict):
+            golden = {}
+        turns = _get_field(golden, "turns", default=[])
         if not isinstance(turns, list):
             turns = [turns]
 
         conversation_entry = {
-            "conversation": eval_dict.get("display_name", "Converted_Eval"),
+            "conversation": _get_field(
+                eval_dict,
+                "display_name",
+                "displayName",
+                default="Converted_Eval",
+            ),
             "turns": [],
             "expectations": [],
             "mocks": [],
@@ -408,43 +432,49 @@ class Evaluations(Common):
         id_to_tool = {}
 
         for turn in turns:
-            steps = turn.get("steps", [])
+            if not isinstance(turn, dict):
+                continue
+            steps = _get_field(turn, "steps", default=[])
             if not isinstance(steps, list):
                 steps = [steps]
 
             current_turn = {}
             for step in steps:
-                if "user_input" in step:
-                    ui = step["user_input"]
+                if not isinstance(step, dict):
+                    continue
+                ui = _get_field(step, "user_input", "userInput")
+                if isinstance(ui, dict):
+                    variables = ui.get("variables")
+                    if isinstance(variables, dict):
+                        session_params.update(variables)
 
-                    if "variables" in ui:
-                        session_params.update(ui["variables"])
-
-                    if "text" in ui:
+                    user_text = ui.get("text")
+                    if user_text is not None:
                         # Whenever we see userInput[text], it's the start
                         # of a new turn
                         if current_turn:
                             conversation_entry["turns"].append(current_turn)
                             current_turn = {}
-                        current_turn["user"] = ui["text"]
-                    elif "event" in ui:
-                        event = ui["event"]
+                        current_turn["user"] = user_text
+                    elif (event := ui.get("event")) is not None:
                         event_str = (
-                            event.get("event", str(event))
-                            if isinstance(event, dict)
+                            event["event"]
+                            if isinstance(event, dict) and "event" in event
                             else str(event)
                         )
                         current_turn["user_event"] = event_str
 
-                if "expectation" in step:
-                    exp = step["expectation"]
-                    if "agent_response" in exp:
-                        ar = exp["agent_response"]
-                        chunks = ar.get("chunks", [])
+                exp = step.get("expectation")
+                if isinstance(exp, dict):
+                    ar = _get_field(exp, "agent_response", "agentResponse")
+                    if isinstance(ar, dict):
+                        chunks = _get_field(ar, "chunks", default=[])
                         if not isinstance(chunks, list):
                             chunks = [chunks]
                         text = " ".join(
-                            [c.get("text", "") for c in chunks if "text" in c]
+                            c["text"]
+                            for c in chunks
+                            if isinstance(c, dict) and c.get("text") is not None
                         )
                         # If we already have an agent response, convert to
                         # list or append
@@ -459,9 +489,11 @@ class Evaluations(Common):
                         else:
                             current_turn["agent"] = text
 
-                    if "agent_transfer" in exp:
-                        at = exp["agent_transfer"]
-                        target_agent = at.get("target_agent", "")
+                    at = _get_field(exp, "agent_transfer", "agentTransfer")
+                    if isinstance(at, dict):
+                        target_agent = _get_field(
+                            at, "target_agent", "targetAgent", default=""
+                        )
                         if "tool_calls" not in current_turn:
                             current_turn["tool_calls"] = []
                         current_turn["tool_calls"].append(
@@ -471,17 +503,22 @@ class Evaluations(Common):
                             }
                         )
 
-                    if "tool_call" in exp:
-                        tc = exp["tool_call"]
-                        args = tc.get("args", {})
+                    tc = _get_field(exp, "tool_call", "toolCall")
+                    if isinstance(tc, dict):
+                        args = _get_field(tc, "args", default={})
                         unwrapped_args = Common.unwrap_struct(args)
-                        display_name = tc.get("display_name", "")
+                        display_name = (
+                            tc.get("display_name")
+                            or tc.get("displayName")
+                            or ""
+                        )
+                        tool_ref = _get_field(tc, "tool", default="")
 
                         if not display_name and tools_map:
-                            display_name = tools_map.get(tc.get("tool", ""), "")
+                            display_name = tools_map.get(tool_ref, "")
 
                         if not display_name:
-                            display_name = tc.get("tool", "")
+                            display_name = tool_ref
 
                         if "tool_calls" not in current_turn:
                             current_turn["tool_calls"] = []
@@ -491,19 +528,24 @@ class Evaluations(Common):
                                 "args": unwrapped_args,
                             }
                         )
-                        id_to_tool[tc.get("id", "")] = display_name
+                        id_to_tool[_get_field(tc, "id", default="")] = (
+                            display_name
+                        )
 
-                    if "tool_response" in exp:
-                        tr = exp["tool_response"]
-                        res = tr.get("response", {})
+                    tr = _get_field(exp, "tool_response", "toolResponse")
+                    if isinstance(tr, dict):
+                        res = _get_field(tr, "response", default={})
                         unwrapped_res = Common.unwrap_struct(res)
-                        tool_name = id_to_tool.get(tr.get("id", ""), "")
+                        tool_name = id_to_tool.get(
+                            _get_field(tr, "id", default=""), ""
+                        )
+                        tool_ref = _get_field(tr, "tool", default="")
 
                         if not tool_name and tools_map:
-                            tool_name = tools_map.get(tr.get("tool", ""), "")
+                            tool_name = tools_map.get(tool_ref, "")
 
                         if not tool_name:
-                            tool_name = tr.get("tool", "")
+                            tool_name = tool_ref
 
                         conversation_entry["mocks"].append(
                             {"tool": tool_name, "response": unwrapped_res}
@@ -514,7 +556,12 @@ class Evaluations(Common):
                 conversation_entry["turns"].append(current_turn)
 
         # Include golden evaluation expectations
-        exp_refs = golden.get("evaluation_expectations", [])
+        exp_refs = _get_field(
+            golden,
+            "evaluation_expectations",
+            "evaluationExpectations",
+            default=[],
+        )
         if not isinstance(exp_refs, list):
             exp_refs = [exp_refs]
         conversation_entry["expectations"].extend(exp_refs)
@@ -527,9 +574,17 @@ class Evaluations(Common):
             conversation_entry["session_parameters"] = unwrapped_params
 
         # Handle common session parameters
-        common_session_params = eval_dict.get("session_parameters", {})
+        common_session_params = (
+            eval_dict.get("session_parameters")
+            or eval_dict.get("sessionParameters")
+            or {}
+        )
         if not common_session_params:
-            common_session_params = golden.get("session_parameters", {})
+            common_session_params = (
+                golden.get("session_parameters")
+                or golden.get("sessionParameters")
+                or {}
+            )
 
         out_yaml = {}
         if common_session_params:
@@ -868,6 +923,11 @@ class Evaluations(Common):
 
         Returns:
             A string containing the formatted output.
+
+        Raises:
+            Exception: Re-raises the REST error chained from the gRPC error if
+                both fetches fail, or the original gRPC error if gRPC fails and
+                the REST fallback returns an empty or non-dict payload.
         """
         if isinstance(output_format, str):
             try:
@@ -879,7 +939,8 @@ class Evaluations(Common):
                 )
                 output_format = ExportFormat.YAML
 
-        eval_dict = None
+        eval_dict: dict[str, Any] | None = None
+        grpc_error: Exception | None = None
         try:
             eval_obj = self.get_evaluation(evaluation_id=evaluation_id)
             eval_dict = (
@@ -887,8 +948,8 @@ class Evaluations(Common):
                 if isinstance(eval_obj, dict)
                 else type(eval_obj).to_dict(eval_obj)
             )
-        except Exception:
-            eval_dict = None
+        except Exception as exc:
+            grpc_error = exc
 
         has_golden_turns = (
             isinstance(eval_dict, dict)
@@ -903,14 +964,22 @@ class Evaluations(Common):
             )
         )
         if not has_golden_turns and not has_milestones:
-            with contextlib.suppress(Exception):
+            try:
                 rest_dict = self.get_evaluation_rest(
                     evaluation_id=evaluation_id
                 )
+            except Exception as rest_error:
+                if grpc_error is not None:
+                    if rest_error is grpc_error:
+                        raise
+                    raise rest_error from grpc_error
+            else:
                 if isinstance(rest_dict, dict) and rest_dict:
                     eval_dict = rest_dict
 
         if not isinstance(eval_dict, dict):
+            if grpc_error is not None:
+                raise grpc_error
             eval_dict = {}
 
         out_dict = self.eval_dict_to_yaml(eval_dict, tools_map=self.tools_map)
