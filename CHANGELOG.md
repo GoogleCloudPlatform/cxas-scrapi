@@ -1,6 +1,111 @@
 # Changelog
 
 
+## [1.12.0](https://github.com/GoogleCloudPlatform/cxas-scrapi/compare/v1.11.0...v1.12.0) (2026-12-12)
+
+
+### Features
+
+* **arc:** cxas arc — CLI and client for the CX Agent Studio AI assistant ([282bc19](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/282bc19fe71af206b756e6565aebf333bb2ef958))
+* **cli:** add zero-downtime differential hot-patching via cxas push --patch and cxas watch ([38dfb9f](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/38dfb9fa7c6b384e4bc12407459488c10f2ea60c))
+* **cli:** add zero-downtime differential hot-patching via cxas push --patch and cxas watch ([7128de1](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/7128de189fa2bb111edbadfd5e2e26a22d00aeb4))
+* **cli:** resolve $env_var tool and toolset configs from environment.json ([9d6c8f3](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/9d6c8f38abba8d26838ab2e5e57a0884ab071ddc))
+* **cli:** resolve $env_var tool and toolset configs from environment.json ([4bd3660](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/4bd36600754c93c56a4ffc4d436a17593090c5a1))
+* **deployments:** support GTP phone number provisioning ([3305bf3](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/3305bf340ac77e2dbc4b6e45f7f2f8c37192fd9e))
+* **deployments:** support GTP phone number provisioning (google_telephony_config) ([ea46955](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/ea46955a7dc4d062ac86c363e4b240fa42f8b6ce))
+* **env:** support boolean templating and overrides in environment configs ([eebf50f](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/eebf50f59e8fef900e1bc13b682cf289e80725ee))
+* **evals:** add --sim-user-tts-model to choose simulated caller TTS model ([f1cc1d7](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/f1cc1d7669fc6f7ffdf0ce33ac69735200979c80))
+* **evals:** add --sim-user-tts-model to choose simulated caller TTS model ([4932e3f](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/4932e3f4f79e8b1c034760ff104ff5c97a2d9c95))
+* **evals:** add cxas evals trends report ([932dc6e](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/932dc6e0b5c0b6d1bf08d7e2c561dcc5084fb03b))
+* **evals:** add cxas evals trends report ([f026c06](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/f026c0645051b64262a1ab32cdf5f7d6d20e6cff))
+* **evals:** export eval results to BigQuery ([fde9921](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/fde99214ddaf6f11f645c3b3d107636f3f039d2a))
+* **evals:** export eval results to BigQuery ([f9c8d42](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/f9c8d42d35bf6f503de484935ed56e817709dd1c))
+* **evals:** support custom audio analysis config and skip empty WAVs ([6b79c20](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/6b79c207bef578d67d7c19664ffddd6422df0828))
+* **evals:** support custom audio analysis config and skip empty WAVs ([b40430e](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/b40430e815a351d60d84ebb35481a02c1b93280a))
+* **evals:** support locale-tagged and bare Gemini sim-user TTS voices ([19757d0](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/19757d0fcbf1b716cd52a819e1195cfbb1f5ed3b))
+* **evals:** support locale-tagged and bare Gemini sim-user TTS voices ([e08f304](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/e08f30436f52770ce7d25a43df8f33c3c8262e4a))
+* **lint:** add V105 variable-single-writer and V106 tool-flat-variable-group ([77312b4](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/77312b4a1131ce765af785bf2b36d5357d4e2885))
+* **lint:** add V105 variable-single-writer and V106 tool-flat-variable-group ([16464c4](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/16464c41e5d0f240c6fc9788f2d49278e2652ab7))
+* **redaction:** add redaction checks with a declarative redaction policy ([81866e3](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/81866e300d23d2ae2c85bd3ee3a13517aa67240b))
+* **skills:** add callback latency modes and 50-200 intent scaling benchmarks to cxas-vector-steering ([68ed68a](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/68ed68ad4d812427734ee3b312918c5e9500ed42))
+* **skills:** add cxas-self-steering-agent skill ([810c33a](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/810c33a18632fb45a3a58b442e18f7436aee8257))
+* **skills:** add cxas-vector-steering hybrid vector intent routing skill ([19abf0c](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/19abf0c83890276d69f76c164efbd0d098ec4abd))
+* **skills:** default auto callback routing, offline calibrator, TurnEvals, and pure-REST provisioner ([e0652a5](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/e0652a537df4782abcfe9b1d355e9dfd357dbe97))
+* **skills:** group self-steering session state by the tool that writes it ([5278cea](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/5278cea80181b3cff0c190f94f097e221b2e01fc))
+* **skills:** group self-steering session state into OBJECT variables ([7b32369](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/7b32369f3c49b1b0439d33d8f9fe818018102ef7))
+* **skills:** group self-steering state by the tool that writes it ([594e43a](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/594e43a36760752681145b7fe8b6bb3f0c106bf7))
+* **skills:** improve cxas-self-steering-agent skill and sample ([c5a2608](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/c5a2608d778f6d841eb91d31feb0702a16084083))
+* **skills:** improve cxas-self-steering-agent skill and sample ([495746a](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/495746a68840cbf5a58d651b0ba24fcf1e8815c9))
+* **trace:** surface Python tool/callback span logs and per-turn raw JSON ([f9683cb](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/f9683cbd8e3e5440cf215c461fc73bd02c72e35b))
+
+
+### Bug Fixes
+
+* Add _is_event_step helper checking static_utterance.strip().startswith('event:'), exclude those steps in expected_caller_turns, and add test_event_only_scenario_is_not_inconclusive. ([3498ee4](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/3498ee4dbbc3ddf7caa3d8e1840cc34939466747))
+* **ci:** ignore vector steering skill test in symlink farm ([1743134](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/174313402d719828f0234ab1830b8558143c41ab))
+* **cli:** prune resources deleted in CXAS on `cxas pull --overwrite` ([6f88ce1](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/6f88ce17c7f75b4b15f8c39eada69005b5ca29b3))
+* **cli:** prune resources deleted in CXAS on `cxas pull --overwrite` ([2eef242](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/2eef24260ac5ac1696c2fdd0a66f11899924cb2c)), closes [#394](https://github.com/GoogleCloudPlatform/cxas-scrapi/issues/394)
+* **cli:** resolve toolset display names in `cxas tools delete` ([6e370c1](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/6e370c10b53c6ddf13faf809b605b736987c697e))
+* **cli:** resolve toolset display names in `cxas tools delete` ([a1adc78](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/a1adc78770629b484d75d71e5db83861be3a5a86))
+* **cxas-vector-steering:** address PR [#580](https://github.com/GoogleCloudPlatform/cxas-scrapi/issues/580) review findings and harden multi-turn/multi-tenant routing ([c4f5b1b](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/c4f5b1ba2eeb21ae73407ed2d885b414f1f337e1))
+* **evals:** ignore non-barge-in and pre-trigger interruptionSignal frames ([662bb0b](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/662bb0b0a1987568687c5753159d8dc0ba513d35))
+* **evals:** ignore non-barge-in and pre-trigger interruptionSignal frames ([e5df2ed](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/e5df2edbd7486658070553f4aac2c9395630e579)), closes [#597](https://github.com/GoogleCloudPlatform/cxas-scrapi/issues/597)
+* **evals:** keep agent text in order with tool calls in detailed_trace ([c8e6c7b](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/c8e6c7bb96c02d5fdfad21ec8aad3d5e0c338b80))
+* **evals:** keep agent text in order with tool calls in detailed_trace ([a96c0a5](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/a96c0a55f9c0c855eca7fd0561d348554050fbb8))
+* **evals:** let an opening event step replace the welcome event ([f270b74](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/f270b74e6f2b8bc4bc998396b375089d33b85777))
+* **evals:** let an opening event step replace the welcome event ([747700e](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/747700ef7fc2dd3d80720fd9092f997c4c593d69))
+* **evals:** normalize modality and preserve step inject_variables ([6bc8e0c](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/6bc8e0c10bf91c5145eb7e1c6b3074435c340d27))
+* **evals:** normalize modality and preserve step inject_variables ([22c631f](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/22c631f2eafa99e57f0bb6fd9841be923cea152a))
+* **evals:** preserve tags on ToolTestCase for filter_tags ([3e1522d](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/3e1522d2a82861311e061dd2855f822cd2933dc2))
+* **evals:** resolve sim tags from app_dir when simulation_dir is unset ([55d956a](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/55d956af5e442bd52928c4a4e83c72d41afc27e0))
+* **evals:** skip static event steps in expected_caller_turns ([249fa09](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/249fa094ee50ddba81b4c3357c2d6355cee294ea))
+* **evals:** skip static event steps in expected_caller_turns ([3498ee4](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/3498ee4dbbc3ddf7caa3d8e1840cc34939466747))
+* **evals:** stop marking event-only and agent-ended runs inconclusive ([48a1597](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/48a1597ba4e24bc66782ecb7b0758158bff84e23))
+* **evals:** stop marking event-only and agent-ended runs inconclusive ([95f1429](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/95f1429505fa13c521ef3525d64fdfda8c60439d))
+* harden CES SDK compatibility, lazy package imports, and non-TTY/symlink guards ([64de29d](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/64de29d243bee16d3f99e5edbd66f237c0ab9af7))
+* **lint:** count before_tool/after_tool callback writes in V105 ([e01aa2e](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/e01aa2e7ee4e3d70ceec87ccf347dc6d4c44d895))
+* **lint:** count nested, pop() and del state writes in V105/V106 ([6e31da5](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/6e31da5c9514f654016a1f238d2bf41984283da0))
+* **parser:** trace top-level end_session and handle empty dicts ([c80b6aa](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/c80b6aa6b54553a768d12e6b5748b37ba768d132))
+* **parser:** trace top-level end_session and handle empty dicts ([17ed14d](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/17ed14dff17327455bc35e60e31a8d1ad4dc3f73))
+* Plumb sim_user_tts_model through main CLI, runner.py, reporting.py, and SimulationEvals._voice_config_for (keeping per-test-case voice_config.model_name higher precedence), and update docs and unit tests. ([4932e3f](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/4932e3f4f79e8b1c034760ff104ff5c97a2d9c95))
+* **reporting:** search all candidate audio buckets for dual-bucket apps ([540531f](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/540531f9faa78d2dec013ba956e27eb69b913c7f))
+* **sessions:** avoid duplicating barge_in_metadata on empty trailing turn ([6b959b0](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/6b959b0ce454aa72352068e60e685b8d9dd0854d))
+* **sessions:** avoid duplicating barge_in_metadata on empty trailing turn ([93b9687](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/93b9687bb3e6483ad66e26f075a653edc8f1546a))
+* **sessions:** forward all SessionConfig fields from bidi config dicts ([68a1126](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/68a112691594ef6e38dced181fdcb340a704e568))
+* **sessions:** forward all SessionConfig fields from bidi config dicts ([3744026](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/3744026486ddaac3e291f6b9576d5b17bf5ca95f))
+* **sessions:** harden interactive bidi close handling and end_session flush ([6927d0f](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/6927d0fb53e9644fc3d53c31fedb04dd03b716a7))
+* **sessions:** harden interactive bidi close handling and end_session flush ([1f8d29f](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/1f8d29f0b5f6b022172df14e8c6aa53373f5b52c))
+* **sessions:** match event and dtmf prefixes case-insensitively ([a88bbf2](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/a88bbf2c1adbceeb71361b3c141efa35dd510ca4))
+* **sessions:** match event and dtmf prefixes case-insensitively ([d50d60b](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/d50d60b5708e570fc272ebc64d2b17cb49910f76))
+* **sessions:** stream caller silence while agent answers event or dtmf turns ([385c6f0](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/385c6f072a06c75401b301824e1d6159839f38d5))
+* **sessions:** stream caller silence while agent answers event or dtmf turns ([bbcca36](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/bbcca3602990be7d333b53896f60ee8f9ac7cf8a))
+* **sessions:** wait for turn_completed before flushing self-terminating bidi transfers ([#673](https://github.com/GoogleCloudPlatform/cxas-scrapi/issues/673)) ([d013573](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/d01357336f7c2027a72ea493d46c3cc4b32b4d93))
+* **skills:** allow guardrail transferAgent handlers in self-steering childAgents ([a8559f9](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/a8559f9fb0cf8144bcb7656c88dfdf4f7835e2cf))
+* **skills:** allow guardrail transferAgent handlers in self-steering childAgents ([8f3ec1e](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/8f3ec1e74936d7bee21363549152a046427b077b))
+* **skills:** move today's date into &lt;status&gt; and return dicts from plumbing tools ([1dbcb2b](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/1dbcb2be018441b0788bf68edac91d1dc576db4b))
+* **skills:** re-queue end_session across interrupted streaming goodbyes ([9ac37da](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/9ac37da597d0068f26ee5b1af5df34d54af3b71f))
+* **skills:** re-queue end_session across interrupted streaming goodbyes ([8aab3c8](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/8aab3c813c5be704c9c6ad3167783d6ca062733f))
+* **tests:** make symlinked audio test hermetic and add packaged layout CI ([68761fd](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/68761fd2c37c0fb4cae430c86ac140a5306de3d4))
+* **tests:** make symlinked audio test hermetic and add packaged layout CI ([7329c83](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/7329c8388ef5b4f5bb984297acf6a470081f61cc))
+* **trace:** resolve evaluationAudioRecordingConfig bucket for eval audio ([98f961e](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/98f961ec0a1e4aa001fe0a852d0427dc8ca74747))
+* **trace:** resolve evaluationAudioRecordingConfig bucket for eval audio ([f8763c0](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/f8763c07b10509938ce16c4c4aed5ea8703b3a53))
+
+
+### Performance Improvements
+
+* **audio-evals:** parallelize audio analysis, drop preview model default, and bound history RPC timeout ([#671](https://github.com/GoogleCloudPlatform/cxas-scrapi/issues/671)) ([087946d](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/087946d04ed7070f1b1917f696c28e755f9cf7e2))
+* **reporting:** eliminate O(N^2) string concat and redundant I/O in HTML reports ([#667](https://github.com/GoogleCloudPlatform/cxas-scrapi/issues/667)) ([48af3ae](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/48af3aec56fe6326449e3e8f41f919d6c8063898))
+* **sessions:** eliminate bidi GIL hotspots, zombie sockets, and mid-turn audio cutoffs ([8c927b0](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/8c927b0b93f5b94fd1d0f1f80a1c5c3a178560bb))
+* **sessions:** eliminate bidi GIL hotspots, zombie sockets, and mid-turn audio cutoffs ([102e8d1](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/102e8d184e831302da92c0f4f9ee7133026fbfa7))
+
+
+### Documentation
+
+* **skills:** before_tool/after_tool callback writes race like tools ([8ba38b5](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/8ba38b5cf258a0d1dd1200087c0e34468bf98255))
+* **skills:** clarify cxas-vector-steering coexistence boundaries and production FAQ ([95e6c7c](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/95e6c7ca75ebba4ac1a25484b45f508094b8ee50))
+* **skills:** fix variable name in template gotcha ([c671987](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/c671987f15274dc38312359c105d58271a9cc436))
+* **skills:** note that single-brace object refs send the whole object ([8522662](https://github.com/GoogleCloudPlatform/cxas-scrapi/commit/8522662cc6cab572a4d6662edcfa9578f7fda30a))
+
 ## [1.11.0](https://github.com/GoogleCloudPlatform/cxas-scrapi/compare/v1.10.0...v1.11.0) (2026-11-09)
 
 
