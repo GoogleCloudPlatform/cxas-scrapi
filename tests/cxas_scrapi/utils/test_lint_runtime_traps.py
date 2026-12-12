@@ -17,6 +17,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from cxas_scrapi.utils.lint_rules.runtime_traps import (
     AfterModelUnreturnedResponse,
     AsyncToolMissingInactivityTimeout,
@@ -299,6 +301,135 @@ def test_c019_catches_unimported_typing_blocked_imports_and_threadpool(
         )
         == []
     )
+
+
+@pytest.mark.parametrize(
+    ("import_stmt", "expected_token"),
+    [
+        ("import requests", "requests"),
+        ("import requests.adapters", "requests"),
+        ("from requests import get", "requests"),
+        ("from requests.auth import HTTPBasicAuth", "requests"),
+        ("import socket", "socket"),
+        ("from socket import create_connection", "socket"),
+        ("import urllib3", "urllib3"),
+        ("from urllib3 import PoolManager", "urllib3"),
+        ("import httpx", "httpx"),
+        ("from httpx import Client", "httpx"),
+        ("import aiohttp", "aiohttp"),
+        ("from aiohttp import ClientSession", "aiohttp"),
+        ("import http.client", "http.client"),
+        ("from http.client import HTTPConnection", "http.client"),
+        ("from http import client", "http.client"),
+        ("from http import HTTPStatus, client", "http.client"),
+        ("import urllib", "urllib"),
+        ("import urllib.request", "urllib.request"),
+        ("import urllib.error", "urllib.error"),
+        ("import urllib.robotparser", "urllib.robotparser"),
+        ("from urllib.request import urlopen", "urllib.request"),
+        ("from urllib.error import HTTPError", "urllib.error"),
+        ("from urllib import request", "urllib.request"),
+        ("from urllib import parse, request", "urllib.request"),
+        ("from urllib import *", "urllib"),
+    ],
+)
+def test_c019_catches_expanded_network_imports_and_function_scopes(
+    tmp_path: Path,
+    import_stmt: str,
+    expected_token: str,
+) -> None:
+    py_file = tmp_path / "tools" / "fetch_order" / "python_code.py"
+    py_file.parent.mkdir(parents=True)
+
+    # Top-level import
+    py_file.write_text(
+        f"{import_stmt}\n\n"
+        "def fetch_order(order_id: str = '') -> dict:\n"
+        "    return {'id': order_id}\n"
+    )
+    res_top = ToolSandboxTypingAndImports().check(
+        py_file, py_file.read_text(), _ctx(tmp_path)
+    )
+    assert len(res_top) == 1
+    assert res_top[0].rule_id == "C019"
+    assert res_top[0].line == 1
+    assert expected_token in res_top[0].message
+    assert "pre-injected 'ces_requests' global" in res_top[0].fix_suggestion
+    assert "from ces_requests import" not in res_top[0].fix_suggestion
+
+    # Function-scoped and try/except-scoped import
+    py_file.write_text(
+        "def fetch_order(order_id: str = '') -> dict:\n"
+        "    try:\n"
+        f"        {import_stmt}\n"
+        "    except ImportError:\n"
+        "        return {'error': 'missing'}\n"
+        "    return {'id': order_id}\n"
+    )
+    res_fn = ToolSandboxTypingAndImports().check(
+        py_file, py_file.read_text(), _ctx(tmp_path)
+    )
+    assert len(res_fn) == 1
+    assert res_fn[0].rule_id == "C019"
+    assert res_fn[0].line == 3
+    assert expected_token in res_fn[0].message
+
+
+@pytest.mark.parametrize(
+    "import_stmt",
+    [
+        "import urllib.parse",
+        "from urllib.parse import quote, urlencode",
+        "from urllib import parse",
+        "from urllib import parse as up",
+        "from http import HTTPStatus",
+        "import http.HTTPStatus",
+        "from ces_requests import ces_requests",
+        "from . import requests",
+        "from .urllib import request",
+        "import json",
+    ],
+)
+def test_c019_allows_urllib_parse_http_status_relative_and_ces_requests(
+    tmp_path: Path,
+    import_stmt: str,
+) -> None:
+    py_file = tmp_path / "tools" / "parse_url" / "python_code.py"
+    py_file.parent.mkdir(parents=True)
+    py_file.write_text(
+        f"{import_stmt}\n\n"
+        "def parse_url(url: str = '') -> dict:\n"
+        "    return {'url': url}\n"
+    )
+    assert (
+        ToolSandboxTypingAndImports().check(
+            py_file, py_file.read_text(), _ctx(tmp_path)
+        )
+        == []
+    )
+
+
+def test_c019_skips_type_checking_and_uses_process_fix_for_subprocess(
+    tmp_path: Path,
+) -> None:
+    py_file = tmp_path / "tools" / "run_cmd" / "python_code.py"
+    py_file.parent.mkdir(parents=True)
+    py_file.write_text(
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import httpx\n\n"
+        "def run_cmd() -> dict:\n"
+        "    import subprocess\n"
+        "    return {}\n"
+    )
+    res = ToolSandboxTypingAndImports().check(
+        py_file, py_file.read_text(), _ctx(tmp_path)
+    )
+    assert len(res) == 1
+    assert res[0].rule_id == "C019"
+    assert "subprocess" in res[0].message
+    assert "ces_requests" not in res[0].fix_suggestion
+    assert "spawning external processes" in res[0].fix_suggestion
 
 
 def test_i020_catches_unsupported_ces_jinja_syntax(tmp_path: Path) -> None:

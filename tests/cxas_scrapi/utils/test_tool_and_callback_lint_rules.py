@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for tool (T003-T014) and callback (C004, C007) lint rules."""
+"""Unit tests for tool (T003-T014, T022) and callback (C004, C007) lint rules."""
 
 from pathlib import Path
 
@@ -33,6 +33,7 @@ from cxas_scrapi.utils.lint_rules.tools import (
     MissingTypeHints,
     NoneDefaultValue,
     ToolDisplayNameUnreferenced,
+    ToolSilentExceptionFallback,
 )
 from cxas_scrapi.utils.linter import LintContext
 
@@ -366,3 +367,155 @@ def test_c007_ignores_comments_and_bypass_tool_prefixes(
     assert ToolNamingConvention().check(f, f.read_text(), ctx) == []
     assert WrongFunctionName().check(f, f.read_text(), ctx) == []
     assert WrongArgCount().check(f, f.read_text(), ctx) == []
+
+
+# ── Rule T022 (ToolSilentExceptionFallback) Tests ────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("except_clause", "return_expr"),
+    [
+        ("except:", "{'status': 'ok'}"),
+        ("except Exception:", "{'status': 'success', 'orders': []}"),
+        ("except Exception as exc:", "{'result': 'succeeded'}"),
+        ("except BaseException:", "{'outcome': 'completed'}"),
+        ("except (ValueError, Exception):", "{'status': True}"),
+        ("except builtins.Exception:", "{'status': 200}"),
+        ("except Exception:", "{'mock': True, 'data': []}"),
+        ("except Exception:", "{'is_mock': True}"),
+        ("except Exception:", "{'mocked': 'yes'}"),
+        ("except Exception:", "{'fake': 1}"),
+        ("except Exception:", "{'is_fake': True}"),
+        ("except Exception:", "{'dummy': [1]}"),
+        ("except Exception:", "{'stub': {'a': 1}}"),
+        ("except Exception:", "{'fallback': True}"),
+        ("except Exception:", "{'is_fallback': True}"),
+        ("except Exception:", "MOCK_RESPONSE"),
+        ("except Exception:", "mock_data"),
+        ("except Exception:", "_FAKE_ORDERS"),
+        ("except Exception:", "self.dummy_payload"),
+        ("except Exception:", "_STUB_RESPONSES['default']"),
+    ],
+)
+def test_t022_flags_broad_except_silent_mock_or_success_fallback(
+    tmp_path: Path,
+    context: LintContext,
+    except_clause: str,
+    return_expr: str,
+) -> None:
+    tool_dir = tmp_path / "tools" / "get_orders" / "python_function"
+    tool_dir.mkdir(parents=True)
+    f = tool_dir / "python_code.py"
+    f.write_text(
+        "def get_orders(account_id: str = '') -> dict:\n"
+        "    try:\n"
+        "        return {'status': 'ok'}\n"
+        f"    {except_clause}\n"
+        f"        return {return_expr}\n"
+    )
+
+    results = ToolSilentExceptionFallback().check(f, f.read_text(), context)
+    assert len(results) == 1
+    assert results[0].rule_id == "T022"
+    assert results[0].line == 5
+
+
+@pytest.mark.parametrize(
+    ("except_clause", "handler_body"),
+    [
+        ("except KeyError:", "return {'status': 'ok'}"),
+        ("except (ValueError, TypeError):", "return MOCK_RESPONSE"),
+        ("except Exception:", "raise"),
+        ("except Exception as exc:", "raise RuntimeError('boom') from exc"),
+        (
+            "except Exception as exc:",
+            "return {'status': 'error', 'error': str(exc)}",
+        ),
+        (
+            "except Exception:",
+            "return {'status': 'ok', 'error': 'partial failure'}",
+        ),
+        ("except Exception:", "return {'error_message': 'failed'}"),
+        ("except Exception:", "return {'errors': ['unavailable']}"),
+        ("except Exception:", "return {'error_code': 'E_TIMEOUT'}"),
+        ("except Exception:", "return {'exception': 'TimeoutError'}"),
+        ("except Exception:", "return {'failure': True}"),
+        ("except Exception:", "return {'traceback': 'tb'}"),
+        ("except Exception:", "return {'mock': False, 'items': []}"),
+        ("except Exception:", "return {'fallback': None, 'items': []}"),
+        ("except Exception:", "return response_map[mock_id]"),
+        ("except Exception:", "return smoke_test_result"),
+        ("except Exception:", "return {'status': 'error'}"),
+    ],
+)
+def test_t022_allows_narrow_reraised_or_explicit_error_handlers(
+    tmp_path: Path,
+    context: LintContext,
+    except_clause: str,
+    handler_body: str,
+) -> None:
+    tool_dir = tmp_path / "tools" / "get_orders" / "python_function"
+    tool_dir.mkdir(parents=True)
+    f = tool_dir / "python_code.py"
+    f.write_text(
+        "def get_orders(account_id: str = '') -> dict:\n"
+        "    try:\n"
+        "        return {'status': 'ok'}\n"
+        f"    {except_clause}\n"
+        f"        {handler_body}\n"
+    )
+
+    assert ToolSilentExceptionFallback().check(f, f.read_text(), context) == []
+
+
+def test_t022_respects_nested_scopes_and_non_py_or_syntax_errors(
+    tmp_path: Path,
+    context: LintContext,
+) -> None:
+    tool_dir = tmp_path / "tools" / "get_orders" / "python_function"
+    tool_dir.mkdir(parents=True)
+    f = tool_dir / "python_code.py"
+
+    # Nested def returning {'status': 'ok'} inside except does NOT trigger T022
+    # when the except handler itself returns an explicit error.
+    f.write_text(
+        "def get_orders() -> dict:\n"
+        "    try:\n"
+        "        return {'status': 'ok'}\n"
+        "    except Exception as exc:\n"
+        "        def _helper() -> dict:\n"
+        "            return {'status': 'ok'}\n"
+        "        return {'status': 'error', 'error': str(exc)}\n"
+    )
+    assert ToolSilentExceptionFallback().check(f, f.read_text(), context) == []
+
+    # Nested def/except raising does NOT suppress T022 on the outer except.
+    f.write_text(
+        "def get_orders() -> dict:\n"
+        "    try:\n"
+        "        return {'status': 'ok'}\n"
+        "    except Exception:\n"
+        "        def _inner() -> None:\n"
+        "            raise ValueError('inner')\n"
+        "        try:\n"
+        "            pass\n"
+        "        except ValueError:\n"
+        "            raise\n"
+        "        return {'status': 'ok'}\n"
+    )
+    results = ToolSilentExceptionFallback().check(f, f.read_text(), context)
+    assert len(results) == 1
+    assert results[0].rule_id == "T022"
+    assert results[0].line == 11
+
+    # Syntax errors and non-.py files are safely skipped.
+    f.write_text(
+        "def get_orders(:\n    except:\n        return {'status': 'ok'}\n"
+    )
+    assert ToolSilentExceptionFallback().check(f, f.read_text(), context) == []
+    json_f = tmp_path / "tools" / "get_orders" / "get_orders.json"
+    json_f.write_text('{"displayName": "get_orders"}')
+    assert (
+        ToolSilentExceptionFallback().check(json_f, json_f.read_text(), context)
+        == []
+    )

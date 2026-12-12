@@ -79,7 +79,6 @@ _BLOCKED_SANDBOX_MODULES = frozenset(
         "requests",
         "socket",
         "subprocess",
-        "urllib.request",
         "urllib3",
     }
 )
@@ -747,6 +746,74 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     )
 
 
+def _classify_blocked_sandbox_module(module_name: str) -> str | None:
+    """Return canonical blocked module name, or None if allowed."""
+    if not module_name:
+        return None
+    parts = module_name.split(".")
+    top = parts[0]
+
+    if top in _BLOCKED_SANDBOX_MODULES:
+        return top
+    if module_name == "http.client" or module_name.startswith("http.client."):
+        return "http.client"
+    if top == "urllib":
+        if module_name == "urllib.parse" or module_name.startswith(
+            "urllib.parse."
+        ):
+            return None
+        return f"urllib.{parts[1]}" if len(parts) >= 2 else "urllib"
+    return None
+
+
+def _iter_runtime_import_nodes(
+    tree: ast.Module,
+) -> list[ast.Import | ast.ImportFrom]:
+    """Collect runtime Import/ImportFrom nodes, skipping if TYPE_CHECKING."""
+    imports: list[ast.Import | ast.ImportFrom] = []
+    stack: list[ast.AST] = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            stack.extend(node.orelse)
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(node)
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return sorted(imports, key=lambda n: n.lineno)
+
+
+def _make_blocked_import_result(
+    rule_obj: Rule,
+    rel: str,
+    line: int,
+    blocked: str,
+    *,
+    is_from: bool = False,
+) -> LintResult:
+    if blocked == "subprocess":
+        fix = (
+            "Remove 'subprocess'; spawning external processes is blocked "
+            "in the sandbox."
+        )
+    else:
+        fix = (
+            "Remove the import and use an OpenAPI toolset (tools.*) or "
+            "call the pre-injected 'ces_requests' global directly."
+        )
+    verb = "Importing from" if is_from else "Importing"
+    return rule_obj.make_result(
+        file=rel,
+        line=line,
+        message=(
+            f"{verb} '{blocked}' is blocked or unsupported in the CES "
+            "Python sandbox"
+        ),
+        fix=fix,
+    )
+
+
 def _check_sandbox_typing_and_imports(
     rule_obj: Rule, rel: str, content: str
 ) -> list[LintResult]:
@@ -763,6 +830,7 @@ def _check_sandbox_typing_and_imports(
         nonlocal has_future_annotations, uses_thread_pool
         for stmt in nodes:
             if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
+                _walk_runtime(stmt.orelse)
                 continue
             if isinstance(stmt, ast.Import):
                 for alias in stmt.names:
@@ -772,24 +840,6 @@ def _check_sandbox_typing_and_imports(
                         else alias.name.split(".")[0]
                     )
                     defined_names.add(bound)
-                    if (
-                        alias.name in _BLOCKED_SANDBOX_MODULES
-                        or alias.name.split(".")[0] in _BLOCKED_SANDBOX_MODULES
-                    ):
-                        results.append(
-                            rule_obj.make_result(
-                                file=rel,
-                                line=stmt.lineno,
-                                message=(
-                                    f"Importing '{alias.name}' is blocked or "
-                                    "unsupported in the CES Python sandbox"
-                                ),
-                                fix=(
-                                    "Use 'from ces_requests import "
-                                    "ces_requests' for outbound HTTP calls."
-                                ),
-                            )
-                        )
             elif isinstance(stmt, ast.ImportFrom):
                 mod = stmt.module or ""
                 if mod == "__future__" and any(
@@ -801,26 +851,6 @@ def _check_sandbox_typing_and_imports(
                         defined_names.add(alias.asname or alias.name)
                     if alias.name == "ThreadPoolExecutor":
                         uses_thread_pool = True
-                    full = f"{mod}.{alias.name}" if mod else alias.name
-                    if (
-                        mod in _BLOCKED_SANDBOX_MODULES
-                        or mod.split(".")[0] in _BLOCKED_SANDBOX_MODULES
-                        or full in _BLOCKED_SANDBOX_MODULES
-                    ):
-                        results.append(
-                            rule_obj.make_result(
-                                file=rel,
-                                line=stmt.lineno,
-                                message=(
-                                    f"Importing from '{mod}' is blocked or "
-                                    "unsupported in the CES Python sandbox"
-                                ),
-                                fix=(
-                                    "Use 'from ces_requests import "
-                                    "ces_requests' for outbound HTTP calls."
-                                ),
-                            )
-                        )
             elif isinstance(
                 stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
             ):
@@ -842,6 +872,46 @@ def _check_sandbox_typing_and_imports(
                     _walk_runtime(child_list)
 
     _walk_runtime(tree.body)
+
+    seen_imports: set[tuple[int, str]] = set()
+
+    def _add_blocked(line: int, blocked: str, *, is_from: bool = False) -> None:
+        key = (line, blocked)
+        if key not in seen_imports:
+            seen_imports.add(key)
+            results.append(
+                _make_blocked_import_result(
+                    rule_obj, rel, line, blocked, is_from=is_from
+                )
+            )
+
+    for imp in _iter_runtime_import_nodes(tree):
+        if isinstance(imp, ast.Import):
+            for alias in imp.names:
+                blocked = _classify_blocked_sandbox_module(alias.name)
+                if blocked:
+                    _add_blocked(imp.lineno, blocked)
+        elif isinstance(imp, ast.ImportFrom):
+            if imp.level > 0:
+                continue
+            mod = imp.module or ""
+            if not mod:
+                continue
+            if mod in ("urllib", "http"):
+                for alias in imp.names:
+                    if alias.name == "*":
+                        if mod == "urllib":
+                            _add_blocked(imp.lineno, "urllib", is_from=True)
+                        continue
+                    blocked = _classify_blocked_sandbox_module(
+                        f"{mod}.{alias.name}"
+                    )
+                    if blocked:
+                        _add_blocked(imp.lineno, blocked, is_from=True)
+            else:
+                blocked = _classify_blocked_sandbox_module(mod)
+                if blocked:
+                    _add_blocked(imp.lineno, blocked, is_from=True)
 
     if not has_future_annotations:
         missing_typing: dict[str, int] = {}
