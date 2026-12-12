@@ -5357,3 +5357,100 @@ def test_evaluate_audio_analysis_honors_explicit_trace_yaml_model(
         )
 
     assert "model_name" not in mock_analyze.call_args.kwargs
+
+
+def test_evaluate_audio_analysis_ignores_incomplete_user_only_gcs_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evals = _naturalness_evals(audio_analysis_metrics=["agent_cutoff"])
+    conv = MagicMock()
+    conv.agent_audio_paths = {}
+
+    monkeypatch.setattr(traces_mod, "ConversationHistory", MagicMock())
+    real_traces = traces_mod.Traces(app_name=evals.app_name, creds=evals.creds)
+    real_traces._last_listed_audio_files["sess-incomplete"] = [
+        "gs://b/p/sess-incomplete/user-turn-1.wav"
+    ]
+    conv._session_traces = real_traces
+
+    with (
+        patch.object(
+            real_traces,
+            "analyze_audio",
+            return_value={
+                "agent_cutoff": {
+                    "result": "PASS",
+                    "justification": "ok",
+                    "files_analyzed": [
+                        "gs://b/p/sess-incomplete/agent-turn-1.wav"
+                    ],
+                }
+            },
+        ) as mock_analyze,
+        patch.object(
+            real_traces,
+            "measure_audio",
+            return_value={"error": "no audio"},
+        ),
+    ):
+        evals._evaluate_audio_analysis(
+            eval_conv=conv,
+            detailed_trace=[],
+            turn_traces=[],
+            eval_model="gemini-3.5-flash-lite",
+            console_logging=False,
+            session_id="sess-incomplete",
+            modality="audio",
+        )
+
+    assert "audio_files" not in mock_analyze.call_args.kwargs
+
+
+def test_simulate_conversation_closes_interactive_session_before_grading() -> (
+    None
+):
+    call_order: list[str] = []
+    mock_session = MagicMock()
+    mock_session.send_turn.return_value = {"session_ended": True}
+    mock_session.close.side_effect = lambda: call_order.append("close")
+
+    evals = _naturalness_evals()
+    evals.sessions_client = MagicMock()
+    evals.sessions_client.create_interactive_session.return_value = mock_session
+
+    tc = {
+        "name": "close_before_grading",
+        "initial_utterance": "event: welcome",
+        "steps": [{"goal": "Finish", "response_guide": "Say hi"}],
+    }
+    with (
+        patch.object(
+            evals,
+            "_evaluate_expectations",
+            side_effect=lambda *a, **kw: call_order.append("expectations"),
+        ),
+        patch.object(
+            evals,
+            "_evaluate_naturalness",
+            side_effect=lambda *a, **kw: call_order.append("naturalness"),
+        ),
+        patch.object(
+            evals,
+            "_evaluate_audio_analysis",
+            side_effect=lambda *a, **kw: call_order.append("audio_analysis"),
+        ),
+    ):
+        evals.simulate_conversation(
+            test_case=tc,
+            modality="audio",
+            single_bidi_stream=True,
+            audio_analysis=True,
+        )
+
+    assert call_order == [
+        "close",
+        "expectations",
+        "naturalness",
+        "audio_analysis",
+    ]
+    mock_session.close.assert_called_once()

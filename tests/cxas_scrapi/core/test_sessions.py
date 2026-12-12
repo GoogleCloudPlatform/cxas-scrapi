@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
 import json
 import queue
 import sys
@@ -1118,7 +1119,7 @@ def test_bidi_interactive_session_send_turn_event(
     assert res == mock_response
 
     var_item = session.input_queue.get()
-    assert var_item == {"variables": {"var1": "val1"}}
+    assert var_item == {"variables": {"var1": "val1"}, "will_continue": True}
 
     event_item = session.input_queue.get()
     assert event_item == {"event": {"event": "WELCOME"}}
@@ -1780,7 +1781,10 @@ def test_prepare_turn_input_directive_casing_and_whitespace(
 
     items = session._prepare_turn_input(raw_text, variables={"k": "v"})
 
-    assert items == [{"variables": {"k": "v"}}, expected_item]
+    assert items == [
+        {"variables": {"k": "v"}, "will_continue": True},
+        expected_item,
+    ]
     mock_audio_transformer_cls.assert_not_called()
 
 
@@ -2522,3 +2526,147 @@ def test_send_turn_with_barge_in_still_raises_connection_error_on_n1_after_end()
             audio_bytes=b"\x01\x00" * 160,
             barge_in_audio_bytes=b"\x01\x00" * 160,
         )
+
+
+def test_on_message_skips_duration_reparse_on_audio_only_chunks() -> None:
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+        capture_agent_audio=False,
+    )
+    handler.agent_turn_manager.prepare_for_turn(expected_turn_index=1)
+    pcm = b"\xff\x0f" * 800
+    audio_msg = json.dumps(
+        {
+            "sessionOutput": {
+                "turnIndex": 1,
+                "audio": base64.b64encode(pcm).decode("ascii"),
+            }
+        }
+    )
+    text_msg = json.dumps(
+        {
+            "sessionOutput": {
+                "turnIndex": 1,
+                "text": "Hello there how can I help today",
+            }
+        }
+    )
+
+    with patch.object(
+        handler,
+        "_update_estimated_duration",
+        wraps=handler._update_estimated_duration,
+    ) as spy_update:
+        handler._on_message(None, text_msg)
+        for _ in range(20):
+            handler._on_message(None, audio_msg)
+
+    assert spy_update.call_count == 1
+    assert len(handler._current_turn_text_outputs) == 1
+    assert handler.agent_turn_manager.expected_duration_seconds is not None
+
+
+def test_interactive_preserves_mid_turn_low_rms_pauses_after_speech_starts() -> (
+    None
+):
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+        capture_agent_audio=False,
+    )
+    handler.agent_turn_manager.prepare_for_turn(expected_turn_index=1)
+    silence = base64.b64encode(b"\x00" * 3200).decode("ascii")
+    speech = base64.b64encode(b"\xff\x0f" * 1600).decode("ascii")
+
+    handler._on_message(
+        None, json.dumps({"sessionOutput": {"turnIndex": 1, "audio": silence}})
+    )
+    assert handler.agent_turn_manager.len_audio_bytes_received == 0
+    assert handler.agent_turn_manager.first_audio_received_time is None
+
+    handler._on_message(
+        None, json.dumps({"sessionOutput": {"turnIndex": 1, "audio": speech}})
+    )
+    assert handler.agent_turn_manager.len_audio_bytes_received == 3200
+
+    handler._on_message(
+        None, json.dumps({"sessionOutput": {"turnIndex": 1, "audio": silence}})
+    )
+    assert handler.agent_turn_manager.len_audio_bytes_received == 6400
+    assert len(handler.turn_audio_buffers[0]) == 6400
+
+
+def test_bidi_interactive_session_close_aborts_socket_and_silence_loop() -> (
+    None
+):
+    session = _make_interactive_session()
+    mock_ws = MagicMock()
+    mock_ws.sock.connected = True
+    session.handler.ws_app = mock_ws
+    session.wst = MagicMock()
+
+    session.close()
+
+    assert session.handler._ws_closed is True
+    assert session.handler.agent_turn_manager.turn_completed_flag is True
+    mock_ws.close.assert_called_once()
+    session.wst.join.assert_called_once_with(timeout=5)
+    assert session.input_queue.get_nowait() is None
+
+
+def test_send_single_input_skips_sleep_when_variables_will_continue() -> None:
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+    )
+    handler.ws_app = MagicMock()
+    handler.ws_app.sock.connected = True
+
+    with patch("cxas_scrapi.core.sessions.time.sleep") as mock_sleep:
+        handler._send_single_input(
+            {"variables": {"k": "v"}, "will_continue": True}, idx=0
+        )
+
+    mock_sleep.assert_not_called()
+    sent_payload = handler.ws_app.send.call_args[0][0]
+    assert (
+        '"willContinue": true' in sent_payload
+        or '"willContinue":true' in sent_payload
+    )
+
+
+def test_stream_input_payload_sets_will_continue_on_variables() -> None:
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=queue.Queue(),
+    )
+    handler.ws_app = MagicMock()
+    handler.ws_app.sock.connected = True
+
+    with patch("cxas_scrapi.core.sessions.time.sleep") as mock_sleep:
+        handler._stream_input_payload(
+            {"audio": b"\x01\x00" * 160, "variables": {"k": "v"}},
+            turn_index=0,
+            leading_silence=False,
+            trailing_silence=False,
+        )
+
+    first_sent = handler.ws_app.send.call_args_list[0][0][0]
+    assert (
+        '"willContinue": true' in first_sent
+        or '"willContinue":true' in first_sent
+    )
+    assert all(call.args != (0.5,) for call in mock_sleep.call_args_list)
