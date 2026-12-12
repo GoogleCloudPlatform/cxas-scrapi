@@ -108,6 +108,7 @@ Read what the user wants and load the appropriate sub-skill:
 |-------------|-------|------|
 | "Build me an agent from this PRD" | Build | `references/build.md` |
 | **"Create a new cxas app", "Make a new agent", "Set up an agent", "I wanna build an agent"** | **Build** | **`references/build.md`** |
+| "Should these 2 brands/channels share one app?", "Build an omnichannel / multi-brand app from a PRD" | Build | `references/polymorphism-guide.md` + `references/build.md` |
 | "Create evals for my agent" | Build | `references/build.md` |
 | "Generate tool tests", "create callback tests" | Build | `references/build.md` |
 | "Update evals -- requirements changed" | Build | `references/build.md` |
