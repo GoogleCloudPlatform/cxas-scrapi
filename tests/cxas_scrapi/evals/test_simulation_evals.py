@@ -5563,3 +5563,20 @@ def test_evaluate_audio_analysis_binds_and_clears_executor_and_reuses_local_pool
     assert seen_during_analyze == [shared_pool]
     assert real_traces._audio_executor is None
     assert spy_submit.call_count == 2
+
+
+def test_run_simulations_handles_stub_without_audio_analysis_attr() -> None:
+    evals = SimulationEvals.__new__(SimulationEvals)
+    evals.sim_user_tts_model = None
+    evals.sim_user_voices = []
+
+    with patch.object(evals, "_aggregate_simulation_results", return_value=[]):
+        results = evals.run_simulations(
+            test_cases=[{"name": "c1", "steps": [{"goal": "g"}]}],
+            runs=1,
+            parallel=1,
+            infra_retries=0,
+        )
+
+    assert results == []
+    assert evals.__dict__.get("_audio_check_executor") is None
