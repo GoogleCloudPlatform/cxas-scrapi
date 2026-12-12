@@ -19,7 +19,6 @@ import mimetypes
 import os
 import queue
 import re
-import struct
 import sys
 import threading
 import time
@@ -31,6 +30,7 @@ from enum import Enum
 from typing import Any
 
 import certifi
+import numpy as np
 import requests
 import websocket
 from google.auth.transport.requests import Request
@@ -238,20 +238,24 @@ class AgentTurnManager:
         count = len(audio_bytes) // 2
         if count == 0:
             return 0.0
-        shorts = struct.unpack(f"<{count}h", audio_bytes[: count * 2])
-        sum_squares = sum(s * s for s in shorts)
-        return math.sqrt(sum_squares / count)
+        samples = np.frombuffer(audio_bytes[: count * 2], dtype="<i2").astype(
+            np.float64
+        )
+        return math.sqrt(float(np.dot(samples, samples)) / count)
 
-    def add_audio(self, audio_bytes: bytes) -> None:
+    def add_audio(self, audio_bytes: bytes, rms: float | None = None) -> None:
         with self.lock:
             self.raw_audio_bytes_received += len(audio_bytes)
             if self.interactive:
                 if self.turn_completed_flag:
                     return
-                rms = self._calculate_rms(audio_bytes)
-                if rms < VAD_RMS_THRESHOLD:
-                    return
-            if self.first_audio_received_time is None:
+                if self.first_audio_received_time is None:
+                    if rms is None:
+                        rms = self._calculate_rms(audio_bytes)
+                    if rms < VAD_RMS_THRESHOLD:
+                        return
+                    self.first_audio_received_time = time.time()
+            elif self.first_audio_received_time is None:
                 self.first_audio_received_time = time.time()
             self.len_audio_bytes_received += len(audio_bytes)
 
@@ -522,6 +526,7 @@ class BidiSessionHandler:
         self.outputs = []
         self.audio_lock = threading.Lock()
         self.current_turn_outputs = []
+        self._current_turn_text_outputs = []
         self.current_agent_turn_idx = 0
         self.turn_audio_buffers = {}
         self.max_server_turn_idx = 0
@@ -635,20 +640,41 @@ class BidiSessionHandler:
             )
         )
 
+    _static_silence_100ms_json: str | None = None
+
+    @classmethod
+    def _get_static_silence_100ms_json(cls) -> str:
+        if cls._static_silence_100ms_json is None:
+            chunk_bytes_len = int(SAMPLE_RATE * SAMPLE_WIDTH * 0.1)
+            query_message = types.BidiSessionClientMessage(
+                realtime_input=types.SessionInput(
+                    audio=b"\x00" * chunk_bytes_len
+                )
+            )
+            cls._static_silence_100ms_json = json_format.MessageToJson(
+                query_message._pb,
+                preserving_proto_field_name=False,
+                indent=None,
+            )
+        return cls._static_silence_100ms_json
+
     def _send_silence(self, num_chunks: int) -> None:
         chunk_duration_ms = 100
         for _ in range(num_chunks):
             if self._is_session_aborted():
                 break
-            noise_chunk = self._get_next_noise_chunk(chunk_duration_ms)
-            query_message = types.BidiSessionClientMessage(
-                realtime_input=types.SessionInput(audio=noise_chunk)
-            )
-            query_json = json_format.MessageToJson(
-                query_message._pb,
-                preserving_proto_field_name=False,
-                indent=None,
-            )
+            if self.bg_noise_segment is None:
+                query_json = self._get_static_silence_100ms_json()
+            else:
+                noise_chunk = self._get_next_noise_chunk(chunk_duration_ms)
+                query_message = types.BidiSessionClientMessage(
+                    realtime_input=types.SessionInput(audio=noise_chunk)
+                )
+                query_json = json_format.MessageToJson(
+                    query_message._pb,
+                    preserving_proto_field_name=False,
+                    indent=None,
+                )
             with self._ws_send_lock:
                 if (
                     self.ws_app
@@ -690,7 +716,9 @@ class BidiSessionHandler:
                     "Sending variables before audio chunks: %s", variables
                 )
                 var_message = types.BidiSessionClientMessage(
-                    realtime_input=types.SessionInput(variables=variables)
+                    realtime_input=types.SessionInput(
+                        variables=variables, will_continue=True
+                    )
                 )
                 var_json = json_format.MessageToJson(
                     var_message._pb,
@@ -704,7 +732,6 @@ class BidiSessionHandler:
                         and self.ws_app.sock.connected
                     ):
                         self.ws_app.send(var_json)
-                time.sleep(0.5)
 
             if leading_silence:
                 logging.debug(
@@ -988,6 +1015,7 @@ class BidiSessionHandler:
                 self._server_ended_session = True
                 with self._barge_in_lock:
                     self.current_turn_outputs = []
+                    self._current_turn_text_outputs = []
                     self.next_turn_outputs = []
                 self.current_agent_turn_idx = turn_n_local_idx + 1
                 if self.response_queue is not None:
@@ -1062,6 +1090,7 @@ class BidiSessionHandler:
 
             self.current_agent_turn_idx = turn_n_local_idx + 2
             self.current_turn_outputs = []
+            self._current_turn_text_outputs = []
             self.next_turn_outputs = []
             self._barge_in_pair_active = False
             self._defer_turn_flush = False
@@ -1186,6 +1215,8 @@ class BidiSessionHandler:
                     # Keep caller audio flowing so CES records audio replies.
                     if not self.interactive and self._has_input_audio_config():
                         self._send_silence(1)
+                    elif self.interactive:
+                        time.sleep(0.1)
                     else:
                         time.sleep(1)
 
@@ -1196,7 +1227,9 @@ class BidiSessionHandler:
                     self._save_and_increment_agent_audio()
 
                 time.sleep(1)
-            elif "variables" in input_item:
+            elif "variables" in input_item and not input_item.get(
+                "will_continue"
+            ):
                 logging.debug(
                     "Sent variables, pausing to allow state update..."
                 )
@@ -1259,7 +1292,8 @@ class BidiSessionHandler:
     def _silence_loop(self) -> None:
         while True:
             if (
-                not self.ws_app
+                self._is_session_aborted()
+                or not self.ws_app
                 or not self.ws_app.sock
                 or not self.ws_app.sock.connected
             ):
@@ -1292,7 +1326,8 @@ class BidiSessionHandler:
                         "diagnostic_info"
                     )
                     if isinstance(diag, dict):
-                        logging.debug("DIAG DUMP: %s", json.dumps(diag))
+                        if logging.getLogger().isEnabledFor(logging.DEBUG):
+                            logging.debug("DIAG DUMP: %s", json.dumps(diag))
                         root_span = diag.get("rootSpan") or diag.get(
                             "root_span"
                         )
@@ -1369,13 +1404,28 @@ class BidiSessionHandler:
                 and self._output_has_end_session(response.session_output)
             )
             if has_session_output:
-                if (
-                    self.interactive or self._barge_in_pair_active
-                ) and self._is_empty_output(response.session_output):
-                    logging.debug(
-                        "Ignoring empty/silent server response packet."
+                audio_rms: float | None = None
+                if self.interactive or self._barge_in_pair_active:
+                    speech_active = (
+                        self.agent_turn_manager.has_received_audio()
+                        and not self.agent_turn_manager.turn_completed_flag
                     )
-                    return
+                    chunk_audio = getattr(
+                        response.session_output, "audio", None
+                    )
+                    if chunk_audio and not speech_active:
+                        audio_rms = self.agent_turn_manager._calculate_rms(
+                            chunk_audio
+                        )
+                    if self._is_empty_output(
+                        response.session_output,
+                        audio_rms=audio_rms,
+                        speech_active=speech_active,
+                    ):
+                        logging.debug(
+                            "Ignoring empty/silent server response packet."
+                        )
+                        return
 
                 if self._output_has_end_session(response.session_output):
                     self._server_ended_session = True
@@ -1442,7 +1492,7 @@ class BidiSessionHandler:
 
                 if response.session_output.audio:
                     self.agent_turn_manager.add_audio(
-                        response.session_output.audio
+                        response.session_output.audio, rms=audio_rms
                     )
                     with self.audio_lock:
                         if (
@@ -1456,7 +1506,13 @@ class BidiSessionHandler:
                             self.current_agent_turn_idx
                         ].extend(response.session_output.audio)
 
-                if self.interactive:
+                if self.interactive and (
+                    getattr(response.session_output, "text", None)
+                    or getattr(response.session_output, "diagnostic_info", None)
+                ):
+                    self._current_turn_text_outputs.append(
+                        response.session_output
+                    )
                     self._update_estimated_duration()
 
                 # A self-terminating transfer payload hands off without
@@ -1536,6 +1592,7 @@ class BidiSessionHandler:
                                     )
                                 )
                             self.current_turn_outputs = []
+                            self._current_turn_text_outputs = []
                             self.current_agent_turn_idx += 1
                             self.response_queue.put(
                                 ScrapiRunSessionResponse(
@@ -1564,6 +1621,7 @@ class BidiSessionHandler:
         )
         outputs_copy = list(self.current_turn_outputs)
         self.current_turn_outputs = []
+        self._current_turn_text_outputs = []
         self.current_agent_turn_idx += 1
         self.response_queue.put(
             ScrapiRunSessionResponse(
@@ -1594,7 +1652,12 @@ class BidiSessionHandler:
             )
         return getattr(session_output, "end_session", None) is not None
 
-    def _is_empty_output(self, session_output: typing.Any) -> bool:
+    def _is_empty_output(
+        self,
+        session_output: typing.Any,
+        audio_rms: float | None = None,
+        speech_active: bool = False,
+    ) -> bool:
         """Checks if a session_output is an empty comfort-noise/ack packet."""
         if session_output is None:
             return True
@@ -1619,7 +1682,13 @@ class BidiSessionHandler:
             return False
         audio = getattr(session_output, "audio", None)
         if audio:
-            rms = self.agent_turn_manager._calculate_rms(audio)
+            if speech_active:
+                return False
+            rms = (
+                audio_rms
+                if audio_rms is not None
+                else self.agent_turn_manager._calculate_rms(audio)
+            )
             if rms >= VAD_RMS_THRESHOLD:
                 return False
         return True
@@ -1644,7 +1713,8 @@ class BidiSessionHandler:
 
     def _update_estimated_duration(self) -> None:
         """Updates the estimated speech duration from text received so far."""
-        parsed = ParsedSessionResponse(self.current_turn_outputs)
+        outputs = self._current_turn_text_outputs or self.current_turn_outputs
+        parsed = ParsedSessionResponse(outputs)
         agent_text = parsed.consolidated_agent_text
         if agent_text:
             word_count = len(agent_text.split())
@@ -1891,14 +1961,14 @@ class BidiInteractiveSession:
             event_name = stripped[len("event:") :].strip()
             items: list[dict[str, Any]] = []
             if variables:
-                items.append({"variables": variables})
+                items.append({"variables": variables, "will_continue": True})
             items.append({"event": {"event": event_name}})
             return items
         elif lowered.startswith("dtmf:"):
             dtmf_digits = stripped[len("dtmf:") :].strip()
             items = []
             if variables:
-                items.append({"variables": variables})
+                items.append({"variables": variables, "will_continue": True})
             items.append({"dtmf": dtmf_digits})
             return items
         else:
@@ -2073,9 +2143,15 @@ class BidiInteractiveSession:
 
     def close(self) -> None:
         """Closes the WebSocket connection cleanly."""
+        self.handler._ws_closed = True
+        self.handler.agent_turn_manager.mark_turn_completed()
         self.input_queue.put(None)  # Sentinel to close sending loop
+        ws_app = self.handler.ws_app
+        if ws_app is not None:
+            with contextlib.suppress(Exception):
+                ws_app.close()
         if self.wst is not None:
-            self.wst.join(timeout=10)
+            self.wst.join(timeout=5)
 
 
 class Modality(str, Enum):

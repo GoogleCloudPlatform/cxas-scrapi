@@ -1855,7 +1855,11 @@ class SimulationEvals(Apps):
             cached_map = getattr(traces, "_last_listed_audio_files", None)
             if isinstance(cached_map, dict):
                 maybe_files = cached_map.get(session_id)
-                if isinstance(maybe_files, list) and maybe_files:
+                if (
+                    isinstance(maybe_files, list)
+                    and maybe_files
+                    and any("agent-turn" in str(f) for f in maybe_files)
+                ):
                     cached_files = list(maybe_files)
 
             metrics_list = (
@@ -2490,6 +2494,10 @@ class SimulationEvals(Apps):
                     detailed_trace.append(f"User: {user_utterance}")
 
                 current_sim_turn += 1
+
+            if interactive_session:
+                interactive_session.close()
+                interactive_session = None
 
             self._reconcile_completed_steps(
                 eval_conv,
