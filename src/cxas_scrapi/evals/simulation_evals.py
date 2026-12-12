@@ -3431,7 +3431,7 @@ class SimulationEvals(Apps):
         jobs = self._prepare_simulation_jobs(test_cases, runs)
         owned_audio_executor: ThreadPoolExecutor | None = None
         if self.__dict__.get("_audio_check_executor") is None and bool(
-            self.audio_analysis
+            getattr(self, "audio_analysis", False)
         ):
             owned_audio_executor = ThreadPoolExecutor(
                 max_workers=max(5, min(100, parallel * 5))
