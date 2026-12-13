@@ -330,3 +330,43 @@ def test_foundry_scripts_advertise_target_flag(
     )
     assert proc.returncode == 0, f"{script_name} --help failed: {proc.stderr}"
     assert "--target" in proc.stdout
+
+
+def test_gate_check_scrubs_cxas_target_and_parses_full_resource_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gate1_pull_lint_push scrubs CXAS_TARGET and parses project/location from app_name."""
+    monkeypatch.syspath_prepend(str(FOUNDRY_SCRIPTS_DIR))
+    spec = importlib.util.spec_from_file_location(
+        "foundry_gate_check_test", FOUNDRY_SCRIPTS_DIR / "gate-check.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_mod)
+
+    monkeypatch.setenv("CXAS_TARGET", "dev")
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        env: dict[str, str] | None = None,
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append((list(cmd), dict(env or {})))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(gate_mod.subprocess, "run", _fake_run)
+    res = gate_mod.gate1_pull_lint_push(
+        {"_project_dir": str(tmp_path), "app_dir": "cxas_app"},
+        "projects/proj-full/locations/eu/apps/app-1",
+        skip_push=False,
+    )
+    assert res.passed is True
+    assert len(seen) >= 3
+    for _cmd, env in seen:
+        assert "CXAS_TARGET" not in env
+        assert env.get("GOOGLE_CLOUD_PROJECT") == "proj-full"
+    assert "--project-id" in seen[0][0]
+    assert "proj-full" in seen[0][0]
+    assert "eu" in seen[0][0]
