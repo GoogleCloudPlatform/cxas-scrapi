@@ -33,6 +33,10 @@ from cxas_scrapi.evals.callback_evals import CallbackEvals
 from cxas_scrapi.evals.shadow_evals import ShadowEvals
 from cxas_scrapi.evals.simulation_evals import SimulationEvals
 from cxas_scrapi.evals.tool_evals import ToolEvals
+from cxas_scrapi.redaction.evals import (
+    check_golden_results,
+    golden_redaction_expectations,
+)
 from cxas_scrapi.utils.eval_utils import (
     CALLBACK_RESULTS_FILENAME,
     SHADOW_RESULTS_FILENAME,
@@ -182,6 +186,8 @@ def run_all_evals(
 
     # 1. Platform goldens (Trigger async)
     evaluations_to_run = []
+    # Goldens that opted into redaction checks: display name -> spec.
+    golden_redaction: dict[str, dict[str, typing.Any]] = {}
     if "goldens" in include:
         if not goldens_dir:
             goldens_dir = "evals/goldens/"
@@ -203,6 +209,7 @@ def run_all_evals(
 
             for gf in golden_files:
                 print(f"Pushing golden file {gf}")
+                golden_redaction.update(golden_redaction_expectations(gf))
                 evals = eval_utils.load_golden_evals_from_yaml(gf)
                 for eval_dict in evals:
                     if filter_tags:
@@ -299,16 +306,6 @@ def run_all_evals(
                 dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
             )
             results["callback"] = combined_df.to_dict(orient="records")
-            if output_dir:
-                combined_df.to_csv(
-                    os.path.join(
-                        output_dir,
-                        add_timestamp_suffix(
-                            CALLBACK_RESULTS_FILENAME, timestamp
-                        ),
-                    ),
-                    index=False,
-                )
 
     # 3. Tool tests
     if "tools" in include:
@@ -376,16 +373,6 @@ def run_all_evals(
                 results["tool"] = df.to_dict(orient="records")
                 if progress_callback:
                     progress_callback("tools", 1, 1)
-                if output_dir:
-                    df.to_csv(
-                        os.path.join(
-                            output_dir,
-                            add_timestamp_suffix(
-                                TOOL_RESULTS_FILENAME, timestamp
-                            ),
-                        ),
-                        index=False,
-                    )
 
     # 4. Local simulations
     if "sims" in include:
@@ -662,6 +649,22 @@ def run_all_evals(
         print(f"Warning: could not stamp app version on results: {e}")
 
     if output_dir:
+        if results.get("callback"):
+            pd.DataFrame(results["callback"]).to_csv(
+                os.path.join(
+                    output_dir,
+                    add_timestamp_suffix(CALLBACK_RESULTS_FILENAME, timestamp),
+                ),
+                index=False,
+            )
+        if results.get("tool"):
+            pd.DataFrame(results["tool"]).to_csv(
+                os.path.join(
+                    output_dir,
+                    add_timestamp_suffix(TOOL_RESULTS_FILENAME, timestamp),
+                ),
+                index=False,
+            )
         if results.get("simulation"):
             save_path = os.path.join(
                 output_dir,
@@ -683,5 +686,14 @@ def run_all_evals(
             )
             with open(ces_save_path, "w", encoding="utf-8") as f:
                 json.dump(results["golden"], f, indent=2, default=str)
+
+        # Golden conversations are not redacted by the platform; replay the
+        # opted-in ones through the app's DLP templates.
+        if golden_redaction and results["golden"]:
+            print(
+                f"\nChecking redaction for {len(golden_redaction)} golden "
+                "eval(s) via DLP replay..."
+            )
+            check_golden_results(app_name, results["golden"], golden_redaction)
 
     return results
