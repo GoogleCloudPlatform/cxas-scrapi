@@ -306,16 +306,6 @@ def run_all_evals(
                 dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
             )
             results["callback"] = combined_df.to_dict(orient="records")
-            if output_dir:
-                combined_df.to_csv(
-                    os.path.join(
-                        output_dir,
-                        add_timestamp_suffix(
-                            CALLBACK_RESULTS_FILENAME, timestamp
-                        ),
-                    ),
-                    index=False,
-                )
 
     # 3. Tool tests
     if "tools" in include:
@@ -383,16 +373,6 @@ def run_all_evals(
                 results["tool"] = df.to_dict(orient="records")
                 if progress_callback:
                     progress_callback("tools", 1, 1)
-                if output_dir:
-                    df.to_csv(
-                        os.path.join(
-                            output_dir,
-                            add_timestamp_suffix(
-                                TOOL_RESULTS_FILENAME, timestamp
-                            ),
-                        ),
-                        index=False,
-                    )
 
     # 4. Local simulations
     if "sims" in include:
@@ -669,6 +649,22 @@ def run_all_evals(
         print(f"Warning: could not stamp app version on results: {e}")
 
     if output_dir:
+        if results.get("callback"):
+            pd.DataFrame(results["callback"]).to_csv(
+                os.path.join(
+                    output_dir,
+                    add_timestamp_suffix(CALLBACK_RESULTS_FILENAME, timestamp),
+                ),
+                index=False,
+            )
+        if results.get("tool"):
+            pd.DataFrame(results["tool"]).to_csv(
+                os.path.join(
+                    output_dir,
+                    add_timestamp_suffix(TOOL_RESULTS_FILENAME, timestamp),
+                ),
+                index=False,
+            )
         if results.get("simulation"):
             save_path = os.path.join(
                 output_dir,
