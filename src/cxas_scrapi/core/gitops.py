@@ -1135,7 +1135,7 @@ elif [ "${GITHUB_ACTIONS:-}" = "true" ] \\
 fi
 
 if [ "${PROVIDER}" = "gitlab" ] && command -v glab >/dev/null 2>&1; then
-  EXISTING_MR="$(glab mr list --state opened \\
+  EXISTING_MR="$(glab mr list \\
     --source-branch "${SOURCE_BRANCH}" \\
     --target-branch "${TARGET_BRANCH}" 2>/dev/null | grep -c '^!' || true)"
   if [ "${EXISTING_MR}" -gt 0 ]; then
@@ -1161,12 +1161,26 @@ elif [ "${PROVIDER}" = "github" ] && command -v gh >/dev/null 2>&1; then
     --title "${TITLE}" \\
     --body "${BODY}"
 elif command -v gh >/dev/null 2>&1; then
+  EXISTING_PR="$(gh pr list --state open \\
+    --base "${TARGET_BRANCH}" --head "${SOURCE_BRANCH}" \\
+    --json number --jq 'length' 2>/dev/null || echo 0)"
+  if [ "${EXISTING_PR}" -gt 0 ]; then
+    echo "Promotion PR already open for ${SOURCE_BRANCH} -> ${TARGET_BRANCH}."
+    exit 0
+  fi
   gh pr create \\
     --base "${TARGET_BRANCH}" \\
     --head "${SOURCE_BRANCH}" \\
     --title "${TITLE}" \\
     --body "${BODY}"
 elif command -v glab >/dev/null 2>&1; then
+  EXISTING_MR="$(glab mr list \\
+    --source-branch "${SOURCE_BRANCH}" \\
+    --target-branch "${TARGET_BRANCH}" 2>/dev/null | grep -c '^!' || true)"
+  if [ "${EXISTING_MR}" -gt 0 ]; then
+    echo "Promotion MR already open for ${SOURCE_BRANCH} -> ${TARGET_BRANCH}."
+    exit 0
+  fi
   glab mr create --yes \\
     --source-branch "${SOURCE_BRANCH}" \\
     --target-branch "${TARGET_BRANCH}" \\

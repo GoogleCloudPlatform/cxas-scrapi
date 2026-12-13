@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 _SHA_RE = re.compile(r"@[0-9a-f]{40}$")
 
 
-def test_scaffold_gitops_repo_creates_valid_profiles_and_pinned_workflows(
+def test_scaffold_gitops_repo_creates_valid_targets_and_pinned_workflows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     written = scaffold_gitops_repo(
@@ -60,7 +60,7 @@ def test_scaffold_gitops_repo_creates_valid_profiles_and_pinned_workflows(
         assert (tmp_path / "envs" / f"env-{env}.example.json").is_file()
         assert (tmp_path / ".cxas" / "targets" / f"{env}.yml").is_file()
 
-    # Validate all 3 profiles
+    # Validate all 3 targets
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".git").mkdir()
     for env, expected_protected in (
@@ -189,7 +189,7 @@ def test_scaffold_gitops_repo_gitlab_provider(
     assert "--on-console-diff=fail" in raw_gl
     assert "--fail-if-version-exists" in raw_gl
 
-    # Profiles validate cleanly
+    # Targets validate cleanly
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".git").mkdir()
     for env in ("dev", "qa", "prod"):
@@ -252,7 +252,7 @@ def test_scaffold_gitops_repo_ssm_provider(
     assert "--on-console-diff=fail" in rel_raw
     assert "--fail-if-version-exists" in rel_raw
 
-    # Profiles validate cleanly
+    # Targets validate cleanly
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".git").mkdir()
     for env in ("dev", "qa", "prod"):
@@ -909,5 +909,6 @@ def test_promote_script_uses_explicit_refspecs_and_gitlab_guards(
     )
     assert "git fetch origin --" in raw
     assert "glab mr list" in raw
+    assert "glab mr list --state" not in raw
     assert "glab mr create --yes" in raw
     assert "git remote get-url origin" in raw

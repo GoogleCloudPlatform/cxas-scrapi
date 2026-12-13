@@ -1,6 +1,6 @@
 # cxas init-gitops
 
-`cxas init-gitops` scaffolds a developer-first GitOps repository layout for CX Agent Studio: environment profiles (`.cxas/targets/{dev,qa,prod}.yml`), example environment files, `CODEOWNERS`, `.gitignore` safety rules, a release PR checklist, and SHA-pinned GitHub Actions workflows.
+`cxas init-gitops` scaffolds a developer-first GitOps repository layout for CX Agent Studio: environment targets (`.cxas/targets/{dev,qa,prod}.yml`), example environment files, `CODEOWNERS`, `.gitignore` safety rules, a release PR checklist, and SHA-pinned GitHub Actions workflows.
 
 ## Usage
 
@@ -24,8 +24,8 @@ cxas init-gitops [--provider github|gitlab|ssm]
 | `--provider PROVIDER` | No | `github` | CI/CD provider template: `github` (GitHub Actions), `gitlab` (`.gitlab-ci.yml`), or `ssm` (GCP Secure Source Manager + Cloud Build). |
 | `--model MODEL` | No | `tags` | Release promotion model: `tags` (SemVer tag-driven, default) or `branches` (adds `scripts/promote.sh` and weekly `dev -> qa` promotion workflow). |
 | `--target-dir DIR` | No | `.` | Directory to scaffold into. |
-| `--project-id PROJECT` | No | `YOUR_GCP_PROJECT_ID` | GCP project ID written into profiles and CI workflows. |
-| `--location LOCATION` | No | `us` | CES location written into profiles and CI workflows. |
+| `--project-id PROJECT` | No | `YOUR_GCP_PROJECT_ID` | GCP project ID written into targets and CI workflows. |
+| `--location LOCATION` | No | `us` | CES location written into targets and CI workflows. |
 | `--agent-name NAME` | No | `cxas-agent` | Logical agent name used to derive default `app_id` slugs (`<name>-dev`, `<name>-qa`, `<name>-prod`). |
 | `--app-dir DIR` | No | `src/agent` | Relative path to the tracked agent source directory. |
 | `--workload-identity-provider WIP` | No | `${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}` | GCP Workload Identity Provider resource name for GitHub Actions OIDC auth. |
@@ -65,7 +65,7 @@ cxas init-gitops [--provider github|gitlab|ssm]
 
 ## Related Commands
 
-- [`cxas target`](target.md) — Inspect and validate generated profiles.
+- [`cxas target`](target.md) — Inspect and validate generated targets.
 - [`cxas workspace`](workspace.md) — Spin up and tear down ephemeral feature-branch workspaces.
 - [`cxas ci-test`](ci-test.md) — Run the PR gate locally or in CI.
 - [`cxas init-github-action`](init-github-action.md) — Legacy Docker-based GitHub Actions generator (preserved for backward compatibility).
