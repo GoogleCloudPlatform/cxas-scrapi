@@ -38,6 +38,9 @@ from cxas_scrapi.cli.hot_patch_cli import (
 )
 from cxas_scrapi.cli.insights_cli import populate_insights_parser
 from cxas_scrapi.cli.lock_cli import register as register_lock_subparsers
+from cxas_scrapi.cli.redaction_cli import (
+    register as register_redaction_subparser,
+)
 from cxas_scrapi.cli.resources_cli import (
     register as register_resources_subparsers,
 )
@@ -4100,6 +4103,9 @@ def get_parser() -> argparse.ArgumentParser:
 
     # Subparsers for 'app-lock', 'app-unlock', 'app-lock-status', and 'rollback'.
     register_lock_subparsers(subparsers)
+
+    # Subparsers for 'redaction' — verify logging redaction against a policy.
+    register_redaction_subparser(subparsers)
     return parser
 
 
