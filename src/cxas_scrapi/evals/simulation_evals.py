@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import typing
 import uuid
@@ -57,6 +58,12 @@ from cxas_scrapi.evals.naturalness import (
     parse_naturalness_config,
 )
 from cxas_scrapi.prompts import llm_user_prompts
+from cxas_scrapi.redaction.live import (
+    LiveRedactionCheck,
+    LiveSessionCapture,
+    response_to_turn_messages,
+)
+from cxas_scrapi.redaction.policy import RedactionExpectations
 from cxas_scrapi.utils.eval_utils import (
     Conversation as GoldenConversation,
 )
@@ -86,6 +93,23 @@ from cxas_scrapi.utils.tracing.audio_metrics import (
 from cxas_scrapi.utils.tracing.trace_config import TraceConfig
 
 logger = logging.getLogger(__name__)
+_LAZY_INIT_LOCK = threading.Lock()
+
+
+def _traces_needs_remote_audio_buckets(traces: Any) -> bool:
+    trace_cfg = getattr(traces, "trace_config", None)
+    audio_cfg = getattr(trace_cfg, "audio", None)
+    if getattr(audio_cfg, "bucket_override", None):
+        return False
+    app_cfg = getattr(traces, "app_config", None)
+    return not (
+        app_cfg is not None
+        and callable(getattr(app_cfg, "audio_bucket", None))
+        and callable(getattr(app_cfg, "evaluation_audio_bucket", None))
+        and app_cfg.audio_bucket()
+        and app_cfg.evaluation_audio_bucket()
+    )
+
 
 _FIRST_UTTERANCE = "event: welcome"
 _MAX_TURNS = 30
@@ -912,6 +936,12 @@ class SimulationEvals(Apps):
             location=self.vertex_location,
             credentials=self.creds,
         )
+        self._client_local = threading.local()
+        self._remote_audio_buckets_lock = threading.Lock()
+        self._remote_audio_buckets_cache: (
+            tuple[str | None, str | None] | None
+        ) = None
+        self._audio_check_executor: ThreadPoolExecutor | None = None
 
     def _voice_config_for(
         self, test_case: Mapping[str, Any]
@@ -1464,6 +1494,87 @@ class SimulationEvals(Apps):
                 audio_paths=audio_paths,
             )
 
+    def _get_client_local(self) -> threading.local:
+        local = self.__dict__.get("_client_local")
+        if local is None:
+            with _LAZY_INIT_LOCK:
+                local = self.__dict__.setdefault(
+                    "_client_local", threading.local()
+                )
+        return local
+
+    def _get_rest_history(self) -> ConversationHistory:
+        local = self._get_client_local()
+        cached = getattr(local, "rest_history", None)
+        if (
+            cached is not None
+            and cached[0] is ConversationHistory
+            and cached[1] == self.app_name
+            and cached[2] is self.creds
+        ):
+            return cached[3]
+        history = ConversationHistory(
+            app_name=self.app_name, creds=self.creds, transport="rest"
+        )
+        local.rest_history = (
+            ConversationHistory,
+            self.app_name,
+            self.creds,
+            history,
+        )
+        return history
+
+    def _get_traces(self) -> Traces:
+        local = self._get_client_local()
+        trace_cfg_path = getattr(self, "trace_config_path", None)
+        cached = getattr(local, "traces", None)
+        if (
+            cached is not None
+            and cached[0] is Traces
+            and cached[1] == self.app_name
+            and cached[2] is self.creds
+            and cached[3] == trace_cfg_path
+        ):
+            traces = cached[4]
+        else:
+            traces = Traces(
+                app_name=self.app_name,
+                creds=self.creds,
+                trace_config_path=trace_cfg_path,
+            )
+            local.traces = (
+                Traces,
+                self.app_name,
+                self.creds,
+                trace_cfg_path,
+                traces,
+            )
+        if isinstance(Traces, type) and isinstance(traces, Traces):
+            buckets = self.__dict__.get("_remote_audio_buckets_cache")
+            if buckets is not None:
+                traces._remote_audio_buckets_cache = buckets
+            elif getattr(
+                traces, "_remote_audio_buckets_cache", None
+            ) is None and _traces_needs_remote_audio_buckets(traces):
+                lock = self.__dict__.get("_remote_audio_buckets_lock")
+                if lock is None:
+                    with _LAZY_INIT_LOCK:
+                        lock = self.__dict__.setdefault(
+                            "_remote_audio_buckets_lock", threading.Lock()
+                        )
+                with lock:
+                    buckets = self.__dict__.get("_remote_audio_buckets_cache")
+                    if buckets is not None:
+                        traces._remote_audio_buckets_cache = buckets
+                    else:
+                        traces._get_remote_audio_buckets()
+                        resolved = getattr(
+                            traces, "_remote_audio_buckets_cache", None
+                        )
+                        if resolved is not None:
+                            self._remote_audio_buckets_cache = resolved
+        return traces
+
     def _conversation_latency(
         self, session_id: str, timeout_s: float = 120.0
     ) -> tuple[dict[int, float], Any]:
@@ -1483,9 +1594,7 @@ class SimulationEvals(Apps):
         try:
             # Over REST, because a conversation carrying audio comfortably
             # exceeds gRPC's 4 MB response limit.
-            history = ConversationHistory(
-                app_name=self.app_name, creds=self.creds, transport="rest"
-            )
+            history = self._get_rest_history()
         except Exception as exc:  # noqa: BLE001 - never break a run
             logger.warning(
                 "Naturalness: could not reach conversation history for %s "
@@ -1561,11 +1670,7 @@ class SimulationEvals(Apps):
 
         if source in ("auto", "gcs") and session_id:
             try:
-                traces = Traces(
-                    app_name=self.app_name,
-                    creds=self.creds,
-                    trace_config_path=self.trace_config_path,
-                )
+                traces = self._get_traces()
                 eval_conv._session_traces = traces
                 uris = traces.get_agent_audio_uris(
                     session_id, start_time=start_time
@@ -1795,9 +1900,20 @@ class SimulationEvals(Apps):
                 }
 
         worker_count = min(5, len(runnable))
+        shared_pool = self.__dict__.get("_audio_check_executor")
+        if shared_pool is not None and getattr(shared_pool, "_shutdown", False):
+            shared_pool = None
         if worker_count <= 1:
             for analysis_name, analysis in runnable:
                 done_name, entry = _run_local(analysis_name, analysis)
+                per_name[done_name] = entry
+        elif shared_pool is not None:
+            futures = [
+                shared_pool.submit(_run_local, analysis_name, analysis)
+                for analysis_name, analysis in runnable
+            ]
+            for fut in as_completed(futures):
+                done_name, entry = fut.result()
                 per_name[done_name] = entry
         else:
             with ThreadPoolExecutor(max_workers=worker_count) as pool:
@@ -1841,15 +1957,15 @@ class SimulationEvals(Apps):
             if isinstance(Traces, type) and isinstance(existing_traces, Traces):
                 traces = existing_traces
             else:
-                traces = Traces(
-                    app_name=self.app_name,
-                    creds=self.creds,
-                    trace_config_path=self.trace_config_path,
-                )
+                traces = self._get_traces()
             cached_map = getattr(traces, "_last_listed_audio_files", None)
             if isinstance(cached_map, dict):
                 maybe_files = cached_map.get(session_id)
-                if isinstance(maybe_files, list) and maybe_files:
+                if (
+                    isinstance(maybe_files, list)
+                    and maybe_files
+                    and any("agent-turn" in str(f) for f in maybe_files)
+                ):
                     cached_files = list(maybe_files)
 
             metrics_list = (
@@ -1873,15 +1989,31 @@ class SimulationEvals(Apps):
             if cached_files is not None:
                 analyze_kwargs["audio_files"] = cached_files
 
+            shared_pool = self.__dict__.get("_audio_check_executor")
+            bind_pool = (
+                shared_pool is not None
+                and isinstance(Traces, type)
+                and isinstance(traces, Traces)
+            )
+            prev_pool = getattr(traces, "_audio_executor", None)
+            if bind_pool:
+                traces._audio_executor = shared_pool
             try:
                 res = traces.analyze_audio(session_id, **analyze_kwargs)
             except Exception as analyze_exc:
                 logger.warning("GCS audio analysis failed: %s", analyze_exc)
                 res = None
+            finally:
+                if bind_pool:
+                    traces._audio_executor = prev_pool
 
             if cached_files is None and isinstance(cached_map, dict):
                 maybe_files = cached_map.get(session_id)
-                if isinstance(maybe_files, list) and maybe_files:
+                if (
+                    isinstance(maybe_files, list)
+                    and maybe_files
+                    and any("agent-turn" in str(f) for f in maybe_files)
+                ):
                     cached_files = list(maybe_files)
 
             if isinstance(res, dict) and not res.get("error"):
@@ -2313,6 +2445,11 @@ class SimulationEvals(Apps):
             detailed_trace = []
             detailed_trace.append(f"User: {user_utterance}")
             turn_traces: list[dict[str, Any]] = []
+            # Raw (unredacted) messages per turn, used by redaction checks.
+            turn_messages: list[list[dict[str, Any]]] = []
+            capture_turn_messages = bool(
+                test_case.get("redaction_expectations")
+            )
 
             while user_utterance:
                 barge_in_offset = (
@@ -2420,6 +2557,9 @@ class SimulationEvals(Apps):
                 if not response:
                     break
 
+                if capture_turn_messages:
+                    turn_messages.append(response_to_turn_messages(response))
+
                 # Extract and save the agent turn audio WAV if present
                 # in response.
                 if response and getattr(response, "agent_audio_paths", None):
@@ -2477,6 +2617,10 @@ class SimulationEvals(Apps):
 
                 current_sim_turn += 1
 
+            if interactive_session:
+                interactive_session.close()
+                interactive_session = None
+
             self._reconcile_completed_steps(
                 eval_conv,
                 session_ended=getattr(eval_conv, "session_ended", False)
@@ -2518,6 +2662,7 @@ class SimulationEvals(Apps):
             eval_conv.detailed_trace = detailed_trace
             eval_conv._turn_traces = turn_traces
             eval_conv.turn_traces = turn_traces
+            eval_conv.turn_messages = turn_messages
             if turn_traces and session_id:
                 with contextlib.suppress(Exception):
                     cache_dir = "/tmp/scrapi_traces"
@@ -2638,6 +2783,22 @@ class SimulationEvals(Apps):
                 if naturalness_result.passed is not None:
                     passed = passed and naturalness_result.passed
 
+            # Optional redaction check: compare the live (raw) turns with
+            # the persisted, redacted conversation for this session.
+            redaction_summary = self._check_redaction(tc, conv, session_id)
+            redaction_note = ""
+            if redaction_summary is not None:
+                ok = redaction_summary.get("passed", False)
+                passed = passed and ok
+                counts = redaction_summary.get("summary", {})
+                redaction_note = f" | redaction: {'ok' if ok else 'FAILED'}" + (
+                    f" (leaks {counts.get('leak', 0)}, partial "
+                    f"{counts.get('partial_leak', 0)}, over-redacted "
+                    f"{counts.get('over_redaction', 0)})"
+                    if counts
+                    else f" ({redaction_summary.get('error')})"
+                )
+
             raw_turn_traces = getattr(
                 conv,
                 "_turn_traces",
@@ -2732,6 +2893,9 @@ class SimulationEvals(Apps):
             ):
                 result.setdefault("sim_user_voice", voice_config["voice_name"])
 
+            if redaction_summary is not None:
+                result["redaction"] = redaction_summary
+
             failed_checks = []
             if tc.get("tool_expectations") and isinstance(result, dict):
                 from cxas_scrapi.evals import tool_expectations  # noqa: PLC0415
@@ -2746,7 +2910,7 @@ class SimulationEvals(Apps):
                     f"{goals_completed}/{total_goals} | "
                     f"expectations: {result['expectations']} | "
                     f"turns: {conv.current_turn} | {duration_s}s"
-                    f"{naturalness_note}"
+                    f"{naturalness_note}{redaction_note}"
                 )
                 if failed_checks:
                     reasons = "; ".join(
@@ -2775,6 +2939,37 @@ class SimulationEvals(Apps):
             if voice_config and voice_config.get("voice_name"):
                 err_result["sim_user_voice"] = voice_config["voice_name"]
             return err_result
+
+    def _check_redaction(
+        self, tc: dict[str, Any], conv: Any, session_id: str
+    ) -> dict[str, Any] | None:
+        """Runs the optional ``redaction_expectations`` check for a sim.
+
+        Returns ``None`` when the test case does not opt in, otherwise the
+        redaction report as a dict (or ``{"passed": False, "error": ...}``).
+        """
+        raw = tc.get("redaction_expectations")
+        if not raw:
+            return None
+        try:
+            expectations = RedactionExpectations.parse(raw)
+            if expectations is None:
+                return None
+            policy = expectations.resolve_policy(tc.get("_redaction_base_dir"))
+            capture = LiveSessionCapture(
+                session_id=session_id,
+                turn_messages=list(getattr(conv, "turn_messages", []) or []),
+            )
+            check = LiveRedactionCheck(
+                app_name=self.app_name, policy=policy, creds=self.creds
+            )
+            report = check.check_capture(
+                capture, require=expectations.require, source=tc["name"]
+            )
+            return report.to_dict()
+        except Exception as e:
+            logger.warning("Redaction check failed for %s: %s", tc["name"], e)
+            return {"passed": False, "error": str(e)}
 
     @staticmethod
     def _declared_expectations_count(
@@ -3234,6 +3429,66 @@ class SimulationEvals(Apps):
         if audio_analysis is not None:
             self.audio_analysis = audio_analysis
         jobs = self._prepare_simulation_jobs(test_cases, runs)
+        owned_audio_executor: ThreadPoolExecutor | None = None
+        if self.__dict__.get("_audio_check_executor") is None and bool(
+            getattr(self, "audio_analysis", False)
+        ):
+            owned_audio_executor = ThreadPoolExecutor(
+                max_workers=max(5, min(100, parallel * 5))
+            )
+            self._audio_check_executor = owned_audio_executor
+        try:
+            return self._run_local_simulation_jobs(
+                test_cases=test_cases,
+                jobs=jobs,
+                runs=runs,
+                parallel=parallel,
+                sim_user_model=sim_user_model,
+                eval_model=eval_model,
+                modality=modality,
+                verbose=verbose,
+                capture_agent_audio=capture_agent_audio,
+                background_noise_file=background_noise_file,
+                bg_noise_snr=bg_noise_snr,
+                burst_noise_files=burst_noise_files,
+                burst_noise_snr=burst_noise_snr,
+                use_tool_fakes=use_tool_fakes,
+                skip_playback_wait=skip_playback_wait,
+                single_bidi_stream=single_bidi_stream,
+                progress_callback=progress_callback,
+                infra_retries=infra_retries,
+                retry_parallel=retry_parallel,
+                retry_cooldown=retry_cooldown,
+            )
+        finally:
+            if owned_audio_executor is not None:
+                self._audio_check_executor = None
+                owned_audio_executor.shutdown(wait=True)
+
+    def _run_local_simulation_jobs(
+        self,
+        *,
+        test_cases: list[dict[str, Any]],
+        jobs: list[tuple[dict[str, Any], int]],
+        runs: int,
+        parallel: int,
+        sim_user_model: str,
+        eval_model: str,
+        modality: str,
+        verbose: bool,
+        capture_agent_audio: bool,
+        background_noise_file: str | None,
+        bg_noise_snr: float | None,
+        burst_noise_files: list[str] | None,
+        burst_noise_snr: float | None,
+        use_tool_fakes: bool,
+        skip_playback_wait: bool,
+        single_bidi_stream: bool,
+        progress_callback: Callable[[int, int], None] | None,
+        infra_retries: int,
+        retry_parallel: int | None,
+        retry_cooldown: float,
+    ) -> list[dict[str, Any]]:
         results = self._aggregate_simulation_results(
             jobs,
             runs,
