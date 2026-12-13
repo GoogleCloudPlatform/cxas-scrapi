@@ -323,10 +323,12 @@ def test_workspace_up_without_profile_pins_display_name_and_respects_cxas_profil
     captured_profiles: list[Any] = []
 
     def _fake_push(**kwargs: Any) -> str:
-        captured_profiles.append(kwargs.get("profile"))
+        captured_profiles.append(kwargs.get("target"))
         return ws_app_name
 
-    with mock.patch("cxas_scrapi.cli.app._app_push", side_effect=_fake_push):
+    with mock.patch(
+        "cxas_scrapi.cli.app._app_push", autospec=True, side_effect=_fake_push
+    ):
         res = ws.workspace_up(
             app_dir=str(app_dir),
             project_id="p1",
@@ -780,10 +782,12 @@ def test_pin_display_name_handles_wrapped_app_overrides(
     captured: list[Any] = []
 
     def _fake_push(**kwargs: Any) -> str:
-        captured.append(kwargs["profile"])
+        captured.append(kwargs["target"])
         return "projects/p1/locations/us/apps/ws-wrap"
 
-    with mock.patch("cxas_scrapi.cli.app._app_push", side_effect=_fake_push):
+    with mock.patch(
+        "cxas_scrapi.cli.app._app_push", autospec=True, side_effect=_fake_push
+    ):
         res = ws.workspace_up(
             profile="dev",
             branch="feat/wrapped",
