@@ -1322,7 +1322,12 @@ def _enforce_push_gates(
             drift_report = (
                 check_drift(target_app_name, store=meta_store)
                 if has_baseline
-                else changes_since_creation(target_app_name)
+                else changes_since_creation(
+                    target_app_name,
+                    creds=getattr(
+                        getattr(meta_store, "apps", None), "creds", None
+                    ),
+                )
             )
         except Exception as drift_err:  # noqa: BLE001
             if on_console_diff == "fail":

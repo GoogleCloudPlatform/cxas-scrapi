@@ -949,7 +949,7 @@ def workspace_up(
         display_name=display_name,
         env_file=eff_env_file,
         args=None,
-        profile=staging_target,
+        target=staging_target,
     )
     if not pushed_app_name:
         raise RuntimeError(
