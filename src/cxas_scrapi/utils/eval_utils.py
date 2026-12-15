@@ -79,8 +79,219 @@ MILESTONE_ALLOWED_STEP_KEYS = {
     "inject_variables",
     "metadata",
 }
+MILESTONE_CLIENT_ONLY_EVAL_KEYS: tuple[str, ...] = (
+    "modality",
+    "barge_in_after_ms",
+    "audio_expectations",
+    "audio_analysis",
+    "naturalness_metric",
+    "naturalness",
+    "naturalness_config",
+    "voice_config",
+    "tool_expectations",
+    "redaction_expectations",
+    "background_noise",
+    "background_noise_file",
+    "bg_noise_snr",
+    "bg_noise_level",
+    "noise_level",
+    "burst_noise",
+    "burst_noise_files",
+    "burst_noise_snr",
+    "burst_noise_level",
+    "burst_level",
+)
+MILESTONE_CLIENT_ONLY_ROOT_KEYS: tuple[str, ...] = (
+    "common_redaction_expectations",
+    "common_naturalness_metric",
+    "common_background_noise",
+    "background_noise",
+    "background_noise_file",
+    "common_bg_noise_level",
+    "bg_noise_level",
+    "noise_level",
+    "common_bg_noise_snr",
+    "bg_noise_snr",
+    "common_burst_noise",
+    "burst_noise",
+    "common_burst_noise_files",
+    "burst_noise_files",
+    "common_burst_noise_level",
+    "burst_noise_level",
+    "burst_level",
+    "common_burst_noise_snr",
+    "burst_noise_snr",
+)
+_MILESTONE_CONTAINER_CLIENT_ONLY_KEYS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (*MILESTONE_CLIENT_ONLY_ROOT_KEYS, *MILESTONE_CLIENT_ONLY_EVAL_KEYS)
+    )
+)
+_CLIENT_ONLY_SNR_KEYS = frozenset(
+    {
+        "bg_noise_snr",
+        "common_bg_noise_snr",
+        "burst_noise_snr",
+        "common_burst_noise_snr",
+    }
+)
+_CLIENT_ONLY_NATURALNESS_KEYS = frozenset(
+    {
+        "naturalness_metric",
+        "naturalness",
+        "naturalness_config",
+        "common_naturalness_metric",
+    }
+)
+_BG_NOISE_KEYS = frozenset(
+    {
+        "common_background_noise",
+        "background_noise",
+        "background_noise_file",
+        "common_bg_noise_snr",
+        "bg_noise_snr",
+        "common_bg_noise_level",
+        "bg_noise_level",
+        "noise_level",
+    }
+)
+_BURST_NOISE_KEYS = frozenset(
+    {
+        "common_burst_noise",
+        "burst_noise",
+        "common_burst_noise_files",
+        "burst_noise_files",
+        "common_burst_noise_snr",
+        "burst_noise_snr",
+        "common_burst_noise_level",
+        "burst_noise_level",
+        "burst_level",
+    }
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _is_active_client_only_field(field: str, value: Any) -> bool:
+    """Returns True when a client-only Milestone eval field is active."""
+    if value is None:
+        return False
+    if field == "barge_in_after_ms":
+        return value is not False
+    if field in _CLIENT_ONLY_SNR_KEYS:
+        return not isinstance(value, bool) and value != ""
+    if field == "modality":
+        raw = value.value if isinstance(value, enum.Enum) else value
+        normalized = str(raw).strip().lower()
+        return bool(normalized) and normalized != "text"
+    if field in _CLIENT_ONLY_NATURALNESS_KEYS:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, dict):
+            return value.get("enabled", True) is not False
+        return bool(value)
+    return bool(value)
+
+
+def _collect_stripped_eval_fields(
+    item: dict[str, Any],
+    *,
+    has_common_expectations: bool = False,
+) -> list[str]:
+    """Collects active client-only fields that will be stripped from an eval."""
+    bg_opted_out = (
+        item.get("background_noise") is False
+        or item.get("background_noise_file") is False
+    )
+    burst_opted_out = (
+        item.get("burst_noise") is False
+        or item.get("burst_noise_files") is False
+    )
+    stripped: list[str] = []
+    for f in MILESTONE_CLIENT_ONLY_EVAL_KEYS:
+        if bg_opted_out and f in _BG_NOISE_KEYS:
+            continue
+        if burst_opted_out and f in _BURST_NOISE_KEYS:
+            continue
+        if _is_active_client_only_field(f, item.get(f)):
+            stripped.append(f)
+
+    if has_common_expectations and item.get("exclude_common_expectations"):
+        stripped.append("exclude_common_expectations")
+
+    cfg = item.get("config")
+    if isinstance(cfg, dict):
+        cfg_bg_opted_out = (
+            bg_opted_out
+            or cfg.get("background_noise") is False
+            or cfg.get("background_noise_file") is False
+        )
+        cfg_burst_opted_out = (
+            burst_opted_out
+            or cfg.get("burst_noise") is False
+            or cfg.get("burst_noise_files") is False
+        )
+        for f in MILESTONE_CLIENT_ONLY_EVAL_KEYS:
+            if cfg_bg_opted_out and f in _BG_NOISE_KEYS:
+                continue
+            if cfg_burst_opted_out and f in _BURST_NOISE_KEYS:
+                continue
+            if f not in stripped and _is_active_client_only_field(
+                f, cfg.get(f)
+            ):
+                stripped.append(f"config.{f}")
+
+    return stripped
+
+
+def _collect_stripped_root_fields(data: dict[str, Any]) -> list[str]:
+    """Collects active client-only root fields that will be stripped."""
+    bg_opted_out = (
+        data.get("common_background_noise") is False
+        or data.get("background_noise") is False
+        or data.get("background_noise_file") is False
+    )
+    burst_opted_out = (
+        data.get("common_burst_noise") is False
+        or data.get("burst_noise") is False
+        or data.get("common_burst_noise_files") is False
+        or data.get("burst_noise_files") is False
+    )
+    stripped: list[str] = []
+    for f in MILESTONE_CLIENT_ONLY_ROOT_KEYS:
+        if bg_opted_out and f in _BG_NOISE_KEYS:
+            continue
+        if burst_opted_out and f in _BURST_NOISE_KEYS:
+            continue
+        if _is_active_client_only_field(f, data.get(f)):
+            stripped.append(f)
+
+    for container_key in ("common_params", "common_config", "config"):
+        container = data.get(container_key)
+        if not isinstance(container, dict):
+            continue
+        c_bg_opted_out = (
+            bg_opted_out
+            or container.get("common_background_noise") is False
+            or container.get("background_noise") is False
+            or container.get("background_noise_file") is False
+        )
+        c_burst_opted_out = (
+            burst_opted_out
+            or container.get("common_burst_noise") is False
+            or container.get("burst_noise") is False
+            or container.get("common_burst_noise_files") is False
+            or container.get("burst_noise_files") is False
+        )
+        for f in _MILESTONE_CONTAINER_CLIENT_ONLY_KEYS:
+            if c_bg_opted_out and f in _BG_NOISE_KEYS:
+                continue
+            if c_burst_opted_out and f in _BURST_NOISE_KEYS:
+                continue
+            if _is_active_client_only_field(f, container.get(f)):
+                stripped.append(f"{container_key}.{f}")
+
+    return stripped
 
 
 def _parse_variables_input(v: Any) -> dict[str, Any]:
@@ -289,9 +500,10 @@ class EvalUtils(Evaluations):
         YAML format compatible with CES platform MilestoneYamlTranslator.
 
         Removes non-whitelisted keys (e.g. client-only audio_expectations,
-        naturalness_metric, barge_in_after_ms) and ensures inject_variables
-        only exists on step 0 (hoisting to session_parameters or step 0 if found
-        on later steps).
+        naturalness_metric, barge_in_after_ms, tool_expectations,
+        redaction_expectations, background_noise, burst_noise) and ensures
+        inject_variables only exists on step 0 (hoisting to session_parameters
+        or step 0 if found on later steps).
         """
         if not data:
             return {"evals": []}
@@ -310,6 +522,13 @@ class EvalUtils(Evaluations):
 
         if isinstance(data, dict):
             if "evals" in data and isinstance(data["evals"], list):
+                stripped_root_fields = _collect_stripped_root_fields(data)
+                if stripped_root_fields:
+                    logger.warning(
+                        "Stripping unsupported client-only root field(s) %s "
+                        "for Milestone platform compatibility.",
+                        stripped_root_fields,
+                    )
                 common_params = data.get(
                     "common_session_parameters"
                 ) or data.get("commonSessionParameters")
@@ -342,22 +561,15 @@ class EvalUtils(Evaluations):
             evals_list = [item for item in data if isinstance(item, dict)]
 
         sanitized_evals: list[dict[str, Any]] = []
-        client_only_fields = [
-            "barge_in_after_ms",
-            "audio_expectations",
-            "audio_analysis",
-            "naturalness_metric",
-            "naturalness",
-            "voice_config",
-        ]
+        has_common_expectations = bool(root_dict.get("common_expectations"))
         for eval_idx, item in enumerate(evals_list):
             if not isinstance(item, dict):
                 continue
 
             name = item.get("name") or f"milestone_eval_{eval_idx + 1}"
-            stripped_eval_fields = [
-                f for f in client_only_fields if item.get(f) is not None
-            ]
+            stripped_eval_fields = _collect_stripped_eval_fields(
+                item, has_common_expectations=has_common_expectations
+            )
             if stripped_eval_fields:
                 logger.warning(
                     "Stripping unsupported client-only field(s) %s from "
@@ -428,7 +640,9 @@ class EvalUtils(Evaluations):
                     continue
 
                 stripped_step_fields = [
-                    f for f in client_only_fields if raw_step.get(f) is not None
+                    f
+                    for f in MILESTONE_CLIENT_ONLY_EVAL_KEYS
+                    if _is_active_client_only_field(f, raw_step.get(f))
                 ]
                 if stripped_step_fields:
                     logger.warning(
@@ -556,6 +770,17 @@ class EvalUtils(Evaluations):
                             if "evals" in content and isinstance(
                                 content["evals"], list
                             ):
+                                stripped_root_fields = (
+                                    _collect_stripped_root_fields(content)
+                                )
+                                if stripped_root_fields:
+                                    logger.warning(
+                                        "Stripping unsupported client-only "
+                                        "root field(s) %s from '%s' for "
+                                        "Milestone platform compatibility.",
+                                        stripped_root_fields,
+                                        os.path.basename(fpath),
+                                    )
                                 file_common_params = (
                                     content.get("common_session_parameters")
                                     or content.get("commonSessionParameters")
@@ -595,6 +820,9 @@ class EvalUtils(Evaluations):
                                     if (
                                         isinstance(file_common_exps, list)
                                         and file_common_exps
+                                        and not case_copy.get(
+                                            "exclude_common_expectations"
+                                        )
                                     ):
                                         existing_exps = (
                                             case_copy.get("expectations")

@@ -1077,21 +1077,52 @@ class SimulationEvals(Apps):
             return True, "audio_analysis requires local client simulation"
         if test_case.get("voice_config"):
             return True, "voice_config requires local client simulation"
-        if test_case.get("naturalness_metric") or test_case.get("naturalness"):
+        if parse_naturalness_config(test_case) is not None:
             return True, "naturalness_metric requires local client evaluation"
         if test_case.get("tool_expectations"):
             return True, "tool_expectations requires local client evaluation"
-        if test_case.get("barge_in_after_ms") is not None:
+        if test_case.get("redaction_expectations"):
+            return (
+                True,
+                "redaction_expectations requires local client evaluation",
+            )
+        cfg = test_case.get("config")
+        cfg_dict = cfg if isinstance(cfg, Mapping) else {}
+        bg_noise = test_case.get("background_noise")
+        if bg_noise is None:
+            bg_noise = cfg_dict.get("background_noise")
+        bg_noise_file = test_case.get("background_noise_file")
+        if bg_noise_file is None:
+            bg_noise_file = cfg_dict.get("background_noise_file")
+        if (
+            bg_noise is not False
+            and bg_noise_file is not False
+            and (bg_noise or bg_noise_file)
+        ):
+            return True, "background_noise requires local audio simulation"
+        burst_noise = test_case.get("burst_noise")
+        if burst_noise is None:
+            burst_noise = cfg_dict.get("burst_noise")
+        burst_noise_files = test_case.get("burst_noise_files")
+        if burst_noise_files is None:
+            burst_noise_files = cfg_dict.get("burst_noise_files")
+        if (
+            burst_noise is not False
+            and burst_noise_files is not False
+            and (burst_noise or burst_noise_files)
+        ):
+            return True, "burst_noise requires local audio simulation"
+        barge_in = test_case.get("barge_in_after_ms")
+        if barge_in is not None and barge_in is not False:
             return True, "barge_in_after_ms requires local audio bidi session"
-        for step in test_case.get("steps", []):
-            if (
-                isinstance(step, dict)
-                and step.get("barge_in_after_ms") is not None
-            ):
-                return (
-                    True,
-                    "Step barge_in_after_ms requires local bidi session",
-                )
+        for step in test_case.get("steps") or []:
+            if isinstance(step, dict):
+                step_barge_in = step.get("barge_in_after_ms")
+                if step_barge_in is not None and step_barge_in is not False:
+                    return (
+                        True,
+                        "Step barge_in_after_ms requires local bidi session",
+                    )
         return False, ""
 
     def to_milestone_yaml(
@@ -3402,7 +3433,9 @@ class SimulationEvals(Apps):
                         verbose=verbose,
                         capture_agent_audio=capture_agent_audio,
                         background_noise_file=background_noise_file,
+                        bg_noise_snr=bg_noise_snr,
                         burst_noise_files=burst_noise_files,
+                        burst_noise_snr=burst_noise_snr,
                         use_tool_fakes=use_tool_fakes,
                         expectations_only=expectations_only,
                         skip_playback_wait=skip_playback_wait,
