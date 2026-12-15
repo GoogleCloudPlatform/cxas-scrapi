@@ -58,9 +58,13 @@ MILESTONE_ALLOWED_ROOT_KEYS = {
     "evals",
     "initial_event",
     "metadata",
+    "persona",
+    "user_facts",
 }
 MILESTONE_ALLOWED_EVAL_KEYS = {
+    "id",
     "name",
+    "description",
     "tags",
     "session_parameters",
     "steps",
@@ -68,6 +72,9 @@ MILESTONE_ALLOWED_EVAL_KEYS = {
     "max_turns",
     "initial_event",
     "metadata",
+    "persona",
+    "user_facts",
+    "goal_outcome",
 }
 MILESTONE_ALLOWED_STEP_KEYS = {
     "goal",
@@ -264,6 +271,66 @@ class EvalUtils(Evaluations):
         return False
 
     @staticmethod
+    def _format_tool_expectation_as_prompt(te: Any) -> str:
+        """Converts a structured tool_expectations entry into an explicit
+        natural-language expectation prompt compatible with Milestone YAML.
+        """
+        if isinstance(te, str):
+            return te.strip()
+        if not isinstance(te, dict):
+            return ""
+        if "called" in te:
+            tool = te["called"]
+            args = te.get("args") or te.get("arguments")
+            if args:
+                return (
+                    f"The agent must call tool '{tool}' with arguments "
+                    f"matching {json.dumps(args, sort_keys=True)}."
+                )
+            return f"The agent must call tool '{tool}'."
+        if "not_called" in te:
+            return f"The agent must NOT call tool '{te['not_called']}'."
+        if "called_with" in te:
+            spec = te["called_with"]
+            if isinstance(spec, dict):
+                tool = spec.get("tool") or te.get("tool", "")
+                args = spec.get("args") or spec.get("arguments") or {}
+                return (
+                    f"The agent must call tool '{tool}' with arguments "
+                    f"matching {json.dumps(args, sort_keys=True)}."
+                )
+        if "called_before" in te:
+            pair = te["called_before"]
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                return (
+                    f"The agent must call tool '{pair[0]}' before calling "
+                    f"tool '{pair[1]}'."
+                )
+        if "call_count" in te:
+            spec = te["call_count"]
+            if isinstance(spec, dict):
+                tool = spec.get("tool") or te.get("tool", "")
+                parts = []
+                if "exact" in spec:
+                    parts.append(f"exactly {spec['exact']} time(s)")
+                if "min" in spec:
+                    parts.append(f"at least {spec['min']} time(s)")
+                if "max" in spec:
+                    parts.append(f"at most {spec['max']} time(s)")
+                bound = " and ".join(parts) or "the expected number of times"
+                return f"The agent must call tool '{tool}' {bound}."
+        tool = te.get("tool") or te.get("tool_name")
+        if tool:
+            args = te.get("args") or te.get("arguments")
+            if args:
+                return (
+                    f"The agent must call tool '{tool}' with arguments "
+                    f"matching {json.dumps(args, sort_keys=True)}."
+                )
+            return f"The agent must call tool '{tool}'."
+        return ""
+
+    @staticmethod
     def _format_milestone_expectation(exp: Any) -> str:
         """Normalizes a string or dict expectation into a prompt string."""
         if isinstance(exp, dict):
@@ -389,14 +456,32 @@ class EvalUtils(Evaluations):
                 or item.get("evaluationExpectations")
                 or []
             )
+            formatted_exps: list[str] = []
             if expectations and isinstance(expectations, list):
-                formatted_exps = [
-                    EvalUtils._format_milestone_expectation(e)
-                    for e in expectations
-                ]
-                formatted_exps = [e for e in formatted_exps if e]
-                if formatted_exps:
-                    sanitized_eval["expectations"] = formatted_exps
+                formatted_exps.extend(
+                    e
+                    for e in (
+                        EvalUtils._format_milestone_expectation(exp)
+                        for exp in expectations
+                    )
+                    if e
+                )
+            tool_exps = (
+                item.get("tool_expectations")
+                or item.get("toolExpectations")
+                or []
+            )
+            if tool_exps and isinstance(tool_exps, list):
+                formatted_exps.extend(
+                    p
+                    for p in (
+                        EvalUtils._format_tool_expectation_as_prompt(te)
+                        for te in tool_exps
+                    )
+                    if p
+                )
+            if formatted_exps:
+                sanitized_eval["expectations"] = formatted_exps
 
             max_turns = (
                 item.get("max_turns")

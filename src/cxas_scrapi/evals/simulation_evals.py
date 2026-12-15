@@ -1066,11 +1066,13 @@ class SimulationEvals(Apps):
         """Checks if a test case requires local execution (cannot be run as a
         platform Milestone eval).
 
+        Platform Milestone evals support both TEXT and AUDIO modalities (as well
+        as tool_expectations translated into platform expectations). Only
+        client-only audio/acoustic/barge-in features require local execution.
+
         Returns:
             (requires_local: bool, reason: str)
         """
-        if _normalize_modality(test_case.get("modality")) == "audio":
-            return True, "Audio modality requires local client simulation"
         if test_case.get("audio_expectations"):
             return True, "audio_expectations requires local client simulation"
         if test_case.get("audio_analysis"):
@@ -1079,8 +1081,6 @@ class SimulationEvals(Apps):
             return True, "voice_config requires local client simulation"
         if test_case.get("naturalness_metric") or test_case.get("naturalness"):
             return True, "naturalness_metric requires local client evaluation"
-        if test_case.get("tool_expectations"):
-            return True, "tool_expectations requires local client evaluation"
         if test_case.get("barge_in_after_ms") is not None:
             return True, "barge_in_after_ms requires local audio bidi session"
         for step in test_case.get("steps", []):
@@ -1127,6 +1127,7 @@ class SimulationEvals(Apps):
         runs: int = 1,
         timeout_seconds: int = 600,
         use_tool_fakes: bool | None = None,
+        modality: str = "text",
     ) -> list[dict[str, Any]]:
         """Pushes and runs simulations on the CES platform via RunEvaluation,
         returning results formatted as simulation result dictionaries.
@@ -1138,6 +1139,7 @@ class SimulationEvals(Apps):
             EvalUtils,
         )
 
+        resolved_modality = _normalize_modality(modality) or "text"
         eval_client = Evaluations(app_name=self.app_name, creds=self.creds)
         eval_utils = EvalUtils(app_name=self.app_name, creds=self.creds)
 
@@ -1167,7 +1169,7 @@ class SimulationEvals(Apps):
         run_eval_kwargs: dict[str, Any] = {
             "evaluations": eval_names,
             "app_name": self.app_name,
-            "modality": "text",
+            "modality": resolved_modality,
             "run_count": runs,
         }
         if use_tool_fakes is not None:
@@ -1194,7 +1196,7 @@ class SimulationEvals(Apps):
             rest_kwargs: dict[str, Any] = {
                 "evaluations": resolved_names or eval_names,
                 "app_name": self.app_name,
-                "modality": "text",
+                "modality": resolved_modality,
                 "run_count": runs,
             }
             if use_tool_fakes is not None:
@@ -3360,34 +3362,35 @@ class SimulationEvals(Apps):
 
             results: list[dict[str, Any]] = []
             if platform_cases:
-                fakes_cases: list[dict[str, Any]] = []
-                non_fakes_cases: list[dict[str, Any]] = []
+                grouped: dict[tuple[str, bool], list[dict[str, Any]]] = {}
                 for ptc in platform_cases:
-                    case_fakes = (
+                    case_fakes = bool(
                         ptc.get("use_tool_fakes")
                         if ptc.get("use_tool_fakes") is not None
                         else use_tool_fakes
                     )
-                    if case_fakes:
-                        fakes_cases.append(ptc)
-                    else:
-                        non_fakes_cases.append(ptc)
-
-                if fakes_cases:
-                    results.extend(
-                        self.run_simulations_on_platform(
-                            fakes_cases,
-                            runs=runs,
-                            timeout_seconds=platform_timeout,
-                            use_tool_fakes=True,
-                        )
+                    case_modality = (
+                        _normalize_modality(ptc.get("modality"), default=None)
+                        or _normalize_modality(modality)
+                        or "text"
                     )
-                if non_fakes_cases:
+                    grouped.setdefault((case_modality, case_fakes), []).append(
+                        ptc
+                    )
+
+                for (group_modality, group_fakes), group_cases in grouped.items():
+                    plat_kwargs: dict[str, Any] = {
+                        "runs": runs,
+                        "timeout_seconds": platform_timeout,
+                    }
+                    if group_fakes:
+                        plat_kwargs["use_tool_fakes"] = True
+                    if group_modality != "text":
+                        plat_kwargs["modality"] = group_modality
                     results.extend(
                         self.run_simulations_on_platform(
-                            non_fakes_cases,
-                            runs=runs,
-                            timeout_seconds=platform_timeout,
+                            group_cases,
+                            **plat_kwargs,
                         )
                     )
             if local_cases:
