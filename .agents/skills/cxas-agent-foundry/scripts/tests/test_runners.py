@@ -55,8 +55,8 @@ def setup_stubs(config_mock: typing.Any) -> typing.Any:
     fake.load_config = lambda: config_mock
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
     fake.resolve_project_dir = lambda: "/tmp/fakeproj"
-    fake.add_target_arg = lambda parser, **kwargs: parser.add_argument(
-        "--target", default=None
+    fake.add_env_arg = lambda parser, **kwargs: parser.add_argument(
+        "--env", default=None
     )
     fake.format_app_name = (
         lambda cfg: cfg.get("deployed_app_id")

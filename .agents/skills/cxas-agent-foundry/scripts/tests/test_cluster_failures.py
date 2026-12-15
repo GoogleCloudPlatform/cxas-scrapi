@@ -33,8 +33,8 @@ def tr() -> typing.Any:
     fake.load_app_name = lambda: "apps/dummy"
     fake.load_config = lambda: {}
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
-    fake.add_target_arg = lambda parser, **kwargs: parser.add_argument(
-        "--target", default=None
+    fake.add_env_arg = lambda parser, **kwargs: parser.add_argument(
+        "--env", default=None
     )
     fake.format_app_name = lambda cfg: cfg.get("deployed_app_id", "apps/dummy")
     sys.modules["config"] = fake
@@ -500,8 +500,8 @@ def gir(tr: typing.Any) -> typing.Any:
     fake.load_config = lambda: {}
     fake.load_app_name = lambda: "apps/dummy"
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
-    fake.add_target_arg = lambda parser, **kwargs: parser.add_argument(
-        "--target", default=None
+    fake.add_env_arg = lambda parser, **kwargs: parser.add_argument(
+        "--env", default=None
     )
     fake.format_app_name = lambda cfg: cfg.get("deployed_app_id", "apps/dummy")
     sys.modules["config"] = fake

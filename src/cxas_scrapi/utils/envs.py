@@ -12,18 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared runtime target resolution and config overlay engine.
+"""Shared runtime environment resolution and config overlay engine.
 
-Targets let developers and CI pipelines target different CXAS environments
-(personal sandboxes, dev, qa, prod) without mutating tracked files in Git.
+Environments let developers and CI pipelines switch between different CXAS
+deployments (personal sandboxes, dev, qa, prod) without mutating tracked files
+in Git.
 
-Discovery order:
-1. Explicit file path (ends in .yml/.yaml/.json, contains a path separator,
-   or starts with ``.`` / ``~``).
-2. ``<project_or_repo_root>/.cxas/targets/<name>.{yml,yaml,json}``
-   (respecting ``GECX_PROJECT`` and ``.active-project`` so sibling projects
-   never leak into each other).
-3. ``CXAS_TARGET`` environment variable when ``--target`` is omitted.
+Directory layout:
+- Shared envs live in ``envs/<name>/config.{yaml,yml,json}`` (precedence:
+  ``.yaml`` > ``.yml`` > ``.json``) with optional auto-discovered sibling
+  ``envs/<name>/environment.json``.
+- Local sandboxes live in ``envs/.local/<name>.{yaml,yml,json}`` (and when
+  ``<name>`` does not end in ``.local``, also ``<name>.local.{yaml,yml,json}``).
+
+Discovery order for ``--env <ref>`` (or ``CXAS_ENV`` when ``--env`` is omitted):
+1. Explicit file path (ends in ``.yaml``/``.yml``/``.json``, contains ``/`` or
+   ``\\``, or starts with ``.`` / ``~``).
+2. Named folder env ``<root>/envs/<name>/config.{yaml,yml,json}`` (active
+   ``GECX_PROJECT`` / ``.active-project`` root first, then workspace root).
+3. Local sandbox ``<root>/envs/.local/<name>.{yaml,yml,json}`` (or
+   ``<name>.local.{yaml,yml,json}``).
 """
 
 from __future__ import annotations
@@ -43,30 +51,34 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-ENV_TARGET_VAR = "CXAS_TARGET"
+ENV_NAME_VAR = "CXAS_ENV"
 ENV_PROJECT_VAR = "GECX_PROJECT"
 ENV_ALLOW_PROTECTED_VAR = "CXAS_ALLOW_PROTECTED"
-TARGETS_REL_DIR = Path(".cxas") / "targets"
-TARGET_EXTENSIONS = (".yml", ".yaml", ".json")
+ENVS_REL_DIR = Path("envs")
+LOCAL_ENVS_SUBDIR = ".local"
+ENV_CONFIG_STEM = "config"
+ENV_SIBLING_ENV_FILE = "environment.json"
+ENV_EXTENSIONS = (".yaml", ".yml", ".json")
 
 ALLOWED_TOP_LEVEL_KEYS = frozenset(
     {
         "extends",
-        "protected",
-        "target",
-        "app_dir",
-        "env_file",
-        "overrides",
         "description",
-    }
-)
-ALLOWED_TARGET_KEYS = frozenset(
-    {
-        "project_id",
-        "location",
+        "protected",
+        "locked",
+        "gcp",
         "app_id",
         "display_name",
         "deployment_id",
+        "app_dir",
+        "env_file",
+        "overrides",
+    }
+)
+ALLOWED_GCP_KEYS = frozenset(
+    {
+        "project_id",
+        "location",
     }
 )
 ALLOWED_OVERRIDE_FILES = frozenset(
@@ -76,11 +88,12 @@ ALLOWED_OVERRIDE_FILES = frozenset(
         "gecx-config.json",
     }
 )
-GECX_TARGET_KEYS = frozenset(
+GECX_RESERVED_KEYS = frozenset(
     {
         "gcp_project_id",
         "location",
         "deployed_app_id",
+        "deployment_id",
         "app_dir",
     }
 )
@@ -123,82 +136,58 @@ _ENV_PLACEHOLDER_RE = re.compile(
 )
 
 
-class TargetError(ValueError):
-    """Base error raised when loading or validating a CXAS target."""
+class EnvError(ValueError):
+    """Base error raised when loading or validating a CXAS env."""
 
 
-class TargetNotFoundError(TargetError):
-    """Raised when a requested target name or file cannot be located."""
+class EnvNotFoundError(EnvError):
+    """Raised when a requested env name or file cannot be located."""
 
 
-class TargetCycleError(TargetError):
-    """Raised when target ``extends`` inheritance contains a cycle."""
+class EnvCycleError(EnvError):
+    """Raised when env ``extends`` inheritance contains a cycle."""
 
 
-class ProtectedTargetError(TargetError):
-    """Raised when a local mutation targets a ``protected: true`` target."""
+class ProtectedEnvError(EnvError):
+    """Raised when a local mutation runs against a ``protected: true`` env."""
 
 
 @dataclass
-class TargetEndpoint:
-    """Canonical CES target fields declared in a target."""
+class GcpConfig:
+    """Canonical GCP project and location fields declared in an env."""
 
     project_id: str | None = None
     location: str | None = None
-    app_id: str | None = None
-    display_name: str | None = None
-    deployment_id: str | None = None
-
-    @property
-    def app_resource_name(self) -> str | None:
-        """Return ``projects/.../locations/.../apps/...`` when resolvable."""
-        if self.app_id and self.app_id.startswith("projects/"):
-            return self.app_id
-        if self.project_id and self.location and self.app_id:
-            return (
-                f"projects/{self.project_id}"
-                f"/locations/{self.location}"
-                f"/apps/{self.app_id}"
-            )
-        return None
-
-    @property
-    def target_label(self) -> str:
-        """Human-readable ``<project>/<location>/<app>`` label."""
-        proj = self.project_id or "<unset-project>"
-        loc = self.location or "<unset-location>"
-        app = self.app_id or self.display_name or "<new-app>"
-        return f"{proj}/{loc}/{app}"
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize non-None target fields to a plain dict."""
+        """Serialize non-None GCP fields to a plain dict."""
         data: dict[str, Any] = {}
-        for key in (
-            "project_id",
-            "location",
-            "app_id",
-            "display_name",
-            "deployment_id",
-        ):
-            val = getattr(self, key)
-            if val is not None:
-                data[key] = val
+        if self.project_id is not None:
+            data["project_id"] = self.project_id
+        if self.location is not None:
+            data["location"] = self.location
         return data
 
 
 @dataclass
-class ResolvedTarget:
-    """Fully resolved, inheritance-merged target."""
+class ResolvedEnv:
+    """Fully resolved, inheritance-merged runtime environment."""
 
     name: str
     source_path: Path
     project_root: Path
     source_kind: str = "cli"  # "cli" or "env"
+    is_local: bool = False
     chain: list[Path] = field(default_factory=list)
     protected: bool = False
-    target: TargetEndpoint = field(default_factory=TargetEndpoint)
+    locked: bool = False
+    gcp: GcpConfig = field(default_factory=GcpConfig)
+    app_id: str | None = None
+    display_name: str | None = None
+    deployment_id: str | None = None
     app_dir: Path | None = None
     env_file: Path | None = None
+    env_file_source: str | None = None  # "explicit", "auto", or None
     overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     description: str | None = None
@@ -206,11 +195,42 @@ class ResolvedTarget:
     _app_overrides: dict[str, Any] | None = field(default=None, repr=False)
 
     @property
+    def project_id(self) -> str | None:
+        """Shortcut for ``self.gcp.project_id``."""
+        return self.gcp.project_id
+
+    @property
+    def location(self) -> str | None:
+        """Shortcut for ``self.gcp.location``."""
+        return self.gcp.location
+
+    @property
+    def app_resource_name(self) -> str | None:
+        """Return ``projects/.../locations/.../apps/...`` when resolvable."""
+        if self.app_id and self.app_id.startswith("projects/"):
+            return self.app_id
+        if self.gcp.project_id and self.gcp.location and self.app_id:
+            return (
+                f"projects/{self.gcp.project_id}"
+                f"/locations/{self.gcp.location}"
+                f"/apps/{self.app_id}"
+            )
+        return None
+
+    @property
+    def env_label(self) -> str:
+        """Human-readable ``<project>/<location>/<app>`` label."""
+        proj = self.gcp.project_id or "<unset-project>"
+        loc = self.gcp.location or "<unset-location>"
+        app = self.app_id or self.display_name or "<new-app>"
+        return f"{proj}/{loc}/{app}"
+
+    @property
     def app_overrides(self) -> dict[str, Any]:
         """Return merged app config overrides (``app.json`` / ``app.yaml``)."""
         if self._app_overrides is not None:
             return copy.deepcopy(self._app_overrides)
-        return _merge_single_target_app_overrides(self.overrides)
+        return _merge_single_env_app_overrides(self.overrides)
 
     @property
     def gecx_config_overrides(self) -> dict[str, Any]:
@@ -223,41 +243,47 @@ class ResolvedTarget:
         *,
         warnings_out: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Merge ``gecx-config.json`` overrides and project ``target``."""
+        """Merge ``gecx-config.json`` overrides and project env coordinates."""
         merged = deep_merge(
             base_config or {},
             self.gecx_config_overrides,
             warnings_out=warnings_out,
         )
-        if self.target.project_id is not None:
-            merged["gcp_project_id"] = self.target.project_id
-        if self.target.location is not None:
-            merged["location"] = self.target.location
-        if self.target.app_id is not None:
-            merged["deployed_app_id"] = self.target.app_id
-        if self.target.deployment_id is not None:
-            merged["deployment_id"] = self.target.deployment_id
+        if self.gcp.project_id is not None:
+            merged["gcp_project_id"] = self.gcp.project_id
+        if self.gcp.location is not None:
+            merged["location"] = self.gcp.location
+        if self.app_id is not None:
+            merged["deployed_app_id"] = self.app_id
+        if self.deployment_id is not None:
+            merged["deployment_id"] = self.deployment_id
         if self.app_dir is not None:
             merged["app_dir"] = str(self.app_dir)
         return merged
 
     def format_banner(self) -> str:
         """Return mandatory 1-line banner printed before mutating CES."""
-        return f"Target: {self.name} -> {self.target.target_label}"
+        return f"Env: {self.name} -> {self.env_label}"
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize resolved target for ``cxas target show --json``."""
+        """Serialize resolved env for ``cxas env show --json``."""
         return {
             "name": self.name,
             "source_path": str(self.source_path),
             "source_kind": self.source_kind,
+            "is_local": self.is_local,
             "chain": [str(p) for p in self.chain],
             "project_root": str(self.project_root),
             "protected": self.protected,
+            "locked": self.locked,
             "description": self.description,
-            "target": self.target.to_dict(),
+            "gcp": self.gcp.to_dict(),
+            "app_id": self.app_id,
+            "display_name": self.display_name,
+            "deployment_id": self.deployment_id,
             "app_dir": str(self.app_dir) if self.app_dir else None,
             "env_file": str(self.env_file) if self.env_file else None,
+            "env_file_source": self.env_file_source,
             "overrides": copy.deepcopy(self.overrides),
             "warnings": list(self.warnings),
         }
@@ -268,7 +294,7 @@ class ResolvedRuntimeConfig:
     """Unified runtime configuration shared across CLI commands & scripts."""
 
     project_root: Path
-    target: ResolvedTarget | None = None
+    env: ResolvedEnv | None = None
     project_id: str | None = None
     location: str | None = None
     app_id: str | None = None
@@ -284,14 +310,18 @@ class ResolvedRuntimeConfig:
 
 
 @dataclass
-class TargetSummary:
-    """Lightweight metadata returned by ``list_targets``."""
+class EnvSummary:
+    """Lightweight metadata returned by ``list_envs``."""
 
     name: str
     path: Path
     protected: bool = False
-    target_label: str = ""
+    locked: bool = False
+    is_local: bool = False
+    env_label: str = ""
     extends: str | None = None
+    env_file: Path | None = None
+    env_file_source: str | None = None
     error: str | None = None
 
 
@@ -312,8 +342,8 @@ def is_protected_mutation_allowed_by_env() -> bool:
 def _find_workspace_root(start_dir: Path) -> Path:
     """Walk up from ``start_dir`` looking for repo/workspace root markers.
 
-    ``.cxas`` is intentionally excluded because individual sub-projects inside
-    a multi-project workspace can have their own ``.cxas/targets/`` directory.
+    ``envs`` is intentionally excluded because individual sub-projects inside
+    a multi-project workspace can have their own ``envs/`` directory.
     Home-level ``~/.claude`` and ``~/.gemini`` directories are ignored unless
     ``start_dir`` itself is ``$HOME``.
     """
@@ -351,13 +381,13 @@ def resolve_project_root(
     if env_project:
         candidate = (workspace / env_project).resolve()
         if not candidate.is_relative_to(workspace_resolved):
-            raise TargetError(
+            raise EnvError(
                 f"{ENV_PROJECT_VAR}='{env_project}' escapes workspace root "
                 f"'{workspace_resolved}'."
             )
         if candidate.is_dir():
             return candidate, workspace
-        raise TargetError(
+        raise EnvError(
             f"{ENV_PROJECT_VAR}='{env_project}' points to non-existent "
             f"directory: {candidate}"
         )
@@ -369,7 +399,7 @@ def resolve_project_root(
         if active_name:
             candidate = (workspace / active_name).resolve()
             if not candidate.is_relative_to(workspace_resolved):
-                raise TargetError(
+                raise EnvError(
                     f".active-project='{active_name}' escapes workspace root "
                     f"'{workspace_resolved}'."
                 )
@@ -384,17 +414,6 @@ def resolve_project_root(
             break
 
     return workspace, workspace
-
-
-def _expand_path(raw: str, base_dir: Path) -> Path:
-    """Expand ``~`` / ``${ENV_VAR}`` and resolve relative to ``base_dir``."""
-    expanded = os.path.expanduser(os.path.expandvars(raw))
-    path = Path(expanded)
-    if not path.is_absolute():
-        path = (base_dir / path).resolve()
-    else:
-        path = path.resolve()
-    return path
 
 
 def _resolve_contained_path(
@@ -412,112 +431,212 @@ def _resolve_contained_path(
     )
     workspace_resolved = workspace_root.resolve()
     if not resolved.is_relative_to(workspace_resolved):
-        raise TargetError(
-            f"Target '{field_name}' path '{raw}' resolves outside workspace "
+        raise EnvError(
+            f"Env '{field_name}' path '{raw}' resolves outside workspace "
             f"root '{workspace_resolved}'."
         )
     return resolved
 
 
-def _looks_like_explicit_path(target_ref: str) -> bool:
-    """Return True if ``target_ref`` looks like a file path or filename."""
+def _resolve_env_file_path(
+    raw: str,
+    *,
+    declaring_dir: Path,
+    project_root: Path,
+    workspace_root: Path,
+) -> Path:
+    """Resolve explicit ``env_file`` relative to declaring dir, then project.
+
+    No ``${ENV_VAR}`` expansion is performed, and the resolved path must remain
+    within ``workspace_root``.
+    """
+    cand_decl = _resolve_contained_path(
+        raw,
+        base_dir=declaring_dir,
+        workspace_root=workspace_root,
+        field_name="env_file",
+    )
+    if cand_decl.is_file():
+        return cand_decl
+
+    expanded = os.path.expanduser(raw)
+    path = Path(expanded)
+    if path.is_absolute():
+        return cand_decl
+
+    cand_proj = (project_root / path).resolve()
+    if cand_proj.is_relative_to(workspace_root.resolve()):
+        return cand_proj
+    return cand_decl
+
+
+def _looks_like_explicit_path(env_ref: str) -> bool:
+    """Return True if ``env_ref`` looks like a file path or filename."""
     return (
-        target_ref.endswith(TARGET_EXTENSIONS)
-        or "/" in target_ref
-        or "\\" in target_ref
-        or target_ref.startswith((".", "~"))
+        env_ref.endswith(ENV_EXTENSIONS)
+        or "/" in env_ref
+        or "\\" in env_ref
+        or env_ref.startswith((".", "~"))
     )
 
 
-def _target_search_dirs(project_root: Path, workspace_root: Path) -> list[Path]:
-    """Return ordered list of ``.cxas/targets`` directories to search.
+def _is_valid_folder_env_name(name: str) -> bool:
+    """Return True if ``name`` is a safe single-segment folder env name."""
+    return (
+        bool(name)
+        and not name.startswith(".")
+        and "/" not in name
+        and "\\" not in name
+        and name not in (".", "..")
+    )
 
-    Searches the active project's ``.cxas/targets`` first, then the shared
-    repo/workspace root ``.cxas/targets`` (if distinct). Sibling project
-    folders are never searched.
+
+def _is_valid_local_env_name(name: str) -> bool:
+    """Return True if ``name`` is a safe local sandbox env name."""
+    return (
+        bool(name)
+        and not name.startswith(".")
+        and "/" not in name
+        and "\\" not in name
+        and name not in (".", "..")
+        and name not in ("environment", ENV_SIBLING_ENV_FILE)
+    )
+
+
+def _is_folder_env_config(path: Path) -> bool:
+    """Return True for a folder env ``<name>/config.{yaml,yml,json}``."""
+    parent_name = path.parent.name
+    if parent_name == LOCAL_ENVS_SUBDIR or parent_name.startswith("."):
+        return False
+    return any(path.name == f"{ENV_CONFIG_STEM}{ext}" for ext in ENV_EXTENSIONS)
+
+
+def _is_local_env_path(path: Path) -> bool:
+    """Return True if ``path`` lives directly inside an ``envs/.local/`` dir."""
+    resolved = path.resolve()
+    return (
+        resolved.parent.name == LOCAL_ENVS_SUBDIR
+        and resolved.parent.parent.name == ENVS_REL_DIR.name
+    )
+
+
+def _env_search_dirs(project_root: Path, workspace_root: Path) -> list[Path]:
+    """Return ordered list of ``envs`` directories to search.
+
+    Searches the active project's ``envs/`` first, then the shared repo /
+    workspace root ``envs/`` (if distinct). Sibling project folders are never
+    searched.
     """
-    dirs: list[Path] = [project_root / TARGETS_REL_DIR]
+    dirs: list[Path] = [project_root / ENVS_REL_DIR]
     if workspace_root.resolve() != project_root.resolve():
-        dirs.append(workspace_root / TARGETS_REL_DIR)
+        dirs.append(workspace_root / ENVS_REL_DIR)
     return dirs
 
 
-def find_target_file(
-    target_ref: str,
+def _find_folder_env_in_dirs(
+    name: str, resolved_search_dirs: list[Path]
+) -> Path | None:
+    """Look up ``<edir>/<name>/config.{yaml,yml,json}`` across search dirs."""
+    if not _is_valid_folder_env_name(name):
+        return None
+    for edir in resolved_search_dirs:
+        for ext in ENV_EXTENSIONS:
+            candidate = (edir / name / f"{ENV_CONFIG_STEM}{ext}").resolve()
+            if candidate.is_relative_to(edir) and candidate.is_file():
+                return candidate
+    return None
+
+
+def _find_local_env_in_dirs(
+    name: str, resolved_search_dirs: list[Path]
+) -> Path | None:
+    """Look up ``<edir>/.local/<name>[.local].{yaml,yml,json}`` across dirs."""
+    if not _is_valid_local_env_name(name):
+        return None
+    stems = [name] if name.endswith(".local") else [name, f"{name}.local"]
+    for edir in resolved_search_dirs:
+        local_dir = (edir / LOCAL_ENVS_SUBDIR).resolve()
+        if not local_dir.is_relative_to(edir):
+            continue
+        for stem in stems:
+            for ext in ENV_EXTENSIONS:
+                fname = f"{stem}{ext}"
+                if fname == ENV_SIBLING_ENV_FILE:
+                    continue
+                candidate = (local_dir / fname).resolve()
+                if candidate.is_relative_to(local_dir) and candidate.is_file():
+                    return candidate
+    return None
+
+
+def find_env_file(
+    env_ref: str,
     *,
     project_root: Path,
     workspace_root: Path,
     relative_to: Path | None = None,
-    restrict_to_targets_dir: bool = False,
+    restrict_to_envs_dir: bool = False,
 ) -> Path:
-    """Locate a target file by explicit path or logical name.
+    """Locate an env file by explicit path or logical name.
 
-    When ``restrict_to_targets_dir=True`` (used for ``extends:``), the resolved
-    path MUST stay inside one of the ``.cxas/targets/`` search directories.
+    When ``restrict_to_envs_dir=True`` (used for ``extends:``), the resolved
+    path MUST stay inside one of the ``envs/`` search directories.
     """
-    ref = target_ref.strip()
+    ref = env_ref.strip()
     if not ref:
-        raise TargetNotFoundError("Target name cannot be empty.")
+        raise EnvNotFoundError("Env name cannot be empty.")
 
-    search_dirs = _target_search_dirs(project_root, workspace_root)
+    search_dirs = _env_search_dirs(project_root, workspace_root)
     resolved_search_dirs = [d.resolve() for d in search_dirs]
 
-    if restrict_to_targets_dir:
+    if restrict_to_envs_dir:
         raw_path = Path(ref)
         if raw_path.is_absolute() or ref.startswith("~"):
-            raise TargetError(
-                f"Target 'extends' path '{target_ref}' must be relative to "
-                ".cxas/targets/ (absolute paths are not allowed)."
+            raise EnvError(
+                f"Env 'extends' path '{env_ref}' must be relative to "
+                "envs/ (absolute paths are not allowed)."
             )
 
-        def _is_within_targets_dir(candidate: Path) -> bool:
+        def _is_within_envs_dir(candidate: Path) -> bool:
             return any(
-                candidate.is_relative_to(tdir) for tdir in resolved_search_dirs
+                candidate.is_relative_to(edir) for edir in resolved_search_dirs
             )
 
-        # Check relative to extending file's dir first (inside .cxas/targets/)
-        if relative_to is not None:
-            rel_base = relative_to.resolve()
-            if _is_within_targets_dir(rel_base):
-                rel_candidate = (rel_base / ref).resolve()
-                if not _is_within_targets_dir(rel_candidate):
-                    raise TargetError(
-                        f"Target 'extends' path '{target_ref}' escapes "
-                        ".cxas/targets/."
-                    )
-                if rel_candidate.is_file():
-                    return rel_candidate
-                if not _looks_like_explicit_path(ref):
-                    for ext in TARGET_EXTENSIONS:
-                        ext_candidate = (rel_base / f"{ref}{ext}").resolve()
-                        if (
-                            _is_within_targets_dir(ext_candidate)
-                            and ext_candidate.is_file()
-                        ):
-                            return ext_candidate
+        if _looks_like_explicit_path(ref):
+            # Check relative to extending file's dir first (inside envs/)
+            if relative_to is not None:
+                rel_base = relative_to.resolve()
+                if _is_within_envs_dir(rel_base):
+                    rel_candidate = (rel_base / ref).resolve()
+                    if not _is_within_envs_dir(rel_candidate):
+                        raise EnvError(
+                            f"Env 'extends' path '{env_ref}' escapes envs/."
+                        )
+                    if rel_candidate.is_file():
+                        return rel_candidate
 
-        for pdir in resolved_search_dirs:
-            if _looks_like_explicit_path(ref):
-                candidate = (pdir / ref).resolve()
-                if not candidate.is_relative_to(pdir):
-                    raise TargetError(
-                        f"Target 'extends' path '{target_ref}' escapes "
-                        ".cxas/targets/."
+            for edir in resolved_search_dirs:
+                candidate = (edir / ref).resolve()
+                if not candidate.is_relative_to(edir):
+                    raise EnvError(
+                        f"Env 'extends' path '{env_ref}' escapes envs/."
                     )
                 if candidate.is_file():
                     return candidate
-            else:
-                for ext in TARGET_EXTENSIONS:
-                    candidate = (pdir / f"{ref}{ext}").resolve()
-                    if candidate.is_relative_to(pdir) and candidate.is_file():
-                        return candidate
+        else:
+            folder_hit = _find_folder_env_in_dirs(ref, resolved_search_dirs)
+            if folder_hit is not None:
+                return folder_hit
+            local_hit = _find_local_env_in_dirs(ref, resolved_search_dirs)
+            if local_hit is not None:
+                return local_hit
 
         searched = ", ".join(str(d) for d in search_dirs)
-        raise TargetNotFoundError(
-            f"Target '{target_ref}' not found. Searched: {searched}"
+        raise EnvNotFoundError(
+            f"Env '{env_ref}' not found. Searched: {searched}"
         )
 
-    # 1. Explicit file path (only when target_ref looks like a path/filename)
+    # 1. Explicit file path (only when env_ref looks like a path/filename)
     if _looks_like_explicit_path(ref):
         expanded = os.path.expanduser(os.path.expandvars(ref))
         direct = Path(expanded)
@@ -531,24 +650,34 @@ def find_target_file(
         if proj_candidate.is_file():
             return proj_candidate
 
-        # If user passed a filename like "dev.yml", also check .cxas/targets/
-        for pdir in resolved_search_dirs:
-            candidate = (pdir / ref).resolve()
-            if candidate.is_relative_to(pdir) and candidate.is_file():
+        # Also check relative to envs/ and envs/.local/ for shorthand filenames
+        for edir in resolved_search_dirs:
+            candidate = (edir / ref).resolve()
+            if candidate.is_relative_to(edir) and candidate.is_file():
                 return candidate
-        raise TargetNotFoundError(f"Target file not found: '{target_ref}'.")
+            local_dir = (edir / LOCAL_ENVS_SUBDIR).resolve()
+            if local_dir.is_relative_to(edir) and ref != ENV_SIBLING_ENV_FILE:
+                local_candidate = (local_dir / ref).resolve()
+                if (
+                    local_candidate.is_relative_to(local_dir)
+                    and local_candidate.is_file()
+                    and local_candidate.name != ENV_SIBLING_ENV_FILE
+                ):
+                    return local_candidate
+        raise EnvNotFoundError(f"Env file not found: '{env_ref}'.")
 
-    # 2. Named target inside <root>/.cxas/targets/<name>.{yml,yaml,json}
-    for pdir in resolved_search_dirs:
-        for ext in TARGET_EXTENSIONS:
-            candidate = (pdir / f"{ref}{ext}").resolve()
-            if candidate.is_relative_to(pdir) and candidate.is_file():
-                return candidate
+    # 2. Named folder env: <root>/envs/<name>/config.{yaml,yml,json}
+    folder_hit = _find_folder_env_in_dirs(ref, resolved_search_dirs)
+    if folder_hit is not None:
+        return folder_hit
+
+    # 3. Local sandbox: <root>/envs/.local/<name>[.local].{yaml,yml,json}
+    local_hit = _find_local_env_in_dirs(ref, resolved_search_dirs)
+    if local_hit is not None:
+        return local_hit
 
     searched = ", ".join(str(d) for d in search_dirs)
-    raise TargetNotFoundError(
-        f"Target '{target_ref}' not found. Searched: {searched}"
-    )
+    raise EnvNotFoundError(f"Env '{env_ref}' not found. Searched: {searched}")
 
 
 def _load_structured_file(path: Path) -> Any:
@@ -556,16 +685,16 @@ def _load_structured_file(path: Path) -> Any:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
-        raise TargetError(f"Failed to read '{path}': {e}") from e
+        raise EnvError(f"Failed to read '{path}': {e}") from e
     if path.suffix.lower() == ".json":
         try:
             return json.loads(text)
         except json.JSONDecodeError as e:
-            raise TargetError(f"Invalid JSON in '{path}': {e}") from e
+            raise EnvError(f"Invalid JSON in '{path}': {e}") from e
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as e:
-        raise TargetError(f"Invalid YAML in '{path}': {e}") from e
+        raise EnvError(f"Invalid YAML in '{path}': {e}") from e
     return {} if data is None else data
 
 
@@ -590,7 +719,7 @@ def _scan_secret_like_keys(
     prefix: str,
     warnings_out: list[str],
 ) -> None:
-    """Recursively warn on secret-like keys inside target overrides."""
+    """Recursively warn on secret-like keys inside env overrides."""
     if isinstance(data, dict):
         for key, value in data.items():
             key_str = str(key)
@@ -609,9 +738,9 @@ def _scan_secret_like_keys(
                 and not _is_env_placeholder(value)
             ):
                 msg = (
-                    f"Potential secret key '{key_path}' found in target "
+                    f"Potential secret key '{key_path}' found in env "
                     "overrides. Prefer 'env_file' or Secret Manager instead "
-                    "of committing secrets to target files."
+                    "of committing secrets to env files."
                 )
                 warnings_out.append(msg)
                 logger.warning(msg)
@@ -681,7 +810,7 @@ def deep_merge(
                 and isinstance(result[key], list)
             ):
                 msg = (
-                    f"Target override replaces list at '{key_path}' "
+                    f"Env override replaces list at '{key_path}' "
                     "(lists are replaced wholesale, not appended)."
                 )
                 logger.warning(msg)
@@ -693,22 +822,25 @@ def deep_merge(
     return result
 
 
-def _validate_raw_target(
+def _validate_raw_env(
     raw: Any, path: Path, warnings_out: list[str]
 ) -> dict[str, Any]:
-    """Validate structure, whitelists, and secret hygiene of a raw target."""
+    """Validate structure, whitelists, and secret hygiene of a raw env."""
     if not isinstance(raw, dict):
-        raise TargetError(
-            f"Target '{path}' must be a YAML/JSON mapping, got "
+        raise EnvError(
+            f"Env '{path}' must be a YAML/JSON mapping, got "
             f"{type(raw).__name__}."
         )
 
     unknown_top = sorted(set(raw.keys()) - ALLOWED_TOP_LEVEL_KEYS)
     if unknown_top:
-        raise TargetError(
-            f"Target '{path}' contains unsupported top-level key(s): "
+        raise EnvError(
+            f"Env '{path}' contains unsupported top-level key(s): "
             f"{', '.join(unknown_top)}. Allowed keys: "
-            f"{', '.join(sorted(ALLOWED_TOP_LEVEL_KEYS))}."
+            f"{', '.join(sorted(ALLOWED_TOP_LEVEL_KEYS))}. "
+            "Declare GCP settings under 'gcp:' (project_id, location) and "
+            "app identifiers as top-level 'app_id:', 'display_name:', "
+            "'deployment_id:'."
         )
 
     if (
@@ -716,30 +848,46 @@ def _validate_raw_target(
         and raw["extends"] is not None
         and (not isinstance(raw["extends"], str) or not raw["extends"].strip())
     ):
-        raise TargetError(
-            f"Target '{path}': 'extends' must be a non-empty string."
-        )
+        raise EnvError(f"Env '{path}': 'extends' must be a non-empty string.")
 
-    if "protected" in raw and not isinstance(raw["protected"], bool):
-        raise TargetError(
-            f"Target '{path}': 'protected' must be a boolean (true/false)."
-        )
+    if (
+        "description" in raw
+        and raw["description"] is not None
+        and not isinstance(raw["description"], str)
+    ):
+        raise EnvError(f"Env '{path}': 'description' must be a string or null.")
 
-    if "target" in raw and raw["target"] is not None:
-        if not isinstance(raw["target"], dict):
-            raise TargetError(f"Target '{path}': 'target' must be a mapping.")
-        unknown_target = sorted(set(raw["target"].keys()) - ALLOWED_TARGET_KEYS)
-        if unknown_target:
-            raise TargetError(
-                f"Target '{path}': unsupported key(s) in 'target': "
-                f"{', '.join(unknown_target)}. Allowed: "
-                f"{', '.join(sorted(ALLOWED_TARGET_KEYS))}."
+    for bool_field in ("protected", "locked"):
+        if bool_field in raw and not isinstance(raw[bool_field], bool):
+            raise EnvError(
+                f"Env '{path}': '{bool_field}' must be a boolean (true/false)."
             )
-        for tk, tv in raw["target"].items():
-            if tv is not None and not isinstance(tv, str):
-                raise TargetError(
-                    f"Target '{path}': 'target.{tk}' must be a string or null."
+
+    if "gcp" in raw and raw["gcp"] is not None:
+        if not isinstance(raw["gcp"], dict):
+            raise EnvError(f"Env '{path}': 'gcp' must be a mapping.")
+        unknown_gcp = sorted(set(raw["gcp"].keys()) - ALLOWED_GCP_KEYS)
+        if unknown_gcp:
+            raise EnvError(
+                f"Env '{path}': unsupported key(s) in 'gcp': "
+                f"{', '.join(unknown_gcp)}. Allowed: "
+                f"{', '.join(sorted(ALLOWED_GCP_KEYS))}."
+            )
+        for gk, gv in raw["gcp"].items():
+            if gv is not None and not isinstance(gv, str):
+                raise EnvError(
+                    f"Env '{path}': 'gcp.{gk}' must be a string or null."
                 )
+
+    for str_field in ("app_id", "display_name", "deployment_id"):
+        if (
+            str_field in raw
+            and raw[str_field] is not None
+            and not isinstance(raw[str_field], str)
+        ):
+            raise EnvError(
+                f"Env '{path}': '{str_field}' must be a string or null."
+            )
 
     for path_field in ("app_dir", "env_file"):
         if (
@@ -750,39 +898,36 @@ def _validate_raw_target(
                 or not raw[path_field].strip()
             )
         ):
-            raise TargetError(
-                f"Target '{path}': '{path_field}' must be a non-empty "
+            raise EnvError(
+                f"Env '{path}': '{path_field}' must be a non-empty "
                 "string or null."
             )
 
     if "overrides" in raw and raw["overrides"] is not None:
         if not isinstance(raw["overrides"], dict):
-            raise TargetError(
-                f"Target '{path}': 'overrides' must be a mapping."
-            )
+            raise EnvError(f"Env '{path}': 'overrides' must be a mapping.")
         for filename, file_overlay in raw["overrides"].items():
             if filename not in ALLOWED_OVERRIDE_FILES:
-                raise TargetError(
-                    f"Target '{path}': override file '{filename}' is not "
+                raise EnvError(
+                    f"Env '{path}': override file '{filename}' is not "
                     f"allowed. Permitted files: "
                     f"{', '.join(sorted(ALLOWED_OVERRIDE_FILES))}."
                 )
             if file_overlay is not None and not isinstance(file_overlay, dict):
-                raise TargetError(
-                    f"Target '{path}': overrides['{filename}'] must be a "
-                    "mapping."
+                raise EnvError(
+                    f"Env '{path}': overrides['{filename}'] must be a mapping."
                 )
             if filename == "gecx-config.json" and isinstance(
                 file_overlay, dict
             ):
-                dup_keys = sorted(set(file_overlay.keys()) & GECX_TARGET_KEYS)
+                dup_keys = sorted(set(file_overlay.keys()) & GECX_RESERVED_KEYS)
                 if dup_keys:
-                    raise TargetError(
-                        f"Target '{path}': do not set reserved key(s) "
+                    raise EnvError(
+                        f"Env '{path}': do not set reserved key(s) "
                         f"{', '.join(dup_keys)} inside "
                         "overrides['gecx-config.json']; declare them under "
-                        "'target:' (project_id, location, app_id) or "
-                        "top-level 'app_dir:' instead."
+                        "'gcp:' (project_id, location) or top-level "
+                        "'app_id:', 'deployment_id:', 'app_dir:' instead."
                     )
             if isinstance(file_overlay, dict):
                 _scan_secret_like_keys(
@@ -794,19 +939,21 @@ def _validate_raw_target(
     return raw
 
 
-def _target_name_from_path(path: Path) -> str:
-    """Derive a clean target name from a file path."""
+def _env_name_from_path(path: Path) -> str:
+    """Derive a clean env name from a config file path."""
+    if _is_folder_env_config(path):
+        return path.parent.name
     name = path.name
-    for ext in TARGET_EXTENSIONS:
+    for ext in ENV_EXTENSIONS:
         if name.endswith(ext):
             return name[: -len(ext)]
     return path.stem
 
 
-def _merge_single_target_app_overrides(
+def _merge_single_env_app_overrides(
     overrides: dict[str, Any],
 ) -> dict[str, Any]:
-    """Merge ``app.json`` then ``app.yaml`` overrides for a single target."""
+    """Merge ``app.json`` then ``app.yaml`` overrides for a single env."""
     merged: dict[str, Any] = {}
     for filename in ("app.json", "app.yaml"):
         file_overlay = overrides.get(filename)
@@ -823,10 +970,10 @@ def _merge_single_target_app_overrides(
 def _fold_app_override_layers(
     layers: list[dict[str, dict[str, Any]]],
 ) -> dict[str, Any]:
-    """Fold per-target app override layers along the inheritance chain."""
+    """Fold per-env app override layers along the inheritance chain."""
     merged: dict[str, Any] = {}
     for layer in layers:
-        layer_app = _merge_single_target_app_overrides(layer)
+        layer_app = _merge_single_env_app_overrides(layer)
         if layer_app:
             merged = deep_merge(
                 merged,
@@ -849,76 +996,112 @@ def _extract_app_override_layer(
     return layer
 
 
-def _load_target_chain(
-    target_ref: str,
+def _load_env_chain(
+    env_ref: str,
     *,
     project_root: Path,
     workspace_root: Path,
     seen: list[Path],
     relative_to: Path | None = None,
-    restrict_to_targets_dir: bool = False,
+    restrict_to_envs_dir: bool = False,
 ) -> tuple[
     dict[str, Any],
     list[dict[str, dict[str, Any]]],
     list[Path],
     list[str],
+    str,  # env_file_state: "unset" | "explicit" | "null"
+    Path | None,  # env_file_declaring_dir
 ]:
-    """Recursively load a target and its ``extends`` parent (cycle-checked)."""
-    path = find_target_file(
-        target_ref,
+    """Recursively load an env and its ``extends`` parent (cycle-checked)."""
+    path = find_env_file(
+        env_ref,
         project_root=project_root,
         workspace_root=workspace_root,
         relative_to=relative_to,
-        restrict_to_targets_dir=restrict_to_targets_dir,
+        restrict_to_envs_dir=restrict_to_envs_dir,
     )
     if path in seen:
         cycle_paths = [*seen[seen.index(path) :], path]
-        cycle_names = [_target_name_from_path(p) for p in cycle_paths]
-        raise TargetCycleError(
-            f"Target inheritance cycle detected: {' -> '.join(cycle_names)}"
+        cycle_names = [_env_name_from_path(p) for p in cycle_paths]
+        raise EnvCycleError(
+            f"Env inheritance cycle detected: {' -> '.join(cycle_names)}"
         )
 
     warnings_out: list[str] = []
-    raw = _validate_raw_target(_load_structured_file(path), path, warnings_out)
+    raw = _validate_raw_env(_load_structured_file(path), path, warnings_out)
     own_overrides = raw.get("overrides") or {}
     own_app_layer = _extract_app_override_layer(own_overrides)
 
+    if "env_file" in raw:
+        if raw["env_file"] is None:
+            own_env_file_state = "null"
+            own_env_file_dir: Path | None = None
+        else:
+            own_env_file_state = "explicit"
+            own_env_file_dir = path.parent
+    else:
+        own_env_file_state = "unset"
+        own_env_file_dir = None
+
     parent_ref = raw.get("extends")
     if not parent_ref:
-        return raw, [own_app_layer], [path], warnings_out
+        return (
+            raw,
+            [own_app_layer],
+            [path],
+            warnings_out,
+            own_env_file_state,
+            own_env_file_dir,
+        )
 
     (
         parent_merged,
         parent_app_layers,
         parent_chain,
         parent_warnings,
-    ) = _load_target_chain(
+        parent_env_file_state,
+        parent_env_file_dir,
+    ) = _load_env_chain(
         parent_ref,
         project_root=project_root,
         workspace_root=workspace_root,
         seen=[*seen, path],
         relative_to=path.parent,
-        restrict_to_targets_dir=True,
+        restrict_to_envs_dir=True,
     )
 
     merged: dict[str, Any] = copy.deepcopy(parent_merged)
     merged.pop("extends", None)
 
-    if "protected" in raw:
-        merged["protected"] = raw["protected"]
-    if "description" in raw:
-        merged["description"] = raw["description"]
-    if "app_dir" in raw:
-        merged["app_dir"] = raw["app_dir"]
+    for scalar_key in (
+        "protected",
+        "locked",
+        "description",
+        "app_id",
+        "display_name",
+        "deployment_id",
+        "app_dir",
+    ):
+        if scalar_key in raw:
+            merged[scalar_key] = raw[scalar_key]
+
     if "env_file" in raw:
         merged["env_file"] = raw["env_file"]
+        env_file_state = own_env_file_state
+        env_file_declaring_dir = own_env_file_dir
+    else:
+        env_file_state = parent_env_file_state
+        env_file_declaring_dir = parent_env_file_dir
 
-    if "target" in raw and raw["target"] is not None:
-        merged["target"] = deep_merge(
-            merged.get("target") or {},
-            raw["target"],
-            warn_on_list_replace=False,
-        )
+    if "gcp" in raw:
+        if raw["gcp"] is None:
+            merged["gcp"] = {}
+        else:
+            merged["gcp"] = deep_merge(
+                merged.get("gcp") or {},
+                raw["gcp"],
+                warn_on_list_replace=False,
+            )
 
     app_layers = copy.deepcopy(parent_app_layers)
     if "overrides" in raw and raw["overrides"] is not None:
@@ -948,18 +1131,27 @@ def _load_target_chain(
         app_layers,
         [*parent_chain, path],
         [*parent_warnings, *warnings_out],
+        env_file_state,
+        env_file_declaring_dir,
     )
 
 
-def _load_target_with_roots(
+def _load_env_with_roots(
     effective_ref: str,
     *,
     project_root: Path,
     workspace_root: Path,
     source_kind: str,
-) -> ResolvedTarget:
-    """Resolve and build a ``ResolvedTarget`` with precomputed roots."""
-    merged, app_layers, chain, warnings_out = _load_target_chain(
+) -> ResolvedEnv:
+    """Resolve and build a ``ResolvedEnv`` with precomputed roots."""
+    (
+        merged,
+        app_layers,
+        chain,
+        warnings_out,
+        env_file_state,
+        env_file_declaring_dir,
+    ) = _load_env_chain(
         effective_ref,
         project_root=project_root,
         workspace_root=workspace_root,
@@ -968,13 +1160,11 @@ def _load_target_with_roots(
     merged_app_overrides = _fold_app_override_layers(app_layers)
 
     leaf_path = chain[-1]
-    target_raw = merged.get("target") or {}
-    target = TargetEndpoint(
-        project_id=target_raw.get("project_id"),
-        location=target_raw.get("location"),
-        app_id=target_raw.get("app_id"),
-        display_name=target_raw.get("display_name"),
-        deployment_id=target_raw.get("deployment_id"),
+    is_local = _is_local_env_path(leaf_path)
+    gcp_raw = merged.get("gcp") or {}
+    gcp = GcpConfig(
+        project_id=gcp_raw.get("project_id"),
+        location=gcp_raw.get("location"),
     )
 
     app_dir_raw = merged.get("app_dir")
@@ -989,33 +1179,56 @@ def _load_target_with_roots(
         else None
     )
 
-    env_file_raw = merged.get("env_file")
-    env_file = (
-        _resolve_contained_path(
-            env_file_raw.strip(),
-            base_dir=project_root,
-            workspace_root=workspace_root,
-            field_name="env_file",
-        )
-        if isinstance(env_file_raw, str) and env_file_raw.strip()
-        else None
-    )
+    env_file: Path | None = None
+    env_file_source: str | None = None
+    if env_file_state == "explicit":
+        env_file_raw = merged.get("env_file")
+        if isinstance(env_file_raw, str) and env_file_raw.strip():
+            env_file = _resolve_env_file_path(
+                env_file_raw.strip(),
+                declaring_dir=env_file_declaring_dir or leaf_path.parent,
+                project_root=project_root,
+                workspace_root=workspace_root,
+            )
+            env_file_source = "explicit"
+    elif (
+        env_file_state == "unset"
+        and _is_folder_env_config(leaf_path)
+        and not is_local
+    ):
+        sibling = leaf_path.parent / ENV_SIBLING_ENV_FILE
+        if sibling.is_file() or sibling.is_symlink():
+            resolved_sibling = _resolve_contained_path(
+                ENV_SIBLING_ENV_FILE,
+                base_dir=leaf_path.parent,
+                workspace_root=workspace_root,
+                field_name="env_file",
+            )
+            if resolved_sibling.is_file():
+                env_file = resolved_sibling
+                env_file_source = "auto"
 
     overrides: dict[str, dict[str, Any]] = {}
     for fname, fdata in (merged.get("overrides") or {}).items():
         if isinstance(fdata, dict):
             overrides[fname] = fdata
 
-    return ResolvedTarget(
-        name=_target_name_from_path(leaf_path),
+    return ResolvedEnv(
+        name=_env_name_from_path(leaf_path),
         source_path=leaf_path,
         project_root=project_root,
         source_kind=source_kind,
+        is_local=is_local,
         chain=chain,
         protected=bool(merged.get("protected", False)),
-        target=target,
+        locked=bool(merged.get("locked", False)),
+        gcp=gcp,
+        app_id=merged.get("app_id"),
+        display_name=merged.get("display_name"),
+        deployment_id=merged.get("deployment_id"),
         app_dir=app_dir,
         env_file=env_file,
+        env_file_source=env_file_source,
         overrides=overrides,
         warnings=warnings_out,
         description=merged.get("description"),
@@ -1024,26 +1237,26 @@ def _load_target_with_roots(
     )
 
 
-def load_target(
-    target_ref: str | None = None,
+def load_env(
+    env_ref: str | None = None,
     *,
     start_dir: str | Path | None = None,
-) -> ResolvedTarget | None:
-    """Resolve and load a target from CLI arg or ``CXAS_TARGET`` env var.
+) -> ResolvedEnv | None:
+    """Resolve and load an env from CLI arg or ``CXAS_ENV`` env var.
 
-    Returns ``None`` when neither ``target_ref`` nor ``CXAS_TARGET`` is set.
+    Returns ``None`` when neither ``env_ref`` nor ``CXAS_ENV`` is set.
     """
     source_kind = "cli"
-    effective_ref = target_ref
+    effective_ref = env_ref
     if not effective_ref:
-        env_ref = os.environ.get(ENV_TARGET_VAR, "").strip()
-        if not env_ref:
+        env_var_ref = os.environ.get(ENV_NAME_VAR, "").strip()
+        if not env_var_ref:
             return None
-        effective_ref = env_ref
+        effective_ref = env_var_ref
         source_kind = "env"
 
     project_root, workspace_root = resolve_project_root(start_dir)
-    return _load_target_with_roots(
+    return _load_env_with_roots(
         effective_ref,
         project_root=project_root,
         workspace_root=workspace_root,
@@ -1051,127 +1264,171 @@ def load_target(
     )
 
 
-def list_targets(start_dir: str | Path | None = None) -> list[TargetSummary]:
-    """List all targets discovered for the active project / repo."""
+def list_envs(start_dir: str | Path | None = None) -> list[EnvSummary]:
+    """List shared folder envs and local sandboxes for the active project."""
     project_root, workspace_root = resolve_project_root(start_dir)
-    seen_names: dict[str, Path] = {}
-    for pdir in _target_search_dirs(project_root, workspace_root):
-        if not pdir.is_dir():
-            continue
-        entries = sorted(pdir.iterdir())
-        for ext in TARGET_EXTENSIONS:
-            for entry in entries:
-                if not entry.is_file() or not entry.name.endswith(ext):
-                    continue
-                name = _target_name_from_path(entry)
-                if name not in seen_names:
-                    seen_names[name] = entry.resolve()
+    search_dirs = _env_search_dirs(project_root, workspace_root)
+    seen_names: dict[str, tuple[Path, bool]] = {}
 
-    summaries: list[TargetSummary] = []
+    # 1. Shared folder envs: envs/<dir>/config.{yaml,yml,json}
+    for edir in search_dirs:
+        if not edir.is_dir():
+            continue
+        edir_resolved = edir.resolve()
+        for child in sorted(edir.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            name = child.name
+            if name in seen_names:
+                continue
+            for ext in ENV_EXTENSIONS:
+                cfg = child / f"{ENV_CONFIG_STEM}{ext}"
+                if cfg.is_file():
+                    resolved_cfg = cfg.resolve()
+                    if resolved_cfg.is_relative_to(edir_resolved):
+                        seen_names[name] = (resolved_cfg, False)
+                        break
+
+    # 2. Local sandboxes: envs/.local/*.{yaml,yml,json} (skip environment.json)
+    for edir in search_dirs:
+        local_dir = edir / LOCAL_ENVS_SUBDIR
+        if not local_dir.is_dir():
+            continue
+        local_resolved = local_dir.resolve()
+        if not local_resolved.is_relative_to(edir.resolve()):
+            continue
+        entries = sorted(local_dir.iterdir())
+        for ext in ENV_EXTENSIONS:
+            for entry in entries:
+                if (
+                    not entry.is_file()
+                    or entry.name.startswith(".")
+                    or entry.name == ENV_SIBLING_ENV_FILE
+                    or not entry.name.endswith(ext)
+                ):
+                    continue
+                name = _env_name_from_path(entry)
+                if name not in seen_names:
+                    resolved_entry = entry.resolve()
+                    if resolved_entry.is_relative_to(local_resolved):
+                        seen_names[name] = (resolved_entry, True)
+
+    summaries: list[EnvSummary] = []
     for name in sorted(seen_names):
-        path = seen_names[name]
+        path, is_local = seen_names[name]
         try:
             raw = _load_structured_file(path)
             extends = raw.get("extends") if isinstance(raw, dict) else None
-            resolved = _load_target_with_roots(
+            resolved = _load_env_with_roots(
                 str(path),
                 project_root=project_root,
                 workspace_root=workspace_root,
                 source_kind="cli",
             )
             summaries.append(
-                TargetSummary(
+                EnvSummary(
                     name=name,
                     path=path,
                     protected=resolved.protected,
-                    target_label=resolved.target.target_label,
+                    locked=resolved.locked,
+                    is_local=is_local,
+                    env_label=resolved.env_label,
                     extends=extends if isinstance(extends, str) else None,
+                    env_file=resolved.env_file,
+                    env_file_source=resolved.env_file_source,
                 )
             )
-        except TargetError as e:
-            summaries.append(TargetSummary(name=name, path=path, error=str(e)))
+        except EnvError as e:
+            summaries.append(
+                EnvSummary(
+                    name=name,
+                    path=path,
+                    is_local=is_local,
+                    error=str(e),
+                )
+            )
     return summaries
 
 
-def validate_target(
-    target_ref: str,
+def validate_env(
+    env_ref: str,
     *,
     start_dir: str | Path | None = None,
-) -> tuple[ResolvedTarget | None, list[str], list[str]]:
-    """Validate a target and return ``(resolved, errors, warnings)``."""
+) -> tuple[ResolvedEnv | None, list[str], list[str]]:
+    """Validate an env and return ``(resolved, errors, warnings)``."""
     errors: list[str] = []
     warnings_out: list[str] = []
     try:
-        target = load_target(target_ref, start_dir=start_dir)
-    except TargetError as e:
+        env = load_env(env_ref, start_dir=start_dir)
+    except EnvError as e:
         return None, [str(e)], []
 
-    if target is None:
-        return None, ["No target specified."], []
+    if env is None:
+        return None, ["No env specified."], []
 
-    warnings_out.extend(target.warnings)
+    warnings_out.extend(env.warnings)
 
-    if target.env_file is not None and not target.env_file.is_file():
+    if env.env_file is not None and not env.env_file.is_file():
         warnings_out.append(
-            f"Configured env_file does not exist on disk: {target.env_file}"
+            f"Configured env_file does not exist on disk: {env.env_file}"
         )
-    if target.app_dir is not None and not target.app_dir.is_dir():
+    if env.app_dir is not None and not env.app_dir.is_dir():
         warnings_out.append(
-            f"Configured app_dir does not exist on disk: {target.app_dir}"
+            f"Configured app_dir does not exist on disk: {env.app_dir}"
         )
 
     # Validate app overrides against local app.json / app.yaml if present.
-    app_dir = target.app_dir or target.project_root
+    app_dir = env.app_dir or env.project_root
     app_cfg = _find_app_config_file(app_dir)
-    if app_cfg is not None and target.app_overrides:
+    if app_cfg is not None and env.app_overrides:
         try:
             base_data = _load_structured_file(app_cfg)
             if isinstance(base_data, dict):
                 merge_app_config_data(
                     base_data,
-                    target.app_overrides,
+                    env.app_overrides,
                     warnings_out=warnings_out,
                 )
-        except TargetError as e:
+        except EnvError as e:
             errors.append(str(e))
 
-    return target, errors, warnings_out
+    return env, errors, warnings_out
 
 
 def guard_protected_mutation(
-    target: ResolvedTarget | None,
+    env: ResolvedEnv | None,
     *,
     command: str,
     allow_protected: bool = False,
     print_banner: bool = True,
 ) -> None:
-    """Print target banner and block mutations on ``protected: true``."""
-    if target is None:
+    """Print env banner and block mutations on ``protected: true``."""
+    if env is None:
         return
 
     if print_banner:
-        print(target.format_banner())
+        print(env.format_banner())
     if (
-        target.protected
+        env.protected
         and not allow_protected
         and not is_protected_mutation_allowed_by_env()
     ):
-        raise ProtectedTargetError(
-            f"Refusing to run '{command}' against protected target "
-            f"'{target.name}' ({target.target.target_label}). "
+        raise ProtectedEnvError(
+            f"Refusing to run '{command}' against protected env "
+            f"'{env.name}' ({env.env_label}). "
             f"Pass --allow-protected or set {ENV_ALLOW_PROTECTED_VAR}=1 "
             "to proceed."
         )
 
 
-def guard_env_target_conflict(
-    target: ResolvedTarget | None,
+def guard_env_var_conflict(
+    env: ResolvedEnv | None,
     *,
     explicit_to: str | None = None,
     explicit_selectors: dict[str, str | None] | None = None,
 ) -> None:
-    """Fail fast if explicit target selectors conflict with ``CXAS_TARGET``."""
-    if target is None or target.source_kind != "env":
+    """Fail fast if explicit CLI selectors conflict with ``CXAS_ENV``."""
+    if env is None or env.source_kind != "env":
         return
 
     conflicts: list[str] = []
@@ -1187,11 +1444,11 @@ def guard_env_target_conflict(
 
     if conflicts:
         joined = ", ".join(conflicts)
-        raise TargetError(
+        raise EnvError(
             f"Refusing to run with explicit {joined} while "
-            f"target '{target.name}' is active via {ENV_TARGET_VAR}. "
-            "Pass --target explicitly or unset "
-            f"{ENV_TARGET_VAR} to avoid silently injecting target overrides "
+            f"env '{env.name}' is active via {ENV_NAME_VAR}. "
+            "Pass --env explicitly or unset "
+            f"{ENV_NAME_VAR} to avoid silently injecting env overrides "
             "and env_file onto another app."
         )
 
@@ -1218,8 +1475,8 @@ def _validate_post_merge_app_config(
             and overlay_inner[req_key] is None
             and (req_key in base_inner or req_key not in merged_inner)
         ):
-            raise TargetError(
-                f"Target override cannot delete required app config key "
+            raise EnvError(
+                f"Env override cannot delete required app config key "
                 f"'{req_key}' with null."
             )
 
@@ -1281,14 +1538,14 @@ def merge_app_config_data(
 
 def apply_app_overrides_in_dir(
     staged_dir: str | Path,
-    target: ResolvedTarget | None,
+    env: ResolvedEnv | None,
 ) -> tuple[Path | None, list[str]]:
-    """Apply ``target.app_overrides`` to staged ``app.json`` or ``app.yaml``.
+    """Apply ``env.app_overrides`` to staged ``app.json`` or ``app.yaml``.
 
     Intended to run inside ``_app_push``'s temp staging dir BEFORE
     ``resolve_app_env_variables_in_dir`` and ``resolve_env_booleans_in_dir``.
     """
-    if target is None or not target.app_overrides:
+    if env is None or not env.app_overrides:
         return None, []
 
     app_cfg = _find_app_config_file(staged_dir)
@@ -1297,13 +1554,13 @@ def apply_app_overrides_in_dir(
 
     base_data = _load_structured_file(app_cfg)
     if not isinstance(base_data, dict):
-        raise TargetError(
+        raise EnvError(
             f"Expected mapping in '{app_cfg}', got {type(base_data).__name__}."
         )
 
     warnings_out: list[str] = []
     merged = merge_app_config_data(
-        base_data, target.app_overrides, warnings_out=warnings_out
+        base_data, env.app_overrides, warnings_out=warnings_out
     )
     _write_structured_file(app_cfg, merged)
     return app_cfg, warnings_out
@@ -1319,16 +1576,16 @@ def _serialize_for_diff(data: dict[str, Any], suffix: str) -> list[str]:
 
 def render_app_config_diff(
     app_dir: str | Path,
-    target: ResolvedTarget,
+    env: ResolvedEnv,
 ) -> str:
     """Return a unified diff of ``app.json``/``app.yaml`` with overrides."""
     app_cfg = _find_app_config_file(app_dir)
-    if app_cfg is None or not target.app_overrides:
+    if app_cfg is None or not env.app_overrides:
         return ""
     base_data = _load_structured_file(app_cfg)
     if not isinstance(base_data, dict):
         return ""
-    merged = merge_app_config_data(base_data, target.app_overrides)
+    merged = merge_app_config_data(base_data, env.app_overrides)
     before = _serialize_for_diff(base_data, app_cfg.suffix)
     after = _serialize_for_diff(merged, app_cfg.suffix)
     diff = list(
@@ -1336,7 +1593,7 @@ def render_app_config_diff(
             before,
             after,
             fromfile=f"a/{app_cfg.name}",
-            tofile=f"b/{app_cfg.name} (target: {target.name})",
+            tofile=f"b/{app_cfg.name} (env: {env.name})",
         )
     )
     return "".join(diff)
@@ -1344,16 +1601,16 @@ def render_app_config_diff(
 
 def render_gecx_config_diff(
     base_config_path: Path | None,
-    target: ResolvedTarget,
+    env: ResolvedEnv,
 ) -> str:
-    """Return a unified diff of ``gecx-config.json`` with target applied."""
+    """Return a unified diff of ``gecx-config.json`` with env applied."""
     base_data: dict[str, Any] = {}
     label = "gecx-config.json"
     if base_config_path is not None and base_config_path.is_file():
         loaded = _load_structured_file(base_config_path)
         if isinstance(loaded, dict):
             base_data = loaded
-    merged = target.resolve_gecx_config(base_data)
+    merged = env.resolve_gecx_config(base_data)
     before = _serialize_for_diff(base_data, ".json")
     after = _serialize_for_diff(merged, ".json")
     diff = list(
@@ -1361,14 +1618,14 @@ def render_gecx_config_diff(
             before,
             after,
             fromfile=f"a/{label}",
-            tofile=f"b/{label} (target: {target.name})",
+            tofile=f"b/{label} (env: {env.name})",
         )
     )
     return "".join(diff)
 
 
 # ---------------------------------------------------------------------------
-# Safe `cxas pull --target` preservation helpers
+# Safe `cxas pull --env` preservation helpers
 # ---------------------------------------------------------------------------
 
 _MISSING = object()
@@ -1447,22 +1704,22 @@ def _restore_from_snapshot(
 
 def snapshot_overridden_app_values(
     app_dir: str | Path,
-    target: ResolvedTarget | None,
+    env: ResolvedEnv | None,
 ) -> dict[str, Any]:
     """Snapshot tracked base values in ``app.json``/``app.yaml`` before pull."""
-    if target is None or not target.app_overrides:
+    if env is None or not env.app_overrides:
         return {}
     app_cfg = _find_app_config_file(app_dir)
     if app_cfg is None:
         return {}
     try:
         base_data = _load_structured_file(app_cfg)
-    except (TargetError, OSError):
+    except (EnvError, OSError):
         return {}
     if not isinstance(base_data, dict):
         return {}
 
-    overrides = target.app_overrides
+    overrides = env.app_overrides
     base_inner = (
         base_data["app"]
         if isinstance(base_data.get("app"), dict)
@@ -1479,22 +1736,22 @@ def snapshot_overridden_app_values(
 def restore_overridden_app_values(
     app_dir: str | Path,
     snapshot: dict[str, Any],
-    target: ResolvedTarget | None,
+    env: ResolvedEnv | None,
 ) -> list[str]:
-    """Restore base tracked values after ``cxas pull --target`` extracts."""
-    if not snapshot or target is None or not target.app_overrides:
+    """Restore base tracked values after ``cxas pull --env`` extracts."""
+    if not snapshot or env is None or not env.app_overrides:
         return []
     app_cfg = _find_app_config_file(app_dir)
     if app_cfg is None:
         return []
     try:
         pulled_data = _load_structured_file(app_cfg)
-    except (TargetError, OSError):
+    except (EnvError, OSError):
         return []
     if not isinstance(pulled_data, dict):
         return []
 
-    overrides = target.app_overrides
+    overrides = env.app_overrides
     restored_paths: list[str] = []
 
     pulled_has_wrapper = isinstance(pulled_data.get("app"), dict)
@@ -1532,29 +1789,29 @@ def restore_overridden_app_values(
 
 
 def resolve_runtime_config(
-    target_name: str | None = None,
+    env_name: str | None = None,
     *,
     start_dir: str | Path | None = None,
     base_gecx_config: dict[str, Any] | None = None,
     cli_overrides: dict[str, Any] | None = None,
 ) -> ResolvedRuntimeConfig:
-    """Resolve runtime config from ``gecx-config.json``, target, and CLI.
+    """Resolve runtime config from ``gecx-config.json``, env, and CLI.
 
     Precedence (lowest -> highest):
     1. ``gecx-config.json`` at active project root (or ``base_gecx_config``).
-    2. Target (``--target`` or ``CXAS_TARGET``), including ``extends``.
+    2. Env (``--env`` or ``CXAS_ENV``), including ``extends``.
     3. Explicit ``cli_overrides`` (non-None values only).
     """
-    target = load_target(target_name, start_dir=start_dir)
-    if target is not None:
-        project_root = target.project_root
-        workspace_root = target.workspace_root or _find_workspace_root(
+    env = load_env(env_name, start_dir=start_dir)
+    if env is not None:
+        project_root = env.project_root
+        workspace_root = env.workspace_root or _find_workspace_root(
             project_root
         )
     else:
         project_root, workspace_root = resolve_project_root(start_dir)
 
-    warnings_out: list[str] = list(target.warnings) if target else []
+    warnings_out: list[str] = list(env.warnings) if env else []
 
     if base_gecx_config is not None:
         gecx_cfg: dict[str, Any] = copy.deepcopy(base_gecx_config)
@@ -1564,46 +1821,44 @@ def resolve_runtime_config(
             try:
                 loaded = _load_structured_file(gecx_path)
                 gecx_cfg = loaded if isinstance(loaded, dict) else {}
-            except (TargetError, OSError):
+            except (EnvError, OSError):
                 gecx_cfg = {}
         else:
             gecx_cfg = {}
 
-    if target is not None:
-        gecx_cfg = target.resolve_gecx_config(
-            gecx_cfg, warnings_out=warnings_out
-        )
+    if env is not None:
+        gecx_cfg = env.resolve_gecx_config(gecx_cfg, warnings_out=warnings_out)
 
     cli = cli_overrides or {}
 
     project_id = (
         cli.get("project_id")
-        or (target.target.project_id if target else None)
+        or (env.gcp.project_id if env else None)
         or gecx_cfg.get("gcp_project_id")
     )
     location = (
         cli.get("location")
-        or (target.target.location if target else None)
+        or (env.gcp.location if env else None)
         or gecx_cfg.get("location")
     )
     app_id = (
         cli.get("app_id")
-        or (target.target.app_id if target else None)
+        or (env.app_id if env else None)
         or gecx_cfg.get("deployed_app_id")
     )
     display_name = cli.get("display_name") or (
-        target.target.display_name if target else None
+        env.display_name if env else None
     )
     deployment_id = (
         cli.get("deployment_id")
-        or (target.target.deployment_id if target else None)
+        or (env.deployment_id if env else None)
         or gecx_cfg.get("deployment_id")
     )
 
     app_dir: str | None = cli.get("app_dir")
     if not app_dir:
-        if target and target.app_dir is not None:
-            app_dir = str(target.app_dir)
+        if env and env.app_dir is not None:
+            app_dir = str(env.app_dir)
         elif gecx_cfg.get("app_dir"):
             app_dir = str(
                 _resolve_contained_path(
@@ -1615,8 +1870,8 @@ def resolve_runtime_config(
             )
 
     env_file: str | None = cli.get("env_file")
-    if not env_file and target and target.env_file is not None:
-        env_file = str(target.env_file)
+    if not env_file and env and env.env_file is not None:
+        env_file = str(env.env_file)
 
     modality = cli.get("modality") or gecx_cfg.get("modality")
     model = cli.get("model") or gecx_cfg.get("model")
@@ -1649,7 +1904,7 @@ def resolve_runtime_config(
 
     return ResolvedRuntimeConfig(
         project_root=project_root,
-        target=target,
+        env=env,
         project_id=project_id,
         location=location,
         app_id=app_id,
@@ -1665,7 +1920,7 @@ def resolve_runtime_config(
     )
 
 
-def print_target_warnings(warnings_list: list[str]) -> None:
-    """Emit target warnings to stderr."""
+def print_env_warnings(warnings_list: list[str]) -> None:
+    """Emit env warnings to stderr."""
     for warning in warnings_list:
         print(f"Warning: {warning}", file=sys.stderr)

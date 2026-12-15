@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for foundry scripts' shared config.py and --target CLI wiring."""
+"""Unit tests for foundry scripts' shared config.py and --env CLI wiring."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def _load_foundry_config_module() -> Any:
 def _setup_project(
     tmp_path: Path,
     gecx_config: dict[str, Any],
-    targets: dict[str, dict[str, Any]] | None = None,
+    envs: dict[str, dict[str, Any]] | None = None,
 ) -> Path:
     (tmp_path / ".agents").mkdir(exist_ok=True)
     proj = tmp_path / "myproj"
@@ -57,35 +57,33 @@ def _setup_project(
     (proj / "gecx-config.json").write_text(
         json.dumps(gecx_config), encoding="utf-8"
     )
-    if targets:
-        tdir = proj / ".cxas" / "targets"
-        tdir.mkdir(parents=True, exist_ok=True)
-        for name, data in targets.items():
-            (tdir / f"{name}.yml").write_text(
-                yaml.safe_dump(data), encoding="utf-8"
-            )
+    if envs:
+        for name, data in envs.items():
+            cfg_path = proj / "envs" / name / "config.yaml"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(yaml.safe_dump(data), encoding="utf-8")
     return proj
 
 
-class TestAddTargetArg:
-    def test_flat_parser_accepts_target(self) -> None:
+class TestAddEnvArg:
+    def test_flat_parser_accepts_env(self) -> None:
         mod = _load_foundry_config_module()
         parser = argparse.ArgumentParser()
-        mod.add_target_arg(parser)
-        args = parser.parse_args(["--target", "alice.local"])
-        assert args.target == "alice.local"
+        mod.add_env_arg(parser)
+        args = parser.parse_args(["--env", "alice"])
+        assert args.env == "alice"
 
-    def test_subparser_accepts_target_before_or_after_subcommand(self) -> None:
+    def test_subparser_accepts_env_before_or_after_subcommand(self) -> None:
         mod = _load_foundry_config_module()
         parser = argparse.ArgumentParser()
-        mod.add_target_arg(parser)
+        mod.add_env_arg(parser)
         sub = parser.add_subparsers(dest="command")
         p_run = sub.add_parser("run")
-        mod.add_target_arg(p_run, suppress_default=True)
+        mod.add_env_arg(p_run, suppress_default=True)
 
-        assert parser.parse_args(["--target", "dev", "run"]).target == "dev"
-        assert parser.parse_args(["run", "--target", "qa"]).target == "qa"
-        assert parser.parse_args(["run"]).target is None
+        assert parser.parse_args(["--env", "dev", "run"]).env == "dev"
+        assert parser.parse_args(["run", "--env", "qa"]).env == "qa"
+        assert parser.parse_args(["run"]).env is None
 
 
 class TestFormatAndLoadAppName:
@@ -101,7 +99,7 @@ class TestFormatAndLoadAppName:
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
         monkeypatch.setattr(sys, "argv", ["script.py"])
 
         mod = _load_foundry_config_module()
@@ -123,13 +121,13 @@ class TestFormatAndLoadAppName:
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
         monkeypatch.setattr(sys, "argv", ["script.py"])
 
         mod = _load_foundry_config_module()
         assert mod.load_app_name() == full_name
 
-    def test_full_resource_name_from_target_override_not_double_prefixed(
+    def test_full_resource_name_from_env_override_not_double_prefixed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         full_name = "projects/sandbox-p/locations/europe-west2/apps/sandbox-a"
@@ -140,19 +138,19 @@ class TestFormatAndLoadAppName:
                 "location": "us",
                 "deployed_app_id": "base-a",
             },
-            targets={
+            envs={
                 "sandbox": {
-                    "target": {
+                    "gcp": {
                         "project_id": "sandbox-p",
                         "location": "europe-west2",
-                        "app_id": full_name,
-                    }
+                    },
+                    "app_id": full_name,
                 }
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
-        monkeypatch.setattr(sys, "argv", ["script.py", "--target", "sandbox"])
+        monkeypatch.delenv("CXAS_ENV", raising=False)
+        monkeypatch.setattr(sys, "argv", ["script.py", "--env", "sandbox"])
 
         mod = _load_foundry_config_module()
         assert mod.load_app_name() == full_name
@@ -169,7 +167,7 @@ class TestFormatAndLoadAppName:
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
         monkeypatch.setattr(sys, "argv", ["run-evals.py"])
 
         config_mod = _load_foundry_config_module()
@@ -188,8 +186,8 @@ class TestFormatAndLoadAppName:
         assert cfg["app_resource"] == full_name
 
 
-class TestTargetResolutionAndFailClosedImportError:
-    def test_cli_target_flag_resolves_target(
+class TestEnvResolutionAndFailClosedImportError:
+    def test_cli_env_flag_resolves_env(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _setup_project(
@@ -199,28 +197,28 @@ class TestTargetResolutionAndFailClosedImportError:
                 "location": "us",
                 "deployed_app_id": "base-a",
             },
-            targets={
+            envs={
                 "dev": {
-                    "target": {
+                    "gcp": {
                         "project_id": "dev-p",
                         "location": "us-central1",
-                        "app_id": "dev-a",
-                    }
+                    },
+                    "app_id": "dev-a",
                 }
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
-        monkeypatch.setattr(sys, "argv", ["script.py", "--target=dev"])
+        monkeypatch.delenv("CXAS_ENV", raising=False)
+        monkeypatch.setattr(sys, "argv", ["script.py", "--env=dev"])
 
         mod = _load_foundry_config_module()
         cfg = mod.load_config()
         assert cfg["gcp_project_id"] == "dev-p"
         assert cfg["deployed_app_id"] == "dev-a"
-        assert cfg["_target"] == "dev"
+        assert cfg["_env"] == "dev"
 
     @pytest.mark.parametrize("mode", ["cli_arg", "env_var", "param"])
-    def test_import_error_fails_closed_when_target_requested(
+    def test_import_error_fails_closed_when_env_requested(
         self,
         mode: str,
         tmp_path: Path,
@@ -236,13 +234,13 @@ class TestTargetResolutionAndFailClosedImportError:
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
         monkeypatch.setattr(sys, "argv", ["script.py"])
 
         if mode == "cli_arg":
-            monkeypatch.setattr(sys, "argv", ["script.py", "--target", "dev"])
+            monkeypatch.setattr(sys, "argv", ["script.py", "--env", "dev"])
         elif mode == "env_var":
-            monkeypatch.setenv("CXAS_TARGET", "dev")
+            monkeypatch.setenv("CXAS_ENV", "dev")
 
         real_import = builtins.__import__
 
@@ -254,16 +252,16 @@ class TestTargetResolutionAndFailClosedImportError:
         monkeypatch.setattr(builtins, "__import__", _fake_import)
         mod = _load_foundry_config_module()
 
-        target_arg = "dev" if mode == "param" else None
+        env_arg = "dev" if mode == "param" else None
         with pytest.raises(SystemExit) as exc_info:
-            mod.load_config(target=target_arg)
+            mod.load_config(env=env_arg)
 
         assert exc_info.value.code == 1
         err = capsys.readouterr().err
-        assert "target 'dev'" in err
+        assert "env 'dev'" in err
         assert "profile" not in err.lower()
 
-    def test_import_error_allowed_when_no_target_requested(
+    def test_import_error_allowed_when_no_env_requested(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _setup_project(
@@ -275,7 +273,7 @@ class TestTargetResolutionAndFailClosedImportError:
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
         monkeypatch.setattr(sys, "argv", ["script.py"])
 
         real_import = builtins.__import__
@@ -309,10 +307,10 @@ class TestTargetResolutionAndFailClosedImportError:
         "triage-results.py",
     ],
 )
-def test_foundry_scripts_advertise_target_flag(
+def test_foundry_scripts_advertise_env_flag(
     script_name: str, tmp_path: Path
 ) -> None:
-    """Every target-aware foundry script exposes --target in --help."""
+    """Every env-aware foundry script exposes --env in --help."""
     _setup_project(
         tmp_path,
         {
@@ -329,13 +327,13 @@ def test_foundry_scripts_advertise_target_flag(
         check=False,
     )
     assert proc.returncode == 0, f"{script_name} --help failed: {proc.stderr}"
-    assert "--target" in proc.stdout
+    assert "--env" in proc.stdout
 
 
-def test_gate_check_scrubs_cxas_target_and_parses_full_resource_name(
+def test_gate_check_scrubs_cxas_env_and_parses_full_resource_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """gate1_pull_lint_push scrubs CXAS_TARGET and parses project/location from app_name."""
+    """gate1_pull_lint_push scrubs CXAS_ENV and parses project/location from app_name."""
     monkeypatch.syspath_prepend(str(FOUNDRY_SCRIPTS_DIR))
     spec = importlib.util.spec_from_file_location(
         "foundry_gate_check_test", FOUNDRY_SCRIPTS_DIR / "gate-check.py"
@@ -345,7 +343,7 @@ def test_gate_check_scrubs_cxas_target_and_parses_full_resource_name(
     gate_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate_mod)
 
-    monkeypatch.setenv("CXAS_TARGET", "dev")
+    monkeypatch.setenv("CXAS_ENV", "dev")
     seen: list[tuple[list[str], dict[str, str]]] = []
 
     def _fake_run(
@@ -365,7 +363,7 @@ def test_gate_check_scrubs_cxas_target_and_parses_full_resource_name(
     assert res.passed is True
     assert len(seen) >= 3
     for _cmd, env in seen:
-        assert "CXAS_TARGET" not in env
+        assert "CXAS_ENV" not in env
         assert env.get("GOOGLE_CLOUD_PROJECT") == "proj-full"
     assert "--project-id" in seen[0][0]
     assert "proj-full" in seen[0][0]

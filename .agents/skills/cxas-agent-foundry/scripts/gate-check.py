@@ -34,7 +34,7 @@ import subprocess
 import sys
 import uuid
 
-from config import add_target_arg, format_app_name, load_config, get_project_path
+from config import add_env_arg, format_app_name, load_config, get_project_path
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/gate-check"
 
@@ -105,7 +105,7 @@ def gate1_pull_lint_push(config: typing.Any, app_name: typing.Any, skip_push: ty
     env = {
         k: v
         for k, v in os.environ.items()
-        if k != "CXAS_TARGET"
+        if k != "CXAS_ENV"
     }
     if project_id:
         env["GOOGLE_CLOUD_PROJECT"] = project_id
@@ -588,7 +588,7 @@ def main() -> typing.Any:
         default=None,
         help="Save JSON result to a specific path (default: <project>/eval-reports/gate-check-<timestamp>.json)",
     )
-    add_target_arg(parser)
+    add_env_arg(parser)
     args = parser.parse_args()
 
     try:

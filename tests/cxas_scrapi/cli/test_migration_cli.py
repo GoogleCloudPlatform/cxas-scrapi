@@ -519,9 +519,9 @@ def test_run_end_to_end_honors_parsed_profile_flag(
 ) -> None:
     """`cxas migrate dfcx --run --profile <p>` reaches MigrationConfig.
 
-    Regression: the flag was renamed to ``--target`` while
-    ``run_end_to_end`` still reads ``args.profile``, so every profile
-    silently resolved to ``standard``.
+    Regression: ensure ``--profile`` on ``migrate dfcx`` is preserved so
+    ``run_end_to_end`` reads ``args.profile`` instead of falling back to
+    ``standard``.
     """
     from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
 
@@ -535,7 +535,7 @@ def test_run_end_to_end_honors_parsed_profile_flag(
             "--project-id",
             "p",
             "--target-name",
-            "my_target",
+            "my_migrated_app",
             "--profile",
             profile,
             "--yes",

@@ -39,15 +39,15 @@ from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
     resolve_tool_and_toolset_env_vars_in_dir,
 )
-from cxas_scrapi.utils.targets import (
-    ENV_TARGET_VAR,
+from cxas_scrapi.utils.envs import (
+    ENV_NAME_VAR,
+    EnvError,
+    ResolvedEnv,
     ResolvedRuntimeConfig,
-    ResolvedTarget,
-    TargetError,
     apply_app_overrides_in_dir,
-    guard_env_target_conflict,
+    guard_env_var_conflict,
     guard_protected_mutation,
-    print_target_warnings,
+    print_env_warnings,
     render_app_config_diff,
     render_gecx_config_diff,
     resolve_runtime_config,
@@ -166,11 +166,10 @@ def _handle_import_result(result: Any, success_verb: str) -> str | None:
     return app_name
 
 
-def _has_target_configured(args: argparse.Namespace) -> bool:
-    """Return True when ``--target`` or ``CXAS_TARGET`` is set."""
+def _has_env_configured(args: argparse.Namespace) -> bool:
+    """Return True when ``--env`` or ``CXAS_ENV`` is set."""
     return bool(
-        getattr(args, "target", None)
-        or os.environ.get(ENV_TARGET_VAR, "").strip()
+        getattr(args, "env", None) or os.environ.get(ENV_NAME_VAR, "").strip()
     )
 
 
@@ -213,23 +212,23 @@ def _pin_staged_app_display_name(staged_dir: str, display_name: str) -> None:
         return
 
 
-def _check_patch_target_compatibility(
+def _check_patch_env_compatibility(
     app_dir: str,
     identifier: str | None,
-    target: ResolvedTarget,
+    env: ResolvedEnv,
     env_file: str | None,
 ) -> None:
-    """Guard ``cxas push --patch`` against target overrides/env_file gaps."""
+    """Guard ``cxas push --patch`` against env overrides/env_file gaps."""
     if env_file:
         print(
-            f"Warning: Target '{target.name}' configures env_file "
+            f"Warning: Env '{env.name}' configures env_file "
             f"('{env_file}'), which is not applied by 'cxas push --patch'. "
-            f"Run a full 'cxas push --target {target.name}' to apply "
+            f"Run a full 'cxas push --env {env.name}' to apply "
             "environment.json changes.",
             file=sys.stderr,
         )
 
-    if not target.app_overrides:
+    if not env.app_overrides:
         return
 
     app_root = Path(app_dir)
@@ -261,18 +260,18 @@ def _check_patch_target_compatibility(
         if changed_cfgs:
             print(
                 f"Error: 'cxas push --patch' detected changes to "
-                f"{', '.join(changed_cfgs)}, but target '{target.name}' "
+                f"{', '.join(changed_cfgs)}, but env '{env.name}' "
                 "defines app overrides (overrides.app.json / app.yaml) that "
                 "--patch does not apply. Run a full "
-                f"'cxas push --target {target.name}' instead.",
+                f"'cxas push --env {env.name}' instead.",
                 file=sys.stderr,
             )
             sys.exit(1)
     else:
         print(
-            f"Warning: Target '{target.name}' defines app overrides "
+            f"Warning: Env '{env.name}' defines app overrides "
             "(overrides.app.json / app.yaml), which 'cxas push --patch' does "
-            f"not apply. Run a full 'cxas push --target {target.name}' if "
+            f"not apply. Run a full 'cxas push --env {env.name}' if "
             f"{', '.join(present_cfgs)} changed.",
             file=sys.stderr,
         )
@@ -284,32 +283,32 @@ def app_pull(args: argparse.Namespace) -> None:
     explicit_project_id = getattr(args, "project_id", None)
     explicit_location = getattr(args, "location", None)
     runtime: ResolvedRuntimeConfig | None = None
-    target: ResolvedTarget | None = None
-    if _has_target_configured(args):
+    env: ResolvedEnv | None = None
+    if _has_env_configured(args):
         try:
             runtime = resolve_runtime_config(
-                getattr(args, "target", None),
+                getattr(args, "env", None),
                 cli_overrides={
                     "project_id": explicit_project_id,
                     "location": explicit_location,
                 },
             )
-            target = runtime.target
-            guard_env_target_conflict(
-                target,
+            env = runtime.env
+            guard_env_var_conflict(
+                env,
                 explicit_selectors={
                     "app": explicit_app,
                     "--project-id": explicit_project_id,
                     "--location": explicit_location,
                 },
             )
-        except TargetError as e:
+        except EnvError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-    if target is not None and runtime is not None:
-        print_target_warnings(runtime.warnings)
-        print(target.format_banner())
+    if env is not None and runtime is not None:
+        print_env_warnings(runtime.warnings)
+        print(env.format_banner())
         if not getattr(args, "project_id", None) and runtime.project_id:
             args.project_id = runtime.project_id
         if not getattr(args, "location", None) and runtime.location:
@@ -322,25 +321,25 @@ def app_pull(args: argparse.Namespace) -> None:
     if not app_identifier:
         print(
             "Error: No app specified. Provide an app argument or configure "
-            "'target' in a --target / CXAS_TARGET.",
+            "'gcp' / 'app_id' in an --env / CXAS_ENV.",
             file=sys.stderr,
         )
         sys.exit(1)
 
-    # Default to the target's app_dir (like push / workspace up / llm-lint)
-    # so tracked base values for overridden keys are found and preserved.
-    target_dir = getattr(args, "target_dir", None)
+    # Default to the env's app_dir (like push / llm-lint) so tracked base
+    # values for overridden keys are found and preserved.
+    dest_dir = getattr(args, "target_dir", None)
     app_dir_name = getattr(args, "app_dir_name", None)
     if (
-        target_dir is None
+        dest_dir is None
         and app_dir_name is None
         and runtime is not None
         and runtime.app_dir is not None
     ):
         resolved_app_dir = Path(runtime.app_dir)
-        target_dir = str(resolved_app_dir.parent)
+        dest_dir = str(resolved_app_dir.parent)
         app_dir_name = resolved_app_dir.name
-    target_dir = target_dir or "."
+    dest_dir = dest_dir or "."
 
     print(f"Pulling app: {app_identifier}")
 
@@ -359,12 +358,12 @@ def app_pull(args: argparse.Namespace) -> None:
     _app_pull(
         apps_client,
         app_name,
-        target_dir,
+        dest_dir,
         getattr(args, "overwrite", False),
         app_version=app_version,
         app_dir_name=app_dir_name,
-        target=target,
-        accept_target_overrides=getattr(args, "accept_target_overrides", False),
+        env=env,
+        accept_env_overrides=getattr(args, "accept_env_overrides", False),
     )
 
 
@@ -375,8 +374,8 @@ def _app_pull(
     overwrite: bool = False,
     app_version: str | None = None,
     app_dir_name: str | None = None,
-    target: ResolvedTarget | None = None,
-    accept_target_overrides: bool = False,
+    env: ResolvedEnv | None = None,
+    accept_env_overrides: bool = False,
 ) -> None:
     """Helper to pull an app from CXAS."""
     try:
@@ -439,12 +438,12 @@ def _app_pull(
             )
             prev_overridden_snapshot: dict[str, Any] = {}
             if (
-                target is not None
-                and target.app_overrides
-                and not accept_target_overrides
+                env is not None
+                and env.app_overrides
+                and not accept_env_overrides
             ):
                 prev_overridden_snapshot = snapshot_overridden_app_values(
-                    pulled_app_root, target
+                    pulled_app_root, env
                 )
             prev_env_defaults: dict[str, Any] = {}
             prev_env_data: dict[str, Any] | None = None
@@ -596,15 +595,15 @@ def _app_pull(
                     "updated environment.json."
                 )
 
-        if prev_overridden_snapshot and target is not None:
+        if prev_overridden_snapshot and env is not None:
             restored_keys = restore_overridden_app_values(
-                pulled_app_root, prev_overridden_snapshot, target
+                pulled_app_root, prev_overridden_snapshot, env
             )
             if restored_keys:
                 print(
                     "Warning: Preserved tracked base value(s) for "
-                    f"target-overridden key(s): {', '.join(restored_keys)}. "
-                    "Pass --accept-target-overrides to overwrite them with "
+                    f"env-overridden key(s): {', '.join(restored_keys)}. "
+                    "Pass --accept-env-overrides to overwrite them with "
                     "remote values.",
                     file=sys.stderr,
                 )
@@ -625,12 +624,12 @@ def app_push(args: argparse.Namespace) -> str | None:
     explicit_location = getattr(args, "location", None)
     explicit_app_dir = getattr(args, "app_dir", None)
     is_ephemeral = bool(getattr(args, "_ci_test_ephemeral", False))
-    already_guarded = bool(getattr(args, "_target_already_guarded", False))
+    already_guarded = bool(getattr(args, "_env_already_guarded", False))
 
-    # Resolve --target / CXAS_TARGET at the top (ahead of staging/lint/patch).
+    # Resolve --env / CXAS_ENV at the top (ahead of staging/lint/patch).
     runtime: ResolvedRuntimeConfig | None = None
-    target: ResolvedTarget | None = None
-    if _has_target_configured(args):
+    env: ResolvedEnv | None = None
+    if _has_env_configured(args):
         start_dir = (
             explicit_app_dir
             if explicit_app_dir and Path(explicit_app_dir).is_dir()
@@ -638,7 +637,7 @@ def app_push(args: argparse.Namespace) -> str | None:
         )
         try:
             runtime = resolve_runtime_config(
-                getattr(args, "target", None),
+                getattr(args, "env", None),
                 start_dir=start_dir,
                 cli_overrides={
                     "project_id": explicit_project_id,
@@ -649,10 +648,10 @@ def app_push(args: argparse.Namespace) -> str | None:
                     "env_file": getattr(args, "env_file", None),
                 },
             )
-            target = runtime.target
+            env = runtime.env
             if not already_guarded and not is_ephemeral:
-                guard_env_target_conflict(
-                    target,
+                guard_env_var_conflict(
+                    env,
                     explicit_selectors={
                         "--to": explicit_to,
                         "--app-name": explicit_app_name,
@@ -661,12 +660,12 @@ def app_push(args: argparse.Namespace) -> str | None:
                         "--location": explicit_location,
                     },
                 )
-        except TargetError as e:
+        except EnvError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-    if target is not None and runtime is not None and not already_guarded:
-        print_target_warnings(runtime.warnings)
+    if env is not None and runtime is not None and not already_guarded:
+        print_env_warnings(runtime.warnings)
 
     app_dir = (
         explicit_app_dir
@@ -682,75 +681,74 @@ def app_push(args: argparse.Namespace) -> str | None:
         if not getattr(args, "location", None) and runtime.location:
             args.location = runtime.location
 
-    target_app = explicit_to
+    to_app = explicit_to
     app_name_arg = explicit_app_name
     display_name_arg = explicit_display_name
 
     if not is_ephemeral and runtime is not None:
-        if not target_app and not app_name_arg:
+        if not to_app and not app_name_arg:
             if runtime.app_name:
                 app_name_arg = runtime.app_name
             elif runtime.display_name and not display_name_arg:
-                target_app = runtime.display_name
+                to_app = runtime.display_name
         if not display_name_arg and runtime.display_name:
             display_name_arg = runtime.display_name
 
-    identifier = target_app or app_name_arg
+    identifier = to_app or app_name_arg
 
     if getattr(args, "patch", False):
         from cxas_scrapi.cli.hot_patch_cli import (
             run_hot_patch_cli,  # noqa: PLC0415
         )
 
-        # Propagate resolved target fields onto args before invoking hot-patch.
+        # Propagate resolved env fields onto args before invoking hot-patch.
         args.app_dir = app_dir
-        if not getattr(args, "to", None) and target_app:
-            args.to = target_app
+        if not getattr(args, "to", None) and to_app:
+            args.to = to_app
         if not getattr(args, "app_name", None) and app_name_arg:
             args.app_name = app_name_arg
 
-        if target is not None:
-            _check_patch_target_compatibility(
-                app_dir, identifier, target, env_file
-            )
+        if env is not None:
+            _check_patch_env_compatibility(app_dir, identifier, env, env_file)
 
         if getattr(args, "dry_run", False):
             return run_hot_patch_cli(args)
 
-        # --patch mutates CES too: apply the same protected-target guard as
+        # --patch mutates CES too: apply the same protected-env guard as
         # a full push before hot-patching.
         if not already_guarded:
             try:
                 guard_protected_mutation(
-                    target,
+                    env,
                     command="push",
                     allow_protected=getattr(args, "allow_protected", False),
                 )
-            except TargetError as e:
+            except EnvError as e:
                 print(f"Error: {e}", file=sys.stderr)
                 sys.exit(1)
         return run_hot_patch_cli(args)
 
     if getattr(args, "dry_run", False):
         print("[DRY RUN] Resolved push configuration (no CES API calls):")
-        if target is not None:
-            print(f"  {target.format_banner()}")
-            print(f"  Protected : {'true' if target.protected else 'false'}")
+        if env is not None:
+            print(f"  {env.format_banner()}")
+            print(f"  Protected : {'true' if env.protected else 'false'}")
+            print(f"  Locked    : {'true' if env.locked else 'false'}")
         print(f"  App Dir   : {app_dir}")
         print(f"  Project   : {getattr(args, 'project_id', None) or '(unset)'}")
         print(f"  Location  : {getattr(args, 'location', None) or '(unset)'}")
         print(
-            f"  Target    : {identifier or display_name_arg or 'Pushed Agent'}"
+            f"  App       : {identifier or display_name_arg or 'Pushed Agent'}"
         )
         print(f"  Env File  : {env_file or '(none)'}")
-        if target is not None:
+        if env is not None:
             try:
-                app_diff = render_app_config_diff(app_dir, target)
-                gecx_path = target.project_root / "gecx-config.json"
+                app_diff = render_app_config_diff(app_dir, env)
+                gecx_path = env.project_root / "gecx-config.json"
                 gecx_diff = render_gecx_config_diff(
-                    gecx_path if gecx_path.is_file() else None, target
+                    gecx_path if gecx_path.is_file() else None, env
                 )
-            except TargetError as e:
+            except EnvError as e:
                 print(f"Error: {e}", file=sys.stderr)
                 sys.exit(1)
             if app_diff:
@@ -764,11 +762,11 @@ def app_push(args: argparse.Namespace) -> str | None:
     if not already_guarded:
         try:
             guard_protected_mutation(
-                target,
+                env,
                 command="push",
                 allow_protected=getattr(args, "allow_protected", False),
             )
-        except TargetError as e:
+        except EnvError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
@@ -803,7 +801,7 @@ def app_push(args: argparse.Namespace) -> str | None:
         display_name=display_name_arg or display_name,
         env_file=env_file,
         args=args,
-        target=target,
+        env=env,
     )
 
 
@@ -815,7 +813,7 @@ def _app_push(
     display_name: str | None = None,
     env_file: str | None = None,
     args: argparse.Namespace | None = None,
-    target: ResolvedTarget | None = None,
+    env: ResolvedEnv | None = None,
 ) -> str | None:
     """Helper to push an app to CXAS."""
     temp_dir = tempfile.mkdtemp()
@@ -867,16 +865,16 @@ def _app_push(
                     f"'{env_file}' not found. Skipping."
                 )
 
-        # Apply target overrides to staged app.json / app.yaml BEFORE
+        # Apply env overrides to staged app.json / app.yaml BEFORE
         # $env_var and boolean env-override resolvers run.
-        if target is not None and target.app_overrides:
+        if env is not None and env.app_overrides:
             staged_cfg, overlay_warnings = apply_app_overrides_in_dir(
-                inner_dir, target
+                inner_dir, env
             )
-            print_target_warnings(overlay_warnings)
+            print_env_warnings(overlay_warnings)
             if staged_cfg is not None:
                 print(
-                    f"Applied target '{target.name}' overrides to staged "
+                    f"Applied env '{env.name}' overrides to staged "
                     f"{staged_cfg.name}"
                 )
 
@@ -1022,11 +1020,11 @@ def app_delete(args: argparse.Namespace) -> None:
     explicit_project_id = getattr(args, "project_id", None)
     explicit_location = getattr(args, "location", None)
     runtime: ResolvedRuntimeConfig | None = None
-    target: ResolvedTarget | None = None
-    if _has_target_configured(args):
+    env: ResolvedEnv | None = None
+    if _has_env_configured(args):
         try:
             runtime = resolve_runtime_config(
-                getattr(args, "target", None),
+                getattr(args, "env", None),
                 cli_overrides={
                     "project_id": explicit_project_id,
                     "location": explicit_location,
@@ -1034,9 +1032,9 @@ def app_delete(args: argparse.Namespace) -> None:
                     "display_name": explicit_display_name,
                 },
             )
-            target = runtime.target
-            guard_env_target_conflict(
-                target,
+            env = runtime.env
+            guard_env_var_conflict(
+                env,
                 explicit_selectors={
                     "--app-name": explicit_app_name,
                     "--display-name": explicit_display_name,
@@ -1045,16 +1043,16 @@ def app_delete(args: argparse.Namespace) -> None:
                 },
             )
             guard_protected_mutation(
-                target,
+                env,
                 command="delete",
                 allow_protected=getattr(args, "allow_protected", False),
             )
-        except TargetError as e:
+        except EnvError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-    if target is not None and runtime is not None:
-        print_target_warnings(runtime.warnings)
+    if env is not None and runtime is not None:
+        print_env_warnings(runtime.warnings)
         if not getattr(args, "project_id", None) and runtime.project_id:
             args.project_id = runtime.project_id
         if not getattr(args, "location", None) and runtime.location:

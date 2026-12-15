@@ -2544,7 +2544,7 @@ def test_app_pull_preserves_tool_and_toolset_env_vars_and_syncs_env_json(
     )
 
 
-def test_app_push_with_profile_overlays_before_env_var_resolution(
+def test_app_push_with_env_overlays_before_env_var_resolution(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -2574,8 +2574,10 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
         ),
         encoding="utf-8",
     )
-    env_file = tmp_path / "dev.env.json"
-    env_file.write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    # Sibling envs/dev/environment.json is auto-discovered when env_file is omitted.
+    (dev_dir / "environment.json").write_text(
         json.dumps(
             {
                 "app": {
@@ -2587,18 +2589,15 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
         ),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "targets"
-    profiles_dir.mkdir(parents=True)
-    (profiles_dir / "dev.yml").write_text(
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {
+                "gcp": {
                     "project_id": "dev-proj",
                     "location": "europe-west2",
-                    "app_id": "dev-app-1",
                 },
+                "app_id": "dev-app-1",
                 "app_dir": "src/agent",
-                "env_file": "dev.env.json",
                 "overrides": {
                     "app.json": {
                         "displayName": "Dev Sandbox",
@@ -2610,7 +2609,7 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
 
     mock_apps_client.import_app.return_value = _mock_import_lro(
         "projects/dev-proj/locations/europe-west2/apps/dev-app-1", []
@@ -2624,14 +2623,14 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
         env_file=None,
         project_id=None,
         location=None,
-        target="dev",
+        env="dev",
         allow_protected=False,
         dry_run=False,
     )
     cli_app.app_push(args)
 
     out = capsys.readouterr().out
-    assert "Target: dev -> dev-proj/europe-west2/dev-app-1" in out
+    assert "Env: dev -> dev-proj/europe-west2/dev-app-1" in out
 
     zip_bytes = mock_apps_client.import_app.call_args[1]["app_content"]
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
@@ -2647,7 +2646,7 @@ def test_app_push_with_profile_overlays_before_env_var_resolution(
     assert tracked["variableDeclarations"][0]["schema"]["default"] == "$env_var"
 
 
-def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
+def test_app_push_protected_env_blocked_locally_and_dry_run_allowed(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -2662,17 +2661,18 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
         json.dumps({"displayName": "Base", "rootAgent": "root"}),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "targets"
-    profiles_dir.mkdir(parents=True)
-    (profiles_dir / "prod.yml").write_text(
+    prod_dir = tmp_path / "envs" / "prod"
+    prod_dir.mkdir(parents=True)
+    (prod_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
                 "protected": True,
-                "target": {
+                "locked": True,
+                "gcp": {
                     "project_id": "prod-proj",
                     "location": "us",
-                    "app_id": "prod-app",
                 },
+                "app_id": "prod-app",
                 "overrides": {"app.json": {"displayName": "Prod Agent"}},
             }
         ),
@@ -2680,9 +2680,9 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("CI", raising=False)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
 
-    # Dry-run succeeds even on protected profile without calling CES
+    # Dry-run succeeds even on protected env without calling CES
     dry_args = argparse.Namespace(
         app_dir=None,
         to=None,
@@ -2691,13 +2691,14 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
         env_file=None,
         project_id=None,
         location=None,
-        target="prod",
+        env="prod",
         allow_protected=False,
         dry_run=True,
     )
     assert cli_app.app_push(dry_args) is None
     dry_out = capsys.readouterr().out
     assert "[DRY RUN]" in dry_out
+    assert "Locked    : true" in dry_out
     assert "Prod Agent" in dry_out
     mock_apps_client.import_app.assert_not_called()
 
@@ -2710,18 +2711,18 @@ def test_app_push_protected_profile_blocked_locally_and_dry_run_allowed(
         env_file=None,
         project_id=None,
         location=None,
-        target="prod",
+        env="prod",
         allow_protected=False,
         dry_run=False,
     )
     with pytest.raises(SystemExit) as excinfo:
         cli_app.app_push(push_args)
     assert excinfo.value.code == 1
-    assert "protected target" in capsys.readouterr().err
+    assert "protected env" in capsys.readouterr().err
     mock_apps_client.import_app.assert_not_called()
 
 
-def test_app_push_fails_on_explicit_to_with_cxas_profile_env(
+def test_app_push_fails_on_explicit_to_with_cxas_env(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -2730,16 +2731,16 @@ def test_app_push_fails_on_explicit_to_with_cxas_profile_env(
     import yaml  # noqa: PLC0415
 
     (tmp_path / ".git").mkdir()
-    profiles_dir = tmp_path / ".cxas" / "targets"
-    profiles_dir.mkdir(parents=True)
-    (profiles_dir / "dev.yml").write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
-            {"target": {"project_id": "p", "location": "us", "app_id": "a"}}
+            {"gcp": {"project_id": "p", "location": "us"}, "app_id": "a"}
         ),
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CXAS_TARGET", "dev")
+    monkeypatch.setenv("CXAS_ENV", "dev")
 
     args = argparse.Namespace(
         app_dir=None,
@@ -2749,18 +2750,18 @@ def test_app_push_fails_on_explicit_to_with_cxas_profile_env(
         env_file=None,
         project_id=None,
         location=None,
-        target=None,
+        env=None,
         allow_protected=False,
         dry_run=False,
     )
     with pytest.raises(SystemExit) as excinfo:
         cli_app.app_push(args)
     assert excinfo.value.code == 1
-    assert "CXAS_TARGET" in capsys.readouterr().err
+    assert "CXAS_ENV" in capsys.readouterr().err
     mock_apps_client.import_app.assert_not_called()
 
 
-def test_app_pull_with_profile_preserves_overridden_keys(
+def test_app_pull_with_env_preserves_overridden_keys(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -2785,16 +2786,16 @@ def test_app_pull_with_profile_preserves_overridden_keys(
         ),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "targets"
-    profiles_dir.mkdir(parents=True)
-    (profiles_dir / "dev.yml").write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {
+                "gcp": {
                     "project_id": "dev-proj",
                     "location": "us",
-                    "app_id": "dev-app",
                 },
+                "app_id": "dev-app",
                 "overrides": {
                     "app.json": {
                         "displayName": "Sandbox Name",
@@ -2806,7 +2807,7 @@ def test_app_pull_with_profile_preserves_overridden_keys(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
 
     # Create zip archive mimicking CES export with sandbox values + temperature edit
     buf = io.BytesIO()
@@ -2835,8 +2836,8 @@ def test_app_pull_with_profile_preserves_overridden_keys(
         app_dir_name=None,
         project_id=None,
         location=None,
-        target="dev",
-        accept_target_overrides=False,
+        env="dev",
+        accept_env_overrides=False,
     )
     cli_app.app_pull(args)
 
@@ -2846,8 +2847,8 @@ def test_app_pull_with_profile_preserves_overridden_keys(
     assert pulled["modelSettings"]["temperature"] == 0.7
     assert "Preserved tracked base value(s)" in capsys.readouterr().err
 
-    # With --accept-target-overrides, remote values overwrite local base
-    args.accept_target_overrides = True
+    # With --accept-env-overrides, remote values overwrite local base
+    args.accept_env_overrides = True
     cli_app.app_pull(args)
     pulled_accepted = json.loads(
         (app_dir / "app.json").read_text(encoding="utf-8")
@@ -2856,13 +2857,13 @@ def test_app_pull_with_profile_preserves_overridden_keys(
     assert pulled_accepted["modelSettings"]["model"] == "gemini-2.5-pro"
 
 
-def test_app_pull_with_profile_defaults_to_target_app_dir(
+def test_app_pull_with_env_defaults_to_env_app_dir(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
     capsys: typing.Any,
 ) -> None:
-    """`cxas pull --target dev` (no --target-dir) lands in the target app_dir.
+    """`cxas pull --env dev` (no extract dir flag) lands in the env app_dir.
 
     Regression: pull defaulted to ``.`` and extracted the export into
     ``./<remote display name>/`` so the tracked app_dir was never seen and
@@ -2879,16 +2880,16 @@ def test_app_pull_with_profile_defaults_to_target_app_dir(
         json.dumps({"displayName": "Tracked Base", "description": "base"}),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "targets"
-    profiles_dir.mkdir(parents=True)
-    (profiles_dir / "dev.yml").write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {
+                "gcp": {
                     "project_id": "dev-proj",
                     "location": "us",
-                    "app_id": "dev-app",
                 },
+                "app_id": "dev-app",
                 "app_dir": "src/agent",
                 "overrides": {"app.json": {"displayName": "Dev Name"}},
             }
@@ -2896,7 +2897,7 @@ def test_app_pull_with_profile_defaults_to_target_app_dir(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
 
     # The CES export's top-level folder is the remote display name, which
     # differs from the local app_dir name.
@@ -2910,7 +2911,7 @@ def test_app_pull_with_profile_defaults_to_target_app_dir(
     export_resp.app_content = buf.getvalue()
     mock_apps_client.export_app.return_value.result.return_value = export_resp
 
-    args = main_cli_parser().parse_args(["pull", "--target", "dev"])
+    args = main_cli_parser().parse_args(["pull", "--env", "dev"])
     cli_app.app_pull(args)
 
     pulled = json.loads((app_dir / "app.json").read_text(encoding="utf-8"))
@@ -2920,14 +2921,14 @@ def test_app_pull_with_profile_defaults_to_target_app_dir(
     assert "Preserved tracked base value(s)" in capsys.readouterr().err
 
 
-def test_app_pull_without_profile_defaults_to_cwd(
+def test_app_pull_without_env_defaults_to_cwd(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without a target, pull still extracts into the current directory."""
+    """Without an env, pull still extracts into the current directory."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("My App/app.json", "{}")
@@ -2949,26 +2950,26 @@ def main_cli_parser() -> typing.Any:
     return get_parser()
 
 
-def test_env_target_conflict_blocks_push_pull_delete_explicit_selectors(
+def test_cxas_env_conflict_blocks_push_pull_delete_explicit_selectors(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
     capsys: typing.Any,
 ) -> None:
-    """Blocking #2: CXAS_TARGET conflicts with explicit app selectors on push/pull/delete."""
+    """CXAS_ENV conflicts with explicit app selectors on push/pull/delete."""
     import yaml  # noqa: PLC0415
 
     (tmp_path / ".git").mkdir()
-    targets_dir = tmp_path / ".cxas" / "targets"
-    targets_dir.mkdir(parents=True)
-    (targets_dir / "dev.yml").write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
-            {"target": {"project_id": "p", "location": "us", "app_id": "a"}}
+            {"gcp": {"project_id": "p", "location": "us"}, "app_id": "a"}
         ),
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CXAS_TARGET", "dev")
+    monkeypatch.setenv("CXAS_ENV", "dev")
 
     # 1. push with --app-name
     push_app_name_args = main_cli_parser().parse_args(
@@ -2988,7 +2989,7 @@ def test_env_target_conflict_blocks_push_pull_delete_explicit_selectors(
     assert excinfo.value.code == 1
     assert "--display-name" in capsys.readouterr().err
 
-    # 2b. push with --project-id and --location (C3)
+    # 2b. push with --project-id and --location
     push_proj_args = main_cli_parser().parse_args(
         ["push", "--project-id", "prod-proj"]
     )
@@ -3005,7 +3006,7 @@ def test_env_target_conflict_blocks_push_pull_delete_explicit_selectors(
     assert excinfo.value.code == 1
     assert "--location" in capsys.readouterr().err
 
-    # 2c. push with --to only mentions --to once (C4)
+    # 2c. push with --to only mentions --to once
     push_to_args = main_cli_parser().parse_args(
         ["push", "--to", "some-other-app"]
     )
@@ -3022,7 +3023,7 @@ def test_env_target_conflict_blocks_push_pull_delete_explicit_selectors(
     with pytest.raises(SystemExit) as excinfo:
         cli_app.app_pull(pull_args)
     assert excinfo.value.code == 1
-    assert "CXAS_TARGET" in capsys.readouterr().err
+    assert "CXAS_ENV" in capsys.readouterr().err
 
     pull_proj_args = main_cli_parser().parse_args(
         ["pull", "--project-id", "prod-proj"]
@@ -3062,12 +3063,12 @@ def test_env_target_conflict_blocks_push_pull_delete_explicit_selectors(
     mock_apps_client.delete_app.assert_not_called()
 
 
-def test_partial_target_inherits_gecx_config_for_push_pull_delete(
+def test_partial_env_inherits_gecx_config_for_push_pull_delete(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Partial target (app_id only) inherits project_id/location from gecx-config.json."""
+    """Partial env (app_id only) inherits project_id/location from gecx-config.json."""
     import json  # noqa: PLC0415
 
     import yaml  # noqa: PLC0415
@@ -3089,24 +3090,24 @@ def test_partial_target_inherits_gecx_config_for_push_pull_delete(
         ),
         encoding="utf-8",
     )
-    targets_dir = tmp_path / ".cxas" / "targets"
-    targets_dir.mkdir(parents=True)
-    # Only app_id is declared in the target; project_id/location/app_dir come
+    partial_dir = tmp_path / "envs" / "partial"
+    partial_dir.mkdir(parents=True)
+    # Only app_id is declared in the env; project_id/location/app_dir come
     # from gecx-config.json.
-    (targets_dir / "partial.yml").write_text(
-        yaml.safe_dump({"target": {"app_id": "partial-app"}}),
+    (partial_dir / "config.yaml").write_text(
+        yaml.safe_dump({"app_id": "partial-app"}),
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
 
     expected_app = "projects/cfg-proj/locations/europe-west2/apps/partial-app"
 
-    # Push targets existing app (does NOT call import_as_new_app)
+    # Push updates existing app (does NOT call import_as_new_app)
     mock_apps_client.import_app.return_value = _mock_import_lro(
         expected_app, []
     )
-    push_args = main_cli_parser().parse_args(["push", "--target", "partial"])
+    push_args = main_cli_parser().parse_args(["push", "--env", "partial"])
     cli_app.app_push(push_args)
     mock_apps_client.import_app.assert_called_once()
     assert mock_apps_client.import_app.call_args[1]["app_name"] == expected_app
@@ -3119,16 +3120,14 @@ def test_partial_target_inherits_gecx_config_for_push_pull_delete(
     export_resp = mock.MagicMock()
     export_resp.app_content = buf.getvalue()
     mock_apps_client.export_app.return_value.result.return_value = export_resp
-    pull_args = main_cli_parser().parse_args(["pull", "--target", "partial"])
+    pull_args = main_cli_parser().parse_args(["pull", "--env", "partial"])
     cli_app.app_pull(pull_args)
     mock_apps_client.export_app.assert_called_once_with(
         app_name=expected_app, app_version=None
     )
 
     # Delete resolves expected_app
-    delete_args = main_cli_parser().parse_args(
-        ["delete", "--target", "partial"]
-    )
+    delete_args = main_cli_parser().parse_args(["delete", "--env", "partial"])
     cli_app.app_delete(delete_args)
     mock_apps_client.delete_app.assert_called_once_with(
         app_name=expected_app, force=False

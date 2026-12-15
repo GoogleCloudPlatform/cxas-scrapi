@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for cxas_scrapi.utils.targets and foundry config integration."""
+"""Unit tests for cxas_scrapi.utils.envs and foundry config integration."""
 
 from __future__ import annotations
 
@@ -26,25 +26,25 @@ from typing import Any
 import pytest
 import yaml
 
-from cxas_scrapi.cli.target_cli import (
-    target_list,
-    target_show,
-    target_validate,
+from cxas_scrapi.cli.env_cli import (
+    env_list,
+    env_show,
+    env_validate,
 )
-from cxas_scrapi.utils.targets import (
+from cxas_scrapi.utils.envs import (
     ENV_ALLOW_PROTECTED_VAR,
-    ProtectedTargetError,
-    TargetCycleError,
-    TargetError,
-    TargetNotFoundError,
+    EnvCycleError,
+    EnvError,
+    EnvNotFoundError,
+    ProtectedEnvError,
     _find_workspace_root,
     _load_structured_file,
     apply_app_overrides_in_dir,
     deep_merge,
-    guard_env_target_conflict,
+    guard_env_var_conflict,
     guard_protected_mutation,
-    list_targets,
-    load_target,
+    list_envs,
+    load_env,
     merge_app_config_data,
     render_app_config_diff,
     render_gecx_config_diff,
@@ -52,7 +52,7 @@ from cxas_scrapi.utils.targets import (
     resolve_runtime_config,
     restore_overridden_app_values,
     snapshot_overridden_app_values,
-    validate_target,
+    validate_env,
 )
 
 
@@ -69,7 +69,7 @@ def _write_json(path: Path, data: dict[str, Any]) -> Path:
 
 
 class TestDiscoveryAndIsolation:
-    """Target discovery order and multi-project isolation."""
+    """Env discovery order, local sandboxes, and multi-project isolation."""
 
     def test_explicit_file_path_takes_precedence(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -77,68 +77,135 @@ class TestDiscoveryAndIsolation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         custom = _write_yaml(
-            tmp_path / "custom" / "my.yml",
+            tmp_path / "custom" / "my.yaml",
             {
-                "target": {
-                    "project_id": "explicit-proj",
-                    "location": "us",
-                    "app_id": "app-1",
-                }
+                "gcp": {"project_id": "explicit-proj", "location": "us"},
+                "app_id": "app-1",
             },
         )
-        prof = load_target(str(custom))
-        assert prof is not None
-        assert prof.source_path == custom.resolve()
-        assert prof.target.project_id == "explicit-proj"
-        assert prof.source_kind == "cli"
+        resolved = load_env(str(custom))
+        assert resolved is not None
+        assert resolved.source_path == custom.resolve()
+        assert resolved.gcp.project_id == "explicit-proj"
+        assert resolved.app_id == "app-1"
+        assert resolved.source_kind == "cli"
+        assert resolved.is_local is False
 
-    def test_named_profile_supports_yml_yaml_json(
+    def test_folder_env_supports_yaml_yml_json_and_precedence(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "a.yml",
-            {"target": {"project_id": "p-a"}},
+            tmp_path / "envs" / "a" / "config.yaml",
+            {"gcp": {"project_id": "p-a"}},
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "b.yaml",
-            {"target": {"project_id": "p-b"}},
+            tmp_path / "envs" / "b" / "config.yml",
+            {"gcp": {"project_id": "p-b"}},
         )
         _write_json(
-            tmp_path / ".cxas" / "targets" / "c.json",
-            {"target": {"project_id": "p-c"}},
+            tmp_path / "envs" / "c" / "config.json",
+            {"gcp": {"project_id": "p-c"}},
         )
 
-        assert load_target("a").target.project_id == "p-a"  # type: ignore[union-attr]
-        assert load_target("b").target.project_id == "p-b"  # type: ignore[union-attr]
-        assert load_target("c").target.project_id == "p-c"  # type: ignore[union-attr]
+        env_a = load_env("a")
+        env_b = load_env("b")
+        env_c = load_env("c")
+        assert env_a is not None
+        assert env_a.name == "a"
+        assert env_a.gcp.project_id == "p-a"
+        assert env_b is not None
+        assert env_b.name == "b"
+        assert env_b.gcp.project_id == "p-b"
+        assert env_c is not None
+        assert env_c.name == "c"
+        assert env_c.gcp.project_id == "p-c"
 
-    def test_env_var_cxas_profile_fallback(
+    def test_local_sandbox_discovery_and_folder_precedence(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
-            {"target": {"project_id": "dev-proj", "location": "us"}},
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "shared-dev"}},
         )
-        monkeypatch.setenv("CXAS_TARGET", "dev")
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "dev.yaml",
+            {"gcp": {"project_id": "local-dev-shadow"}},
+        )
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "ws-feat.yaml",
+            {"gcp": {"project_id": "ws-proj"}, "app_id": "ws-app"},
+        )
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "alice.local.yaml",
+            {"gcp": {"project_id": "alice-proj"}, "app_id": "alice-app"},
+        )
+        # envs/.local/environment.json must NEVER be discovered as an env config.
+        _write_json(
+            tmp_path / "envs" / ".local" / "environment.json",
+            {"app": {}},
+        )
 
-        prof = load_target(None)
-        assert prof is not None
-        assert prof.name == "dev"
-        assert prof.source_kind == "env"
-        assert prof.target.project_id == "dev-proj"
+        # Named folder env wins over local sandbox of same name.
+        dev = load_env("dev")
+        assert dev is not None
+        assert dev.gcp.project_id == "shared-dev"
+        assert dev.is_local is False
+
+        # Local sandbox exact match.
+        ws = load_env("ws-feat")
+        assert ws is not None
+        assert ws.name == "ws-feat"
+        assert ws.gcp.project_id == "ws-proj"
+        assert ws.is_local is True
+        assert ws.env_file is None
+
+        # Local sandbox matches both "alice" and "alice.local".
+        alice_short = load_env("alice")
+        alice_full = load_env("alice.local")
+        assert alice_short is not None
+        assert alice_full is not None
+        assert alice_short.source_path == alice_full.source_path
+        assert alice_short.gcp.project_id == "alice-proj"
+        assert alice_short.is_local is True
+
+        # environment.json in .local is ignored.
+        with pytest.raises(EnvNotFoundError):
+            load_env("environment")
+
+        # Dotfiles like .local or .. are rejected as folder env names.
+        for bad_ref in (".local", "..", ".hidden"):
+            with pytest.raises(EnvNotFoundError):
+                load_env(bad_ref)
+
+    def test_env_var_cxas_env_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "dev-proj", "location": "us"}},
+        )
+        monkeypatch.setenv("CXAS_ENV", "dev")
+
+        resolved = load_env(None)
+        assert resolved is not None
+        assert resolved.name == "dev"
+        assert resolved.source_kind == "env"
+        assert resolved.gcp.project_id == "dev-proj"
 
     def test_returns_none_when_unset(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
-        assert load_target(None) is None
+        monkeypatch.delenv("CXAS_ENV", raising=False)
+        assert load_env(None) is None
 
-    def test_active_project_isolates_sibling_profiles(
+    def test_active_project_isolates_sibling_envs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
@@ -154,47 +221,50 @@ class TestDiscoveryAndIsolation:
             {"gcp_project_id": "b-base", "deployed_app_id": "b-app"},
         )
         _write_yaml(
-            tmp_path / "proj_a" / ".cxas" / "targets" / "dev.yml",
-            {"target": {"project_id": "proj-a-dev"}},
+            tmp_path / "proj_a" / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "proj-a-dev"}},
         )
         _write_yaml(
-            tmp_path / "proj_b" / ".cxas" / "targets" / "only_b.yml",
-            {"target": {"project_id": "proj-b-only"}},
+            tmp_path / "proj_b" / "envs" / "only_b" / "config.yaml",
+            {"gcp": {"project_id": "proj-b-only"}},
         )
 
         # Active project is proj_a: sees proj_a's dev, NOT proj_b's only_b.
-        prof_a = load_target("dev")
-        assert prof_a is not None
-        assert prof_a.target.project_id == "proj-a-dev"
-        with pytest.raises(TargetNotFoundError):
-            load_target("only_b")
+        env_a = load_env("dev")
+        assert env_a is not None
+        assert env_a.gcp.project_id == "proj-a-dev"
+        with pytest.raises(EnvNotFoundError):
+            load_env("only_b")
 
         # Switching via GECX_PROJECT env var isolates to proj_b.
         monkeypatch.setenv("GECX_PROJECT", "proj_b")
-        prof_b = load_target("only_b")
-        assert prof_b is not None
-        assert prof_b.target.project_id == "proj-b-only"
-        with pytest.raises(TargetNotFoundError):
-            load_target("dev")
+        env_b = load_env("only_b")
+        assert env_b is not None
+        assert env_b.gcp.project_id == "proj-b-only"
+        with pytest.raises(EnvNotFoundError):
+            load_env("dev")
 
 
-class TestInheritanceAndCycles:
-    """Single inheritance (`extends`) and cycle detection."""
+class TestInheritanceAndEnvFileResolution:
+    """Single inheritance (`extends`), cycles, and `env_file` resolution."""
 
-    def test_extends_merges_target_overrides_and_fields(
+    def test_extends_merges_gcp_scalars_locked_overrides_and_fields(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {
                 "protected": False,
-                "target": {
+                "locked": True,
+                "description": "Shared dev env",
+                "gcp": {
                     "project_id": "dev-proj",
                     "location": "europe-west2",
-                    "app_id": "base-app",
                 },
+                "app_id": "base-app",
+                "deployment_id": "dev-dep",
                 "app_dir": "src/agent",
                 "overrides": {
                     "gecx-config.json": {
@@ -212,13 +282,13 @@ class TestInheritanceAndCycles:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "alice.local.yml",
+            tmp_path / "envs" / ".local" / "alice.yaml",
             {
                 "extends": "dev",
-                "target": {
-                    "app_id": "personal-v2",
-                    "display_name": "DA - Alice v2",
-                },
+                "locked": False,
+                "app_id": "personal-v2",
+                "display_name": "DA - Alice v2",
+                "deployment_id": None,
                 "overrides": {
                     "gecx-config.json": {
                         "model": "gemini-2.5-pro",
@@ -232,45 +302,218 @@ class TestInheritanceAndCycles:
             },
         )
 
-        prof = load_target("alice.local")
-        assert prof is not None
-        assert len(prof.chain) == 2
-        assert prof.target.project_id == "dev-proj"
-        assert prof.target.location == "europe-west2"
-        assert prof.target.app_id == "personal-v2"
-        assert prof.target.display_name == "DA - Alice v2"
-        assert prof.app_dir == (tmp_path / "src/agent").resolve()
-        assert prof.app_overrides == {
+        resolved = load_env("alice")
+        assert resolved is not None
+        assert len(resolved.chain) == 2
+        assert resolved.is_local is True
+        assert resolved.locked is False
+        assert resolved.gcp.project_id == "dev-proj"
+        assert resolved.gcp.location == "europe-west2"
+        assert resolved.app_id == "personal-v2"
+        assert resolved.display_name == "DA - Alice v2"
+        assert resolved.deployment_id is None
+        assert resolved.app_dir == (tmp_path / "src/agent").resolve()
+        assert resolved.app_overrides == {
             "displayName": "DA - Alice v2",
             "modelSettings": {
                 "model": "gemini-2.5-pro",
                 "temperature": 0.2,
             },
         }
-        gecx = prof.resolve_gecx_config({"gcs_bucket": "gs://from-base"})
+        gecx = resolved.resolve_gecx_config({"gcs_bucket": "gs://from-base"})
         assert gecx["gcp_project_id"] == "dev-proj"
         assert gecx["location"] == "europe-west2"
         assert gecx["deployed_app_id"] == "personal-v2"
         assert gecx["model"] == "gemini-2.5-pro"
-        # Child null tombstone is preserved through inheritance and deletes the
-        # key from base gecx-config.json when resolved.
-        assert prof.gecx_config_overrides["gcs_bucket"] is None
+        assert resolved.gecx_config_overrides["gcs_bucket"] is None
         assert "gcs_bucket" not in gecx
+
+    def test_extends_supports_relative_path_inside_envs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {
+                "gcp": {"project_id": "dev-proj", "location": "us"},
+                "locked": True,
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / "qa" / "config.yaml",
+            {
+                "extends": "../dev/config.yaml",
+                "protected": True,
+                "gcp": {"location": "europe-west2"},
+                "app_id": "qa-app",
+            },
+        )
+
+        qa = load_env("qa")
+        assert qa is not None
+        assert qa.gcp.project_id == "dev-proj"
+        assert qa.gcp.location == "europe-west2"
+        assert qa.app_id == "qa-app"
+        assert qa.protected is True
+        assert qa.locked is True
 
     def test_extends_cycle_detection(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
-        _write_yaml(tmp_path / ".cxas" / "targets" / "a.yml", {"extends": "b"})
-        _write_yaml(tmp_path / ".cxas" / "targets" / "b.yml", {"extends": "a"})
+        _write_yaml(tmp_path / "envs" / "a" / "config.yaml", {"extends": "b"})
+        _write_yaml(tmp_path / "envs" / "b" / "config.yaml", {"extends": "a"})
 
-        with pytest.raises(TargetCycleError, match="a -> b -> a"):
-            load_target("a")
+        with pytest.raises(EnvCycleError, match="a -> b -> a"):
+            load_env("a")
+
+    def test_env_file_auto_discovery_explicit_inheritance_and_null_opt_out(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+
+        # 1. Folder env auto-discovers sibling environment.json when env_file omitted
+        _write_yaml(
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "dev-p", "location": "us"}},
+        )
+        dev_sib = _write_json(
+            tmp_path / "envs" / "dev" / "environment.json",
+            {"app": {}},
+        )
+        dev = load_env("dev")
+        assert dev is not None
+        assert dev.env_file == dev_sib.resolve()
+        assert dev.env_file_source == "auto"
+
+        # 2. Explicit env_file resolves relative to declaring config folder first
+        _write_yaml(
+            tmp_path / "envs" / "stage" / "config.yaml",
+            {
+                "gcp": {"project_id": "stage-p"},
+                "env_file": "stage.env.json",
+            },
+        )
+        stage_local = _write_json(
+            tmp_path / "envs" / "stage" / "stage.env.json",
+            {"app": {}},
+        )
+        _write_json(tmp_path / "stage.env.json", {"app": {}})
+        stage = load_env("stage")
+        assert stage is not None
+        assert stage.env_file == stage_local.resolve()
+        assert stage.env_file_source == "explicit"
+
+        # 3. Inherited relative env_file resolves relative to PARENT config's folder
+        _write_yaml(
+            tmp_path / "envs" / "qa" / "config.yaml",
+            {"extends": "stage", "app_id": "qa-app"},
+        )
+        _write_json(tmp_path / "envs" / "qa" / "environment.json", {"app": {}})
+        qa = load_env("qa")
+        assert qa is not None
+        assert qa.env_file == stage_local.resolve()
+        assert qa.env_file_source == "explicit"
+
+        # 4. Explicit env_file falls back to project_root when absent in config folder
+        proj_env_file = _write_json(
+            tmp_path / "shared" / "common.env.json", {"app": {}}
+        )
+        _write_yaml(
+            tmp_path / "envs" / "fallback" / "config.yaml",
+            {"env_file": "shared/common.env.json"},
+        )
+        fb = load_env("fallback")
+        assert fb is not None
+        assert fb.env_file == proj_env_file.resolve()
+        assert fb.env_file_source == "explicit"
+
+        # 5. Explicit env_file: null disables BOTH inherited env_file AND sibling auto-discovery
+        _write_yaml(
+            tmp_path / "envs" / "noenv" / "config.yaml",
+            {"extends": "stage", "env_file": None},
+        )
+        _write_json(
+            tmp_path / "envs" / "noenv" / "environment.json", {"app": {}}
+        )
+        noenv = load_env("noenv")
+        assert noenv is not None
+        assert noenv.env_file is None
+        assert noenv.env_file_source is None
+
+        # 6. Files under envs/.local/ NEVER auto-discover envs/.local/environment.json
+        _write_json(
+            tmp_path / "envs" / ".local" / "environment.json", {"app": {}}
+        )
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "alice.yaml",
+            {"gcp": {"project_id": "alice-p"}},
+        )
+        alice = load_env("alice")
+        assert alice is not None
+        assert alice.is_local is True
+        assert alice.env_file is None
+        assert alice.env_file_source is None
+
+        # 7. Explicit env_file in envs/.local/ DOES resolve relative to envs/.local/
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "bob.yaml",
+            {"env_file": "environment.json"},
+        )
+        bob = load_env("bob")
+        assert bob is not None
+        assert (
+            bob.env_file
+            == (tmp_path / "envs" / ".local" / "environment.json").resolve()
+        )
+        assert bob.env_file_source == "explicit"
+
+    def test_auto_discovered_sibling_symlink_escaping_workspace_is_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        outside = tmp_path / "secret.json"
+        outside.write_text('{"secret": "nope"}\n', encoding="utf-8")
+        _write_yaml(
+            repo / "envs" / "evil" / "config.yaml",
+            {"gcp": {"project_id": "p"}},
+        )
+        (repo / "envs" / "evil" / "environment.json").symlink_to(outside)
+        monkeypatch.chdir(repo)
+
+        with pytest.raises(EnvError, match="outside workspace root"):
+            load_env("evil")
 
 
 class TestGuardrailsAndValidation:
-    """Protected target guard, --to conflict, whitelist, secret hygiene."""
+    """Protected env guard, --to conflict, schema validation, secret hygiene."""
+
+    def test_rejects_legacy_nested_block_and_invalid_locked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(
+            tmp_path / "envs" / "legacy" / "config.yaml",
+            {"target": {"project_id": "p1", "app_id": "a1"}},
+        )
+        with pytest.raises(EnvError) as exc_info:
+            load_env("legacy")
+        msg = str(exc_info.value)
+        assert "unsupported top-level key" in msg
+        assert "gcp:" in msg
+        assert "app_id:" in msg
+
+        _write_yaml(
+            tmp_path / "envs" / "badlock" / "config.yaml",
+            {"locked": "yes"},
+        )
+        with pytest.raises(EnvError, match="'locked' must be a boolean"):
+            load_env("badlock")
 
     def test_protected_guard_blocks_locally_and_allows_with_flag_or_env(
         self,
@@ -283,60 +526,59 @@ class TestGuardrailsAndValidation:
         monkeypatch.delenv(ENV_ALLOW_PROTECTED_VAR, raising=False)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "prod.yml",
+            tmp_path / "envs" / "prod" / "config.yaml",
             {
                 "protected": True,
-                "target": {
-                    "project_id": "prod-proj",
-                    "location": "us",
-                    "app_id": "prod-app",
-                },
+                "gcp": {"project_id": "prod-proj", "location": "us"},
+                "app_id": "prod-app",
             },
         )
-        prof = load_target("prod")
-        assert prof is not None
+        resolved = load_env("prod")
+        assert resolved is not None
 
-        with pytest.raises(ProtectedTargetError, match="CXAS_ALLOW_PROTECTED"):
-            guard_protected_mutation(prof, command="push")
+        with pytest.raises(ProtectedEnvError, match="CXAS_ALLOW_PROTECTED"):
+            guard_protected_mutation(resolved, command="push")
         out = capsys.readouterr().out
-        assert "Target: prod -> prod-proj/us/prod-app" in out
+        assert "Env: prod -> prod-proj/us/prod-app" in out
 
-        # Bare CI=true must NOT bypass protected target guard
+        # Bare CI=true must NOT bypass protected env guard
         monkeypatch.setenv("CI", "true")
-        with pytest.raises(ProtectedTargetError, match="protected target"):
-            guard_protected_mutation(prof, command="push", print_banner=False)
+        with pytest.raises(ProtectedEnvError, match="protected env"):
+            guard_protected_mutation(
+                resolved, command="push", print_banner=False
+            )
         assert capsys.readouterr().out == ""
 
         # Allowed with --allow-protected (and print_banner=False suppresses banner)
         guard_protected_mutation(
-            prof, command="push", allow_protected=True, print_banner=False
+            resolved, command="push", allow_protected=True, print_banner=False
         )
         assert capsys.readouterr().out == ""
 
         # Allowed with explicit CXAS_ALLOW_PROTECTED=1
         monkeypatch.setenv(ENV_ALLOW_PROTECTED_VAR, "1")
-        guard_protected_mutation(prof, command="push", allow_protected=False)
-        assert (
-            "Target: prod -> prod-proj/us/prod-app" in capsys.readouterr().out
+        guard_protected_mutation(
+            resolved, command="push", allow_protected=False
         )
+        assert "Env: prod -> prod-proj/us/prod-app" in capsys.readouterr().out
 
-    def test_env_profile_with_explicit_to_and_selectors_fails_fast(
+    def test_cxas_env_with_explicit_to_and_selectors_fails_fast(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
-            {"target": {"project_id": "p", "location": "us", "app_id": "a"}},
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "p", "location": "us"}, "app_id": "a"},
         )
-        monkeypatch.setenv("CXAS_TARGET", "dev")
-        env_prof = load_target(None)
-        with pytest.raises(TargetError, match="CXAS_TARGET"):
-            guard_env_target_conflict(env_prof, explicit_to="other-app")
+        monkeypatch.setenv("CXAS_ENV", "dev")
+        env_from_var = load_env(None)
+        with pytest.raises(EnvError, match="CXAS_ENV"):
+            guard_env_var_conflict(env_from_var, explicit_to="other-app")
 
-        with pytest.raises(TargetError, match="--app-name"):
-            guard_env_target_conflict(
-                env_prof,
+        with pytest.raises(EnvError, match="--app-name"):
+            guard_env_var_conflict(
+                env_from_var,
                 explicit_selectors={
                     "--app-name": "projects/p/locations/us/apps/other",
                     "--display-name": None,
@@ -344,35 +586,45 @@ class TestGuardrailsAndValidation:
             )
 
         # Falsy selectors do not conflict
-        guard_env_target_conflict(
-            env_prof,
+        guard_env_var_conflict(
+            env_from_var,
             explicit_selectors={"--app-name": None, "--display-name": ""},
         )
 
-        # Explicitly passed --target is allowed with --to and selectors
-        cli_prof = load_target("dev")
-        guard_env_target_conflict(
-            cli_prof,
+        # Explicitly passed --env is allowed with --to and selectors
+        cli_env = load_env("dev")
+        guard_env_var_conflict(
+            cli_env,
             explicit_to="other-app",
             explicit_selectors={"--app-name": "projects/p/locations/us/apps/x"},
         )
 
-    def test_rejects_duplicate_target_keys_in_gecx_overrides(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "dup_key",
+        [
+            "gcp_project_id",
+            "location",
+            "deployed_app_id",
+            "deployment_id",
+            "app_dir",
+        ],
+    )
+    def test_rejects_duplicate_reserved_keys_in_gecx_overrides(
+        self, dup_key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "bad.yml",
+            tmp_path / "envs" / "bad" / "config.yaml",
             {
-                "target": {"project_id": "p1"},
+                "gcp": {"project_id": "p1"},
                 "overrides": {
-                    "gecx-config.json": {"gcp_project_id": "p2"},
+                    "gecx-config.json": {dup_key: "dup-val"},
                 },
             },
         )
-        with pytest.raises(TargetError, match="gcp_project_id"):
-            load_target("bad")
+        with pytest.raises(EnvError, match=dup_key):
+            load_env("bad")
 
     def test_rejects_disallowed_override_files(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -380,11 +632,11 @@ class TestGuardrailsAndValidation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "bad.yml",
+            tmp_path / "envs" / "bad" / "config.yaml",
             {"overrides": {"environment.json": {"app": {}}}},
         )
-        with pytest.raises(TargetError, match="not allowed"):
-            load_target("bad")
+        with pytest.raises(EnvError, match="not allowed"):
+            load_env("bad")
 
     def test_warns_on_secret_like_keys_but_allows_safe_tokens_and_refs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -392,7 +644,7 @@ class TestGuardrailsAndValidation:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "sec.yml",
+            tmp_path / "envs" / "sec" / "config.yaml",
             {
                 "overrides": {
                     "app.json": {
@@ -414,19 +666,19 @@ class TestGuardrailsAndValidation:
                 }
             },
         )
-        prof = load_target("sec")
-        assert prof is not None
-        assert any("api_key" in w for w in prof.warnings)
-        assert any("privateKey" in w for w in prof.warnings)
-        assert any("x-api-key" in w for w in prof.warnings)
-        assert any("Authorization" in w for w in prof.warnings)
-        assert not any("maxOutputTokens" in w for w in prof.warnings)
-        assert not any("apiKeySecretVersion" in w for w in prof.warnings)
-        assert not any("clientSecretVersion" in w for w in prof.warnings)
-        assert not any("custom_secret_version" in w for w in prof.warnings)
-        assert not any("apiKeyConfig'" in w for w in prof.warnings)
-        assert not any("envToken" in w for w in prof.warnings)
-        assert not any("bracedApiKey" in w for w in prof.warnings)
+        resolved = load_env("sec")
+        assert resolved is not None
+        assert any("api_key" in w for w in resolved.warnings)
+        assert any("privateKey" in w for w in resolved.warnings)
+        assert any("x-api-key" in w for w in resolved.warnings)
+        assert any("Authorization" in w for w in resolved.warnings)
+        assert not any("maxOutputTokens" in w for w in resolved.warnings)
+        assert not any("apiKeySecretVersion" in w for w in resolved.warnings)
+        assert not any("clientSecretVersion" in w for w in resolved.warnings)
+        assert not any("custom_secret_version" in w for w in resolved.warnings)
+        assert not any("apiKeyConfig'" in w for w in resolved.warnings)
+        assert not any("envToken" in w for w in resolved.warnings)
+        assert not any("bracedApiKey" in w for w in resolved.warnings)
 
     def test_env_file_does_not_expand_env_vars_and_enforces_containment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -436,35 +688,37 @@ class TestGuardrailsAndValidation:
         outside = tmp_path.parent / "outside_creds.json"
         monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(outside))
 
-        # Relative path inside workspace works
+        # Relative path inside workspace works (falls back to project_root)
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {"env_file": "sec/dev.env.json"},
         )
-        prof = load_target("dev")
-        assert prof is not None
-        assert prof.env_file == (tmp_path / "sec" / "dev.env.json").resolve()
+        resolved = load_env("dev")
+        assert resolved is not None
+        assert (
+            resolved.env_file == (tmp_path / "sec" / "dev.env.json").resolve()
+        )
 
         # Env var syntax is NOT expanded (treated literally inside project root)
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "envvar.yml",
+            tmp_path / "envs" / "envvar" / "config.yaml",
             {"env_file": "${GOOGLE_APPLICATION_CREDENTIALS}"},
         )
-        prof_env = load_target("envvar")
-        assert prof_env is not None
-        assert prof_env.env_file != outside.resolve()
+        resolved_envvar = load_env("envvar")
+        assert resolved_envvar is not None
+        assert resolved_envvar.env_file != outside.resolve()
         assert (
-            prof_env.env_file
+            resolved_envvar.env_file
             == (tmp_path / "${GOOGLE_APPLICATION_CREDENTIALS}").resolve()
         )
 
-        # Traversal escaping workspace raises TargetError
+        # Traversal escaping workspace raises EnvError
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "escape.yml",
-            {"env_file": "../../etc/passwd"},
+            tmp_path / "envs" / "escape" / "config.yaml",
+            {"env_file": "../../../../etc/passwd"},
         )
-        with pytest.raises(TargetError, match="outside workspace root"):
-            load_target("escape")
+        with pytest.raises(EnvError, match="outside workspace root"):
+            load_env("escape")
 
 
 class TestDeepMergeAndStaging:
@@ -493,12 +747,12 @@ class TestDeepMergeAndStaging:
         self,
     ) -> None:
         base = {"displayName": "My App", "rootAgent": "root"}
-        with pytest.raises(TargetError, match="displayName"):
+        with pytest.raises(EnvError, match="displayName"):
             merge_app_config_data(base, {"displayName": None})
-        with pytest.raises(TargetError, match="rootAgent"):
+        with pytest.raises(EnvError, match="rootAgent"):
             merge_app_config_data(base, {"rootAgent": None})
 
-    def test_null_tombstones_survive_single_and_inherited_profiles(
+    def test_null_tombstones_survive_single_and_inherited_envs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
@@ -516,7 +770,7 @@ class TestDeepMergeAndStaging:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "single.yml",
+            tmp_path / "envs" / "single" / "config.yaml",
             {
                 "overrides": {
                     "app.json": {
@@ -527,7 +781,7 @@ class TestDeepMergeAndStaging:
                 }
             },
         )
-        single = load_target("single")
+        single = load_env("single")
         assert single is not None
         assert single.app_overrides["description"] is None
         assert single.app_overrides["modelSettings"]["temperature"] is None
@@ -550,7 +804,7 @@ class TestDeepMergeAndStaging:
 
         # Inherited child null tombstone deleting key from base app.json
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "child.yml",
+            tmp_path / "envs" / "child" / "config.yaml",
             {
                 "extends": "single",
                 "overrides": {
@@ -558,7 +812,7 @@ class TestDeepMergeAndStaging:
                 },
             },
         )
-        _, errors, _ = validate_target("child")
+        _, errors, _ = validate_env("child")
         assert any("displayName" in err for err in errors)
 
     def test_staging_handles_app_yaml_and_optional_app_wrapper(
@@ -567,7 +821,7 @@ class TestDeepMergeAndStaging:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {
                 "overrides": {
                     "app.json": {
@@ -577,8 +831,8 @@ class TestDeepMergeAndStaging:
                 }
             },
         )
-        prof = load_target("dev")
-        assert prof is not None
+        resolved = load_env("dev")
+        assert resolved is not None
 
         # app.yaml with top-level "app" wrapper
         staged = tmp_path / "staged"
@@ -593,7 +847,7 @@ class TestDeepMergeAndStaging:
                 }
             },
         )
-        cfg_path, _ = apply_app_overrides_in_dir(staged, prof)
+        cfg_path, _ = apply_app_overrides_in_dir(staged, resolved)
         assert cfg_path == staged / "app.yaml"
         loaded = yaml.safe_load(
             (staged / "app.yaml").read_text(encoding="utf-8")
@@ -620,24 +874,26 @@ class TestDeepMergeAndStaging:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {
-                "target": {"project_id": "dev-p"},
+                "gcp": {"project_id": "dev-p"},
                 "overrides": {"app.json": {"displayName": "Dev Name"}},
             },
         )
-        prof = load_target("dev")
-        assert prof is not None
-        app_diff = render_app_config_diff(tmp_path, prof)
+        resolved = load_env("dev")
+        assert resolved is not None
+        app_diff = render_app_config_diff(tmp_path, resolved)
         assert '-  "displayName": "Base Name"' in app_diff
         assert '+  "displayName": "Dev Name"' in app_diff
+        assert "(env: dev)" in app_diff
 
-        gecx_diff = render_gecx_config_diff(gecx, prof)
+        gecx_diff = render_gecx_config_diff(gecx, resolved)
         assert "dev-p" in gecx_diff
+        assert "(env: dev)" in gecx_diff
 
 
 class TestPullPreservationAndRuntimeConfig:
-    """Safe pull --target preservation, list/validate, and foundry config.py."""
+    """Safe pull --env preservation, list/validate, and foundry config.py."""
 
     def test_pull_snapshot_and_restore_preserves_base_values(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -645,7 +901,7 @@ class TestPullPreservationAndRuntimeConfig:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {
                 "overrides": {
                     "app.json": {
@@ -655,8 +911,8 @@ class TestPullPreservationAndRuntimeConfig:
                 }
             },
         )
-        prof = load_target("dev")
-        assert prof is not None
+        resolved = load_env("dev")
+        assert resolved is not None
 
         app_dir = tmp_path / "agent"
         _write_json(
@@ -669,7 +925,7 @@ class TestPullPreservationAndRuntimeConfig:
                 },
             },
         )
-        snap = snapshot_overridden_app_values(app_dir, prof)
+        snap = snapshot_overridden_app_values(app_dir, resolved)
 
         # Simulate remote pull overwriting app.json with sandbox values + a real remote edit
         _write_json(
@@ -682,7 +938,7 @@ class TestPullPreservationAndRuntimeConfig:
                 },
             },
         )
-        restored = restore_overridden_app_values(app_dir, snap, prof)
+        restored = restore_overridden_app_values(app_dir, snap, resolved)
         assert "displayName" in restored
         assert "modelSettings.model" in restored
 
@@ -692,33 +948,72 @@ class TestPullPreservationAndRuntimeConfig:
         # Non-overridden remote edit is kept!
         assert final["modelSettings"]["temperature"] == 0.5
 
-    def test_list_and_validate_targets(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_list_and_validate_envs_with_local_locked_protected_and_env_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
-            {"target": {"project_id": "p", "location": "us", "app_id": "a"}},
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "p", "location": "us"}, "app_id": "a"},
         )
+        _write_json(tmp_path / "envs" / "dev" / "environment.json", {"app": {}})
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "prod.yml",
+            tmp_path / "envs" / "prod" / "config.yaml",
             {
                 "protected": True,
-                "target": {
-                    "project_id": "p",
-                    "location": "us",
-                    "app_id": "prod",
-                },
+                "locked": True,
+                "gcp": {"project_id": "p", "location": "us"},
+                "app_id": "prod",
             },
         )
-        summaries = list_targets()
-        names = [s.name for s in summaries]
-        assert names == ["dev", "prod"]
-        assert summaries[1].protected is True
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "alice.yaml",
+            {
+                "extends": "dev",
+                "app_id": "alice-app",
+            },
+        )
+        # Should be skipped by list_envs()
+        _write_json(
+            tmp_path / "envs" / ".local" / "environment.json", {"app": {}}
+        )
+        _write_yaml(
+            tmp_path / "envs" / ".hidden" / "config.yaml",
+            {"gcp": {"project_id": "hidden"}},
+        )
 
-        prof, errors, _ = validate_target("prod")
-        assert prof is not None
+        summaries = list_envs()
+        names = [s.name for s in summaries]
+        assert names == ["alice", "dev", "prod"]
+        by_name = {s.name: s for s in summaries}
+        assert by_name["alice"].is_local is True
+        assert by_name["dev"].is_local is False
+        assert by_name["dev"].env_file_source == "auto"
+        assert by_name["prod"].protected is True
+        assert by_name["prod"].locked is True
+
+        env_list(argparse.Namespace(json=False))
+        out = capsys.readouterr().out
+        assert "[local]" in out
+        assert "[protected]" in out
+        assert "[locked]" in out
+        assert "[env_file: environment.json (auto)]" in out
+
+        env_list(argparse.Namespace(json=True))
+        listed_json = json.loads(capsys.readouterr().out)
+        json_by_name = {row["name"]: row for row in listed_json}
+        assert json_by_name["alice"]["is_local"] is True
+        assert json_by_name["dev"]["env_file_source"] == "auto"
+        assert json_by_name["prod"]["protected"] is True
+        assert json_by_name["prod"]["locked"] is True
+
+        resolved, errors, _ = validate_env("prod")
+        assert resolved is not None
         assert errors == []
 
     def test_resolve_runtime_config_precedence(
@@ -736,21 +1031,22 @@ class TestPullPreservationAndRuntimeConfig:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {
-                "target": {"project_id": "prof-proj", "app_id": "prof-app"},
+                "gcp": {"project_id": "env-proj"},
+                "app_id": "env-app",
                 "overrides": {"gecx-config.json": {"modality": "audio"}},
             },
         )
 
         rt = resolve_runtime_config("dev", cli_overrides={"app_id": "cli-app"})
-        assert rt.project_id == "prof-proj"
+        assert rt.project_id == "env-proj"
         assert rt.location == "us"
         assert rt.app_id == "cli-app"
         assert rt.modality == "audio"
-        assert rt.app_name == "projects/prof-proj/locations/us/apps/cli-app"
+        assert rt.app_name == "projects/env-proj/locations/us/apps/cli-app"
 
-    def test_foundry_config_respects_cxas_profile_and_fallback(
+    def test_foundry_config_respects_cxas_env_and_fallback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         repo_root = Path(__file__).resolve().parents[3]
@@ -783,18 +1079,18 @@ class TestPullPreservationAndRuntimeConfig:
             },
         )
         _write_yaml(
-            proj / ".cxas" / "targets" / "sandbox.yml",
+            proj / "envs" / "sandbox" / "config.yaml",
             {
-                "target": {
+                "gcp": {
                     "project_id": "sandbox-proj",
                     "location": "europe-west2",
-                    "app_id": "sandbox-app",
                 },
+                "app_id": "sandbox-app",
                 "overrides": {"gecx-config.json": {"modality": "audio"}},
             },
         )
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv("CXAS_TARGET", "sandbox")
+        monkeypatch.setenv("CXAS_ENV", "sandbox")
         mod._project_dir = None
 
         cfg = mod.load_config()
@@ -802,12 +1098,13 @@ class TestPullPreservationAndRuntimeConfig:
         assert cfg["location"] == "europe-west2"
         assert cfg["deployed_app_id"] == "sandbox-app"
         assert cfg["modality"] == "audio"
+        assert cfg["_env"] == "sandbox"
         assert (
             mod.load_app_name()
             == "projects/sandbox-proj/locations/europe-west2/apps/sandbox-app"
         )
 
-        # Fail closed when CXAS_TARGET is set and cxas_scrapi cannot be imported
+        # Fail closed when CXAS_ENV is set and cxas_scrapi cannot be imported
         real_import = builtins.__import__
 
         def _fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -820,31 +1117,28 @@ class TestPullPreservationAndRuntimeConfig:
             mod.load_config()
         assert exc_info.value.code == 1
 
-        # Graceful fallback when CXAS_TARGET is unset and cxas_scrapi is missing
-        monkeypatch.delenv("CXAS_TARGET", raising=False)
+        # Graceful fallback when CXAS_ENV is unset and cxas_scrapi is missing
+        monkeypatch.delenv("CXAS_ENV", raising=False)
         fallback_cfg = mod.load_config()
         assert fallback_cfg["gcp_project_id"] == "base-proj"
         assert fallback_cfg["deployed_app_id"] == "base-app"
 
 
 class TestReviewFixes:
-    """Regression tests for PR #633 review findings."""
+    """Regression tests for workspace containment, restore, and CLI handling."""
 
-    def test_workspace_root_ignores_cxas_dir_and_home_markers(
+    def test_workspace_root_ignores_envs_dir_and_home_markers(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # 1. Sub-project .cxas/ does NOT shadow repo .git root when GECX_PROJECT is set
+        # 1. Sub-project envs/ does NOT shadow repo .git root when GECX_PROJECT is set
         repo = tmp_path / "repo"
         (repo / ".git").mkdir(parents=True)
         proj_a = repo / "proj_a"
         _write_yaml(
-            proj_a / ".cxas" / "targets" / "dev.yml",
+            proj_a / "envs" / "dev" / "config.yaml",
             {
-                "target": {
-                    "project_id": "a-proj",
-                    "location": "us",
-                    "app_id": "a",
-                }
+                "gcp": {"project_id": "a-proj", "location": "us"},
+                "app_id": "a",
             },
         )
         monkeypatch.setenv("GECX_PROJECT", "proj_a")
@@ -852,8 +1146,8 @@ class TestReviewFixes:
         assert resolved_proj == proj_a.resolve()
         assert resolved_ws == repo.resolve()
 
-        # list_targets() works without re-resolving workspace root into proj_a/proj_a
-        summaries = list_targets(proj_a)
+        # list_envs() works without re-resolving workspace root into proj_a/proj_a
+        summaries = list_envs(proj_a)
         assert [s.name for s in summaries] == ["dev"]
         assert summaries[0].error is None
 
@@ -873,7 +1167,7 @@ class TestReviewFixes:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {
                 "overrides": {
                     "app.json": {
@@ -883,8 +1177,8 @@ class TestReviewFixes:
                 }
             },
         )
-        prof = load_target("dev")
-        assert prof is not None
+        resolved = load_env("dev")
+        assert resolved is not None
 
         # Base has modelSettings WITHOUT "model", and NO "newSection" at all
         app_dir = tmp_path / "agent"
@@ -895,7 +1189,7 @@ class TestReviewFixes:
                 "modelSettings": {"temperature": 0.2},
             },
         )
-        snap = snapshot_overridden_app_values(app_dir, prof)
+        snap = snapshot_overridden_app_values(app_dir, resolved)
 
         # Case 1: Remote export omits modelSettings entirely, and adds a sibling
         # inside newSection alongside the overridden key.
@@ -909,7 +1203,7 @@ class TestReviewFixes:
                 },
             },
         )
-        restored = restore_overridden_app_values(app_dir, snap, prof)
+        restored = restore_overridden_app_values(app_dir, snap, resolved)
         assert "newSection.onlyOverride" in restored
         final = json.loads((app_dir / "app.json").read_text(encoding="utf-8"))
         # No _MISSING leak, no empty modelSettings inserted
@@ -926,7 +1220,7 @@ class TestReviewFixes:
                 "newSection": {"onlyOverride": "sandbox-val"},
             },
         )
-        restore_overridden_app_values(app_dir, snap, prof)
+        restore_overridden_app_values(app_dir, snap, resolved)
         final2 = json.loads((app_dir / "app.json").read_text(encoding="utf-8"))
         assert "newSection" not in final2
 
@@ -936,7 +1230,7 @@ class TestReviewFixes:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {
                 "overrides": {
                     "app.json": {
@@ -948,8 +1242,8 @@ class TestReviewFixes:
                 }
             },
         )
-        prof = load_target("dev")
-        assert prof is not None
+        resolved = load_env("dev")
+        assert resolved is not None
 
         app_dir = tmp_path / "agent"
         _write_json(
@@ -959,11 +1253,11 @@ class TestReviewFixes:
                 "modelSettings": {"temperature": 0.3},
             },
         )
-        snap = snapshot_overridden_app_values(app_dir, prof)
+        snap = snapshot_overridden_app_values(app_dir, resolved)
 
         # Remote omits modelSettings completely
         _write_json(app_dir / "app.json", {"displayName": "Base App"})
-        restored = restore_overridden_app_values(app_dir, snap, prof)
+        restored = restore_overridden_app_values(app_dir, snap, resolved)
         assert "modelSettings.temperature" in restored
         final = json.loads((app_dir / "app.json").read_text(encoding="utf-8"))
         assert final["modelSettings"] == {"temperature": 0.3}
@@ -974,11 +1268,11 @@ class TestReviewFixes:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
+            tmp_path / "envs" / "dev" / "config.yaml",
             {"overrides": {"app.json": {"displayName": "Sandbox"}}},
         )
-        prof = load_target("dev")
-        assert prof is not None
+        resolved = load_env("dev")
+        assert resolved is not None
 
         # Local base wrapped, remote export unwrapped
         app_dir = tmp_path / "agent"
@@ -986,13 +1280,13 @@ class TestReviewFixes:
             app_dir / "app.json",
             {"app": {"displayName": "Tracked Base", "rootAgent": "root"}},
         )
-        snap = snapshot_overridden_app_values(app_dir, prof)
+        snap = snapshot_overridden_app_values(app_dir, resolved)
 
         _write_json(
             app_dir / "app.json",
             {"displayName": "Sandbox", "rootAgent": "root"},
         )
-        restored = restore_overridden_app_values(app_dir, snap, prof)
+        restored = restore_overridden_app_values(app_dir, snap, resolved)
         assert "displayName" in restored
         final = json.loads((app_dir / "app.json").read_text(encoding="utf-8"))
         assert final["displayName"] == "Tracked Base"
@@ -1004,55 +1298,55 @@ class TestReviewFixes:
         (repo / ".git").mkdir(parents=True)
         monkeypatch.chdir(repo)
 
-        # 1. Local file named "dev" must NOT shadow .cxas/targets/dev.yml
-        (repo / "dev").write_text("not: a target\n", encoding="utf-8")
+        # 1. Local file named "dev" must NOT shadow envs/dev/config.yaml
+        (repo / "dev").write_text("not: an env\n", encoding="utf-8")
         _write_yaml(
-            repo / ".cxas" / "targets" / "dev.yml",
-            {"target": {"project_id": "real-dev"}},
+            repo / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "real-dev"}},
         )
-        loaded = load_target("dev")
+        loaded = load_env("dev")
         assert loaded is not None
-        assert loaded.target.project_id == "real-dev"
+        assert loaded.gcp.project_id == "real-dev"
         assert (
             loaded.source_path
-            == (repo / ".cxas" / "targets" / "dev.yml").resolve()
+            == (repo / "envs" / "dev" / "config.yaml").resolve()
         )
 
-        # 2. extends: rejects absolute paths and ../ escaping .cxas/targets/
-        outside_target = _write_yaml(
-            tmp_path / "outside.yml", {"target": {"project_id": "evil"}}
+        # 2. extends: rejects absolute paths and ../ escaping envs/
+        outside_env = _write_yaml(
+            tmp_path / "outside.yaml", {"gcp": {"project_id": "evil"}}
         )
         _write_yaml(
-            repo / ".cxas" / "targets" / "abs_ext.yml",
-            {"extends": str(outside_target)},
+            repo / "envs" / "abs_ext" / "config.yaml",
+            {"extends": str(outside_env)},
         )
-        with pytest.raises(TargetError, match="absolute paths are not allowed"):
-            load_target("abs_ext")
+        with pytest.raises(EnvError, match="absolute paths are not allowed"):
+            load_env("abs_ext")
 
         _write_yaml(
-            repo / ".cxas" / "targets" / "trav_ext.yml",
-            {"extends": "../../../outside.yml"},
+            repo / "envs" / "trav_ext" / "config.yaml",
+            {"extends": "../../../outside.yaml"},
         )
-        with pytest.raises(TargetError, match=r"escapes \.cxas/targets/"):
-            load_target("trav_ext")
+        with pytest.raises(EnvError, match=r"escapes envs/"):
+            load_env("trav_ext")
 
         # 3. app_dir escaping workspace is rejected
         _write_yaml(
-            repo / ".cxas" / "targets" / "bad_app_dir.yml",
+            repo / "envs" / "bad_app_dir" / "config.yaml",
             {"app_dir": "../../outside"},
         )
-        with pytest.raises(TargetError, match="outside workspace root"):
-            load_target("bad_app_dir")
+        with pytest.raises(EnvError, match="outside workspace root"):
+            load_env("bad_app_dir")
 
         # 4. GECX_PROJECT escaping workspace is rejected
         monkeypatch.setenv("GECX_PROJECT", "../outside")
-        with pytest.raises(TargetError, match="escapes workspace root"):
+        with pytest.raises(EnvError, match="escapes workspace root"):
             resolve_project_root(repo)
         monkeypatch.delenv("GECX_PROJECT", raising=False)
 
         # 5. .active-project escaping workspace is rejected
         (repo / ".active-project").write_text("../outside\n", encoding="utf-8")
-        with pytest.raises(TargetError, match="escapes workspace root"):
+        with pytest.raises(EnvError, match="escapes workspace root"):
             resolve_project_root(repo)
 
     def test_child_app_json_wins_over_parent_app_yaml(
@@ -1061,7 +1355,7 @@ class TestReviewFixes:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "parent.yml",
+            tmp_path / "envs" / "parent" / "config.yaml",
             {
                 "overrides": {
                     "app.yaml": {
@@ -1072,7 +1366,7 @@ class TestReviewFixes:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "child.yml",
+            tmp_path / "envs" / "child" / "config.yaml",
             {
                 "extends": "parent",
                 "overrides": {
@@ -1082,10 +1376,10 @@ class TestReviewFixes:
                 },
             },
         )
-        prof = load_target("child")
-        assert prof is not None
-        assert prof.app_overrides["displayName"] == "From Child JSON"
-        assert prof.app_overrides["modelSettings"] == {"temperature": 0.2}
+        resolved = load_env("child")
+        assert resolved is not None
+        assert resolved.app_overrides["displayName"] == "From Child JSON"
+        assert resolved.app_overrides["modelSettings"] == {"temperature": 0.2}
 
     def test_extension_precedence_aligned_between_find_and_list(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1093,27 +1387,27 @@ class TestReviewFixes:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_json(
-            tmp_path / ".cxas" / "targets" / "dev.json",
-            {"target": {"project_id": "from-json"}},
+            tmp_path / "envs" / "dev" / "config.json",
+            {"gcp": {"project_id": "from-json"}},
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yaml",
-            {"target": {"project_id": "from-yaml"}},
+            tmp_path / "envs" / "dev" / "config.yml",
+            {"gcp": {"project_id": "from-yml"}},
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
-            {"target": {"project_id": "from-yml"}},
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "from-yaml"}},
         )
 
-        loaded = load_target("dev")
+        loaded = load_env("dev")
         assert loaded is not None
-        assert loaded.source_path.name == "dev.yml"
-        assert loaded.target.project_id == "from-yml"
+        assert loaded.source_path.name == "config.yaml"
+        assert loaded.gcp.project_id == "from-yaml"
 
-        summaries = list_targets()
+        summaries = list_envs()
         assert len(summaries) == 1
-        assert summaries[0].path.name == "dev.yml"
-        assert "from-yml" in summaries[0].target_label
+        assert summaries[0].path.name == "config.yaml"
+        assert "from-yaml" in summaries[0].env_label
 
     def test_deep_merge_nested_null_tombstone_does_not_insert_empty_dict(
         self,
@@ -1128,16 +1422,16 @@ class TestReviewFixes:
     def test_load_structured_file_converts_os_and_decode_errors(
         self, tmp_path: Path
     ) -> None:
-        missing = tmp_path / "missing.yml"
-        with pytest.raises(TargetError, match="Failed to read"):
+        missing = tmp_path / "missing.yaml"
+        with pytest.raises(EnvError, match="Failed to read"):
             _load_structured_file(missing)
 
-        bad_utf8 = tmp_path / "bad.yml"
+        bad_utf8 = tmp_path / "bad.yaml"
         bad_utf8.write_bytes(b"\xff\xfe\xfd")
-        with pytest.raises(TargetError, match="Failed to read"):
+        with pytest.raises(EnvError, match="Failed to read"):
             _load_structured_file(bad_utf8)
 
-    def test_target_cli_handles_target_error_in_list_show_diff_validate(
+    def test_env_cli_handles_env_error_in_list_show_diff_validate(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -1146,35 +1440,58 @@ class TestReviewFixes:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
 
-        # 1. target_list catches TargetError (e.g. bad GECX_PROJECT)
+        # 1. env_list catches EnvError (e.g. bad GECX_PROJECT)
         monkeypatch.setenv("GECX_PROJECT", "../escape")
         with pytest.raises(SystemExit) as exc:
-            target_list(argparse.Namespace(json=False))
+            env_list(argparse.Namespace(json=False))
         assert exc.value.code == 1
         assert "Error:" in capsys.readouterr().err
 
-        # 2. target_validate catches TargetError from list_targets()
+        # 2. env_validate catches EnvError from list_envs()
         with pytest.raises(SystemExit) as exc:
-            target_validate(argparse.Namespace(all=True, name=None, json=False))
+            env_validate(argparse.Namespace(all=True, name=None, json=False))
         assert exc.value.code == 1
         assert "Error:" in capsys.readouterr().err
         monkeypatch.delenv("GECX_PROJECT", raising=False)
 
-        # 3. target_show --diff catches TargetError from render_app_config_diff
+        # 3. env_show --diff catches EnvError from render_app_config_diff
         _write_json(
             tmp_path / "app.json",
             {"displayName": "Base", "rootAgent": "root"},
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "bad_diff.yml",
+            tmp_path / "envs" / "bad_diff" / "config.yaml",
             {"overrides": {"app.json": {"displayName": None}}},
         )
         with pytest.raises(SystemExit) as exc:
-            target_show(
-                argparse.Namespace(name="bad_diff", json=False, diff=True)
-            )
+            env_show(argparse.Namespace(name="bad_diff", json=False, diff=True))
         assert exc.value.code == 1
         assert "displayName" in capsys.readouterr().err
+
+    def test_env_show_prints_env_chain_locked_and_env_file_source(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "p", "location": "us"}},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "qa" / "config.yaml",
+            {"extends": "dev", "locked": True, "app_id": "qa-app"},
+        )
+        _write_json(tmp_path / "envs" / "qa" / "environment.json", {"app": {}})
+
+        env_show(argparse.Namespace(name="qa", json=False, diff=False))
+        out = capsys.readouterr().out
+        assert "Env: qa -> p/us/qa-app" in out
+        assert "Chain     : dev -> qa" in out
+        assert "Locked    : true" in out
+        assert "(auto)" in out
 
     def test_gecx_config_app_dir_rejected_in_overrides_and_contained_in_runtime(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1185,18 +1502,18 @@ class TestReviewFixes:
 
         # 1. overrides['gecx-config.json']['app_dir'] is disallowed
         _write_yaml(
-            repo / ".cxas" / "targets" / "bad_gecx_dir.yml",
+            repo / "envs" / "bad_gecx_dir" / "config.yaml",
             {"overrides": {"gecx-config.json": {"app_dir": "../../outside"}}},
         )
-        with pytest.raises(TargetError, match="app_dir"):
-            load_target("bad_gecx_dir")
+        with pytest.raises(EnvError, match="app_dir"):
+            load_env("bad_gecx_dir")
 
         # 2. Base gecx-config.json app_dir escaping workspace is rejected
         _write_json(
             repo / "gecx-config.json",
             {"app_dir": "../../outside"},
         )
-        with pytest.raises(TargetError, match="outside workspace root"):
+        with pytest.raises(EnvError, match="outside workspace root"):
             resolve_runtime_config(None, start_dir=repo)
 
         # 3. Base gecx-config.json app_dir does NOT expand env vars
@@ -1216,7 +1533,7 @@ class TestReviewFixes:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "parent.yml",
+            tmp_path / "envs" / "parent" / "config.yaml",
             {
                 "overrides": {
                     "app.json": {"displayName": "From Parent JSON"},
@@ -1224,19 +1541,19 @@ class TestReviewFixes:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "child_clear.yml",
+            tmp_path / "envs" / "child_clear" / "config.yaml",
             {
                 "extends": "parent",
                 "overrides": {"app.json": None},
             },
         )
-        prof = load_target("child_clear")
-        assert prof is not None
-        assert prof.app_overrides == {}
+        resolved = load_env("child_clear")
+        assert resolved is not None
+        assert resolved.app_overrides == {}
 
         # When parent has both app.json and app.yaml, nulling app.json keeps app.yaml
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "parent_both.yml",
+            tmp_path / "envs" / "parent_both" / "config.yaml",
             {
                 "overrides": {
                     "app.json": {"displayName": "Parent JSON"},
@@ -1245,30 +1562,30 @@ class TestReviewFixes:
             },
         )
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "child_clear_json.yml",
+            tmp_path / "envs" / "child_clear_json" / "config.yaml",
             {
                 "extends": "parent_both",
                 "overrides": {"app.json": None},
             },
         )
-        prof2 = load_target("child_clear_json")
-        assert prof2 is not None
-        assert prof2.app_overrides == {"description": "Parent YAML"}
+        resolved2 = load_env("child_clear_json")
+        assert resolved2 is not None
+        assert resolved2.app_overrides == {"description": "Parent YAML"}
 
-    def test_guard_env_target_conflict_deduplicates_selectors(
+    def test_guard_env_var_conflict_deduplicates_selectors(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".git").mkdir()
         _write_yaml(
-            tmp_path / ".cxas" / "targets" / "dev.yml",
-            {"target": {"project_id": "p", "location": "us", "app_id": "a"}},
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "p", "location": "us"}, "app_id": "a"},
         )
-        monkeypatch.setenv("CXAS_TARGET", "dev")
-        env_prof = load_target(None)
-        with pytest.raises(TargetError) as exc_info:
-            guard_env_target_conflict(
-                env_prof,
+        monkeypatch.setenv("CXAS_ENV", "dev")
+        env_from_var = load_env(None)
+        with pytest.raises(EnvError) as exc_info:
+            guard_env_var_conflict(
+                env_from_var,
                 explicit_to="other-app",
                 explicit_selectors={
                     "--to": "other-app",

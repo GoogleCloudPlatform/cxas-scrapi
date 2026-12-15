@@ -23,12 +23,12 @@ from pathlib import Path
 import yaml
 
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
-from cxas_scrapi.utils.gemini import GeminiGenerate
-from cxas_scrapi.utils.targets import (
-    TargetError,
-    load_target,
-    print_target_warnings,
+from cxas_scrapi.utils.envs import (
+    EnvError,
+    load_env,
+    print_env_warnings,
 )
+from cxas_scrapi.utils.gemini import GeminiGenerate
 
 # CES multi-region codes that are NOT valid Vertex AI regional endpoints.
 _CES_ONLY_LOCATIONS = frozenset({"us", "eu"})
@@ -350,22 +350,22 @@ def resolve_gcp_credentials(
 
 def llm_lint(args: argparse.Namespace) -> None:
     """Executes the main linter flow."""
-    target = None
+    env = None
     try:
-        target = load_target(getattr(args, "target", None))
-    except TargetError as e:
+        env = load_env(getattr(args, "env", None))
+    except EnvError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if target is not None:
-        print_target_warnings(target.warnings)
-        print(target.format_banner())
-        if not getattr(args, "project_id", None) and target.target.project_id:
-            args.project_id = target.target.project_id
+    if env is not None:
+        print_env_warnings(env.warnings)
+        print(env.format_banner())
+        if not getattr(args, "project_id", None) and env.gcp.project_id:
+            args.project_id = env.gcp.project_id
         # Never map CES multi-regions ('us'/'eu') into Vertex AI --location;
         # only honor an explicit vertex_location from gecx-config overrides.
         if not getattr(args, "location", None):
-            vloc = target.gecx_config_overrides.get("vertex_location")
+            vloc = env.gecx_config_overrides.get("vertex_location")
             if (
                 isinstance(vloc, str)
                 and vloc
@@ -374,8 +374,8 @@ def llm_lint(args: argparse.Namespace) -> None:
                 args.location = vloc
 
     agent_dir_arg = getattr(args, "agent_dir", None)
-    if not agent_dir_arg and target is not None and target.app_dir:
-        candidate_dir = target.app_dir
+    if not agent_dir_arg and env is not None and env.app_dir:
+        candidate_dir = env.app_dir
         if (candidate_dir / "instruction.txt").is_file():
             agent_dir_arg = str(candidate_dir)
         elif (candidate_dir / "agents").is_dir():
@@ -390,7 +390,7 @@ def llm_lint(args: argparse.Namespace) -> None:
     if not agent_dir_arg:
         print(
             "Error: --agent-dir is required (could not infer a single agent "
-            "directory from target).",
+            "directory from env).",
             file=sys.stderr,
         )
         sys.exit(1)

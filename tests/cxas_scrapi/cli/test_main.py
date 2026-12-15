@@ -911,99 +911,104 @@ def test_parser_lint_and_branch_and_promote_env_file() -> None:
     assert promote_args.env_file == "./env.prod.json"
 
 
-def test_parser_profile_defaults_do_not_clobber_profile_values() -> None:
-    """Verify argparse defaults stay None so profile values are not clobbered."""
+def test_parser_env_defaults_do_not_clobber_env_values() -> None:
+    """Verify argparse defaults stay None so env values are not clobbered."""
     parser = get_parser()
 
-    pull_args = parser.parse_args(["pull", "--target", "dev"])
+    pull_args = parser.parse_args(["pull", "--env", "dev"])
     assert pull_args.app is None
-    assert pull_args.target == "dev"
-    assert pull_args.accept_target_overrides is False
+    assert pull_args.env == "dev"
+    assert pull_args.accept_env_overrides is False
 
     push_args = parser.parse_args(
-        ["push", "--target", "prod", "--allow-protected", "--dry-run"]
+        ["push", "--env", "prod", "--allow-protected", "--dry-run"]
     )
     assert push_args.app_dir is None
-    assert push_args.target == "prod"
+    assert push_args.env == "prod"
     assert push_args.allow_protected is True
     assert push_args.dry_run is True
 
-    ci_args = parser.parse_args(["ci-test", "--target", "dev"])
+    ci_args = parser.parse_args(["ci-test", "--env", "dev"])
     assert ci_args.app_dir is None
     assert ci_args.project_id is None
     assert ci_args.location is None
-    assert ci_args.target == "dev"
+    assert ci_args.env == "dev"
 
-    run_args = parser.parse_args(["run", "--target", "dev", "--tags", "smoke"])
+    run_args = parser.parse_args(["run", "--env", "dev", "--tags", "smoke"])
     assert run_args.app_name is None
     assert run_args.modality is None
-    assert run_args.target == "dev"
+    assert run_args.env == "dev"
 
-    llm_args = parser.parse_args(["llm-lint", "--target", "dev"])
+    llm_args = parser.parse_args(["llm-lint", "--env", "dev"])
     assert llm_args.agent_dir is None
     assert llm_args.location is None
-    assert llm_args.target == "dev"
+    assert llm_args.env == "dev"
 
     report_args = parser.parse_args(
-        ["evals", "report", "--output-dir", "out", "--target", "dev"]
+        ["evals", "report", "--output-dir", "out", "--env", "dev"]
     )
     assert report_args.modality is None
-    assert report_args.target == "dev"
+    assert report_args.env == "dev"
 
     promote_args = parser.parse_args(
-        ["deployments", "promote", "--target", "prod", "--allow-protected"]
+        ["deployments", "promote", "--env", "prod", "--allow-protected"]
     )
-    assert promote_args.target == "prod"
+    assert promote_args.env == "prod"
     assert promote_args.allow_protected is True
 
 
-def test_target_cli_list_show_validate(
+def test_env_cli_list_show_validate(
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
     capsys: typing.Any,
 ) -> None:
-    """Test `cxas target list | show | validate` subcommands."""
+    """Test `cxas env list | show | validate` subcommands."""
     import json as json_mod  # noqa: PLC0415
 
     import yaml  # noqa: PLC0415
 
     (tmp_path / ".git").mkdir()
-    profiles_dir = tmp_path / ".cxas" / "targets"
-    profiles_dir.mkdir(parents=True)
-    (profiles_dir / "dev.yml").write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {
+                "gcp": {
                     "project_id": "dev-proj",
                     "location": "us",
-                    "app_id": "dev-app",
-                }
+                },
+                "app_id": "dev-app",
+                "locked": True,
             }
         ),
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
 
-    with mock.patch.object(sys, "argv", ["cxas", "target", "list", "--json"]):
+    with mock.patch.object(sys, "argv", ["cxas", "env", "list", "--json"]):
         main_cli.main()
     listed = json_mod.loads(capsys.readouterr().out)
     assert len(listed) == 1
     assert listed[0]["name"] == "dev"
+    assert listed[0]["locked"] is True
 
     with mock.patch.object(
-        sys, "argv", ["cxas", "target", "show", "dev", "--json"]
+        sys, "argv", ["cxas", "env", "show", "dev", "--json"]
     ):
         main_cli.main()
     shown = json_mod.loads(capsys.readouterr().out)
-    assert shown["target"]["project_id"] == "dev-proj"
+    assert shown["gcp"]["project_id"] == "dev-proj"
+    assert shown["app_id"] == "dev-app"
+    assert shown["locked"] is True
 
     with mock.patch.object(
-        sys, "argv", ["cxas", "target", "validate", "--all", "--json"]
+        sys, "argv", ["cxas", "env", "validate", "--all", "--json"]
     ):
         main_cli.main()
     validated = json_mod.loads(capsys.readouterr().out)
     assert validated["valid"] is True
+    assert validated["envs"][0]["env"] == "dev"
 
 
 def test_llm_lint_does_not_map_ces_us_eu_into_vertex_location(
@@ -1021,16 +1026,16 @@ def test_llm_lint_does_not_map_ces_us_eu_into_vertex_location(
     (agent_dir / "instruction.txt").write_text(
         "Be helpful and concise.", encoding="utf-8"
     )
-    profiles_dir = tmp_path / ".cxas" / "targets"
-    profiles_dir.mkdir(parents=True)
-    (profiles_dir / "eu-dev.yml").write_text(
+    eu_dir = tmp_path / "envs" / "eu-dev"
+    eu_dir.mkdir(parents=True)
+    (eu_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {
+                "gcp": {
                     "project_id": "eu-proj",
                     "location": "eu",
-                    "app_id": "eu-app",
                 },
+                "app_id": "eu-app",
                 "app_dir": "src/agent",
             }
         ),
@@ -1050,7 +1055,7 @@ def test_llm_lint_does_not_map_ces_us_eu_into_vertex_location(
             location=None,
             model="gemini-2.5-flash",
             output=None,
-            target="eu-dev",
+            env="eu-dev",
         )
         llm_lint(args)
 
@@ -1061,12 +1066,12 @@ def test_llm_lint_does_not_map_ces_us_eu_into_vertex_location(
     )
 
 
-def test_deployments_promote_legacy_works_with_cxas_profile_env(
+def test_deployments_promote_legacy_works_with_cxas_env(
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Legacy deployments promote under CXAS_TARGET must not hit --to conflict."""
+    """Legacy deployments promote under CXAS_ENV must not hit --to conflict."""
     import json as json_mod  # noqa: PLC0415
 
     import yaml  # noqa: PLC0415
@@ -1078,25 +1083,25 @@ def test_deployments_promote_legacy_works_with_cxas_profile_env(
         json_mod.dumps({"displayName": "Base", "rootAgent": "root"}),
         encoding="utf-8",
     )
-    profiles_dir = tmp_path / ".cxas" / "targets"
-    profiles_dir.mkdir(parents=True)
-    (profiles_dir / "qa.yml").write_text(
+    qa_dir = tmp_path / "envs" / "qa"
+    qa_dir.mkdir(parents=True)
+    (qa_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
                 "protected": True,
-                "target": {
+                "gcp": {
                     "project_id": "qa-proj",
                     "location": "us",
-                    "app_id": "qa-app",
-                    "deployment_id": "live",
                 },
+                "app_id": "qa-app",
+                "deployment_id": "live",
                 "app_dir": "agent",
             }
         ),
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CXAS_TARGET", "qa")
+    monkeypatch.setenv("CXAS_ENV", "qa")
     monkeypatch.setenv("CXAS_ALLOW_PROTECTED", "1")
 
     mock_lro = mock.MagicMock()
@@ -1129,7 +1134,7 @@ def test_deployments_promote_legacy_works_with_cxas_profile_env(
             traffic_split=None,
             project_id=None,
             location=None,
-            target=None,
+            env=None,
             allow_protected=False,
         )
         main_cli.deployments_promote(args)
@@ -1141,15 +1146,15 @@ def test_deployments_promote_legacy_works_with_cxas_profile_env(
     )
     # Banner must only be printed once (not duplicated by delegated app_push).
     out = capsys.readouterr().out
-    assert out.count("Target: qa -> qa-proj/us/qa-app") == 1
+    assert out.count("Env: qa -> qa-proj/us/qa-app") == 1
 
 
-def test_deployments_promote_derives_live_deployment_from_target_and_blocks_env_conflict(
+def test_deployments_promote_derives_live_deployment_from_env_and_blocks_env_conflict(
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Legacy promote derives live_deployment_resource_name and guards CXAS_TARGET conflicts."""
+    """Legacy promote derives live_deployment_resource_name and guards CXAS_ENV conflicts."""
     import json as json_mod  # noqa: PLC0415
 
     import yaml  # noqa: PLC0415
@@ -1165,13 +1170,14 @@ def test_deployments_promote_derives_live_deployment_from_target_and_blocks_env_
         json_mod.dumps({"gcp_project_id": "cfg-proj", "location": "us"}),
         encoding="utf-8",
     )
-    targets_dir = tmp_path / ".cxas" / "targets"
-    targets_dir.mkdir(parents=True)
-    (targets_dir / "prod.yml").write_text(
+    prod_dir = tmp_path / "envs" / "prod"
+    prod_dir.mkdir(parents=True)
+    (prod_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
                 "protected": True,
-                "target": {"app_id": "prod-app", "deployment_id": "live-dep"},
+                "app_id": "prod-app",
+                "deployment_id": "live-dep",
                 "app_dir": "agent",
             }
         ),
@@ -1180,8 +1186,8 @@ def test_deployments_promote_derives_live_deployment_from_target_and_blocks_env_
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
 
-    # 1. Explicit --app-resource-name / --project-id / --deployment-id with CXAS_TARGET fail fast
-    monkeypatch.setenv("CXAS_TARGET", "prod")
+    # 1. Explicit --app-resource-name / --project-id / --deployment-id with CXAS_ENV fail fast
+    monkeypatch.setenv("CXAS_ENV", "prod")
     for flag, val in (
         ("--app-resource-name", "projects/other/locations/us/apps/other"),
         ("--project-id", "other-proj"),
@@ -1199,8 +1205,8 @@ def test_deployments_promote_derives_live_deployment_from_target_and_blocks_env_
         assert excinfo.value.code == 1
         assert flag in capsys.readouterr().err
 
-    # 2. --target prod derives live_deployment_resource_name from partial target + gecx-config
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    # 2. --env prod derives live_deployment_resource_name from partial env + gecx-config
+    monkeypatch.delenv("CXAS_ENV", raising=False)
     expected_app = "projects/cfg-proj/locations/us/apps/prod-app"
     mock_lro = mock.MagicMock()
     mock_lro.result.return_value = mock.MagicMock(
@@ -1219,7 +1225,7 @@ def test_deployments_promote_derives_live_deployment_from_target_and_blocks_env_
             mock_version
         )
         args = main_cli.get_parser().parse_args(
-            ["deployments", "promote", "--target", "prod", "--allow-protected"]
+            ["deployments", "promote", "--env", "prod", "--allow-protected"]
         )
         main_cli.deployments_promote(args)
 
@@ -1229,16 +1235,16 @@ def test_deployments_promote_derives_live_deployment_from_target_and_blocks_env_
         app_version=f"{expected_app}/versions/v2",
     )
     out = capsys.readouterr().out
-    assert out.count("Target: prod ->") == 1
+    assert out.count("Env: prod ->") == 1
 
 
-def test_unset_target_ignores_invalid_gecx_project_env(
+def test_unset_env_ignores_invalid_gecx_project_env(
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """run_eval, combined_evals_report_cmd, and ci_test skip target loading when unset."""
+    """run_eval, combined_evals_report_cmd, and ci_test skip env loading when unset."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
     monkeypatch.setenv("GECX_PROJECT", "nonexistent-project-dir")
 
     # 1. run_eval
@@ -1258,7 +1264,7 @@ def test_unset_target_ignores_invalid_gecx_project_env(
         )
         with pytest.raises(SystemExit) as excinfo:
             main_cli.run_eval(args)
-        # Reached normal "No matching evaluations found" exit (not TargetError)
+        # Reached normal "No matching evaluations found" exit (not EnvError)
         assert excinfo.value.code == 0
 
     # 2. combined_evals_report_cmd
@@ -1309,7 +1315,7 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """ci_test guards protected target before API calls, pins displayName, scrubs CXAS_TARGET, passes --modality."""
+    """ci_test guards protected env before API calls, pins displayName, scrubs CXAS_ENV, passes --modality."""
     import io  # noqa: PLC0415
     import json as json_mod  # noqa: PLC0415
     import zipfile  # noqa: PLC0415
@@ -1323,13 +1329,13 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
         json_mod.dumps({"displayName": "Base Agent", "rootAgent": "root"}),
         encoding="utf-8",
     )
-    targets_dir = tmp_path / ".cxas" / "targets"
-    targets_dir.mkdir(parents=True)
-    (targets_dir / "prod.yml").write_text(
+    prod_dir = tmp_path / "envs" / "prod"
+    prod_dir.mkdir(parents=True)
+    (prod_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
                 "protected": True,
-                "target": {"project_id": "prod-proj", "location": "us"},
+                "gcp": {"project_id": "prod-proj", "location": "us"},
                 "app_dir": "agent",
                 "overrides": {
                     "app.json": {"displayName": "Prod Override Name"},
@@ -1341,9 +1347,9 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
-    monkeypatch.setenv("CXAS_TARGET", "prod")
+    monkeypatch.setenv("CXAS_ENV", "prod")
 
-    # 1. Protected target blocks BEFORE get_app_by_display_name is called
+    # 1. Protected env blocks BEFORE get_app_by_display_name is called
     args = main_cli.get_parser().parse_args(
         ["ci-test", "--display-name", "[CI] PR-42"]
     )
@@ -1353,11 +1359,11 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
     ):
         main_cli.ci_test(args)
     assert excinfo.value.code == 1
-    assert "protected target" in capsys.readouterr().err
+    assert "protected env" in capsys.readouterr().err
     mock_apps_cls.assert_not_called()
 
     # 2. With --allow-protected: preserves [CI] PR-42 displayName on re-run,
-    #    scrubs CXAS_TARGET from subprocess env, and passes --modality audio.
+    #    scrubs CXAS_ENV from subprocess env, and passes --modality audio.
     existing_app = mock.MagicMock()
     existing_app.name = "projects/prod-proj/locations/us/apps/ci-42"
     imported_app = mock.MagicMock(warnings=[])
@@ -1404,10 +1410,10 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
         staged_app = json_mod.loads(zf.read("agent/app.json").decode("utf-8"))
     assert staged_app["displayName"] == "[CI] PR-42"
 
-    # Subprocess had CXAS_TARGET scrubbed and received --modality audio
+    # Subprocess had CXAS_ENV scrubbed and received --modality audio
     assert len(subproc_calls) == 1
     cmd, env = subproc_calls[0]
     assert "--modality" in cmd
     assert cmd[cmd.index("--modality") + 1] == "audio"
     assert env is not None
-    assert "CXAS_TARGET" not in env
+    assert "CXAS_ENV" not in env

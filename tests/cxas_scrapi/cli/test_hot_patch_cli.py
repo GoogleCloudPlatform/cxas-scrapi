@@ -253,27 +253,27 @@ def _edit_billing(workspace: Path) -> None:
     )
 
 
-def test_cxas_push_patch_refuses_protected_target(
+def test_cxas_push_patch_refuses_protected_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """K2: --patch against a protected target needs --allow-protected/CI."""
+    """K2: --patch against a protected env needs --allow-protected."""
     import yaml  # noqa: PLC0415
 
     monkeypatch.delenv("CI", raising=False)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
     (tmp_path / ".git").mkdir()
-    targets = tmp_path / ".cxas" / "targets"
-    targets.mkdir(parents=True)
-    (targets / "qa.yml").write_text(
+    qa_dir = tmp_path / "envs" / "qa"
+    qa_dir.mkdir(parents=True)
+    (qa_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {
+                "gcp": {
                     "project_id": "demo-proj",
                     "location": "us-central1",
-                    "app_id": "support-app",
                 },
+                "app_id": "support-app",
                 "protected": True,
             }
         ),
@@ -284,7 +284,7 @@ def test_cxas_push_patch_refuses_protected_target(
     _edit_billing(workspace)
     monkeypatch.chdir(tmp_path)
     backend = _CliFakeBackend()
-    args = _patch_args(workspace, "--target", "qa")
+    args = _patch_args(workspace, "--env", "qa")
     with (
         mock.patch(
             "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
@@ -298,30 +298,30 @@ def test_cxas_push_patch_refuses_protected_target(
     assert backend.agent.instruction == "Original billing instruction."
 
 
-def test_cxas_push_patch_resolves_target_app_and_app_dir(
+def test_cxas_push_patch_resolves_env_app_and_app_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Blocking #1: `cxas push --patch --target <name>` uses target's app & app_dir."""
+    """`cxas push --patch --env <name>` uses env's app & app_dir."""
     import yaml  # noqa: PLC0415
 
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
     monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
     (tmp_path / ".git").mkdir()
     (tmp_path / "my_bot").mkdir()
     workspace = _setup_cli_workspace(tmp_path / "my_bot")
     _edit_billing(workspace)
 
-    targets = tmp_path / ".cxas" / "targets"
-    targets.mkdir(parents=True)
-    (targets / "dev.yml").write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {
+                "gcp": {
                     "project_id": "demo-proj",
                     "location": "us-central1",
-                    "app_id": "support-app",
                 },
+                "app_id": "support-app",
                 "app_dir": "my_bot",
             }
         ),
@@ -333,8 +333,8 @@ def test_cxas_push_patch_resolves_target_app_and_app_dir(
     from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
 
     parser = get_parser()
-    # Neither --app-dir nor --to is passed on CLI; both come from target.
-    args = parser.parse_args(["push", "--patch", "--target", "dev"])
+    # Neither --app-dir nor --to is passed on CLI; both come from env.
+    args = parser.parse_args(["push", "--patch", "--env", "dev"])
 
     captured: dict[str, object] = {}
 
@@ -362,12 +362,12 @@ def test_cxas_push_patch_resolves_target_app_and_app_dir(
     )
 
 
-def test_cxas_push_patch_fails_on_app_json_delta_with_target_overrides_and_warns_env_file(
+def test_cxas_push_patch_fails_on_app_json_delta_with_env_overrides_and_warns_env_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`--patch` fails cleanly if app.json changed under a target with app_overrides."""
+    """`--patch` fails cleanly if app.json changed under an env with app_overrides."""
     import json as json_mod  # noqa: PLC0415
 
     import yaml  # noqa: PLC0415
@@ -377,7 +377,7 @@ def test_cxas_push_patch_fails_on_app_json_delta_with_target_overrides_and_warns
         scan_workspace_hashes,
     )
 
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
     (tmp_path / ".git").mkdir()
     (tmp_path / "my_bot").mkdir()
     workspace = _setup_cli_workspace(tmp_path / "my_bot")
@@ -393,16 +393,16 @@ def test_cxas_push_patch_fails_on_app_json_delta_with_target_overrides_and_warns
     app_data["description"] = "Changed locally"
     app_json.write_text(json_mod.dumps(app_data), encoding="utf-8")
 
-    targets = tmp_path / ".cxas" / "targets"
-    targets.mkdir(parents=True)
-    (targets / "dev.yml").write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {
+                "gcp": {
                     "project_id": "demo-proj",
                     "location": "us-central1",
-                    "app_id": "support-app",
                 },
+                "app_id": "support-app",
                 "app_dir": "my_bot",
                 "env_file": "dev.env.json",
                 "overrides": {"app.json": {"displayName": "Dev Override"}},
@@ -415,7 +415,7 @@ def test_cxas_push_patch_fails_on_app_json_delta_with_target_overrides_and_warns
     from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
 
     parser = get_parser()
-    args = parser.parse_args(["push", "--patch", "--target", "dev"])
+    args = parser.parse_args(["push", "--patch", "--env", "dev"])
 
     with (
         mock.patch(

@@ -143,13 +143,13 @@ def main() -> typing.Any:
         help="Keep one persistent bidi WebSocket open per audio simulation instead of one connection per turn (the default)."
     )
     parser.add_argument(
-        "--target", default=None,
-        help="Runtime target name (.cxas/targets/<name>.yml) or file path (forwarded to child scripts; defaults to $CXAS_TARGET)."
+        "--env", default=None,
+        help="Runtime environment name (envs/<name>/config.yaml or envs/.local/<name>.yaml) or file path (forwarded to child scripts; defaults to $CXAS_ENV)."
     )
 
     args = parser.parse_args()
     python = sys.executable
-    target_args = ["--target", args.target] if args.target else []
+    env_args = ["--env", args.env] if args.env else []
 
     # Check cxas_scrapi is available
     if not args.dry_run:
@@ -163,7 +163,7 @@ def main() -> typing.Any:
     print(f"{'—' * 60}")
 
     # Step 1: Snapshot
-    snapshot_cmd = [python, os.path.join(SCRIPTS_DIR, "generate-iteration-report.py"), "snapshot", *target_args]
+    snapshot_cmd = [python, os.path.join(SCRIPTS_DIR, "generate-iteration-report.py"), "snapshot", *env_args]
     result = _run(snapshot_cmd, "Step 1/5: Snapshot agent state", dry_run=args.dry_run)
     if result.returncode != 0:
         print("\nFailed to take snapshot. Aborting.")
@@ -177,7 +177,7 @@ def main() -> typing.Any:
     else:
         push_cmd = [
             python, os.path.join(SCRIPTS_DIR, "scrapi-eval-runner.py"),
-            "push-goldens", *target_args,
+            "push-goldens", *env_args,
         ]
         result = _run(push_cmd, "Step 2/5: Push local goldens to platform", dry_run=args.dry_run)
         if result.returncode != 0:
@@ -185,7 +185,7 @@ def main() -> typing.Any:
             print("  If you edited golden YAMLs locally, those edits are NOT live on the platform.")
 
     # Step 3: Run all evals
-    eval_cmd = [python, os.path.join(SCRIPTS_DIR, "run-evals.py"), *target_args]
+    eval_cmd = [python, os.path.join(SCRIPTS_DIR, "run-evals.py"), *env_args]
     if args.channel:
         eval_cmd.extend(["--channel", args.channel])
     if args.runs:
@@ -201,13 +201,13 @@ def main() -> typing.Any:
         print("\nEval run failed. Continuing to triage and report with available results...")
 
     # Step 4: Triage results
-    triage_cmd = [python, os.path.join(SCRIPTS_DIR, "triage-results.py"), *target_args]
+    triage_cmd = [python, os.path.join(SCRIPTS_DIR, "triage-results.py"), *env_args]
     _run(triage_cmd, "Step 4/5: Triage failures", dry_run=args.dry_run)
 
     # Step 5: Generate iteration report
     report_cmd = [
         python, os.path.join(SCRIPTS_DIR, "generate-iteration-report.py"),
-        "report", "--message", args.message, *target_args,
+        "report", "--message", args.message, *env_args,
     ]
     if args.auto_revert:
         report_cmd.append("--auto-revert")

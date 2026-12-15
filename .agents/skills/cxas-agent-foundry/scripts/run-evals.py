@@ -23,7 +23,7 @@ import time
 from datetime import datetime
 
 from config import (
-    add_target_arg,
+    add_env_arg,
     format_app_name,
     get_project_path,
     load_config as _load_shared_config,
@@ -120,7 +120,7 @@ def main() -> typing.Any:
         action="store_true",
         help="Keep one persistent bidi WebSocket open per audio simulation instead of one connection per turn (the default).",
     )
-    add_target_arg(parser)
+    add_env_arg(parser)
     args = parser.parse_args()
 
     # Load config

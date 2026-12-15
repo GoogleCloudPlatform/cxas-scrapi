@@ -129,33 +129,33 @@ def get_project_path(*parts: typing.Any) -> typing.Any:
     return os.path.join(resolve_project_dir(), *parts)
 
 
-def add_target_arg(
+def add_env_arg(
     parser: argparse.ArgumentParser,
     *,
     suppress_default: bool = False,
 ) -> None:
-    """Register ``--target`` on a foundry script's argument parser.
+    """Register ``--env`` on a foundry script's argument parser.
 
     Pass ``suppress_default=True`` on subparsers so a subparser does not
-    overwrite a ``--target`` value supplied on the parent parser.
+    overwrite an ``--env`` value supplied on the parent parser.
     """
     parser.add_argument(
-        "--target",
+        "--env",
         default=argparse.SUPPRESS if suppress_default else None,
         help=(
-            "Runtime target name (.cxas/targets/<name>.yml) or file path "
-            "(defaults to $CXAS_TARGET)."
+            "Runtime environment name (envs/<name>/config.yaml or "
+            "envs/.local/<name>.yaml) or file path (defaults to $CXAS_ENV)."
         ),
     )
 
 
-def _extract_cli_target_arg() -> typing.Optional[str]:
-    """Extract ``--target <val>`` or ``--target=<val>`` from ``sys.argv``."""
+def _extract_cli_env_arg() -> typing.Optional[str]:
+    """Extract ``--env <val>`` or ``--env=<val>`` from ``sys.argv``."""
     argv = sys.argv[1:]
     for idx, tok in enumerate(argv):
-        if tok == "--target" and idx + 1 < len(argv):
+        if tok == "--env" and idx + 1 < len(argv):
             return argv[idx + 1]
-        if tok.startswith("--target="):
+        if tok.startswith("--env="):
             return tok.split("=", 1)[1]
     return None
 
@@ -191,13 +191,13 @@ def format_app_name(config: typing.Mapping[str, typing.Any]) -> str:
     )
 
 
-def load_config(target: typing.Optional[str] = None) -> typing.Any:
+def load_config(env: typing.Optional[str] = None) -> typing.Any:
     """Load gecx-config.json from the active project and return the full config dict.
 
-    Respects ``--target`` and ``CXAS_TARGET`` via
-    ``cxas_scrapi.utils.targets.resolve_runtime_config``. Fails closed (exits
-    non-zero) when a target is explicitly requested and
-    ``cxas_scrapi.utils.targets`` cannot be imported.
+    Respects ``--env`` and ``CXAS_ENV`` via
+    ``cxas_scrapi.utils.envs.resolve_runtime_config``. Fails closed (exits
+    non-zero) when an env is explicitly requested and
+    ``cxas_scrapi.utils.envs`` cannot be imported.
 
     Required keys: gcp_project_id, deployed_app_id
     Optional keys: location (default: "us"), modality, default_channel, app_dir
@@ -211,39 +211,39 @@ def load_config(target: typing.Optional[str] = None) -> typing.Any:
     with open(config_file) as f:
         config = json.load(f)
 
-    effective_target = (
-        target
-        or _extract_cli_target_arg()
-        or os.environ.get("CXAS_TARGET", "").strip()
+    effective_env = (
+        env
+        or _extract_cli_env_arg()
+        or os.environ.get("CXAS_ENV", "").strip()
         or None
     )
-    if effective_target:
+    if effective_env:
         try:
-            from cxas_scrapi.utils.targets import (
-                TargetError,
+            from cxas_scrapi.utils.envs import (
+                EnvError,
                 resolve_runtime_config,
             )
         except ImportError as e:
             print(
-                f"Error: target '{effective_target}' requested, but "
-                f"cxas_scrapi.utils.targets could not be imported ({e}). "
-                "Install cxas-scrapi (or unset --target / CXAS_TARGET) before continuing.",
+                f"Error: env '{effective_env}' requested, but "
+                f"cxas_scrapi.utils.envs could not be imported ({e}). "
+                "Install cxas-scrapi (or unset --env / CXAS_ENV) before continuing.",
                 file=sys.stderr,
             )
             sys.exit(1)
 
         try:
             runtime = resolve_runtime_config(
-                effective_target,
+                effective_env,
                 start_dir=project_dir,
                 base_gecx_config=config,
             )
-        except TargetError as e:
-            print(f"Error resolving target '{effective_target}': {e}", file=sys.stderr)
+        except EnvError as e:
+            print(f"Error resolving env '{effective_env}': {e}", file=sys.stderr)
             sys.exit(1)
         config = dict(runtime.gecx_config)
-        if runtime.target is not None:
-            config["_target"] = runtime.target.name
+        if runtime.env is not None:
+            config["_env"] = runtime.env.name
 
     project = config.get("gcp_project_id")
     app_id = config.get("deployed_app_id")
@@ -257,10 +257,10 @@ def load_config(target: typing.Optional[str] = None) -> typing.Any:
     return config
 
 
-def load_app_name(target: typing.Optional[str] = None) -> str:
-    """Load the full app resource name from gecx-config.json (with optional target).
+def load_app_name(env: typing.Optional[str] = None) -> str:
+    """Load the full app resource name from gecx-config.json (with optional env).
 
     Returns: "projects/{project}/locations/{location}/apps/{app_id}"
     """
-    config = load_config(target=target)
+    config = load_config(env=env)
     return format_app_name(config)

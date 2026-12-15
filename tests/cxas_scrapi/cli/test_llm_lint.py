@@ -667,7 +667,7 @@ def test_llm_lint_inferred_agent_dir_prints_resolved_path_not_none(
     monkeypatch: typing.Any,
     capsys: typing.Any,
 ) -> None:
-    """When agent_dir is inferred from --target, messages print resolved path."""
+    """When agent_dir is inferred from --env, messages print resolved path."""
     import pytest  # noqa: PLC0415
     import yaml  # noqa: PLC0415
 
@@ -677,12 +677,12 @@ def test_llm_lint_inferred_agent_dir_prints_resolved_path_not_none(
     # Empty instruction.txt triggers the warning path that previously printed 'None'.
     (agent_dir / "instruction.txt").write_text("   \n", encoding="utf-8")
 
-    targets_dir = tmp_path / ".cxas" / "targets"
-    targets_dir.mkdir(parents=True)
-    (targets_dir / "dev.yml").write_text(
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "target": {"project_id": "dev-proj", "location": "us"},
+                "gcp": {"project_id": "dev-proj", "location": "us"},
                 "app_dir": "src",
             }
         ),
@@ -690,7 +690,7 @@ def test_llm_lint_inferred_agent_dir_prints_resolved_path_not_none(
     )
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
 
     args = argparse.Namespace(
         agent_dir=None,
@@ -698,7 +698,7 @@ def test_llm_lint_inferred_agent_dir_prints_resolved_path_not_none(
         location=None,
         model="gemini-2.5-flash",
         output=None,
-        target="dev",
+        env="dev",
     )
 
     with pytest.raises(SystemExit) as excinfo:
