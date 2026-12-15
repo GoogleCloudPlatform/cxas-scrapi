@@ -321,11 +321,23 @@ def test_simulation_evals_requires_local_execution() -> None:
     assert not requires_local
     assert reason == ""
 
-    # Audio modality -> requires local
+    # Plain audio modality (no client-only acoustic features) -> platform compatible
     audio_tc = {"name": "audio_case", "modality": "audio", "steps": []}
     requires_local, reason = SimulationEvals.requires_local_execution(audio_tc)
-    assert requires_local
-    assert "Audio modality" in reason
+    assert not requires_local
+    assert reason == ""
+
+    # tool_expectations -> translated into Milestone expectations -> platform compatible
+    tool_exp_tc = {
+        "name": "tool_case",
+        "tool_expectations": [{"called": "lookup_order"}],
+        "steps": [],
+    }
+    requires_local, reason = SimulationEvals.requires_local_execution(
+        tool_exp_tc
+    )
+    assert not requires_local
+    assert reason == ""
 
     # Audio expectations -> requires local
     audio_exp_tc = {
@@ -423,6 +435,7 @@ def test_simulation_evals_partitioning_and_platform_run(
     tc_local = {
         "name": "local_audio_case",
         "modality": "audio",
+        "barge_in_after_ms": 500,
         "steps": [{"goal": "Goal", "success_criteria": "Done"}],
     }
 
@@ -982,12 +995,12 @@ def test_run_simulations_respects_run_level_modality_and_fakes(
     ]
 
     with (
-        patch.object(sim, "run_simulations_on_platform") as mock_plat,
         patch.object(
             sim,
-            "_aggregate_simulation_results",
+            "run_simulations_on_platform",
             return_value=[{"name": "Text_Looking_Case", "passed": True}],
-        ) as mock_local,
+        ) as mock_plat,
+        patch.object(sim, "_aggregate_simulation_results") as mock_local,
     ):
         results = sim.run_simulations(
             test_cases=test_cases,
@@ -997,9 +1010,37 @@ def test_run_simulations_respects_run_level_modality_and_fakes(
             run_on_platform=True,
         )
 
-    mock_plat.assert_not_called()
-    mock_local.assert_called_once()
+    mock_plat.assert_called_once_with(
+        test_cases, runs=1, timeout_seconds=600, modality="audio"
+    )
+    mock_local.assert_not_called()
     assert len(results) == 1
+
+
+def test_convert_tool_expectations_to_milestone_prompts() -> None:
+    """Verify structured tool_expectations are translated into Milestone expectations."""
+    data = {
+        "evals": [
+            {
+                "name": "Tool_Bridge_Eval",
+                "steps": [{"goal": "Check order", "success_criteria": "Found"}],
+                "expectations": ["Agent is polite"],
+                "tool_expectations": [
+                    {"called": "lookup_order", "args": {"order_id": "123"}},
+                    {"not_called": "cancel_order"},
+                    {"called_before": ["verify_user", "lookup_order"]},
+                    {"call_count": {"tool": "lookup_order", "min": 1, "max": 2}},
+                ],
+            }
+        ]
+    }
+    sanitized = EvalUtils.sanitize_milestone_eval_dict(data)
+    exps = sanitized["evals"][0]["expectations"]
+    assert exps[0] == "Agent is polite"
+    assert any("lookup_order" in e and '"order_id": "123"' in e for e in exps)
+    assert any("must NOT call tool 'cancel_order'" in e for e in exps)
+    assert any("'verify_user' before calling tool 'lookup_order'" in e for e in exps)
+    assert any("at least 1 time(s) and at most 2 time(s)" in e for e in exps)
 
 
 def test_wait_for_evaluation_completion_rest_fallback_for_milestones(
