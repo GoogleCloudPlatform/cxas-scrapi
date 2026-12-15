@@ -179,9 +179,12 @@ def test_cxas_push_patch_executes_surgical_rpc_without_import_app(
         ]
     )
 
-    with mock.patch(
-        "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
-        return_value=(adapter, APP_NAME),
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(adapter, APP_NAME),
+        ),
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=_gate_apps({})),
     ):
         args.func(args)
 
@@ -247,10 +250,104 @@ def _patch_args(workspace: Path, *extra: str) -> object:
     )
 
 
+def _gate_apps(metadata: dict[str, str], locked: bool = False) -> mock.Mock:
+    gate_apps = mock.MagicMock()
+    gate_apps.get_app.return_value = types.App(
+        name=APP_NAME, locked=locked, metadata=metadata, etag="e1"
+    )
+    return gate_apps
+
+
 def _edit_billing(workspace: Path) -> None:
     (workspace / "agents" / "billing_agent" / "instruction.txt").write_text(
         "Hot-patched billing prompt via cxas CLI!", encoding="utf-8"
     )
+
+
+def test_cxas_push_patch_refuses_foreign_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K2: --patch must honour another user's cxas.lock like a full push."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    workspace = _setup_cli_workspace(tmp_path)
+    _edit_billing(workspace)
+    backend = _CliFakeBackend()
+    lock = json.dumps(
+        {
+            "by": "mallory@example.com",
+            "reason": "release freeze",
+            "until": "2999-01-01T00:00:00Z",
+        }
+    )
+    args = _patch_args(workspace)
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(_CliClientAdapter(backend), APP_NAME),
+        ),
+        mock.patch(
+            "cxas_scrapi.cli.app.Apps",
+            return_value=_gate_apps({"cxas.lock": lock}, locked=True),
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        args.func(args)
+    assert excinfo.value.code == 1
+    assert "mallory@example.com" in capsys.readouterr().err
+    assert backend.agent.instruction == "Original billing instruction."
+
+
+def test_cxas_push_patch_refuses_console_diff_with_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """K2: --patch --on-console-diff=fail must stop on Console drift."""
+    from cxas_scrapi.collab.drift import (  # noqa: PLC0415
+        DriftEntry,
+        DriftReport,
+    )
+
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    workspace = _setup_cli_workspace(tmp_path)
+    _edit_billing(workspace)
+    backend = _CliFakeBackend()
+    drift = DriftReport(
+        app_name=APP_NAME,
+        has_baseline=True,
+        baseline_seq=5,
+        entries=[
+            DriftEntry(
+                seq=6,
+                author="console@example.com",
+                action="UPDATE",
+                resource_type="AGENT",
+                resource=BILLING_AGENT_RES,
+                display_name="Billing Agent",
+            )
+        ],
+    )
+    args = _patch_args(workspace, "--on-console-diff", "fail")
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(_CliClientAdapter(backend), APP_NAME),
+        ),
+        mock.patch(
+            "cxas_scrapi.cli.app.Apps",
+            return_value=_gate_apps(
+                {"cxas.last_push": json.dumps({"seq": 5, "by": "a@x.com"})}
+            ),
+        ),
+        mock.patch("cxas_scrapi.cli.app.check_drift", return_value=drift),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        args.func(args)
+    assert excinfo.value.code == 1
+    assert "Drift detected" in capsys.readouterr().err
+    assert backend.agent.instruction == "Original billing instruction."
 
 
 def test_cxas_push_patch_refuses_protected_env(
@@ -476,9 +573,13 @@ def test_cxas_push_patch_cold_display_name_env_blocks_app_config_delta_but_allow
         "Prompt-only cold edit!", encoding="utf-8"
     )
     args_ok = parser.parse_args(["push", "--patch", "--env", "dev"])
-    with mock.patch(
-        "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
-        return_value=(_CliClientAdapter(backend_ok), APP_NAME),
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(_CliClientAdapter(backend_ok), APP_NAME),
+        ),
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=_gate_apps({})),
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
     ):
         args_ok.func(args_ok)
     assert backend_ok.agent.instruction == "Prompt-only cold edit!"
@@ -496,8 +597,61 @@ def test_cxas_push_patch_cold_display_name_env_blocks_app_config_delta_but_allow
             "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
             return_value=(_CliClientAdapter(backend_blocked), APP_NAME),
         ),
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=_gate_apps({})),
         pytest.raises(SystemExit) as excinfo,
     ):
         args_blocked.func(args_blocked)
     assert excinfo.value.code == 1
     assert "overrides.app.json" in capsys.readouterr().err
+
+
+def test_cxas_push_patch_records_last_push_and_honours_with_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Important #10: --patch honours --with-lock and updates cxas.last_push."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    workspace = _setup_cli_workspace(tmp_path)
+    _edit_billing(workspace)
+    backend = _CliFakeBackend()
+
+    state: dict[str, object] = {"locked": True, "metadata": {}, "etag": "e1"}
+    gate_apps = mock.MagicMock()
+
+    def _get_app(_name: str) -> types.App:
+        return types.App(
+            name=APP_NAME,
+            locked=bool(state["locked"]),
+            metadata=dict(state["metadata"]),  # type: ignore[arg-type]
+            etag=str(state["etag"]),
+        )
+
+    def _update_app(request: types.UpdateAppRequest) -> types.App:
+        paths = set(request.update_mask.paths)
+        if "metadata" in paths:
+            state["metadata"] = dict(request.app.metadata)
+        if "locked" in paths:
+            state["locked"] = bool(request.app.locked)
+        state["etag"] = f"e{int(str(state['etag'])[1:]) + 1}"
+        return _get_app(APP_NAME)
+
+    gate_apps.get_app.side_effect = _get_app
+    gate_apps.client.update_app.side_effect = _update_app
+
+    args = _patch_args(workspace, "--with-lock")
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(_CliClientAdapter(backend), APP_NAME),
+        ),
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=gate_apps),
+        mock.patch("cxas_scrapi.cli.app.record_last_push") as mock_rec,
+    ):
+        args.func(args)
+
+    assert (
+        backend.agent.instruction == "Hot-patched billing prompt via cxas CLI!"
+    )
+    mock_rec.assert_called_once()
+    # Native lock was restored in finally.
+    assert state["locked"] is True

@@ -22,6 +22,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -39,6 +40,7 @@ from cxas_scrapi.cli.hot_patch_cli import (
     register as register_hot_patch_subparsers,
 )
 from cxas_scrapi.cli.insights_cli import populate_insights_parser
+from cxas_scrapi.cli.lock_cli import register as register_lock_subparsers
 from cxas_scrapi.cli.redaction_cli import (
     register as register_redaction_subparser,
 )
@@ -580,6 +582,15 @@ def run_eval(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+    snapshot = bool(getattr(args, "snapshot", False))
+    snapshot_label = getattr(args, "snapshot_label", None)
+    if snapshot_label and not snapshot:
+        from cxas_scrapi.collab.snapshot_testing import (
+            LABEL_WITHOUT_SNAPSHOT_ERROR,
+        )
+
+        print(f"Error: {LABEL_WITHOUT_SNAPSHOT_ERROR}", file=sys.stderr)
+        sys.exit(2)
 
     print(f"Triggering evaluation for App: {args.app_name}")
     eval_client = Evaluations(app_name=args.app_name)
@@ -588,7 +599,8 @@ def run_eval(args: argparse.Namespace) -> None:
     eval_type = getattr(args, "eval_type", None)
     run_count = getattr(args, "run_count", None)
 
-    # Determine which evaluations to run
+    # Determine which evaluations to run BEFORE freezing a snapshot so invalid
+    # or empty selectors never create an unused snapshot version/deployment.
     evaluations_to_run = []
     if args.evaluation_id:
         evaluations_to_run.append(args.evaluation_id)
@@ -638,6 +650,17 @@ def run_eval(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
+    snap_ctx = None
+    pinned_version: str | None = None
+    if snapshot:
+        from cxas_scrapi.collab.snapshot_testing import (
+            begin_run,
+            report_finish,
+        )
+
+        snap_ctx = begin_run(args.app_name, snapshot=True, label=snapshot_label)
+        pinned_version = snap_ctx.pinned_version
+
     runs = getattr(args, "runs", 1) or getattr(args, "run_count", 1) or 1
     min_run_passes = getattr(args, "min_run_passes", None)
     min_pass_rate = getattr(args, "min_pass_rate", None)
@@ -651,12 +674,15 @@ def run_eval(args: argparse.Namespace) -> None:
 
             run_ids: list[str] = []
             for run_idx in range(runs):
-                op = eval_client.run_evaluation(
-                    evaluations=evaluations_to_run,
-                    app_name=args.app_name,
-                    modality=args.modality,
-                    golden_run_method=args.golden_run_method,
-                )
+                loop_kwargs: dict[str, Any] = {
+                    "evaluations": evaluations_to_run,
+                    "app_name": args.app_name,
+                    "modality": args.modality,
+                    "golden_run_method": args.golden_run_method,
+                }
+                if pinned_version:
+                    loop_kwargs["app_version"] = pinned_version
+                op = eval_client.run_evaluation(**loop_kwargs)
                 print(
                     f"Evaluation run {run_idx + 1}/{runs} triggered successfully."
                 )
@@ -710,6 +736,8 @@ def run_eval(args: argparse.Namespace) -> None:
             "modality": args.modality,
             "golden_run_method": args.golden_run_method,
         }
+        if pinned_version:
+            run_eval_kwargs["app_version"] = pinned_version
         if eval_type is not None:
             run_eval_kwargs["eval_type"] = eval_type
         if run_count is not None:
@@ -801,6 +829,10 @@ def run_eval(args: argparse.Namespace) -> None:
     except Exception as e:
         print(f"Failed to run evaluation: {e}")
         sys.exit(1)
+    finally:
+        if snap_ctx is not None:
+            with contextlib.suppress(Exception):
+                report_finish(snap_ctx)
 
 
 def _bq_dataset(value: str) -> str:
@@ -1078,6 +1110,19 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
             "Warning: --bq-create-dataset and --bq-location are ignored "
             "without --bq-dataset."
         )
+    if getattr(args, "snapshot_label", None) and not getattr(
+        args, "snapshot", False
+    ):
+        from cxas_scrapi.collab.snapshot_testing import (
+            LABEL_WITHOUT_SNAPSHOT_ERROR,
+        )
+
+        print(f"Error: {LABEL_WITHOUT_SNAPSHOT_ERROR}", file=sys.stderr)
+        sys.exit(2)
+    if getattr(args, "snapshot", False):
+        extra_report_kwargs["snapshot"] = True
+    if getattr(args, "snapshot_label", None):
+        extra_report_kwargs["snapshot_label"] = args.snapshot_label
     if any(
         k in extra_report_kwargs
         for k in (
@@ -1326,7 +1371,6 @@ def ci_test(args: argparse.Namespace) -> None:
     resolved_modality = getattr(args, "modality", None) or (
         runtime.modality if runtime is not None else None
     )
-
     if not getattr(args, "app_dir", None):
         args.app_dir = "."
 
@@ -1421,6 +1465,10 @@ def ci_test(args: argparse.Namespace) -> None:
                     "--wait",
                     "--filter-auto-metrics",
                 ]
+                if getattr(args, "snapshot", False):
+                    cmd.append("--snapshot")
+                    if getattr(args, "snapshot_label", None):
+                        cmd.extend(["--snapshot-label", args.snapshot_label])
                 if resolved_modality:
                     cmd.extend(["--modality", resolved_modality])
                 print(f"Executing: {' '.join(cmd)}")
@@ -1751,6 +1799,20 @@ def deployments_update(args: argparse.Namespace) -> None:
     print(f"Deployment updated successfully: {deployment.name}")
 
 
+_VERSION_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+)
+
+
+def _looks_like_version_id(value: str) -> bool:
+    """True for a bare version UUID or a full ``.../versions/<id>`` path."""
+    if not value:
+        return False
+    if value.startswith("projects/") and "/versions/" in value:
+        return True
+    return bool(_VERSION_ID_RE.match(value))
+
+
 def deployments_promote(args: argparse.Namespace) -> None:
     """Promotes app to live traffic."""
     from google.api_core.exceptions import NotFound
@@ -1870,7 +1932,24 @@ def deployments_promote(args: argparse.Namespace) -> None:
 
         kwargs = {}
         if getattr(args, "version", None):
-            kwargs["app_version"] = args.version
+            from cxas_scrapi.core.versions import Versions
+
+            try:
+                resolved_ver = Versions(app_name=app_name).resolve_version_name(
+                    args.version
+                )
+            except Exception as e:  # noqa: BLE001
+                if not _looks_like_version_id(args.version):
+                    print(f"Error resolving version '{args.version}': {e}")
+                    sys.exit(1)
+                # Same as before version lookup existed: pass IDs and resource
+                # paths straight through and let the Deployments API validate.
+                print(
+                    f"Warning: could not resolve version '{args.version}' "
+                    f"({e}); using it as given."
+                )
+                resolved_ver = args.version
+            kwargs["app_version"] = resolved_ver
         if traffic_split:
             kwargs["traffic_split"] = traffic_split
 
@@ -1992,6 +2071,8 @@ def get_parser() -> argparse.ArgumentParser:
         "                  When to run: When authoring prompt engineering,\n"
         "                  before code reviews, or during qualitative QA."
     )
+
+    from cxas_scrapi.collab.snapshot_testing import add_snapshot_args
 
     parser = argparse.ArgumentParser(
         description=description,
@@ -2829,6 +2910,7 @@ def get_parser() -> argparse.ArgumentParser:
             "checked against the existing dataset."
         ),
     )
+    add_snapshot_args(parser_report)
     _add_env_args(parser_report, include_allow_protected=True)
     parser_report.set_defaults(func=combined_evals_report_cmd)
 
@@ -3155,6 +3237,7 @@ def get_parser() -> argparse.ArgumentParser:
         default=None,
         help="Minimum fraction of evaluations (0.0-1.0) that must pass; fails closed if 0 run.",
     )
+    add_snapshot_args(parser_run)
     _add_env_args(parser_run)
 
     parser_run.set_defaults(func=run_eval)
@@ -3208,6 +3291,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_project_location_args(parser_ci_test, required=False)
+    add_snapshot_args(parser_ci_test)
     _add_env_args(parser_ci_test, include_allow_protected=True)
     parser_ci_test.set_defaults(func=ci_test)
 
@@ -3311,6 +3395,14 @@ def get_parser() -> argparse.ArgumentParser:
             "preserving local tracked values."
         ),
     )
+    parser_pull.add_argument(
+        "--branch",
+        default=None,
+        help=(
+            "Create and switch to a new Git branch before pulling remote "
+            "Console edits (requires a clean working tree)."
+        ),
+    )
     _add_project_location_args(parser_pull, required=False)
     _add_env_args(parser_pull)
     parser_pull.set_defaults(func=app_pull)
@@ -3376,6 +3468,34 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     attach_hot_patch_args(parser_push)
+    parser_push.add_argument(
+        "--with-lock",
+        action="store_true",
+        default=False,
+        help=(
+            "Atomically unlock -> push -> re-lock the app (always re-locks "
+            "even if the push fails; auto-enabled when the active env sets "
+            "locked: true)."
+        ),
+    )
+    parser_push.add_argument(
+        "--on-console-diff",
+        choices=["fail", "warn", "overwrite"],
+        default="warn",
+        help=(
+            "How to handle out-of-band CES edits detected since cxas.last_push "
+            "(fail, warn, or overwrite). Defaults to warn."
+        ),
+    )
+    parser_push.add_argument(
+        "--fail-if-version-exists",
+        action="store_true",
+        default=False,
+        help=(
+            "Fail before pushing if --version-name already exists on the app, "
+            "or if CES deduplicates version creation on an unchanged draft."
+        ),
+    )
     _add_env_args(parser_push, include_allow_protected=True)
     parser_push.set_defaults(func=app_push)
 
@@ -4024,6 +4144,8 @@ def get_parser() -> argparse.ArgumentParser:
     # Subparsers for 'env' — runtime environments.
     register_env_subparser(subparsers)
 
+    # Subparsers for 'app-lock', 'app-unlock', 'app-lock-status', and 'rollback'.
+    register_lock_subparsers(subparsers)
     return parser
 
 

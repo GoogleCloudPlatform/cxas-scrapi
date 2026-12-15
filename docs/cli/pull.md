@@ -28,6 +28,7 @@ cxas pull [app] [--env ENV] [--accept-env-overrides]
 | `--project-id PROJECT` | No* | — | GCP project ID. Required when `app` is a display name rather than a full resource name. |
 | `--location LOCATION` | No* | — | GCP location (e.g., `global`, `us-central1`). Required when `app` is a display name. |
 | `--overwrite` | No | `False` | Remove local resource files missing from the export after extraction. |
+| `--branch NAME` | No | — | Create and switch to a clean Git branch before pulling remote Console tweaks (fails if working tree is dirty). |
 
 *`app` is required unless `--env` or `CXAS_ENV` is set; `--project-id` and `--location` are required when `app` is specified as a display name.
 
