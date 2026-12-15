@@ -1351,7 +1351,7 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
 
     # 1. Protected env blocks BEFORE get_app_by_display_name is called
     args = main_cli.get_parser().parse_args(
-        ["ci-test", "--display-name", "[CI] PR-42"]
+        ["ci-test", "--env", "prod", "--display-name", "[CI] PR-42"]
     )
     with (
         mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps_cls,
@@ -1362,8 +1362,9 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
     assert "protected env" in capsys.readouterr().err
     mock_apps_cls.assert_not_called()
 
-    # 2. With --allow-protected: preserves [CI] PR-42 displayName on re-run,
-    #    scrubs CXAS_ENV from subprocess env, and passes --modality audio.
+    # 2. With --env prod --allow-protected (while CXAS_ENV=prod is also set):
+    #    preserves [CI] PR-42 displayName on re-run, scrubs CXAS_ENV from
+    #    subprocess env, and passes --modality audio.
     existing_app = mock.MagicMock()
     existing_app.name = "projects/prod-proj/locations/us/apps/ci-42"
     imported_app = mock.MagicMock(warnings=[])
@@ -1398,7 +1399,14 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
             "scenarios": {},
         }
         args = main_cli.get_parser().parse_args(
-            ["ci-test", "--display-name", "[CI] PR-42", "--allow-protected"]
+            [
+                "ci-test",
+                "--env",
+                "prod",
+                "--display-name",
+                "[CI] PR-42",
+                "--allow-protected",
+            ]
         )
         main_cli.ci_test(args)
 
@@ -1417,3 +1425,87 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
     assert cmd[cmd.index("--modality") + 1] == "audio"
     assert env is not None
     assert "CXAS_ENV" not in env
+
+
+def test_cxas_env_conflict_blocks_ci_test_run_report_and_llm_lint(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CXAS_ENV conflicts with explicit selectors on ci-test, run, evals report, llm-lint."""
+    import yaml  # noqa: PLC0415
+
+    from cxas_scrapi.cli.llm_lint import llm_lint  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {"project_id": "dev-proj", "location": "us"},
+                "app_id": "dev-app",
+                "deployment_id": "dev-dep",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CXAS_ENV", "dev")
+
+    # 1. ci-test with --project-id, --location, or --display-name
+    for flag, val in (
+        ("--project-id", "other-proj"),
+        ("--location", "europe-west2"),
+        ("--display-name", "[CI] PR-99"),
+    ):
+        args = main_cli.get_parser().parse_args(["ci-test", flag, val])
+        with (
+            mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps,
+            pytest.raises(SystemExit) as excinfo,
+        ):
+            main_cli.ci_test(args)
+        assert excinfo.value.code == 1
+        err = capsys.readouterr().err
+        assert "CXAS_ENV" in err
+        assert flag in err
+        mock_apps.assert_not_called()
+
+    # 2. run with --app-name
+    run_args = main_cli.get_parser().parse_args(
+        ["run", "--app-name", "projects/other/locations/us/apps/other"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        main_cli.run_eval(run_args)
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "CXAS_ENV" in err
+    assert "--app-name" in err
+
+    # 3. evals report with --app-name or --deployment-id
+    for flag, val in (
+        ("--app-name", "projects/other/locations/us/apps/other"),
+        ("--deployment-id", "other-dep"),
+    ):
+        rep_args = main_cli.get_parser().parse_args(
+            ["evals", "report", "--output-dir", str(tmp_path), flag, val]
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            main_cli.combined_evals_report_cmd(rep_args)
+        assert excinfo.value.code == 1
+        err = capsys.readouterr().err
+        assert "CXAS_ENV" in err
+        assert flag in err
+
+    # 4. llm-lint with --project-id or --location
+    for flag, val in (
+        ("--project-id", "other-proj"),
+        ("--location", "us-central1"),
+    ):
+        lint_args = main_cli.get_parser().parse_args(["llm-lint", flag, val])
+        with pytest.raises(SystemExit) as excinfo:
+            llm_lint(lint_args)
+        assert excinfo.value.code == 1
+        err = capsys.readouterr().err
+        assert "CXAS_ENV" in err
+        assert flag in err

@@ -244,6 +244,9 @@ def load_config(env: typing.Optional[str] = None) -> typing.Any:
         config = dict(runtime.gecx_config)
         if runtime.env is not None:
             config["_env"] = runtime.env.name
+            config["_env_ref"] = effective_env
+            if runtime.env.env_file is not None:
+                config["_env_file"] = str(runtime.env.env_file)
 
     project = config.get("gcp_project_id")
     app_id = config.get("deployed_app_id")

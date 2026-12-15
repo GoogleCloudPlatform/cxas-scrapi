@@ -1595,3 +1595,123 @@ class TestReviewFixes:
         msg = str(exc_info.value)
         assert msg.count("--to") == 1
         assert "--project-id 'other-proj'" in msg
+
+    def test_display_name_only_and_null_app_id_do_not_inherit_gecx_deployed_app_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+
+        # 1. Short deployed_app_id in gecx-config.json
+        _write_json(
+            tmp_path / "gecx-config.json",
+            {
+                "gcp_project_id": "prod-proj",
+                "location": "us",
+                "deployed_app_id": "prod-app-123",
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "alice.yaml",
+            {
+                "gcp": {"project_id": "dev-proj", "location": "us"},
+                "display_name": "DA - Alice v2",
+            },
+        )
+        rt_alice = resolve_runtime_config("alice")
+        assert rt_alice.project_id == "dev-proj"
+        assert rt_alice.location == "us"
+        assert rt_alice.display_name == "DA - Alice v2"
+        assert rt_alice.app_id is None
+        assert rt_alice.app_name is None
+        assert "deployed_app_id" not in rt_alice.gecx_config
+
+        # Explicit CLI --app-id still works on top of a display_name-only env
+        rt_cli = resolve_runtime_config(
+            "alice", cli_overrides={"app_id": "explicit-cli-app"}
+        )
+        assert rt_cli.app_id == "explicit-cli-app"
+        assert (
+            rt_cli.app_name
+            == "projects/dev-proj/locations/us/apps/explicit-cli-app"
+        )
+
+        # 2. Explicit app_id: null (both standalone and inherited through extends)
+        _write_yaml(
+            tmp_path / "envs" / "base" / "config.yaml",
+            {
+                "gcp": {"project_id": "dev-proj", "location": "us"},
+                "app_id": "base-app",
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / "cleared" / "config.yaml",
+            {"extends": "base", "app_id": None},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "still_cleared" / "config.yaml",
+            {"extends": "cleared"},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "restored" / "config.yaml",
+            {"extends": "cleared", "app_id": "restored-app"},
+        )
+
+        cleared = load_env("cleared")
+        assert cleared is not None
+        assert cleared.app_id is None
+        assert cleared.app_id_explicitly_null is True
+        rt_cleared = resolve_runtime_config("cleared")
+        assert rt_cleared.app_id is None
+        assert rt_cleared.app_name is None
+        assert "deployed_app_id" not in rt_cleared.gecx_config
+
+        still_cleared = load_env("still_cleared")
+        assert still_cleared is not None
+        assert still_cleared.app_id_explicitly_null is True
+        rt_still = resolve_runtime_config("still_cleared")
+        assert rt_still.app_id is None
+        assert rt_still.app_name is None
+
+        restored = load_env("restored")
+        assert restored is not None
+        assert restored.app_id == "restored-app"
+        assert restored.app_id_explicitly_null is False
+
+        # 3. Full cross-project / cross-location deployed_app_id is never inherited
+        _write_json(
+            tmp_path / "gecx-config.json",
+            {
+                "gcp_project_id": "prod-proj",
+                "location": "us",
+                "deployed_app_id": "projects/prod-proj/locations/us/apps/prod-app",
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / "dev_other_proj" / "config.yaml",
+            {"gcp": {"project_id": "dev-proj", "location": "us"}},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "dev_other_loc" / "config.yaml",
+            {"gcp": {"project_id": "prod-proj", "location": "europe-west2"}},
+        )
+        rt_proj = resolve_runtime_config("dev_other_proj")
+        assert rt_proj.app_id is None
+        assert rt_proj.app_name is None
+        assert "deployed_app_id" not in rt_proj.gecx_config
+
+        rt_loc = resolve_runtime_config("dev_other_loc")
+        assert rt_loc.app_id is None
+        assert rt_loc.app_name is None
+        assert "deployed_app_id" not in rt_loc.gecx_config
+
+        # Same project+location full deployed_app_id is still inherited when no
+        # display_name or app_id: null is declared.
+        _write_yaml(
+            tmp_path / "envs" / "same_coords" / "config.yaml",
+            {"gcp": {"project_id": "prod-proj", "location": "us"}},
+        )
+        rt_same = resolve_runtime_config("same_coords")
+        assert (
+            rt_same.app_name == "projects/prod-proj/locations/us/apps/prod-app"
+        )

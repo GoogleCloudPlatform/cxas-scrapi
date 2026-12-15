@@ -25,6 +25,7 @@ import yaml
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
 from cxas_scrapi.utils.envs import (
     EnvError,
+    guard_env_var_conflict,
     load_env,
     print_env_warnings,
 )
@@ -350,9 +351,20 @@ def resolve_gcp_credentials(
 
 def llm_lint(args: argparse.Namespace) -> None:
     """Executes the main linter flow."""
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
     env = None
     try:
         env = load_env(getattr(args, "env", None))
+        guard_env_var_conflict(
+            env,
+            explicit_selectors={
+                "--app-name": explicit_app_name,
+                "--project-id": explicit_project_id,
+                "--location": explicit_location,
+            },
+        )
     except EnvError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

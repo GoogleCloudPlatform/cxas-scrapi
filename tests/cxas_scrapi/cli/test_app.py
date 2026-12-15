@@ -3132,3 +3132,90 @@ def test_partial_env_inherits_gecx_config_for_push_pull_delete(
     mock_apps_client.delete_app.assert_called_once_with(
         app_name=expected_app, force=False
     )
+
+
+@pytest.mark.parametrize(
+    "base_deployed_app_id",
+    [
+        "prod-app-123",
+        "projects/prod-proj/locations/us/apps/prod-app-123",
+    ],
+)
+def test_display_name_only_env_never_mutates_gecx_config_app(
+    base_deployed_app_id: str,
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """display_name-only env ignores gecx-config deployed_app_id on push/pull/delete."""
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Base", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "gecx-config.json").write_text(
+        json.dumps(
+            {
+                "gcp_project_id": "prod-proj",
+                "location": "us",
+                "deployed_app_id": base_deployed_app_id,
+                "app_dir": "agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_dir = tmp_path / "envs" / ".local"
+    local_dir.mkdir(parents=True)
+    (local_dir / "alice.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {"project_id": "dev-proj", "location": "us"},
+                "display_name": "DA - Alice v2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+
+    alice_app = mock.MagicMock()
+    alice_app.name = "projects/dev-proj/locations/us/apps/alice-resolved"
+    alice_app.display_name = "DA - Alice v2"
+    mock_apps_client.get_app_by_display_name.return_value = alice_app
+    mock_apps_client.import_app.return_value = _mock_import_lro(
+        alice_app.name, []
+    )
+
+    # 1. Push resolves "DA - Alice v2" by display name, never prod-app-123
+    push_args = main_cli_parser().parse_args(["push", "--env", "alice"])
+    cli_app.app_push(push_args)
+    mock_apps_client.get_app_by_display_name.assert_called_with("DA - Alice v2")
+    assert (
+        mock_apps_client.import_app.call_args[1]["app_name"] == alice_app.name
+    )
+
+    # 2. Pull resolves "DA - Alice v2" by display name, never prod-app-123
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Remote/app.json", json.dumps({"displayName": "Remote"}))
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+    pull_args = main_cli_parser().parse_args(["pull", "--env", "alice"])
+    cli_app.app_pull(pull_args)
+    mock_apps_client.export_app.assert_called_once_with(
+        app_name=alice_app.name, app_version=None
+    )
+
+    # 3. Delete resolves "DA - Alice v2" by display name, never prod-app-123
+    delete_args = main_cli_parser().parse_args(["delete", "--env", "alice"])
+    cli_app.app_delete(delete_args)
+    mock_apps_client.delete_app.assert_called_once_with(
+        app_name=alice_app.name, force=False
+    )

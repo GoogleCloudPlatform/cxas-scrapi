@@ -537,20 +537,26 @@ def run_eval(args: argparse.Namespace) -> None:
     from cxas_scrapi.utils.envs import (
         ENV_NAME_VAR,
         EnvError,
+        guard_env_var_conflict,
         print_env_warnings,
         resolve_runtime_config,
     )
     from cxas_scrapi.utils.eval_utils import EvalUtils
 
+    explicit_app_name = getattr(args, "app_name", None)
     runtime = None
     if getattr(args, "env", None) or os.environ.get(ENV_NAME_VAR, "").strip():
         try:
             runtime = resolve_runtime_config(
                 getattr(args, "env", None),
                 cli_overrides={
-                    "app_name": getattr(args, "app_name", None),
+                    "app_name": explicit_app_name,
                     "modality": getattr(args, "modality", None),
                 },
+            )
+            guard_env_var_conflict(
+                runtime.env,
+                explicit_selectors={"--app-name": explicit_app_name},
             )
         except EnvError as e:
             print(f"Error: {e}", file=sys.stderr)
@@ -850,6 +856,7 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
     from cxas_scrapi.utils.envs import (  # noqa: PLC0415
         ENV_NAME_VAR,
         EnvError,
+        guard_env_var_conflict,
         print_env_warnings,
         resolve_runtime_config,
     )
@@ -857,16 +864,25 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
         generate_combined_report_from_dir,
     )
 
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_deployment_id = getattr(args, "deployment_id", None)
     runtime = None
     if getattr(args, "env", None) or os.environ.get(ENV_NAME_VAR, "").strip():
         try:
             runtime = resolve_runtime_config(
                 getattr(args, "env", None),
                 cli_overrides={
-                    "app_name": getattr(args, "app_name", None),
+                    "app_name": explicit_app_name,
                     "app_dir": getattr(args, "app_dir", None),
                     "modality": getattr(args, "modality", None),
-                    "deployment_id": getattr(args, "deployment_id", None),
+                    "deployment_id": explicit_deployment_id,
+                },
+            )
+            guard_env_var_conflict(
+                runtime.env,
+                explicit_selectors={
+                    "--app-name": explicit_app_name,
+                    "--deployment-id": explicit_deployment_id,
                 },
             )
         except EnvError as e:
@@ -1238,25 +1254,39 @@ def ci_test(args: argparse.Namespace) -> None:
     from cxas_scrapi.utils.envs import (
         ENV_NAME_VAR,
         EnvError,
+        guard_env_var_conflict,
         guard_protected_mutation,
         print_env_warnings,
         resolve_runtime_config,
     )
 
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+    explicit_display_name = getattr(args, "display_name", None)
     runtime = None
     if getattr(args, "env", None) or os.environ.get(ENV_NAME_VAR, "").strip():
         try:
             runtime = resolve_runtime_config(
                 getattr(args, "env", None),
                 cli_overrides={
-                    "project_id": getattr(args, "project_id", None),
-                    "location": getattr(args, "location", None),
+                    "project_id": explicit_project_id,
+                    "location": explicit_location,
                     "app_dir": getattr(args, "app_dir", None),
                     "env_file": getattr(args, "env_file", None),
                     "modality": getattr(args, "modality", None),
                 },
             )
             if runtime.env is not None:
+                guard_env_var_conflict(
+                    runtime.env,
+                    explicit_selectors={
+                        "--app-name": explicit_app_name,
+                        "--project-id": explicit_project_id,
+                        "--location": explicit_location,
+                        "--display-name": explicit_display_name,
+                    },
+                )
                 guard_protected_mutation(
                     runtime.env,
                     command="ci-test",

@@ -368,3 +368,118 @@ def test_gate_check_scrubs_cxas_env_and_parses_full_resource_name(
     assert "--project-id" in seen[0][0]
     assert "proj-full" in seen[0][0]
     assert "eu" in seen[0][0]
+
+
+def test_gate_check_enforces_protected_env_and_forwards_env_and_env_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """gate-check.py enforces protected: true, forwards --env/--env-file, and scrubs CXAS_ENV."""
+    proj = _setup_project(
+        tmp_path,
+        {
+            "gcp_project_id": "base-p",
+            "location": "us",
+            "deployed_app_id": "base-a",
+            "app_dir": "src/agent",
+        },
+        envs={
+            "prod": {
+                "protected": True,
+                "locked": True,
+                "gcp": {"project_id": "prod-p", "location": "europe-west2"},
+                "app_id": "prod-a",
+                "app_dir": "src/agent",
+            }
+        },
+    )
+    (proj / "src" / "agent").mkdir(parents=True)
+    prod_env_file = proj / "envs" / "prod" / "environment.json"
+    prod_env_file.write_text('{"app": {}}\n', encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+    monkeypatch.setenv("CXAS_ENV", "prod")
+    monkeypatch.syspath_prepend(str(FOUNDRY_SCRIPTS_DIR))
+
+    config_mod = _load_foundry_config_module()
+    monkeypatch.setitem(sys.modules, "config", config_mod)
+
+    spec = importlib.util.spec_from_file_location(
+        "foundry_gate_check_protected_test",
+        FOUNDRY_SCRIPTS_DIR / "gate-check.py",
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_mod)
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        env: dict[str, str] | None = None,
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append((list(cmd), dict(env or {})))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(gate_mod.subprocess, "run", _fake_run)
+
+    # 1. Protected env blocks BEFORE any subprocess runs (both main() and gate1)
+    monkeypatch.setattr(sys, "argv", ["gate-check.py", "--env", "prod"])
+    with pytest.raises(SystemExit) as main_exc:
+        gate_mod.main()
+    assert main_exc.value.code == 1
+    assert "protected env" in capsys.readouterr().err
+    assert seen == []
+
+    cfg = config_mod.load_config()
+    assert cfg["_env_ref"] == "prod"
+    with pytest.raises(SystemExit) as excinfo:
+        gate_mod.gate1_pull_lint_push(
+            cfg, config_mod.format_app_name(cfg), skip_push=False
+        )
+    assert excinfo.value.code == 1
+    assert "protected env" in capsys.readouterr().err
+    assert seen == []
+
+    # 2. With allow_protected=True: forwards --env to pull/push, --allow-protected to push,
+    #    --env-file to lint, omits --to/--project-id/--location, and scrubs CXAS_ENV.
+    res = gate_mod.gate1_pull_lint_push(
+        cfg,
+        config_mod.format_app_name(cfg),
+        skip_push=False,
+        allow_protected=True,
+    )
+    assert res.passed is True
+    assert len(seen) == 5  # pull, lint, push, re-pull, re-lint
+    pull_cmd, lint_cmd, push_cmd, repull_cmd, relint_cmd = [c for c, _ in seen]
+    assert pull_cmd[1:] == ["pull", "--env", "prod"]
+    assert repull_cmd == pull_cmd
+    assert "--env-file" in lint_cmd
+    assert str(prod_env_file.resolve()) in lint_cmd
+    assert relint_cmd == lint_cmd
+    assert push_cmd[1:] == ["push", "--env", "prod", "--allow-protected"]
+    for forbidden in ("--to", "--project-id", "--location"):
+        assert forbidden not in pull_cmd
+        assert forbidden not in push_cmd
+    for _cmd, sub_env in seen:
+        assert "CXAS_ENV" not in sub_env
+        assert sub_env.get("GOOGLE_CLOUD_PROJECT") == "prod-p"
+
+    # 3. Also allowed via CXAS_ALLOW_PROTECTED=1 (without --allow-protected)
+    seen.clear()
+    monkeypatch.setenv("CXAS_ALLOW_PROTECTED", "1")
+    res_env = gate_mod.gate1_pull_lint_push(
+        cfg,
+        config_mod.format_app_name(cfg),
+        skip_push=False,
+        allow_protected=False,
+    )
+    assert res_env.passed is True
+    push_cmd_env = seen[2][0]
+    assert push_cmd_env[1:] == ["push", "--env", "prod"]
+    assert seen[2][1].get("CXAS_ALLOW_PROTECTED") == "1"
+    assert "CXAS_ENV" not in seen[2][1]

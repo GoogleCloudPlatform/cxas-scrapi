@@ -183,6 +183,7 @@ class ResolvedEnv:
     locked: bool = False
     gcp: GcpConfig = field(default_factory=GcpConfig)
     app_id: str | None = None
+    app_id_explicitly_null: bool = False
     display_name: str | None = None
     deployment_id: str | None = None
     app_dir: Path | None = None
@@ -237,6 +238,29 @@ class ResolvedEnv:
         """Return ``overrides['gecx-config.json']`` dict (empty if absent)."""
         return copy.deepcopy(self.overrides.get("gecx-config.json", {}))
 
+    def _should_drop_base_deployed_app_id(
+        self, base_deployed_app_id: Any
+    ) -> bool:
+        """Return True if base ``deployed_app_id`` must not be inherited."""
+        if self.app_id is not None:
+            return False
+        if self.display_name or self.app_id_explicitly_null:
+            return True
+        parsed = _parse_full_app_resource_name(base_deployed_app_id)
+        if parsed is not None:
+            res_project, res_location, _ = parsed
+            if (
+                self.gcp.project_id is not None
+                and res_project != self.gcp.project_id
+            ):
+                return True
+            if (
+                self.gcp.location is not None
+                and res_location != self.gcp.location
+            ):
+                return True
+        return False
+
     def resolve_gecx_config(
         self,
         base_config: dict[str, Any] | None = None,
@@ -255,6 +279,10 @@ class ResolvedEnv:
             merged["location"] = self.gcp.location
         if self.app_id is not None:
             merged["deployed_app_id"] = self.app_id
+        elif self._should_drop_base_deployed_app_id(
+            merged.get("deployed_app_id")
+        ):
+            merged.pop("deployed_app_id", None)
         if self.deployment_id is not None:
             merged["deployment_id"] = self.deployment_id
         if self.app_dir is not None:
@@ -323,6 +351,26 @@ class EnvSummary:
     env_file: Path | None = None
     env_file_source: str | None = None
     error: str | None = None
+
+
+def _parse_full_app_resource_name(
+    value: Any,
+) -> tuple[str, str, str] | None:
+    """Return ``(project_id, location, app_id)`` for a full CES app name."""
+    if not isinstance(value, str):
+        return None
+    parts = value.strip("/").split("/")
+    if (
+        len(parts) == 6
+        and parts[0] == "projects"
+        and parts[2] == "locations"
+        and parts[4] == "apps"
+        and parts[1]
+        and parts[3]
+        and parts[5]
+    ):
+        return parts[1], parts[3], parts[5]
+    return None
 
 
 def is_ci_environment() -> bool:
@@ -1011,6 +1059,7 @@ def _load_env_chain(
     list[str],
     str,  # env_file_state: "unset" | "explicit" | "null"
     Path | None,  # env_file_declaring_dir
+    bool,  # app_id_explicitly_null
 ]:
     """Recursively load an env and its ``extends`` parent (cycle-checked)."""
     path = find_env_file(
@@ -1031,6 +1080,7 @@ def _load_env_chain(
     raw = _validate_raw_env(_load_structured_file(path), path, warnings_out)
     own_overrides = raw.get("overrides") or {}
     own_app_layer = _extract_app_override_layer(own_overrides)
+    own_app_id_explicitly_null = "app_id" in raw and raw["app_id"] is None
 
     if "env_file" in raw:
         if raw["env_file"] is None:
@@ -1052,6 +1102,7 @@ def _load_env_chain(
             warnings_out,
             own_env_file_state,
             own_env_file_dir,
+            own_app_id_explicitly_null,
         )
 
     (
@@ -1061,6 +1112,7 @@ def _load_env_chain(
         parent_warnings,
         parent_env_file_state,
         parent_env_file_dir,
+        parent_app_id_explicitly_null,
     ) = _load_env_chain(
         parent_ref,
         project_root=project_root,
@@ -1084,6 +1136,12 @@ def _load_env_chain(
     ):
         if scalar_key in raw:
             merged[scalar_key] = raw[scalar_key]
+
+    app_id_explicitly_null = (
+        own_app_id_explicitly_null
+        if "app_id" in raw
+        else parent_app_id_explicitly_null
+    )
 
     if "env_file" in raw:
         merged["env_file"] = raw["env_file"]
@@ -1133,6 +1191,7 @@ def _load_env_chain(
         [*parent_warnings, *warnings_out],
         env_file_state,
         env_file_declaring_dir,
+        app_id_explicitly_null,
     )
 
 
@@ -1151,6 +1210,7 @@ def _load_env_with_roots(
         warnings_out,
         env_file_state,
         env_file_declaring_dir,
+        app_id_explicitly_null,
     ) = _load_env_chain(
         effective_ref,
         project_root=project_root,
@@ -1224,6 +1284,7 @@ def _load_env_with_roots(
         locked=bool(merged.get("locked", False)),
         gcp=gcp,
         app_id=merged.get("app_id"),
+        app_id_explicitly_null=app_id_explicitly_null,
         display_name=merged.get("display_name"),
         deployment_id=merged.get("deployment_id"),
         app_dir=app_dir,
