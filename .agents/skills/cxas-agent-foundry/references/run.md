@@ -62,8 +62,8 @@ Turn-by-turn **ideal** conversations. The platform replays user inputs and score
 
 **Run goldens at least 5 times** using the high-level reporting script (`run-and-report.py`) to average across runs.
 
-### 2. Local & Platform Milestone Simulations -- open-ended flows
-Uses SCRAPI's Sessions API with Gemini as the sim user to test flows where the conversation varies each run. Runs locally in parallel (~1 min for the full suite), or can be converted and executed directly on the CES platform as **CXAS 2.0 Milestone Evaluations** (`cxas push-eval --file <sims.yaml>` + `cxas run --eval-type scenarios --wait`, `cxas evals report --platform-sims`, or `SimulationEvals.run_simulations(..., run_on_platform=True)`).
+### 2. Platform Milestone & Local Simulations -- open-ended flows
+By default, `run-and-report.py`, `run-evals.py`, and `scrapi-sim-runner.py` push and execute platform-compatible simulations natively on the CES platform as **CXAS 2.0 Milestone Scenarios** (`run_on_platform=True` / `platform_sims=True`). Test cases that require client-side features (barge-in, background/burst noise injection, local acoustic/naturalness analysis) automatically fall back to local Sessions-API execution. Pass `--local-sims` to force local Sessions-API execution for all cases.
 
 **Use for:** troubleshooting cadence, multi-step failures, knowledge base queries, any flow where tool responses determine the agent's path.
 

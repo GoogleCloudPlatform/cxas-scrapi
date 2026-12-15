@@ -142,6 +142,15 @@ def main() -> typing.Any:
         "--single-bidi-stream", action="store_true", default=False,
         help="Keep one persistent bidi WebSocket open per audio simulation instead of one connection per turn (the default)."
     )
+    sim_mode_group = parser.add_mutually_exclusive_group()
+    sim_mode_group.add_argument(
+        "--platform-sims", action="store_true", default=True,
+        help="Run platform-compatible simulations natively as CES Milestone Scenarios (default; client-only cases auto-fallback to local)."
+    )
+    sim_mode_group.add_argument(
+        "--local-sims", action="store_true", default=False,
+        help="Force all simulations to run locally via the Sessions API instead of native Platform Milestone Scenarios."
+    )
 
     args = parser.parse_args()
     python = sys.executable
@@ -191,6 +200,8 @@ def main() -> typing.Any:
         eval_cmd.append("--skip-playback-wait")
     if args.single_bidi_stream:
         eval_cmd.append("--single-bidi-stream")
+    if args.local_sims:
+        eval_cmd.append("--local-sims")
     result = _run(eval_cmd, "Step 3/5: Run all evals", dry_run=args.dry_run)
     if result.returncode != 0:
         print("\nEval run failed. Continuing to triage and report with available results...")

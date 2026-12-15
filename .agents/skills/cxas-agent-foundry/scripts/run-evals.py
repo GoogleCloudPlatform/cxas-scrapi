@@ -113,6 +113,19 @@ def main() -> typing.Any:
         action="store_true",
         help="Keep one persistent bidi WebSocket open per audio simulation instead of one connection per turn (the default).",
     )
+    sim_mode_group = parser.add_mutually_exclusive_group()
+    sim_mode_group.add_argument(
+        "--platform-sims",
+        action="store_true",
+        default=True,
+        help="Run platform-compatible simulations natively as CES Milestone Scenarios (default; client-only cases auto-fallback to local).",
+    )
+    sim_mode_group.add_argument(
+        "--local-sims",
+        action="store_true",
+        default=False,
+        help="Force all simulations to run locally via the Sessions API instead of native Platform Milestone Scenarios.",
+    )
     args = parser.parse_args()
 
     # Load config
@@ -129,11 +142,15 @@ def main() -> typing.Any:
 
     channel = args.channel or config.get("default_channel", "text")
 
+    platform_sims = not args.local_sims
     print(f"\nApp: {config['app_resource']}")
     print(f"Channel: {channel}")
     print(f"Golden runs: {args.runs}")
     print(f"Skip goldens: {args.skip_goldens}")
     print(f"Skip sims: {args.skip_sims}")
+    print(
+        f"Sim execution: {'platform (Milestone Scenarios)' if platform_sims else 'local (Sessions API)'}"
+    )
 
     overall_start = time.time()
 
@@ -175,6 +192,7 @@ def main() -> typing.Any:
             deployment_id=args.deployment_id,
             skip_playback_wait=args.skip_playback_wait,
             single_bidi_stream=args.single_bidi_stream,
+            platform_sims=platform_sims,
         )
     except Exception as e:
         print(f"\n  ERROR: Evaluation run failed: {e}")

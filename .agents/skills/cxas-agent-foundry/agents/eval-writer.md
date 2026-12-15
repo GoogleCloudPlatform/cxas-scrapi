@@ -80,11 +80,11 @@ Follow `references/eval-templates.md` → "Golden YAML Template" exactly. Specif
 
 ### Sim
 
-Follow `references/eval-templates.md` → "Simulation YAML Template". Specifically:
+Follow `references/eval-templates.md` → "Simulation YAML Template". Simulations run natively as CES Platform Milestone Scenarios by default (`run_on_platform=True`), with automatic local fallback only for client-only audio features (`barge_in_after_ms`, `audio_expectations`, `naturalness_metric`). Specifically:
 - `tags` is required — without them the priority filter silently skips the sim.
 - `success_criteria` must end with what counts as success ("Being transferred to a specialist counts as a successful outcome.").
 - `response_guide` must be directive about how the sim user behaves and what auth info they should provide when asked.
-- `expectations` should phrase tool checks as behavioral descriptions ("must call a tool to check outages"), not by display name.
+- Prefer native reusable `evaluation_expectations` (or behavioral `expectations` descriptions) so scenarios execute natively on-platform without triggering local-only fallback.
 - `max_turns`: 6 for quick redirects, 12 for standard flows, 16–20 for multi-step troubleshooting. Add 4–6 if the project is audio.
 
 ### Tool test

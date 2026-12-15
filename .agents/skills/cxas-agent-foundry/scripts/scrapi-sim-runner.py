@@ -348,6 +348,7 @@ def cmd_run(args: typing.Any) -> typing.Any:
             f.strip() for f in args.burst_noise_files.split(",") if f.strip()
         ]
 
+    run_on_platform = not getattr(args, "local_sims", False)
     sim = EnhancedSimRunner(
         app_name=app_name,
         user_agent_extension=USER_AGENT_EXTENSION,
@@ -368,6 +369,7 @@ def cmd_run(args: typing.Any) -> typing.Any:
         bg_noise_snr=bg_snr,
         burst_noise_files=burst_files,
         burst_noise_snr=burst_snr,
+        run_on_platform=run_on_platform,
     )
 
     # Summary
@@ -585,6 +587,25 @@ def main() -> typing.Any:
         help=(
             "Optional: Alias for --burst-noise-snr level "
             "('LOW', 'MEDIUM', 'HIGH')."
+        ),
+    )
+    sim_mode_group = p_run.add_mutually_exclusive_group()
+    sim_mode_group.add_argument(
+        "--platform-sims",
+        action="store_true",
+        default=True,
+        help=(
+            "Run platform-compatible simulations natively as CES Milestone "
+            "Scenarios (default; client-only cases auto-fallback to local)."
+        ),
+    )
+    sim_mode_group.add_argument(
+        "--local-sims",
+        action="store_true",
+        default=False,
+        help=(
+            "Force all simulations to run locally via the Sessions API "
+            "instead of native Platform Milestone Scenarios."
         ),
     )
 
