@@ -563,3 +563,114 @@ def test_gate_check_default_cxas_app_dir_forwards_pull_destination(
         Path(push_cmd[push_cmd.index("--app-dir") + 1]).resolve()
         == expected_app_dir
     )
+
+
+def test_gate_check_runs_child_cxas_in_auto_detected_project_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In an auto-detected single-project workspace, child cxas runs with cwd=project_dir."""
+    from cxas_scrapi.utils.envs import (  # noqa: PLC0415
+        EnvNotFoundError,
+        load_env,
+    )
+
+    # Single-project Foundry workspace WITHOUT .active-project or GECX_PROJECT
+    (tmp_path / ".agents").mkdir()
+    proj = tmp_path / "my_proj"
+    proj.mkdir()
+    (proj / "gecx-config.json").write_text(
+        json.dumps(
+            {
+                "gcp_project_id": "base-p",
+                "location": "us",
+                "deployed_app_id": "base-a",
+                "app_dir": "agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    dev_cfg = proj / "envs" / "dev" / "config.yaml"
+    dev_cfg.parent.mkdir(parents=True)
+    dev_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {"project_id": "dev-p", "location": "us"},
+                "app_id": "dev-a",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    monkeypatch.delenv("GECX_PROJECT", raising=False)
+    monkeypatch.setattr(sys, "argv", ["gate-check.py", "--env", "dev"])
+    monkeypatch.syspath_prepend(str(FOUNDRY_SCRIPTS_DIR))
+
+    config_mod = _load_foundry_config_module()
+    monkeypatch.setitem(sys.modules, "config", config_mod)
+
+    spec = importlib.util.spec_from_file_location(
+        "foundry_gate_check_cwd_test",
+        FOUNDRY_SCRIPTS_DIR / "gate-check.py",
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_mod)
+
+    seen: list[tuple[list[str], str | None]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append((list(cmd), cwd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(gate_mod.subprocess, "run", _fake_run)
+
+    # Without cwd=project_dir, loading 'dev' from workspace root fails
+    with pytest.raises(EnvNotFoundError):
+        load_env("dev", start_dir=tmp_path)
+
+    cfg = config_mod.load_config()
+    res = gate_mod.gate1_pull_lint_push(
+        cfg, config_mod.format_app_name(cfg), skip_push=False
+    )
+    assert res.passed is True
+    assert len(seen) == 5
+    for _cmd, call_cwd in seen:
+        assert call_cwd is not None
+        assert Path(call_cwd).resolve() == proj.resolve()
+        # Real env resolution succeeds from the child subprocess cwd
+        resolved = load_env("dev", start_dir=call_cwd)
+        assert resolved is not None
+        assert resolved.app_id == "dev-a"
+
+    # Explicit relative env path from workspace root is forwarded as an absolute path
+    rel_env = tmp_path / "custom" / "ext.yaml"
+    rel_env.parent.mkdir(parents=True)
+    rel_env.write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {"project_id": "ext-p", "location": "us"},
+                "app_id": "ext-a",
+            }
+        ),
+        encoding="utf-8",
+    )
+    seen.clear()
+    monkeypatch.setattr(
+        sys, "argv", ["gate-check.py", "--env", "./custom/ext.yaml"]
+    )
+    cfg_rel = config_mod.load_config()
+    res_rel = gate_mod.gate1_pull_lint_push(
+        cfg_rel, config_mod.format_app_name(cfg_rel), skip_push=False
+    )
+    assert res_rel.passed is True
+    assert seen[0][0][1:] == ["pull", "--env", str(rel_env.resolve())]
+    assert seen[2][0][1:] == ["push", "--env", str(rel_env.resolve())]

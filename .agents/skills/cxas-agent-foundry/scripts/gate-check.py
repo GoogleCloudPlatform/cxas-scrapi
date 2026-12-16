@@ -101,7 +101,7 @@ def gate1_pull_lint_push(
     r = GateResult(1, "Pull, Lint and Push")
     _print_gate_header(r.gate, r.name)
 
-    project_dir = config["_project_dir"]
+    project_dir = os.path.abspath(config["_project_dir"])
     effective_env_ref = env_ref or config.get("_env_ref")
     if effective_env_ref and resolved_env is None:
         from cxas_scrapi.utils.envs import (
@@ -125,6 +125,19 @@ def gate1_pull_lint_push(
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
+    child_env_ref = effective_env_ref
+    if (
+        effective_env_ref
+        and resolved_env is not None
+        and (
+            effective_env_ref.endswith((".yaml", ".yml", ".json"))
+            or "/" in effective_env_ref
+            or "\\" in effective_env_ref
+            or effective_env_ref.startswith((".", "~"))
+        )
+    ):
+        child_env_ref = str(resolved_env.source_path)
+
     has_configured_app_dir = bool(
         (resolved_env is not None and resolved_env.app_dir is not None)
         or config.get("app_dir")
@@ -134,7 +147,7 @@ def gate1_pull_lint_push(
         if resolved_env is not None and resolved_env.app_dir is not None
         else config.get("app_dir", "cxas_app/")
     )
-    app_dir = os.path.join(project_dir, raw_app_dir)
+    app_dir = os.path.abspath(os.path.join(project_dir, raw_app_dir))
     parts = str(app_name).split("/")
     project_id = config.get("gcp_project_id") or (
         parts[1] if len(parts) >= 6 and parts[0] == "projects" else ""
@@ -159,7 +172,9 @@ def gate1_pull_lint_push(
     def _run(cmd: typing.Any, label: typing.Any) -> typing.Any:
         print(f"  $ {' '.join(cmd)}")
         try:
-            result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            result = subprocess.run(
+                cmd, env=env, cwd=project_dir, capture_output=True, text=True
+            )
             if result.returncode != 0:
                 r.findings.append(
                     {
@@ -195,8 +210,8 @@ def gate1_pull_lint_push(
         "--target-dir",
         app_dir,
     ]
-    if effective_env_ref:
-        pull_cmd = [cxas_bin, "pull", "--env", effective_env_ref]
+    if child_env_ref:
+        pull_cmd = [cxas_bin, "pull", "--env", child_env_ref]
         if not has_configured_app_dir:
             resolved_app_dir = Path(app_dir).resolve()
             pull_cmd.extend(
@@ -242,8 +257,8 @@ def gate1_pull_lint_push(
             "--location",
             location,
         ]
-        if effective_env_ref:
-            push_cmd = [cxas_bin, "push", "--env", effective_env_ref]
+        if child_env_ref:
+            push_cmd = [cxas_bin, "push", "--env", child_env_ref]
             if not has_configured_app_dir:
                 push_cmd.extend(["--app-dir", app_dir])
             if allow_protected:

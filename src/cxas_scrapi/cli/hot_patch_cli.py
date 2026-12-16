@@ -472,7 +472,11 @@ def attach_hot_patch_args(push_parser: argparse.ArgumentParser) -> None:
     push_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="With --patch, compile SHA-256 diffs and lint without sending RPCs.",
+        help=(
+            "Preview without sending CES RPCs: prints resolved env, env_file, "
+            "and unified config diffs (or with --patch, compiles SHA-256 "
+            "diffs and runs scoped lint)."
+        ),
     )
     push_parser.add_argument(
         "--force-etag",

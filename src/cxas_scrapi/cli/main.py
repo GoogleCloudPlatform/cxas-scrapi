@@ -1836,9 +1836,8 @@ def deployments_promote(args: argparse.Namespace) -> None:
     )
     if has_id and has_split_or_ver:
         app_name = args.app_name or getattr(args, "app_resource_name", None)
-        print(
-            f"Updating deployment {args.deployment_id} for App: {app_name}..."
-        )
+        dep_id = str(args.deployment_id).rsplit("/deployments/", 1)[-1]
+        print(f"Updating deployment {dep_id} for App: {app_name}...")
         deployments_client = Deployments(app_name=app_name)
 
         traffic_split = None
@@ -1860,9 +1859,7 @@ def deployments_promote(args: argparse.Namespace) -> None:
             kwargs["traffic_split"] = traffic_split
 
         try:
-            deployments_client.update_deployment(
-                deployment_id=args.deployment_id, **kwargs
-            )
+            deployments_client.update_deployment(deployment_id=dep_id, **kwargs)
             print("Successfully updated deployment traffic.")
             return
         except Exception as e:

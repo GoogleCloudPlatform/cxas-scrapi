@@ -1238,6 +1238,59 @@ def test_deployments_promote_derives_live_deployment_from_env_and_blocks_env_con
     assert out.count("Env: prod ->") == 1
 
 
+def test_deployments_promote_version_normalizes_full_resource_deployment_id(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`deployments promote --env --version` strips full deployment resource prefix."""
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    prod_dir = tmp_path / "envs" / "prod"
+    prod_dir.mkdir(parents=True)
+    (prod_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "protected": True,
+                "gcp": {"project_id": "p", "location": "us"},
+                "app_id": "a",
+                "deployment_id": "projects/p/locations/us/apps/a/deployments/primary",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+
+    version_res = "projects/p/locations/us/apps/a/versions/v2"
+    with (
+        mock.patch("cxas_scrapi.core.deployments.Deployments") as mock_deps,
+        mock.patch("cxas_scrapi.core.versions.Versions") as mock_versions,
+    ):
+        mock_versions.return_value.resolve_version_name.return_value = (
+            version_res
+        )
+        args = main_cli.get_parser().parse_args(
+            [
+                "deployments",
+                "promote",
+                "--env",
+                "prod",
+                "--version",
+                version_res,
+                "--allow-protected",
+            ]
+        )
+        main_cli.deployments_promote(args)
+
+    mock_deps.assert_called_once_with(app_name="projects/p/locations/us/apps/a")
+    mock_deps.return_value.update_deployment.assert_called_once_with(
+        deployment_id="primary",
+        app_version=version_res,
+    )
+
+
 def test_unset_env_ignores_invalid_gecx_project_env(
     tmp_path: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
