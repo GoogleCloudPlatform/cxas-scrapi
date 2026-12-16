@@ -658,7 +658,12 @@ def run_eval(args: argparse.Namespace) -> None:
             report_finish,
         )
 
-        snap_ctx = begin_run(args.app_name, snapshot=True, label=snapshot_label)
+        snap_ctx = begin_run(
+            args.app_name,
+            snapshot=True,
+            label=snapshot_label,
+            create_deployment=False,
+        )
         pinned_version = snap_ctx.pinned_version
 
     runs = getattr(args, "runs", 1) or getattr(args, "run_count", 1) or 1

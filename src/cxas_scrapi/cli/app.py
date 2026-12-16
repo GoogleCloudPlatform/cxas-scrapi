@@ -16,6 +16,7 @@
 
 import argparse
 import contextlib
+import dataclasses
 import datetime
 import io
 import json
@@ -28,7 +29,7 @@ import tempfile
 import time
 import uuid
 import zipfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -42,6 +43,7 @@ from cxas_scrapi.collab.drift import (
     record_last_push,
 )
 from cxas_scrapi.collab.metadata import (
+    LAST_PUSH_KEY,
     LOCK_KEY,
     METADATA_PREFIX,
     AppMetadataStore,
@@ -971,30 +973,41 @@ def app_push(args: argparse.Namespace) -> str | None:
         patch_with_lock = bool(getattr(args, "with_lock", False)) or bool(
             env is not None and env.locked and not is_ephemeral
         )
-        existing_meta, is_natively_locked, active_lock = (
-            _safe_existing_app_state(gate_apps, patch_app_name)
-        )
+        existing_state = _safe_existing_app_state(gate_apps, patch_app_name)
         patch_meta_store = AppMetadataStore(
             patch_app_name, apps=gate_apps, user=caller
         )
         _enforce_push_gates(
             app_name=patch_app_name,
             meta_store=patch_meta_store,
-            existing_meta=existing_meta,
-            is_natively_locked=is_natively_locked,
-            active_lock=active_lock,
+            existing_meta=existing_state.metadata,
+            is_natively_locked=existing_state.native_locked,
+            active_lock=existing_state.active_lock,
             caller=caller,
             with_lock=patch_with_lock,
             on_console_diff=getattr(args, "on_console_diff", None) or "warn",
+            app_exists=existing_state.exists,
+        )
+        will_unlock_before_patch = patch_with_lock or bool(
+            existing_state.native_locked
+            and existing_state.active_lock
+            and existing_state.active_lock.get("by") == caller
         )
         with _atomic_push_lock(
             meta_store=patch_meta_store,
             with_lock=patch_with_lock,
-            was_natively_locked=is_natively_locked,
-            active_lock=active_lock,
+            was_natively_locked=existing_state.native_locked,
+            active_lock=existing_state.active_lock,
             caller=caller,
             unlock_for_owner=True,
         ):
+            if will_unlock_before_patch and existing_state.etag:
+                _sync_hot_patch_manifest_etag(
+                    app_dir,
+                    patch_app_name,
+                    gate_apps,
+                    only_if_matches_etag=existing_state.etag,
+                )
             patch_result = run_hot_patch_cli(
                 args,
                 apps_client=scoped_client,
@@ -1014,7 +1027,10 @@ def app_push(args: argparse.Namespace) -> str | None:
                     f"--patch: {rec_err}",
                     file=sys.stderr,
                 )
-            return patch_result
+        # Refresh state_manifest.json app_etag after record_last_push() and
+        # _atomic_push_lock's native re-lock finish rotating App.etag on CES.
+        _sync_hot_patch_manifest_etag(app_dir, patch_app_name, gate_apps)
+        return patch_result
 
     if getattr(args, "dry_run", False):
         print("[DRY RUN] Resolved push configuration (no CES API calls):")
@@ -1102,22 +1118,74 @@ class _LockOwnershipLost(Exception):
     """Internal signal that another operator took the lock during push."""
 
 
+@dataclasses.dataclass(frozen=True)
+class _ExistingAppState:
+    """Snapshot of live CES app state needed by push/patch gates."""
+
+    metadata: dict[str, str]
+    native_locked: bool
+    active_lock: dict[str, Any] | None
+    exists: bool
+    etag: str = ""
+
+
+def _sync_hot_patch_manifest_etag(
+    app_dir: str,
+    app_name: str,
+    apps_client: Apps | None,
+    *,
+    only_if_matches_etag: str | None = None,
+) -> None:
+    """Refresh ``.cxas/state_manifest.json`` ``app_etag`` after collab updates.
+
+    Prevents self-inflicted ``EtagConflictError`` on warm ``--patch`` runs
+    after ``_atomic_push_lock`` or ``record_last_push`` rotate ``App.etag``
+    via ``UpdateApp``. When ``only_if_matches_etag`` is set, only advances
+    the manifest if its stored ``app_etag`` matched the pre-unlock server
+    etag so genuine out-of-band Console edits still fail with conflict.
+    """
+    if not app_dir or not app_name or apps_client is None:
+        return
+    from cxas_scrapi.core.hot_patch import StateManifest  # noqa: PLC0415
+
+    app_root = Path(app_dir)
+    manifest = StateManifest.load(app_root, app_name)
+    if manifest is None:
+        return
+    if only_if_matches_etag is not None and (
+        not manifest.app_etag or manifest.app_etag != only_if_matches_etag
+    ):
+        return
+    try:
+        live_app = apps_client.get_app(app_name)
+    except Exception:  # noqa: BLE001
+        return
+    live_etag = getattr(live_app, "etag", None)
+    if not isinstance(live_etag, str) or not live_etag:
+        return
+    if manifest.app_etag == live_etag:
+        return
+    manifest.app_etag = live_etag
+    with contextlib.suppress(OSError):
+        manifest.save(app_root)
+
+
 def _safe_existing_app_state(
     apps_client: Apps | None,
     app_name: str | None,
-) -> tuple[dict[str, str], bool, dict[str, Any] | None]:
-    """Fetch ``(metadata, native_locked, active_cxas_lock)`` fail-closed.
+) -> _ExistingAppState:
+    """Fetch live app metadata/lock/existence/etag fail-closed.
 
     Only ``google.api_core.exceptions.NotFound`` is treated as a non-existent
     app; transient network/auth/permission errors propagate so push gates and
     ``cxas.*`` metadata preservation never silently fail open.
     """
     if not apps_client or not app_name:
-        return {}, False, None
+        return _ExistingAppState({}, False, None, exists=False, etag="")
     try:
         existing = apps_client.get_app(app_name)
     except gexc.NotFound:
-        return {}, False, None
+        return _ExistingAppState({}, False, None, exists=False, etag="")
 
     raw_meta = getattr(existing, "metadata", None)
     meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
@@ -1129,10 +1197,14 @@ def _safe_existing_app_state(
     }
     raw_locked = getattr(existing, "locked", False)
     native_locked = raw_locked if isinstance(raw_locked, bool) else False
+    raw_etag = getattr(existing, "etag", "")
+    clean_etag = raw_etag if isinstance(raw_etag, str) else ""
     active_lock = AppMetadataStore._active_lock(
         _decode_cxas(clean_meta).get(LOCK_KEY)
     )
-    return clean_meta, native_locked, active_lock
+    return _ExistingAppState(
+        clean_meta, native_locked, active_lock, exists=True, etag=clean_etag
+    )
 
 
 def _inject_preserved_cxas_metadata(
@@ -1217,13 +1289,18 @@ def _atomic_push_lock(
     active_lock: dict[str, Any] | None,
     caller: str,
     unlock_for_owner: bool = False,
-) -> Iterator[tuple[bool, dict[str, Any] | None]]:
+) -> Iterator[tuple[bool, dict[str, Any] | None, Callable[[], None]]]:
     """Context manager for lock-safe pushes: CAS check/unlock -> push -> re-lock.
 
-    Yields ``(ignore_app_lock, active_push_lock)`` so callers can inject the
-    in-flight ``cxas.lock`` into the staged ``app.json``/``app.yaml`` before
-    ``Apps.import_app()`` runs.
+    Yields ``(ignore_app_lock, active_push_lock, clear_ephemeral_lock)`` so
+    callers can inject the in-flight ``cxas.lock`` into staged config during
+    ``Apps.import_app()`` and clear an ephemeral ``--with-lock`` lease right
+    before ``Versions.create_version()`` runs.
     """
+
+    def _noop() -> None:
+        return None
+
     if meta_store is None:
         yield (
             bool(
@@ -1232,6 +1309,7 @@ def _atomic_push_lock(
                 and active_lock.get("by") == caller
             ),
             active_lock,
+            _noop,
         )
         return
 
@@ -1242,7 +1320,7 @@ def _atomic_push_lock(
             and active_lock.get("by") == caller
         )
         if not caller_owns_native:
-            yield False, active_lock
+            yield False, active_lock, _noop
             return
 
         if unlock_for_owner:
@@ -1257,7 +1335,7 @@ def _atomic_push_lock(
             )
 
         try:
-            yield True, active_lock
+            yield True, active_lock, _noop
         finally:
 
             def _restore_owner_native(d: dict[str, Any]) -> None:
@@ -1320,7 +1398,7 @@ def _atomic_push_lock(
         # App does not exist yet (first push to a configured app_id): skip
         # pre-push unlock and natively lock the app once import creates it.
         try:
-            yield False, None
+            yield False, None, _noop
         finally:
             try:
                 meta_store.update(
@@ -1337,8 +1415,31 @@ def _atomic_push_lock(
                 )
                 meta_store._relock_best_effort()
         return
+
+    def _clear_ephemeral_lock() -> None:
+        if not acquired_for_push:
+            return
+
+        def _pop_ephemeral(d: dict[str, Any]) -> None:
+            current_lock = AppMetadataStore._active_lock(d.get(LOCK_KEY))
+            if current_lock is not None and not _same_lock(
+                current_lock, held_lock
+            ):
+                raise _LockOwnershipLost
+            d.pop(LOCK_KEY, None)
+
+        try:
+            meta_store.update(
+                _pop_ephemeral, native_lock=False, check_lock=False
+            )
+        except _LockOwnershipLost:
+            logger.warning(
+                "Lock ownership changed during --with-lock push; keeping the "
+                "new lock untouched before version creation."
+            )
+
     try:
-        yield True, held_lock
+        yield True, held_lock, _clear_ephemeral_lock
     finally:
 
         def _restore_lock(d: dict[str, Any]) -> None:
@@ -1377,6 +1478,7 @@ def _enforce_push_gates(
     caller: str,
     with_lock: bool,
     on_console_diff: str,
+    app_exists: bool = True,
 ) -> None:
     """Lock and console-diff gates shared by full and ``--patch`` pushes."""
     # 1. Enforce foreign edit lock (never overridden even by --force).
@@ -1400,11 +1502,14 @@ def _enforce_push_gates(
         sys.exit(1)
 
     # 2. Stateless CES-side drift gate against cxas.last_push. Without a
-    # baseline, --on-console-diff=fail still checks for edits since the app
-    # was created, so a never-pushed app cannot silently lose Console edits.
+    # baseline on an existing app, --on-console-diff=fail still checks for
+    # edits since the app was created, so a never-pushed app cannot silently
+    # lose Console edits. Non-existent apps (404 on first push to a configured
+    # app_id) have no changelogs to check.
     has_baseline = f"{METADATA_PREFIX}last_push" in existing_meta
     if (
         app_name
+        and app_exists
         and meta_store is not None
         and on_console_diff != "overwrite"
         and (has_baseline or on_console_diff == "fail")
@@ -1494,9 +1599,10 @@ def _app_push(
     )
 
     caller = current_user()
-    existing_meta, is_natively_locked, active_lock = _safe_existing_app_state(
-        apps_client, target_app_name
-    )
+    existing_state = _safe_existing_app_state(apps_client, target_app_name)
+    existing_meta = existing_state.metadata
+    is_natively_locked = existing_state.native_locked
+    active_lock = existing_state.active_lock
     meta_store = (
         AppMetadataStore(target_app_name, apps=apps_client, user=caller)
         if target_app_name and apps_client is not None
@@ -1512,6 +1618,7 @@ def _app_push(
         caller=caller,
         with_lock=with_lock,
         on_console_diff=on_console_diff,
+        app_exists=existing_state.exists,
     )
 
     # 3. Pre-check --fail-if-version-exists before mutating CES.
@@ -1651,11 +1758,21 @@ def _app_push(
             active_lock=active_lock,
             caller=caller,
             unlock_for_owner=bool(create_version),
-        ) as (ignore_app_lock, active_push_lock):
+        ) as (ignore_app_lock, active_push_lock, clear_ephemeral_lock):
             # Preserve server-side cxas.* metadata keys (including any lock
             # acquired for this --with-lock window) and strip stale local
             # cxas.* keys so import_app never wipes or pollutes collab state.
+            # When --create-version is enabled, omit volatile cxas.last_push
+            # from the imported snapshot so consecutive unchanged pushes
+            # present identical App.metadata to CreateAppVersion (record_last_push
+            # rewrites it right after create_version finishes).
             staged_meta = dict(existing_meta)
+            stripped_last_push = False
+            if create_version:
+                stripped_last_push = (
+                    staged_meta.pop(f"{METADATA_PREFIX}{LAST_PUSH_KEY}", None)
+                    is not None
+                )
             if active_push_lock is not None:
                 staged_meta[f"{METADATA_PREFIX}{LOCK_KEY}"] = json.dumps(
                     active_push_lock, separators=(",", ":"), sort_keys=True
@@ -1707,11 +1824,39 @@ def _app_push(
                 result, "pushed to" if identifier else "pushed"
             )
 
+            def _record_post_push_baseline(*, quiet: bool = False) -> None:
+                if not app_name or apps_client is None:
+                    return
+                try:
+                    post_store = (
+                        meta_store
+                        if meta_store is not None
+                        and app_name == target_app_name
+                        else AppMetadataStore(
+                            app_name, apps=apps_client, user=caller
+                        )
+                    )
+                    record_last_push(
+                        app_name,
+                        store=post_store,
+                        user=caller,
+                        app_dir=app_dir,
+                    )
+                except Exception as rec_err:  # noqa: BLE001
+                    if not quiet:
+                        print(
+                            "Warning: Could not record cxas.last_push "
+                            f"baseline: {rec_err}",
+                            file=sys.stderr,
+                        )
+
             try:
-                # Create version BEFORE recording cxas.last_push so the
-                # metadata update does not dirty the draft and defeat CES
-                # version dedup.
+                # Create version BEFORE recording cxas.last_push and after
+                # clearing any ephemeral --with-lock lease so immutable
+                # snapshots never capture push-window metadata and CES
+                # version dedup works reliably across unchanged pushes.
                 if create_version and app_name:
+                    clear_ephemeral_lock()
                     print(f"Creating version for {app_name}...")
                     versions_client = Versions(
                         app_name=app_name,
@@ -1722,10 +1867,15 @@ def _app_push(
                         or f"import-{time.strftime('%Y%m%d%H%M%S')}"
                     )
                     description = getattr(args, "version_description", None)
-                    version = versions_client.create_version(
-                        display_name=version_display_name,
-                        description=description,
-                    )
+                    try:
+                        version = versions_client.create_version(
+                            display_name=version_display_name,
+                            description=description,
+                        )
+                    except BaseException:
+                        if stripped_last_push:
+                            _record_post_push_baseline(quiet=True)
+                        raise
                     version_name = version.name
                     actual_display = getattr(version, "display_name", None)
                     if (
@@ -1741,6 +1891,8 @@ def _app_push(
                             "applied."
                         )
                         if fail_if_version_exists:
+                            if stripped_last_push:
+                                _record_post_push_baseline(quiet=True)
                             print(f"Error: {msg}", file=sys.stderr)
                             sys.exit(1)
                         print(f"Warning: {msg}", file=sys.stderr)
@@ -1752,28 +1904,7 @@ def _app_push(
                     args.created_version_name = version_name
 
                 # Record stateless CES-side drift baseline (cxas.last_push).
-                if app_name and apps_client is not None:
-                    try:
-                        post_store = (
-                            meta_store
-                            if meta_store is not None
-                            and app_name == target_app_name
-                            else AppMetadataStore(
-                                app_name, apps=apps_client, user=caller
-                            )
-                        )
-                        record_last_push(
-                            app_name,
-                            store=post_store,
-                            user=caller,
-                            app_dir=app_dir,
-                        )
-                    except Exception as rec_err:  # noqa: BLE001
-                        print(
-                            "Warning: Could not record cxas.last_push "
-                            f"baseline: {rec_err}",
-                            file=sys.stderr,
-                        )
+                _record_post_push_baseline()
             finally:
                 if (
                     not target_app_name

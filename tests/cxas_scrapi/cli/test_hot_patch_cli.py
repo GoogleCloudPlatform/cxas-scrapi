@@ -655,3 +655,142 @@ def test_cxas_push_patch_records_last_push_and_honours_with_lock(
     mock_rec.assert_called_once()
     # Native lock was restored in finally.
     assert state["locked"] is True
+
+
+class _StatefulSharedEtagBackend(_CliFakeBackend):
+    """Fake CES backend where BOTH hot-patch and collab UpdateApp rotate App.etag."""
+
+    def __init__(self, *, locked: bool = False) -> None:
+        super().__init__()
+        self._app_seq = 1
+        self.app.locked = locked
+        self.app.etag = "etag-app-1"
+
+    def update_app(self, *, request: types.UpdateAppRequest) -> types.App:
+        from google.api_core import exceptions as gexc  # noqa: PLC0415
+
+        if request.app.etag and request.app.etag != self.app.etag:
+            raise gexc.FailedPrecondition(
+                f"Etag mismatch: sent {request.app.etag!r}, "
+                f"live {self.app.etag!r}"
+            )
+        paths = set(request.update_mask.paths)
+        if "global_instruction" in paths:
+            self.app.global_instruction = request.app.global_instruction
+        if "description" in paths:
+            self.app.description = request.app.description
+        if "metadata" in paths:
+            self.app.metadata = dict(request.app.metadata)
+        if "locked" in paths:
+            self.app.locked = bool(request.app.locked)
+        self._app_seq += 1
+        self.app.etag = f"etag-app-{self._app_seq}"
+        return self.get_app(APP_NAME)
+
+
+def test_cxas_push_patch_syncs_manifest_etag_across_consecutive_unlocked_and_locked_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Consecutive `--patch` edits to global_instruction succeed without `--force-etag`."""
+    from cxas_scrapi.core.hot_patch import StateManifest  # noqa: PLC0415
+
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    fake_changelogs = mock.MagicMock()
+    fake_changelogs.list_changelogs.return_value = []
+
+    # 1. Unlocked app: Run 1 writes manifest + record_last_push rotates App.etag;
+    #    Run 2 editing global_instruction.txt must succeed without --force-etag.
+    (tmp_path / "unlocked").mkdir()
+    ws_unlocked = _setup_cli_workspace(tmp_path / "unlocked")
+    backend_u = _StatefulSharedEtagBackend(locked=False)
+    adapter_u = _CliClientAdapter(backend_u)
+
+    (ws_unlocked / "global_instruction.txt").write_text(
+        "Global v2.", encoding="utf-8"
+    )
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(adapter_u, APP_NAME),
+        ),
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=adapter_u),
+        mock.patch(
+            "cxas_scrapi.collab.drift._get_changelogs_client",
+            return_value=fake_changelogs,
+        ),
+    ):
+        args1 = _patch_args(ws_unlocked)
+        args1.func(args1)
+
+        manifest_after_1 = StateManifest.load(ws_unlocked, APP_NAME)
+        assert manifest_after_1 is not None
+        assert manifest_after_1.app_etag == backend_u.app.etag
+        assert backend_u.app.global_instruction == "Global v2."
+
+        (ws_unlocked / "global_instruction.txt").write_text(
+            "Global v3.", encoding="utf-8"
+        )
+        args2 = _patch_args(ws_unlocked)
+        args2.func(args2)
+
+    assert backend_u.app.global_instruction == "Global v3."
+    manifest_after_2 = StateManifest.load(ws_unlocked, APP_NAME)
+    assert manifest_after_2 is not None
+    assert manifest_after_2.app_etag == backend_u.app.etag
+
+    # 2. Locked app with warm manifest: `--patch --with-lock` unlocks (rotating
+    #    App.etag), patches global_instruction.txt, records last_push, re-locks,
+    #    and keeps manifest app_etag synced for the next warm `--patch --with-lock`.
+    (tmp_path / "locked").mkdir()
+    ws_locked = _setup_cli_workspace(tmp_path / "locked")
+    backend_l = _StatefulSharedEtagBackend(locked=True)
+    adapter_l = _CliClientAdapter(backend_l)
+
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(adapter_l, APP_NAME),
+        ),
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=adapter_l),
+        mock.patch(
+            "cxas_scrapi.collab.drift._get_changelogs_client",
+            return_value=fake_changelogs,
+        ),
+    ):
+        # Warm up manifest on Run 1.
+        (ws_locked / "global_instruction.txt").write_text(
+            "Locked global v2.", encoding="utf-8"
+        )
+        l_args1 = _patch_args(ws_locked, "--with-lock")
+        l_args1.func(l_args1)
+        assert backend_l.app.locked is True
+        assert backend_l.app.global_instruction == "Locked global v2."
+        m1 = StateManifest.load(ws_locked, APP_NAME)
+        assert m1 is not None
+        assert m1.app_etag == backend_l.app.etag
+
+        # Warm Run 2 edits global_instruction.txt again without --force-etag.
+        (ws_locked / "global_instruction.txt").write_text(
+            "Locked global v3.", encoding="utf-8"
+        )
+        l_args2 = _patch_args(ws_locked, "--with-lock")
+        l_args2.func(l_args2)
+        assert backend_l.app.locked is True
+        assert backend_l.app.global_instruction == "Locked global v3."
+        m2 = StateManifest.load(ws_locked, APP_NAME)
+        assert m2 is not None
+        assert m2.app_etag == backend_l.app.etag
+
+        # 3. Genuine out-of-band Console edit before Run 3 STILL triggers EtagConflictError!
+        backend_l.app.global_instruction = "Console edited!"
+        backend_l.app.etag = "etag-console-99"
+        (ws_locked / "global_instruction.txt").write_text(
+            "Locked global v4.", encoding="utf-8"
+        )
+        l_args3 = _patch_args(ws_locked, "--with-lock")
+        with pytest.raises(SystemExit) as excinfo:
+            l_args3.func(l_args3)
+        assert excinfo.value.code == 1
+        assert backend_l.app.global_instruction == "Console edited!"
+        assert backend_l.app.locked is True

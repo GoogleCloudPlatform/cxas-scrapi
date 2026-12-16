@@ -98,6 +98,7 @@ def _discover_yaml_and_extra_files(
     return files
 
 
+@snapshot_testing.cleanup_ephemeral_snapshots
 def run_all_evals(
     app_name: str,
     modality: str = "text",

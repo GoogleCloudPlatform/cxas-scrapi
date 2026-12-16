@@ -1221,11 +1221,12 @@ def test_safe_existing_app_state_fails_closed_on_non_not_found_error() -> None:
 
     apps_404 = mock.MagicMock()
     apps_404.get_app.side_effect = gexc.NotFound("404")
-    assert cli_app._safe_existing_app_state(apps_404, APP_NAME) == (
-        {},
-        False,
-        None,
-    )
+    state_404 = cli_app._safe_existing_app_state(apps_404, APP_NAME)
+    assert state_404.metadata == {}
+    assert state_404.native_locked is False
+    assert state_404.active_lock is None
+    assert state_404.exists is False
+    assert state_404.etag == ""
 
 
 def test_push_without_with_lock_as_lock_owner_restores_native_lock(
@@ -2412,3 +2413,376 @@ def test_lock_and_rollback_refuse_explicit_selectors_when_cxas_env_active(
     fake_apps.assert_not_called()
     fake_versions.assert_not_called()
     fake_deps.assert_not_called()
+
+
+def test_push_with_lock_create_version_strips_ephemeral_lock_and_preserves_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CreateAppVersion sees zero ephemeral cxas.lock / cxas.last_push across repeated pushes."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir = _make_app_dir(tmp_path)
+
+    state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.team": json.dumps("payments")},
+        "etag": "e1",
+    }
+    fake_apps = _make_stateful_apps(state)
+    meta_snapshots_at_version: list[dict[str, str]] = []
+    locked_at_version: list[bool] = []
+    created_versions: list[SimpleNamespace] = []
+
+    def _import_applies_zip(**kwargs: Any) -> mock.MagicMock:
+        with zipfile.ZipFile(io.BytesIO(kwargs["app_content"])) as zf:
+            staged = json.loads(zf.read("agent/app.json").decode("utf-8"))
+        state["metadata"] = dict(staged.get("metadata") or {})
+        lro = mock.MagicMock()
+        lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
+        return lro
+
+    fake_apps.import_app.side_effect = _import_applies_zip
+
+    def _create_version(
+        display_name: str, description: str | None = None
+    ) -> SimpleNamespace:
+        del description
+        snap_meta = dict(state["metadata"])
+        meta_snapshots_at_version.append(snap_meta)
+        locked_at_version.append(bool(state["locked"]))
+        # Simulate CES CreateAppVersion deduplicating when App.metadata & draft match.
+        if (
+            len(meta_snapshots_at_version) >= 2
+            and meta_snapshots_at_version[-1] == meta_snapshots_at_version[-2]
+        ):
+            return created_versions[-1]
+        ver = SimpleNamespace(
+            name=f"{APP_NAME}/versions/{len(created_versions) + 1}",
+            display_name=display_name,
+        )
+        created_versions.append(ver)
+        return ver
+
+    fake_versions = mock.MagicMock()
+    fake_versions.list_versions.side_effect = lambda: list(created_versions)
+    fake_versions.create_version.side_effect = _create_version
+
+    fake_changelogs = mock.MagicMock()
+    fake_changelogs.list_changelogs.return_value = []
+
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch("cxas_scrapi.cli.app.Versions", return_value=fake_versions),
+        mock.patch(
+            "cxas_scrapi.collab.drift._get_changelogs_client",
+            return_value=fake_changelogs,
+        ),
+    ):
+        # Push 1: creates v1.0.0 with NO ephemeral cxas.lock and NO cxas.last_push in snapshot.
+        cli_app.app_push(
+            _push_args(
+                app_dir,
+                with_lock=True,
+                create_version=True,
+                version_name="v1.0.0",
+                fail_if_version_exists=True,
+                on_console_diff="fail",
+            )
+        )
+        assert locked_at_version == [False]
+        assert meta_snapshots_at_version[0] == {
+            "cxas.team": json.dumps("payments")
+        }
+        assert state["locked"] is True
+        assert "cxas.lock" not in state["metadata"]
+        assert "cxas.last_push" in state["metadata"]
+
+        # Push 2 (unchanged content): identical App.metadata at create_version triggers CES dedup!
+        with pytest.raises(SystemExit) as excinfo:
+            cli_app.app_push(
+                _push_args(
+                    app_dir,
+                    with_lock=True,
+                    create_version=True,
+                    version_name="v1.0.1",
+                    fail_if_version_exists=True,
+                    on_console_diff="fail",
+                )
+            )
+        assert excinfo.value.code == 1
+        assert "deduplicated" in capsys.readouterr().err
+        assert meta_snapshots_at_version[1] == meta_snapshots_at_version[0]
+        assert state["locked"] is True
+        assert "cxas.lock" not in state["metadata"]
+        assert "cxas.last_push" in state["metadata"]
+
+        # Push 3 (unlocked unchanged content): identical App.metadata triggers CES dedup too!
+        state["locked"] = False
+        with pytest.raises(SystemExit) as excinfo:
+            cli_app.app_push(
+                _push_args(
+                    app_dir,
+                    with_lock=False,
+                    create_version=True,
+                    version_name="v1.0.2",
+                    fail_if_version_exists=True,
+                    on_console_diff="fail",
+                )
+            )
+        assert excinfo.value.code == 1
+        assert "deduplicated" in capsys.readouterr().err
+        assert meta_snapshots_at_version[2] == meta_snapshots_at_version[0]
+        assert "cxas.last_push" in state["metadata"]
+
+
+def test_first_push_404_configured_app_id_succeeds_with_on_console_diff_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Brand-new 404 configured app_id succeeds under documented release flags with --on-console-diff=fail."""
+    from google.api_core import exceptions as gexc  # noqa: PLC0415
+
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    app_dir = _make_app_dir(tmp_path)
+    _write_env(
+        tmp_path,
+        "prod",
+        {
+            "protected": True,
+            "locked": True,
+            "gcp": {"project_id": "test-proj", "location": "us"},
+            "app_id": "brand-new-prod",
+            "app_dir": str(app_dir.relative_to(tmp_path)),
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+
+    brand_new_name = "projects/test-proj/locations/us/apps/brand-new-prod"
+    created = False
+    state: dict[str, Any] = {"locked": False, "metadata": {}, "etag": "e1"}
+
+    fake_apps = mock.MagicMock()
+
+    def _get_app(_name: str) -> types.App:
+        if not created:
+            raise gexc.NotFound("404 app not created yet")
+        return types.App(
+            name=brand_new_name,
+            locked=bool(state["locked"]),
+            metadata=dict(state["metadata"]),
+            etag=str(state["etag"]),
+        )
+
+    def _update_app(request: types.UpdateAppRequest) -> types.App:
+        paths = set(request.update_mask.paths)
+        if "metadata" in paths:
+            state["metadata"] = dict(request.app.metadata)
+        if "locked" in paths:
+            state["locked"] = bool(request.app.locked)
+        state["etag"] = f"e{int(str(state['etag'])[1:]) + 1}"
+        return _get_app(brand_new_name)
+
+    def _import_app(**_kwargs: Any) -> mock.MagicMock:
+        nonlocal created
+        created = True
+        lro = mock.MagicMock()
+        lro.result.return_value = SimpleNamespace(
+            name=brand_new_name, warnings=[]
+        )
+        return lro
+
+    fake_apps.get_app.side_effect = _get_app
+    fake_apps.client.update_app.side_effect = _update_app
+    fake_apps.import_app.side_effect = _import_app
+
+    fake_versions = mock.MagicMock()
+    fake_versions.list_versions.side_effect = gexc.NotFound("404 no app yet")
+    fake_versions.create_version.return_value = SimpleNamespace(
+        name=f"{brand_new_name}/versions/1", display_name="v1.0.0"
+    )
+
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    args = get_parser().parse_args(
+        [
+            "push",
+            "--env",
+            "prod",
+            "--allow-protected",
+            "--with-lock",
+            "--create-version",
+            "--version-name",
+            "v1.0.0",
+            "--fail-if-version-exists",
+            "--on-console-diff",
+            "fail",
+        ]
+    )
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch("cxas_scrapi.cli.app.Versions", return_value=fake_versions),
+        mock.patch(
+            "cxas_scrapi.cli.app.changes_since_creation"
+        ) as mock_since_creation,
+        mock.patch("cxas_scrapi.cli.app.record_last_push") as mock_rec,
+    ):
+        args.func(args)
+
+    mock_since_creation.assert_not_called()
+    fake_apps.import_app.assert_called_once()
+    fake_versions.create_version.assert_called_once()
+    mock_rec.assert_called_once()
+    assert state["locked"] is True
+
+
+def test_lock_and_rollback_resolve_partial_app_id_envs_via_gecx_config_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Partial app_id-only envs work in app-lock/unlock/lock-status and rollback via gecx-config.json or CLI flags."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    _write_env(tmp_path, "partial", {"app_id": "partial-app"})
+    _write_env(
+        tmp_path,
+        "fullnodep",
+        {
+            "gcp": {"project_id": "full-proj", "location": "us"},
+            "app_id": "full-app",
+        },
+    )
+    (tmp_path / "gecx-config.json").write_text(
+        json.dumps(
+            {
+                "gcp_project_id": "cfg-proj",
+                "location": "eu",
+                "deployment_id": "live-from-gecx",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    parser = get_parser()
+
+    # 1. Partial env + gecx-config.json -> app-lock-status resolves full resource name.
+    cfg_app = "projects/cfg-proj/locations/eu/apps/partial-app"
+    fake_apps = _make_stateful_apps(
+        {"locked": False, "metadata": {}, "etag": "e1"}
+    )
+    with mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps):
+        args = parser.parse_args(
+            ["app-lock-status", "--env", "partial", "--json"]
+        )
+        args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["app_name"] == cfg_app
+
+    # 2. Partial env + explicit CLI --project-id/--location -> app-lock & app-unlock resolve.
+    cli_app_name = "projects/cli-proj/locations/us/apps/partial-app"
+    lock_state: dict[str, Any] = {"locked": False, "metadata": {}, "etag": "e1"}
+    fake_cli_apps = _make_stateful_apps(lock_state)
+    with mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_cli_apps):
+        args_lock = parser.parse_args(
+            [
+                "app-lock",
+                "--env",
+                "partial",
+                "--project-id",
+                "cli-proj",
+                "--location",
+                "us",
+            ]
+        )
+        args_lock.func(args_lock)
+        assert lock_state["locked"] is True
+        assert cli_app_name in capsys.readouterr().out
+
+        args_unlock = parser.parse_args(
+            [
+                "app-unlock",
+                "--env",
+                "partial",
+                "--project-id",
+                "cli-proj",
+                "--location",
+                "us",
+            ]
+        )
+        args_unlock.func(args_unlock)
+        assert lock_state["locked"] is False
+        assert cli_app_name in capsys.readouterr().out
+
+    # 3. Partial env + CLI --project-id/--location -> rollback resolves app & inherits deployment from gecx-config.json.
+    fake_versions = mock.MagicMock()
+    fake_versions.resolve_version_name.return_value = (
+        f"{cli_app_name}/versions/1"
+    )
+    fake_deps = mock.MagicMock()
+    fake_deps.get_deployment.return_value = SimpleNamespace(
+        name=f"{cli_app_name}/deployments/live-from-gecx",
+        app_version=f"{cli_app_name}/versions/2",
+    )
+    fake_deps.list_deployments.return_value = []
+    with (
+        mock.patch(
+            "cxas_scrapi.core.versions.Versions", return_value=fake_versions
+        ) as mock_ver_cls,
+        mock.patch(
+            "cxas_scrapi.core.deployments.Deployments", return_value=fake_deps
+        ) as mock_dep_cls,
+    ):
+        args_rb = parser.parse_args(
+            [
+                "rollback",
+                "--env",
+                "partial",
+                "--project-id",
+                "cli-proj",
+                "--location",
+                "us",
+                "--version",
+                "v1",
+            ]
+        )
+        args_rb.func(args_rb)
+    mock_ver_cls.assert_called_once_with(app_name=cli_app_name)
+    mock_dep_cls.assert_called_once_with(app_name=cli_app_name)
+    fake_deps.update_deployment.assert_called_once_with(
+        deployment_id="live-from-gecx",
+        app_version=f"{cli_app_name}/versions/1",
+    )
+
+    # 4. Full env without deployment_id inherits deployment_id from gecx-config.json.
+    full_app_name = "projects/full-proj/locations/us/apps/full-app"
+    fake_versions2 = mock.MagicMock()
+    fake_versions2.resolve_version_name.return_value = (
+        f"{full_app_name}/versions/1"
+    )
+    fake_deps2 = mock.MagicMock()
+    fake_deps2.get_deployment.return_value = SimpleNamespace(
+        name=f"{full_app_name}/deployments/live-from-gecx",
+        app_version=f"{full_app_name}/versions/2",
+    )
+    fake_deps2.list_deployments.return_value = []
+    with (
+        mock.patch(
+            "cxas_scrapi.core.versions.Versions", return_value=fake_versions2
+        ),
+        mock.patch(
+            "cxas_scrapi.core.deployments.Deployments", return_value=fake_deps2
+        ),
+    ):
+        args_rb2 = parser.parse_args(
+            ["rollback", "--env", "fullnodep", "--version", "v1"]
+        )
+        args_rb2.func(args_rb2)
+    fake_deps2.update_deployment.assert_called_once_with(
+        deployment_id="live-from-gecx",
+        app_version=f"{full_app_name}/versions/1",
+    )

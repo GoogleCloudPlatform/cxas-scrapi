@@ -29,8 +29,8 @@ from cxas_scrapi.utils.envs import (
     EnvError,
     guard_env_var_conflict,
     guard_protected_mutation,
-    load_env,
     print_env_warnings,
+    resolve_runtime_config,
 )
 
 if TYPE_CHECKING:
@@ -54,8 +54,17 @@ def _resolve_lock_env(
     explicit_project_id = getattr(args, "project_id", None)
     explicit_location = getattr(args, "location", None)
     env = None
+    runtime = None
     try:
-        env = load_env(getattr(args, "env", None))
+        runtime = resolve_runtime_config(
+            getattr(args, "env", None),
+            cli_overrides={
+                "project_id": explicit_project_id,
+                "location": explicit_location,
+                "app_name": explicit_app_name,
+            },
+        )
+        env = runtime.env
         guard_env_var_conflict(
             env,
             explicit_selectors={
@@ -76,18 +85,18 @@ def _resolve_lock_env(
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if env is not None:
-        print_env_warnings(env.warnings)
+    if env is not None and runtime is not None:
+        print_env_warnings(runtime.warnings)
         if not quiet_banner and command is None:
             print(env.format_banner())
-        if not getattr(args, "project_id", None) and env.gcp.project_id:
-            args.project_id = env.gcp.project_id
-        if not getattr(args, "location", None) and env.gcp.location:
-            args.location = env.gcp.location
+        if not getattr(args, "project_id", None) and runtime.project_id:
+            args.project_id = runtime.project_id
+        if not getattr(args, "location", None) and runtime.location:
+            args.location = runtime.location
 
-    identifier = getattr(args, "app", None) or getattr(args, "app_name", None)
-    if not identifier and env is not None:
-        identifier = env.app_resource_name or env.display_name
+    identifier = explicit_app or explicit_app_name
+    if not identifier and env is not None and runtime is not None:
+        identifier = runtime.app_name or runtime.display_name
     if not identifier:
         print(
             "Error: No app specified. Pass an app identifier, --app-name, "
@@ -216,8 +225,18 @@ def cmd_rollback(args: argparse.Namespace) -> None:
     explicit_location = getattr(args, "location", None)
     explicit_deployment = getattr(args, "deployment", None)
     env = None
+    runtime = None
     try:
-        env = load_env(getattr(args, "env", None))
+        runtime = resolve_runtime_config(
+            getattr(args, "env", None),
+            cli_overrides={
+                "project_id": explicit_project_id,
+                "location": explicit_location,
+                "app_name": explicit_app_name,
+                "deployment_id": explicit_deployment,
+            },
+        )
+        env = runtime.env
         guard_env_var_conflict(
             env,
             explicit_selectors={
@@ -236,16 +255,16 @@ def cmd_rollback(args: argparse.Namespace) -> None:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if env is not None:
-        print_env_warnings(env.warnings)
-        if not getattr(args, "project_id", None) and env.gcp.project_id:
-            args.project_id = env.gcp.project_id
-        if not getattr(args, "location", None) and env.gcp.location:
-            args.location = env.gcp.location
+    if env is not None and runtime is not None:
+        print_env_warnings(runtime.warnings)
+        if not getattr(args, "project_id", None) and runtime.project_id:
+            args.project_id = runtime.project_id
+        if not getattr(args, "location", None) and runtime.location:
+            args.location = runtime.location
 
-    app_identifier = getattr(args, "app_name", None)
-    if not app_identifier and env is not None:
-        app_identifier = env.app_resource_name or env.display_name
+    app_identifier = explicit_app_name
+    if not app_identifier and env is not None and runtime is not None:
+        app_identifier = runtime.app_name or runtime.display_name
     if not app_identifier:
         print(
             "Error: --app-name is required (or configure 'gcp'/'app_id' in "
@@ -259,9 +278,9 @@ def cmd_rollback(args: argparse.Namespace) -> None:
     else:
         _, app_name, _ = _resolve_app_args(app_identifier, args)
 
-    deployment_id = getattr(args, "deployment", None)
-    if not deployment_id and env is not None:
-        deployment_id = env.deployment_id
+    deployment_id = explicit_deployment
+    if not deployment_id and env is not None and runtime is not None:
+        deployment_id = runtime.deployment_id
     if not deployment_id:
         print(
             "Error: --deployment is required (or set 'deployment_id' in your "

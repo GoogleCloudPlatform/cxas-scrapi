@@ -37,6 +37,7 @@ never fail the test run itself.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import datetime
 import functools
@@ -54,6 +55,9 @@ DRAFT_LABEL = "draft (unfrozen)"
 LOCAL_LABEL = "local files"
 SNAPSHOT_DEPLOYMENT_PREFIX = "cxas-test-snapshot"
 SNAPSHOT_VERSION_PREFIX = "test-snapshot"
+# Ephemeral CI snapshot deployments older than this are treated as orphaned
+# (from crashed/killed jobs) and pruned automatically on subsequent runs.
+DEFAULT_STALE_CI_DEPLOYMENT_AGE = datetime.timedelta(hours=6)
 # Draft edits take ~1-3+ min to reach serving, so an edit made shortly
 # *before* a session-based draft run can still leak into its sessions.
 DRAFT_PROPAGATION_LAG = datetime.timedelta(minutes=3)
@@ -101,7 +105,15 @@ UNPINNED_CHANGED_WARNING = (
 RUN_CONTEXT_FILENAME = "run_context.json"
 # Context started by a CLI wrapper, shared with nested `run_all_evals` calls.
 _ACTIVE_CONTEXT: dict[str, Any] = {}
+# Per-call stack used by `cleanup_ephemeral_snapshots` to guarantee cleanup on
+# abnormal exit without re-indenting long orchestration functions.
+_EPHEMERAL_CLEANUP_STACK: contextvars.ContextVar[list[RunContext] | None] = (
+    contextvars.ContextVar("_EPHEMERAL_CLEANUP_STACK", default=None)
+)
 _MAX_ID_LEN = 63
+# CES Deployment resource IDs enforce `[a-zA-Z0-9][a-zA-Z0-9-_]{4,35}` (max 36).
+_MAX_DEPLOYMENT_ID_LEN = 36
+_CI_RUN_HASH_LEN = 6
 
 # Categories of `run_all_evals` results and which app state they exercise.
 # Sessions-based categories honour deployment_id / app_version; tool tests
@@ -183,12 +195,17 @@ def snapshot_deployment_id(
     run_suffix = ""
     if effective_run_id:
         run_hash = hashlib.sha256(effective_run_id.encode("utf-8")).hexdigest()[
-            :8
+            :_CI_RUN_HASH_LEN
         ]
         run_suffix = f"-r{run_hash}"
-    room = _MAX_ID_LEN - len(SNAPSHOT_DEPLOYMENT_PREFIX) - 1 - len(run_suffix)
+    room = (
+        _MAX_DEPLOYMENT_ID_LEN
+        - len(SNAPSHOT_DEPLOYMENT_PREFIX)
+        - 1
+        - len(run_suffix)
+    )
     return (
-        f"{SNAPSHOT_DEPLOYMENT_PREFIX}-{_slug(user, max(8, room))}{run_suffix}"
+        f"{SNAPSHOT_DEPLOYMENT_PREFIX}-{_slug(user, max(1, room))}{run_suffix}"
     )
 
 
@@ -249,10 +266,85 @@ class SnapshotInfo:
     deployment_name: str
     user: str
     created_deployment: bool = False
+    # True when a per-run CI deployment was created/updated and should be
+    # deleted automatically when the run finishes.
+    ephemeral_deployment: bool = False
     # The platform dedups create_version when the draft is unchanged and
     # returns the existing latest version (our name/label are then ignored).
     reused_version: bool = False
     pruned_versions: list[str] = dataclasses.field(default_factory=list)
+    pruned_deployments: list[str] = dataclasses.field(default_factory=list)
+
+
+def _ci_deployment_pattern(user: str) -> re.Pattern[str]:
+    """Regex matching per-run ephemeral CI snapshot deployment IDs."""
+    ci_run_suffix_len = 2 + _CI_RUN_HASH_LEN  # "-r" + 6 lowercase hex chars
+    room = (
+        _MAX_DEPLOYMENT_ID_LEN
+        - len(SNAPSHOT_DEPLOYMENT_PREFIX)
+        - 1
+        - ci_run_suffix_len
+    )
+    prefix = f"{SNAPSHOT_DEPLOYMENT_PREFIX}-{_slug(user, max(1, room))}"
+    return re.compile(rf"^{re.escape(prefix)}-r[0-9a-f]{{{_CI_RUN_HASH_LEN}}}$")
+
+
+def _deployment_timestamp(deployment: Any) -> datetime.datetime | None:
+    """Extract UTC ``update_time`` or ``create_time`` from a Deployment."""
+    for attr in ("update_time", "create_time"):
+        ts = getattr(deployment, attr, None)
+        if ts is None:
+            continue
+        if isinstance(ts, datetime.datetime):
+            dt = ts
+        elif hasattr(ts, "ToDatetime"):
+            dt = ts.ToDatetime()
+        else:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        if dt.year <= 1970:
+            continue
+        return dt.astimezone(datetime.timezone.utc)
+    return None
+
+
+def prune_stale_ci_deployments(
+    deployments: Any,
+    user: str,
+    *,
+    stale_after: datetime.timedelta = DEFAULT_STALE_CI_DEPLOYMENT_AGE,
+    protect: set[str] | None = None,
+    now: datetime.datetime | None = None,
+) -> list[str]:
+    """Delete orphaned per-run CI deployments older than ``stale_after``.
+
+    Only deployments matching ``cxas-test-snapshot-<user>-r<6hex>`` are
+    considered (the steady-state per-user deployment is never touched).
+    Fresh deployments (or those without timestamps when ``stale_after > 0``)
+    are skipped so concurrent sibling CI jobs are never disturbed.
+    """
+    protect = protect or set()
+    pattern = _ci_deployment_pattern(user)
+    ref_now = now or _utcnow()
+    deleted: list[str] = []
+    for dep in deployments.list_deployments():
+        dep_name = getattr(dep, "name", None) or ""
+        dep_id = _resource_id(dep_name) or ""
+        if not pattern.match(dep_id):
+            continue
+        if dep_id in protect or dep_name in protect:
+            continue
+        if stale_after > datetime.timedelta(0):
+            ts = _deployment_timestamp(dep)
+            if ts is None or (ref_now - ts) < stale_after:
+                continue
+        try:
+            deployments.delete_deployment(dep_id)
+            deleted.append(dep_name or dep_id)
+        except Exception:  # noqa: BLE001, PERF203
+            continue
+    return deleted
 
 
 def freeze_snapshot_info(
@@ -263,8 +355,12 @@ def freeze_snapshot_info(
     deployments: Any = None,
     keep: int | None = 10,
     run_id: str | None = None,
+    create_deployment: bool = True,
+    stale_ci_deployment_age: datetime.timedelta = (
+        DEFAULT_STALE_CI_DEPLOYMENT_AGE
+    ),
 ) -> SnapshotInfo:
-    """Creates an app version + points the user's snapshot deployment at it.
+    """Creates an app version and optionally points a snapshot deployment at it.
 
     Args:
         app_name: Full app resource name.
@@ -276,6 +372,11 @@ def freeze_snapshot_info(
             newest ``keep`` (never the deployed one). ``None`` disables.
         run_id: Optional run identifier for deployment isolation (auto-detected
             in CI when unset).
+        create_deployment: When False, creates only the frozen app version
+            (used by version-pinned commands like ``cxas run --snapshot`` that
+            do not execute sessions via a deployment).
+        stale_ci_deployment_age: Age threshold for pruning orphaned per-run CI
+            snapshot deployments left behind by crashed jobs.
     """
     if keep is not None and keep < 0:
         raise ValueError(f"keep must be non-negative (got {keep}).")
@@ -284,21 +385,39 @@ def freeze_snapshot_info(
         from cxas_scrapi.core.versions import Versions  # noqa: PLC0415
 
         versions = Versions(app_name=app_name)
-    if deployments is None:
+    if create_deployment and deployments is None:
         from cxas_scrapi.core.deployments import Deployments  # noqa: PLC0415
 
         deployments = Deployments(app_name=app_name)
 
-    deployment_id = snapshot_deployment_id(user, run_id=run_id)
+    effective_run_id = run_id if run_id is not None else _ci_run_id()
+    ephemeral_deployment = bool(create_deployment and effective_run_id)
+    deployment_id = (
+        snapshot_deployment_id(user, run_id=run_id) if create_deployment else ""
+    )
     created = False
+    exists = False
     existing_dep = None
-    try:
-        existing_dep = deployments.get_deployment(deployment_id)
-        exists = True
-    except Exception as e:  # noqa: BLE001
-        if not _is_not_found(e):
-            raise
-        exists = False
+    if create_deployment:
+        try:
+            existing_dep = deployments.get_deployment(deployment_id)
+            exists = True
+        except Exception as e:  # noqa: BLE001
+            if not _is_not_found(e):
+                raise
+            exists = False
+
+    # Pre-prune orphaned CI deployments FIRST so versions they pinned can be
+    # freed by the version pruner before create_version runs.
+    pruned_deps: list[str] = []
+    if keep is not None and deployments is not None:
+        with contextlib.suppress(Exception):
+            pruned_deps = prune_stale_ci_deployments(
+                deployments,
+                user=user,
+                stale_after=stale_ci_deployment_age,
+                protect={deployment_id} if deployment_id else set(),
+            )
 
     # Pre-prune older snapshot versions BEFORE create_version so apps near
     # CES's 200-version cap free a slot ahead of creating the new snapshot.
@@ -340,17 +459,23 @@ def freeze_snapshot_info(
     version_name = version.name
     version_id = _resource_id(version_name) or ""
 
-    if exists:
-        deployment = deployments.update_deployment(
-            deployment_id=deployment_id, app_version=version_name
+    deployment_name = ""
+    if create_deployment:
+        if exists:
+            deployment = deployments.update_deployment(
+                deployment_id=deployment_id, app_version=version_name
+            )
+        else:
+            deployment = deployments.create_deployment(
+                deployment_id=deployment_id,
+                display_name=deployment_id,
+                app_version=version_name,
+            )
+            created = True
+        deployment_name = (
+            getattr(deployment, "name", "")
+            or f"{app_name}/deployments/{deployment_id}"
         )
-    else:
-        deployment = deployments.create_deployment(
-            deployment_id=deployment_id,
-            display_name=deployment_id,
-            app_version=version_name,
-        )
-        created = True
 
     info = SnapshotInfo(
         app_name=app_name,
@@ -359,13 +484,14 @@ def freeze_snapshot_info(
         version_display_name=getattr(version, "display_name", "")
         or display_name,
         deployment_id=deployment_id,
-        deployment_name=getattr(deployment, "name", "")
-        or f"{app_name}/deployments/{deployment_id}",
+        deployment_name=deployment_name,
         user=user,
         created_deployment=created,
+        ephemeral_deployment=ephemeral_deployment,
         reused_version=bool(getattr(version, "display_name", ""))
         and version.display_name != display_name,
         pruned_versions=list(pruned_before),
+        pruned_deployments=list(pruned_deps),
     )
     if keep is not None:
         with contextlib.suppress(Exception):
@@ -705,6 +831,42 @@ class RunContext:
     category_started: dict[str, str] = dataclasses.field(default_factory=dict)
     frozen_at: str | None = None
     _changelogs: Any = dataclasses.field(default=None, repr=False)
+    _deployments: Any = dataclasses.field(default=None, repr=False)
+    _ephemeral_deployment_cleaned: bool = dataclasses.field(
+        default=False, repr=False
+    )
+
+    def cleanup_ephemeral_deployment(self) -> bool:
+        """Delete a per-run ephemeral CI snapshot deployment (idempotent)."""
+        if self._ephemeral_deployment_cleaned:
+            return False
+        snap = self.snapshot
+        if (
+            snap is None
+            or not snap.ephemeral_deployment
+            or not snap.deployment_id
+            or not self.app_name
+        ):
+            return False
+        self._ephemeral_deployment_cleaned = True
+        try:
+            deployments = self._deployments
+            if deployments is None:
+                from cxas_scrapi.core.deployments import (  # noqa: PLC0415
+                    Deployments,
+                )
+
+                deployments = Deployments(app_name=self.app_name)
+            deployments.delete_deployment(snap.deployment_id)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if not _is_not_found(exc):
+                print(
+                    "Warning: could not delete ephemeral CI snapshot "
+                    f"deployment '{snap.deployment_id}': {exc}",
+                    file=sys.stderr,
+                )
+            return False
 
     def mark_ran(self, category: str) -> None:
         """Records that tests of ``category`` executed in this run.
@@ -830,7 +992,7 @@ class RunContext:
         return seqs, when
 
     def finish(self) -> dict[str, Any]:
-        """Closes the run: checks for mixed versions, returns the stamp.
+        """Closes the run: checks for mixed versions, cleans ephemeral CI deps.
 
         Only live-draft, session-based categories get the mixed-versions
         warning, with the detection window widened by
@@ -839,46 +1001,51 @@ class RunContext:
         an informational note instead.
         """
         self.finished_at = _utcnow().isoformat()
-        if not self.is_draft:
-            self._check_unpinned()
+        try:
+            if not self.is_draft:
+                self._check_unpinned()
+                return self.stamp()
+            if not self.app_name:
+                return self.stamp()
+            started = _parse_iso(self.started_at)
+            since_time = (
+                started - DRAFT_PROPAGATION_LAG if started is not None else None
+            )
+            entries = list_config_changes(
+                self.app_name,
+                self._changelogs,
+                since_seq=self.changelog_seq_start,
+                since_time=since_time,
+            )
+            if entries is None:
+                return self.stamp()
+            self.changelog_seq_end = max(
+                (int(e.sequence_number) for e in entries),
+                default=self.changelog_seq_start or 0,
+            )
+            live = self.live_draft_categories
+            if live:
+                changes = self._recent_changes(entries)
+                if changes:
+                    seqs, when = self._describe(changes)
+                    self.warning = MIXED_VERSIONS_WARNING.format(
+                        lag_min=int(
+                            DRAFT_PROPAGATION_LAG.total_seconds() // 60
+                        ),
+                        seqs=seqs,
+                        when=when,
+                        categories=", ".join(live),
+                    )
+                return self.stamp()
+            start, end = self.changelog_seq_start, self.changelog_seq_end
+            platform_only = not self.categories_run or any(
+                c in self.categories_run for c in _PLATFORM_CATEGORIES
+            )
+            if platform_only and start is not None and end != start:
+                self.info = GOLDENS_PINNED_INFO.format(start=start, end=end)
             return self.stamp()
-        if not self.app_name:
-            return self.stamp()
-        started = _parse_iso(self.started_at)
-        since_time = (
-            started - DRAFT_PROPAGATION_LAG if started is not None else None
-        )
-        entries = list_config_changes(
-            self.app_name,
-            self._changelogs,
-            since_seq=self.changelog_seq_start,
-            since_time=since_time,
-        )
-        if entries is None:
-            return self.stamp()
-        self.changelog_seq_end = max(
-            (int(e.sequence_number) for e in entries),
-            default=self.changelog_seq_start or 0,
-        )
-        live = self.live_draft_categories
-        if live:
-            changes = self._recent_changes(entries)
-            if changes:
-                seqs, when = self._describe(changes)
-                self.warning = MIXED_VERSIONS_WARNING.format(
-                    lag_min=int(DRAFT_PROPAGATION_LAG.total_seconds() // 60),
-                    seqs=seqs,
-                    when=when,
-                    categories=", ".join(live),
-                )
-            return self.stamp()
-        start, end = self.changelog_seq_start, self.changelog_seq_end
-        platform_only = not self.categories_run or any(
-            c in self.categories_run for c in _PLATFORM_CATEGORIES
-        )
-        if platform_only and start is not None and end != start:
-            self.info = GOLDENS_PINNED_INFO.format(start=start, end=end)
-        return self.stamp()
+        finally:
+            self.cleanup_ephemeral_deployment()
 
     def _check_unpinned(self) -> None:
         """Draft-change check for categories a snapshot can't pin (tools).
@@ -981,21 +1148,33 @@ def begin_run(
         ctx.frozen_at = _utcnow().isoformat()
         info = freeze_snapshot_info(app_name, label=label, **freeze_kwargs)
         ctx.snapshot = info
+        ctx._deployments = freeze_kwargs.get("deployments")
         ctx.frozen = True
         ctx.app_version = info.version_name
         ctx.app_version_display_name = info.version_display_name
-        ctx.deployment_id = info.deployment_id
-        verb = "Created" if info.created_deployment else "Updated"
+        if info.deployment_id:
+            ctx.deployment_id = info.deployment_id
+        if info.ephemeral_deployment:
+            stack = _EPHEMERAL_CLEANUP_STACK.get()
+            if stack is not None:
+                stack.append(ctx)
         what = (
             "Draft unchanged since version"
             if info.reused_version
             else "Froze app as version"
         )
         reuse = "; reusing it" if info.reused_version else ""
-        printer(
-            f"{what} {info.version_display_name} ({info.version_id}){reuse}; "
-            f"{verb} deployment {info.deployment_id}."
-        )
+        if info.deployment_id:
+            verb = "Created" if info.created_deployment else "Updated"
+            printer(
+                f"{what} {info.version_display_name} ({info.version_id})"
+                f"{reuse}; {verb} deployment {info.deployment_id}."
+            )
+        else:
+            printer(
+                f"{what} {info.version_display_name} ({info.version_id})"
+                f"{reuse}."
+            )
         ctx.snapshot_label = label or None
         if label and info.reused_version:
             printer(
@@ -1129,6 +1308,25 @@ def _runs_session_tests(args: Any) -> bool:
     return bool(cats & {"sims", "shadows", "tools", "all"})
 
 
+def cleanup_ephemeral_snapshots(
+    fn: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Delete ephemeral CI snapshot deployments created in ``fn`` on exit."""
+
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        bucket: list[RunContext] = []
+        token = _EPHEMERAL_CLEANUP_STACK.set(bucket)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _EPHEMERAL_CLEANUP_STACK.reset(token)
+            for ctx in bucket:
+                ctx.cleanup_ephemeral_deployment()
+
+    return _wrapped
+
+
 def with_snapshot_support(
     handler: Callable[[Any], Any],
 ) -> Callable[[Any], Any]:
@@ -1157,7 +1355,7 @@ def with_snapshot_support(
             deployment_id=getattr(args, "deployment_id", None),
             hint=_runs_session_tests(args),
         )
-        if ctx.frozen and hasattr(args, "deployment_id"):
+        if ctx.frozen and ctx.deployment_id and hasattr(args, "deployment_id"):
             args.deployment_id = ctx.deployment_id
         _ACTIVE_CONTEXT["ctx"] = ctx
         try:
@@ -1167,22 +1365,26 @@ def with_snapshot_support(
             _ACTIVE_CONTEXT.pop("ctx", None)
             with contextlib.suppress(Exception):
                 report_finish(ctx)
+            ctx.cleanup_ephemeral_deployment()
 
     return _wrapped
 
 
 __all__ = [
+    "DEFAULT_STALE_CI_DEPLOYMENT_AGE",
     "DRAFT_LABEL",
     "RunContext",
     "SnapshotInfo",
     "add_snapshot_args",
     "begin_run",
+    "cleanup_ephemeral_snapshots",
     "foreign_lock_notice",
     "freeze_snapshot",
     "freeze_snapshot_info",
     "latest_changelog_seq",
     "pinned_app_version",
     "prune_snapshot_versions",
+    "prune_stale_ci_deployments",
     "report_finish",
     "snapshot_deployment_id",
     "snapshot_version_display_name",
