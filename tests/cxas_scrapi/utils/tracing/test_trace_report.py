@@ -331,6 +331,104 @@ def test_normalize_with_spans_and_metrics() -> None:
     assert tool["tool_response"] == {"r": 1}
 
 
+def _llm_turn(*token_attrs: dict[str, typing.Any]) -> dict[str, typing.Any]:
+    """Builds a turn whose root span holds one LLM span per attribute dict."""
+    return {
+        "messages": [],
+        "root_span": {
+            "name": "Turn",
+            "child_spans": [
+                {"name": "LLM", "attributes": attrs, "child_spans": []}
+                for attrs in token_attrs
+            ],
+        },
+    }
+
+
+def test_cached_tokens_present() -> None:
+    turn = _llm_turn(
+        {
+            "input token count": 100,
+            "output token count": 25,
+            "thought token count": 5,
+            "cached token count": 60,
+        }
+    )
+    n = tr.normalize({"name": "p/c1", "turns": [turn]})
+    tm = n["turn_metrics"][0]
+    assert tm["spans"][0]["tokens"]["cached"] == 60
+    assert tm["tokens"] == {
+        "input": 100,
+        "output": 25,
+        "thought": 5,
+        "cached": 60,
+        "total": 130,
+    }
+    assert n["totals"]["tokens"]["cached"] == 60
+    assert n["totals"]["tokens"]["total"] == 130
+
+
+def test_cached_tokens_zero() -> None:
+    turn = _llm_turn({"input token count": 40, "cached token count": 0})
+    n = tr.normalize({"name": "p/c1", "turns": [turn]})
+    tm = n["turn_metrics"][0]
+    assert tm["spans"][0]["tokens"]["cached"] == 0
+    assert tm["tokens"]["cached"] == 0
+    assert tm["tokens"]["total"] == 40
+
+
+def test_non_finite_cached_counts_contribute_zero() -> None:
+    turn = _llm_turn(
+        {"input token count": 20, "cached token count": float("inf")},
+        {"input token count": 10, "cached token count": float("nan")},
+    )
+    n = tr.normalize({"name": "p/c1", "turns": [turn]})
+    tm = n["turn_metrics"][0]
+    assert all(s["tokens"]["cached"] is None for s in tm["spans"])
+    assert tm["tokens"]["cached"] == 0
+    assert n["totals"]["tokens"]["cached"] == 0
+    assert n["totals"]["tokens"]["total"] == 30
+
+
+def test_cached_tokens_missing() -> None:
+    n = tr.normalize({"name": "p/c1", "turns": [SPAN_TURN]})
+    tm = n["turn_metrics"][0]
+    assert tm["spans"][1]["tokens"]["cached"] is None
+    assert tm["tokens"]["cached"] == 0
+    assert tm["tokens"]["total"] == 125
+    assert n["totals"]["tokens"]["cached"] == 0
+    # Non-LLM spans still carry no token dict.
+    assert tm["spans"][0]["tokens"] is None
+
+
+def test_cached_tokens_mixed_across_turns() -> None:
+    turn0 = _llm_turn({"input token count": 80, "output token count": 10})
+    turn1 = _llm_turn(
+        {"input token count": 90, "cached token count": "64"},
+        {"input token count": 30, "cached token count": None},
+    )
+    turn2 = _llm_turn({"input token count": 70, "cached token count": 0})
+    n = tr.normalize({"name": "p/c1", "turns": [turn0, turn1, turn2]})
+    cached = [tm["tokens"]["cached"] for tm in n["turn_metrics"]]
+    assert cached == [0, 64, 0]
+    assert n["turn_metrics"][1]["tokens"]["input"] == 120
+    assert n["totals"]["tokens"]["input"] == 270
+    assert n["totals"]["tokens"]["cached"] == 64
+    assert n["totals"]["tokens"]["total"] == 280
+
+
+def test_conversation_totals_accepts_turns_without_cached_key() -> None:
+    legacy = [{"tokens": {"input": 5, "output": 1, "thought": 0, "total": 6}}]
+    totals = tr._conversation_totals(legacy)
+    assert totals["tokens"] == {
+        "input": 5,
+        "output": 1,
+        "thought": 0,
+        "cached": 0,
+        "total": 6,
+    }
+
+
 def test_to_text_includes_span_lines_and_variable_kinds() -> None:
     n = tr.normalize({"name": "p/c1", "turns": [SPAN_TURN]})
     out = tr.to_text(n)
