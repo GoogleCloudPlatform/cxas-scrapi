@@ -34,7 +34,7 @@ import subprocess
 import sys
 import uuid
 
-from config import load_config, get_project_path
+from config import add_target_arg, format_app_name, load_config, get_project_path
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/gate-check"
 
@@ -94,10 +94,21 @@ def gate1_pull_lint_push(config: typing.Any, app_name: typing.Any, skip_push: ty
 
     project_dir = config["_project_dir"]
     app_dir = os.path.join(project_dir, config.get("app_dir", "cxas_app/"))
-    project_id = config["gcp_project_id"]
-    location = config["location"]
+    parts = str(app_name).split("/")
+    project_id = config.get("gcp_project_id") or (
+        parts[1] if len(parts) >= 6 and parts[0] == "projects" else ""
+    )
+    location = config.get("location") or (
+        parts[3] if len(parts) >= 6 and parts[2] == "locations" else ""
+    )
 
-    env = {**os.environ, "GOOGLE_CLOUD_PROJECT": project_id}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "CXAS_TARGET"
+    }
+    if project_id:
+        env["GOOGLE_CLOUD_PROJECT"] = project_id
 
     # Resolve cxas binary
     cxas_bin = os.path.join(os.path.dirname(sys.executable), "cxas")
@@ -577,6 +588,7 @@ def main() -> typing.Any:
         default=None,
         help="Save JSON result to a specific path (default: <project>/eval-reports/gate-check-<timestamp>.json)",
     )
+    add_target_arg(parser)
     args = parser.parse_args()
 
     try:
@@ -588,10 +600,7 @@ def main() -> typing.Any:
         sys.exit(1)
 
     config = load_config()
-    project_id = config["gcp_project_id"]
-    location = config["location"]
-    app_id = config["deployed_app_id"]
-    app_name = f"projects/{project_id}/locations/{location}/apps/{app_id}"
+    app_name = format_app_name(config)
 
     print(f"\nGate-check for: {app_name}")
 

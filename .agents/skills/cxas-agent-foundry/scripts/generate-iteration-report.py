@@ -33,7 +33,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(__file__))
-from config import load_config, load_app_name, get_project_path
+from config import add_target_arg, load_config, load_app_name, get_project_path
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/generate-iteration-report"
 
@@ -1466,13 +1466,16 @@ def main() -> typing.Any:
     parser = argparse.ArgumentParser(
         description="Snapshot agent state and generate iteration reports"
     )
+    add_target_arg(parser)
     subparsers = parser.add_subparsers(dest="command")
 
     # snapshot
-    subparsers.add_parser("snapshot", help="Save current app state as a new iteration snapshot")
+    snapshot_parser = subparsers.add_parser("snapshot", help="Save current app state as a new iteration snapshot")
+    add_target_arg(snapshot_parser, suppress_default=True)
 
     # report
     report_parser = subparsers.add_parser("report", help="Generate an iteration report")
+    add_target_arg(report_parser, suppress_default=True)
     report_parser.add_argument(
         "--iteration", type=int, default=None,
         help="Regenerate report for a specific iteration number"

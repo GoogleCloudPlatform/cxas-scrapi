@@ -22,7 +22,12 @@ import sys
 import time
 from datetime import datetime
 
-from config import load_config as _load_shared_config, get_project_path
+from config import (
+    add_target_arg,
+    format_app_name,
+    get_project_path,
+    load_config as _load_shared_config,
+)
 
 # --- Paths ---
 REPORTS_DIR = get_project_path("eval-reports")
@@ -31,19 +36,21 @@ REPORTS_DIR = get_project_path("eval-reports")
 def load_config() -> typing.Any:
     """Load app config from gecx-config.json via shared config loader."""
     raw = _load_shared_config()
+    app_resource = format_app_name(raw)
+    parts = app_resource.split("/")
+    project = raw.get("gcp_project_id") or (parts[1] if len(parts) == 6 else "")
+    location = raw.get("location") or (parts[3] if len(parts) == 6 else "us")
     config = {
-        "project": raw["gcp_project_id"],
-        "location": raw.get("location", "us"),
+        "project": project,
+        "location": location,
         "app_id": raw["deployed_app_id"],
         "app_name_short": raw.get("app_name", ""),
         "default_channel": raw.get(
             "default_channel", raw.get("modality", "text")
         ),
         "modality": raw.get("modality", "text"),
+        "app_resource": app_resource,
     }
-    config["app_resource"] = (
-        f"projects/{config['project']}/locations/{config['location']}/apps/{config['app_id']}"
-    )
     print(
         f"Config loaded from gecx-config.json (app: {config['app_name_short']})"
     )
@@ -113,6 +120,7 @@ def main() -> typing.Any:
         action="store_true",
         help="Keep one persistent bidi WebSocket open per audio simulation instead of one connection per turn (the default).",
     )
+    add_target_arg(parser)
     args = parser.parse_args()
 
     # Load config

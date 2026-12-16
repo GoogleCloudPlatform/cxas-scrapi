@@ -33,7 +33,7 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from config import load_app_name
+from config import add_target_arg, load_app_name
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/triage-results"
 
@@ -1012,6 +1012,7 @@ def main() -> typing.Any:
         "--last", type=int, default=None,
         help="Aggregate triage across last N runs"
     )
+    add_target_arg(parser)
     args = parser.parse_args()
 
     app_name = load_app_name()

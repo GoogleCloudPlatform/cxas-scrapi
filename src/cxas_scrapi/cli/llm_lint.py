@@ -24,6 +24,14 @@ import yaml
 
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
 from cxas_scrapi.utils.gemini import GeminiGenerate
+from cxas_scrapi.utils.targets import (
+    TargetError,
+    load_target,
+    print_target_warnings,
+)
+
+# CES multi-region codes that are NOT valid Vertex AI regional endpoints.
+_CES_ONLY_LOCATIONS = frozenset({"us", "eu"})
 
 
 def discover_agent_callbacks(agent_dir: Path) -> list[tuple[str, Path]]:
@@ -265,7 +273,11 @@ def resolve_gcp_credentials(
             "GOOGLE_CLOUD_PROJECT"
         )
     if not location:
-        location = os.environ.get("LOCATION") or os.environ.get("REGION")
+        env_loc = os.environ.get("LOCATION") or os.environ.get("REGION")
+        # CES multi-regions (us/eu) are not valid Vertex AI regions; ignore
+        # them here so a CES-oriented LOCATION=us doesn't break llm-lint.
+        if env_loc and env_loc.lower() not in _CES_ONLY_LOCATIONS:
+            location = env_loc
 
     # 3. Search for gecx-config.json by walking up from the agent directory
     current_dir = agent_dir.resolve()
@@ -278,7 +290,14 @@ def resolve_gcp_credentials(
                     if not project_id:
                         project_id = config_data.get("gcp_project_id")
                     if not location:
-                        location = config_data.get("location")
+                        cfg_loc = config_data.get("vertex_location") or (
+                            config_data.get("location")
+                        )
+                        if (
+                            isinstance(cfg_loc, str)
+                            and cfg_loc.lower() not in _CES_ONLY_LOCATIONS
+                        ):
+                            location = cfg_loc
             except (json.JSONDecodeError, OSError) as e:
                 print(
                     f"Warning: Failed to parse config at {config_path}: {e}",
@@ -300,7 +319,14 @@ def resolve_gcp_credentials(
                         if not project_id:
                             project_id = config_data.get("gcp_project_id")
                         if not location:
-                            location = config_data.get("location")
+                            cfg_loc = config_data.get("vertex_location") or (
+                                config_data.get("location")
+                            )
+                            if (
+                                isinstance(cfg_loc, str)
+                                and cfg_loc.lower() not in _CES_ONLY_LOCATIONS
+                            ):
+                                location = cfg_loc
                 except (json.JSONDecodeError, OSError):
                     pass
                 break
@@ -322,24 +348,35 @@ def resolve_gcp_credentials(
     return project_id, location
 
 
-def llm_lint(args: argparse.Namespace) -> None:
-    """Executes the main linter flow."""
-    agent_path = Path(args.agent_dir)
+def _lint_single_agent(
+    agent_dir_arg: str,
+    *,
+    project_id_arg: str | None,
+    location_arg: str | None,
+    model_name: str,
+    output_arg: str | None,
+) -> tuple[int, bool]:
+    """Run LLM lint for a single agent directory.
+
+    Returns ``(exit_code, skipped_empty)`` without calling ``sys.exit`` on
+    empty ``instruction.txt`` so multi-agent sweeps can continue.
+    """
+    agent_path = Path(agent_dir_arg)
 
     if not agent_path.exists():
         print(
-            f"Error: Agent directory '{args.agent_dir}' does not exist.",
+            f"Error: Agent directory '{agent_dir_arg}' does not exist.",
             file=sys.stderr,
         )
-        sys.exit(1)
+        return 1, False
 
     instruction_file = agent_path / "instruction.txt"
     if not instruction_file.exists():
         print(
-            f"Error: Could not find instruction.txt in '{args.agent_dir}'.",
+            f"Error: Could not find instruction.txt in '{agent_dir_arg}'.",
             file=sys.stderr,
         )
-        sys.exit(1)
+        return 1, False
 
     # Search for global_instruction.txt by walking up from the agent directory
     global_instruction_content = None
@@ -368,11 +405,11 @@ def llm_lint(args: argparse.Namespace) -> None:
 
     # Resolve Credentials
     project_id, location = resolve_gcp_credentials(
-        agent_path, args.project_id, args.location
+        agent_path, project_id_arg, location_arg
     )
     print(f"GCP Project : {project_id}")
     print(f"GCP Location: {location}")
-    print(f"Gemini Model: {args.model}")
+    print(f"Gemini Model: {model_name}")
     if global_instruction_file:
         print(f"Global Inst : {global_instruction_file.resolve()}")
 
@@ -382,14 +419,14 @@ def llm_lint(args: argparse.Namespace) -> None:
             instruction_content = f.read()
     except OSError as e:
         print(f"Error reading instruction.txt: {e}", file=sys.stderr)
-        sys.exit(1)
+        return 1, False
 
     if not instruction_content.strip():
         print(
-            f"Warning: instruction.txt in '{args.agent_dir}' is empty.",
+            f"Warning: instruction.txt in '{agent_dir_arg}' is empty.",
             file=sys.stderr,
         )
-        sys.exit(0)
+        return 0, True
 
     # Load global instruction content if found
     if global_instruction_file:
@@ -407,7 +444,7 @@ def llm_lint(args: argparse.Namespace) -> None:
     gemini_client = GeminiGenerate(
         project_id=project_id,
         location=location,
-        model_name=args.model,
+        model_name=model_name,
     )
 
     callbacks = discover_agent_callbacks(agent_path)
@@ -439,7 +476,7 @@ def llm_lint(args: argparse.Namespace) -> None:
 
     if not report:
         print("Error: Failed to generate report from Gemini.", file=sys.stderr)
-        sys.exit(1)
+        return 1, False
 
     print("\n============================================================")
     print("LINT REPORT GENERATED (Base)")
@@ -447,8 +484,8 @@ def llm_lint(args: argparse.Namespace) -> None:
     print(report)
 
     # Determine base output path
-    if args.output:
-        output_path = Path(args.output)
+    if output_arg:
+        output_path = Path(output_arg)
     else:
         output_path = agent_path / "llm_lint_report.md"
 
@@ -544,3 +581,116 @@ def llm_lint(args: argparse.Namespace) -> None:
                         f"for state: {state_name}",
                         file=sys.stderr,
                     )
+
+    return 0, False
+
+
+def llm_lint(args: argparse.Namespace) -> None:
+    """Executes the main linter flow."""
+    target = None
+    try:
+        target = load_target(getattr(args, "target", None))
+    except TargetError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if target is not None:
+        print_target_warnings(target.warnings)
+        print(target.format_banner())
+        if not getattr(args, "project_id", None) and target.target.project_id:
+            args.project_id = target.target.project_id
+        # Never map CES multi-regions ('us'/'eu') into Vertex AI --location;
+        # only honor an explicit vertex_location from gecx-config overrides.
+        if not getattr(args, "location", None):
+            vloc = target.gecx_config_overrides.get("vertex_location")
+            if (
+                isinstance(vloc, str)
+                and vloc
+                and vloc.lower() not in _CES_ONLY_LOCATIONS
+            ):
+                args.location = vloc
+
+    agent_dir_arg = getattr(args, "agent_dir", None)
+    explicit_app_dir = getattr(args, "app_dir", None)
+    app_dir_arg = explicit_app_dir
+    if (
+        not agent_dir_arg
+        and not app_dir_arg
+        and target is not None
+        and target.app_dir
+    ):
+        app_dir_arg = str(target.app_dir)
+
+    if not agent_dir_arg and app_dir_arg:
+        candidate_dir = Path(app_dir_arg)
+        if not candidate_dir.exists():
+            print(
+                f"Error: App directory '{app_dir_arg}' does not exist.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if (candidate_dir / "instruction.txt").is_file():
+            agent_dir_arg = str(candidate_dir)
+        elif (candidate_dir / "agents").is_dir():
+            subdirs = [
+                d
+                for d in sorted((candidate_dir / "agents").iterdir())
+                if d.is_dir() and (d / "instruction.txt").is_file()
+            ]
+            if not subdirs:
+                print(
+                    f"Error: No sub-agents with instruction.txt found under "
+                    f"'{candidate_dir / 'agents'}'.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if len(subdirs) == 1 and not explicit_app_dir:
+                agent_dir_arg = str(subdirs[0])
+            else:
+                print(
+                    f"Discovered {len(subdirs)} sub-agent(s) under "
+                    f"{candidate_dir / 'agents'}."
+                )
+                # In --app-dir mode, --output names a directory: each
+                # sub-agent's report goes to <output>/<agent>/llm_lint_report.md
+                # (callback reports sit beside it). Without --output, reports
+                # stay next to each agent's instruction.txt.
+                output_root = getattr(args, "output", None)
+                failed = False
+                for sub_dir in subdirs:
+                    sub_output = None
+                    if output_root:
+                        sub_output_dir = Path(output_root) / sub_dir.name
+                        sub_output_dir.mkdir(parents=True, exist_ok=True)
+                        sub_output = str(sub_output_dir / "llm_lint_report.md")
+                    rc, _ = _lint_single_agent(
+                        str(sub_dir),
+                        project_id_arg=getattr(args, "project_id", None),
+                        location_arg=getattr(args, "location", None),
+                        model_name=getattr(args, "model", "gemini-2.5-flash"),
+                        output_arg=sub_output,
+                    )
+                    if rc != 0:
+                        failed = True
+                if failed:
+                    sys.exit(1)
+                return
+
+    if not agent_dir_arg:
+        print(
+            "Error: --agent-dir or --app-dir is required.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    rc, skipped_empty = _lint_single_agent(
+        agent_dir_arg,
+        project_id_arg=getattr(args, "project_id", None),
+        location_arg=getattr(args, "location", None),
+        model_name=getattr(args, "model", "gemini-2.5-flash"),
+        output_arg=getattr(args, "output", None),
+    )
+    if rc != 0:
+        sys.exit(rc)
+    if skipped_empty:
+        sys.exit(0)

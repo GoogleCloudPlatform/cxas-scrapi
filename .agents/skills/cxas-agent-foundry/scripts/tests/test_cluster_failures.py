@@ -33,6 +33,10 @@ def tr() -> typing.Any:
     fake.load_app_name = lambda: "apps/dummy"
     fake.load_config = lambda: {}
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
+    fake.add_target_arg = lambda parser, **kwargs: parser.add_argument(
+        "--target", default=None
+    )
+    fake.format_app_name = lambda cfg: cfg.get("deployed_app_id", "apps/dummy")
     sys.modules["config"] = fake
 
     if _SCRIPTS_DIR not in sys.path:
@@ -496,6 +500,10 @@ def gir(tr: typing.Any) -> typing.Any:
     fake.load_config = lambda: {}
     fake.load_app_name = lambda: "apps/dummy"
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
+    fake.add_target_arg = lambda parser, **kwargs: parser.add_argument(
+        "--target", default=None
+    )
+    fake.format_app_name = lambda cfg: cfg.get("deployed_app_id", "apps/dummy")
     sys.modules["config"] = fake
 
     if _SCRIPTS_DIR not in sys.path:

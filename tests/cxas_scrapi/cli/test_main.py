@@ -328,7 +328,9 @@ def test_deployments_promote(
     mock_deps_inst = mock_deps_cls.return_value
     mock_deps_inst.get_deployment.return_value = mock.MagicMock()
 
-    main_cli.deployments_promote(args)
+    with mock.patch("cxas_scrapi.core.versions.Versions") as mock_versions_cls:
+        mock_versions_cls.return_value.resolve_version_name.return_value = "v2"
+        main_cli.deployments_promote(args)
 
     mock_app_push.assert_called_once()
     called_args = mock_app_push.call_args[0][0]
@@ -411,7 +413,9 @@ def test_deployments_promote_with_split(mock_deps_cls: typing.Any) -> None:
     mock_deps_inst = mock_deps_cls.return_value
     mock_deps_inst.get_deployment.return_value = mock.MagicMock()
 
-    main_cli.deployments_promote(args)
+    with mock.patch("cxas_scrapi.core.versions.Versions") as mock_versions_cls:
+        mock_versions_cls.return_value.resolve_version_name.return_value = "v2"
+        main_cli.deployments_promote(args)
 
     mock_deps_cls.assert_called_once_with(
         app_name="projects/test-project/locations/global/apps/test-app"
@@ -909,3 +913,880 @@ def test_parser_lint_and_branch_and_promote_env_file() -> None:
     )
     assert promote_args.deployments_command == "promote"
     assert promote_args.env_file == "./env.prod.json"
+
+
+def test_parser_profile_defaults_do_not_clobber_profile_values() -> None:
+    """Verify argparse defaults stay None so profile values are not clobbered."""
+    parser = get_parser()
+
+    pull_args = parser.parse_args(["pull", "--target", "dev"])
+    assert pull_args.app is None
+    assert pull_args.target == "dev"
+    assert pull_args.accept_target_overrides is False
+
+    push_args = parser.parse_args(
+        ["push", "--target", "prod", "--allow-protected", "--dry-run"]
+    )
+    assert push_args.app_dir is None
+    assert push_args.target == "prod"
+    assert push_args.allow_protected is True
+    assert push_args.dry_run is True
+
+    ci_args = parser.parse_args(["ci-test", "--target", "dev"])
+    assert ci_args.app_dir is None
+    assert ci_args.project_id is None
+    assert ci_args.location is None
+    assert ci_args.target == "dev"
+
+    run_args = parser.parse_args(["run", "--target", "dev", "--tags", "smoke"])
+    assert run_args.app_name is None
+    assert run_args.modality is None
+    assert run_args.target == "dev"
+
+    llm_args = parser.parse_args(["llm-lint", "--target", "dev"])
+    assert llm_args.agent_dir is None
+    assert llm_args.location is None
+    assert llm_args.target == "dev"
+
+    report_args = parser.parse_args(
+        ["evals", "report", "--output-dir", "out", "--target", "dev"]
+    )
+    assert report_args.modality is None
+    assert report_args.target == "dev"
+
+    promote_args = parser.parse_args(
+        ["deployments", "promote", "--target", "prod", "--allow-protected"]
+    )
+    assert promote_args.target == "prod"
+    assert promote_args.allow_protected is True
+
+
+def test_target_cli_list_show_validate(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    """Test `cxas target list | show | validate` subcommands."""
+    import json as json_mod  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    profiles_dir = tmp_path / ".cxas" / "targets"
+    profiles_dir.mkdir(parents=True)
+    (profiles_dir / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "dev-proj",
+                    "location": "us",
+                    "app_id": "dev-app",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+
+    with mock.patch.object(sys, "argv", ["cxas", "target", "list", "--json"]):
+        main_cli.main()
+    listed = json_mod.loads(capsys.readouterr().out)
+    assert len(listed) == 1
+    assert listed[0]["name"] == "dev"
+
+    with mock.patch.object(
+        sys, "argv", ["cxas", "target", "show", "dev", "--json"]
+    ):
+        main_cli.main()
+    shown = json_mod.loads(capsys.readouterr().out)
+    assert shown["target"]["project_id"] == "dev-proj"
+
+    with mock.patch.object(
+        sys, "argv", ["cxas", "target", "validate", "--all", "--json"]
+    ):
+        main_cli.main()
+    validated = json_mod.loads(capsys.readouterr().out)
+    assert validated["valid"] is True
+
+
+def test_llm_lint_does_not_map_ces_us_eu_into_vertex_location(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure CES multi-region 'us'/'eu' never leaks into Vertex AI location."""
+    import yaml  # noqa: PLC0415
+
+    from cxas_scrapi.cli.llm_lint import llm_lint  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    agent_dir = tmp_path / "src" / "agent" / "agents" / "root"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "instruction.txt").write_text(
+        "Be helpful and concise.", encoding="utf-8"
+    )
+    profiles_dir = tmp_path / ".cxas" / "targets"
+    profiles_dir.mkdir(parents=True)
+    (profiles_dir / "eu-dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {
+                    "project_id": "eu-proj",
+                    "location": "eu",
+                    "app_id": "eu-app",
+                },
+                "app_dir": "src/agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PROJECT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("LOCATION", raising=False)
+    monkeypatch.delenv("REGION", raising=False)
+
+    with mock.patch("cxas_scrapi.cli.llm_lint.GeminiGenerate") as mock_gemini:
+        mock_gemini.return_value.generate.return_value = "## OK"
+        args = argparse.Namespace(
+            agent_dir=None,
+            project_id=None,
+            location=None,
+            model="gemini-2.5-flash",
+            output=None,
+            target="eu-dev",
+        )
+        llm_lint(args)
+
+    mock_gemini.assert_called_once_with(
+        project_id="eu-proj",
+        location="us-central1",
+        model_name="gemini-2.5-flash",
+    )
+
+
+def test_deployments_promote_legacy_works_with_cxas_profile_env(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Legacy deployments promote under CXAS_TARGET must not hit --to conflict."""
+    import json as json_mod  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json_mod.dumps({"displayName": "Base", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    profiles_dir = tmp_path / ".cxas" / "targets"
+    profiles_dir.mkdir(parents=True)
+    (profiles_dir / "qa.yml").write_text(
+        yaml.safe_dump(
+            {
+                "protected": True,
+                "target": {
+                    "project_id": "qa-proj",
+                    "location": "us",
+                    "app_id": "qa-app",
+                    "deployment_id": "live",
+                },
+                "app_dir": "agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CXAS_TARGET", "qa")
+    monkeypatch.setenv("CXAS_ALLOW_PROTECTED", "1")
+
+    mock_lro = mock.MagicMock()
+    mock_lro.result.return_value = mock.MagicMock(
+        name="projects/qa-proj/locations/us/apps/qa-app",
+        warnings=[],
+    )
+    mock_version = mock.MagicMock(
+        name="projects/qa-proj/locations/us/apps/qa-app/versions/v1"
+    )
+    mock_version.name = "projects/qa-proj/locations/us/apps/qa-app/versions/v1"
+
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps") as mock_apps_cls,
+        mock.patch("cxas_scrapi.cli.app.Versions") as mock_versions_cls,
+        mock.patch("cxas_scrapi.core.deployments.Deployments") as mock_deps_cls,
+    ):
+        mock_apps_cls.return_value.import_app.return_value = mock_lro
+        mock_versions_cls.return_value.create_version.return_value = (
+            mock_version
+        )
+        args = argparse.Namespace(
+            app_resource_name=None,
+            app_dir=None,
+            env_file=None,
+            live_deployment_resource_name=None,
+            app_name=None,
+            deployment_id=None,
+            version=None,
+            traffic_split=None,
+            project_id=None,
+            location=None,
+            target=None,
+            allow_protected=False,
+        )
+        main_cli.deployments_promote(args)
+
+    mock_apps_cls.return_value.import_app.assert_called_once()
+    mock_deps_cls.return_value.update_deployment.assert_called_once_with(
+        deployment_id="live",
+        app_version="projects/qa-proj/locations/us/apps/qa-app/versions/v1",
+    )
+    # Banner must only be printed once (not duplicated by delegated app_push).
+    out = capsys.readouterr().out
+    assert out.count("Target: qa -> qa-proj/us/qa-app") == 1
+
+
+def test_ci_test_batch_gating_and_impact_filter(
+    tmp_path: typing.Any,
+) -> None:
+    """Test upgraded ci-test batch --runs / --min-pass-rate gating & --evals-from-impact."""
+    import json as json_mod  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    # Verify new flags parse cleanly
+    parser = get_parser()
+    parsed = parser.parse_args(
+        [
+            "ci-test",
+            "--project-id",
+            "p",
+            "--location",
+            "us",
+            "--lint",
+            "--evals-dir",
+            "evals/",
+            "--tags",
+            "billing,contracts",
+            "--evals-from-impact",
+            "impact.json",
+            "--snapshot",
+            "--runs",
+            "3",
+            "--min-pass-rate",
+            "0.9",
+        ]
+    )
+    assert parsed.lint is True
+    assert parsed.evals_dir == "evals/"
+    assert parsed.runs == 3
+    assert parsed.min_pass_rate == 0.9
+    assert parsed.snapshot is True
+
+    # Test impact resolution + full-suite fallback
+    eval_yaml = tmp_path / "billing.yaml"
+    eval_yaml.write_text(
+        yaml.safe_dump({"conversations": [{"display_name": "Billing Check"}]}),
+        encoding="utf-8",
+    )
+    impact_file = tmp_path / "impact.json"
+    impact_file.write_text(
+        json_mod.dumps({"affected_evaluations": [str(eval_yaml)]}),
+        encoding="utf-8",
+    )
+    assert main_cli._resolve_impact_eval_display_names(str(impact_file)) == {
+        "Billing Check"
+    }
+
+    impact_full = tmp_path / "impact_full.json"
+    impact_full.write_text(
+        json_mod.dumps(
+            {"shared_files_changed": True, "affected_evaluations": []}
+        ),
+        encoding="utf-8",
+    )
+    assert main_cli._resolve_impact_eval_display_names(str(impact_full)) is None
+
+    # Test batch execution + summarize_and_gate_evals failing when below threshold
+    app_name = "projects/p/locations/us/apps/temp-1"
+    fake_eval = mock.MagicMock()
+    fake_eval.name = f"{app_name}/evaluations/e1"
+    fake_eval.display_name = "Billing Check"
+    fake_eval.tags = ["billing"]
+
+    fake_op = mock.MagicMock()
+    fake_op.result.return_value = mock.MagicMock(
+        evaluation_run=f"{app_name}/evaluationRuns/r1"
+    )
+
+    ci_args = argparse.Namespace(
+        app_dir=str(tmp_path),
+        project_id="p",
+        location="us",
+        display_name="[CI] PR-1",
+        env_file=None,
+        target=None,
+        allow_protected=False,
+        lint=False,
+        evals_dir=None,
+        tags=["billing"],
+        evals_from_impact=str(impact_file),
+        snapshot=False,
+        snapshot_label=None,
+        runs=2,
+        min_run_passes=1,
+        min_pass_rate=0.9,
+    )
+
+    # Pre-import reporting before patching Evaluations (SimulationEvals subclasses Evaluations)
+    import cxas_scrapi.utils.reporting as reporting_mod  # noqa: PLC0415
+
+    with (
+        mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps,
+        mock.patch("cxas_scrapi.cli.app.app_push", return_value=app_name),
+        mock.patch(
+            "cxas_scrapi.core.evaluations.Evaluations"
+        ) as mock_evals_cls,
+        mock.patch.object(
+            reporting_mod,
+            "load_golden_results",
+            return_value=[{"case": "Billing Check", "passed": False}],
+        ),
+        mock.patch.object(
+            reporting_mod,
+            "summarize_and_gate_evals",
+            return_value={
+                "gate_passed": False,
+                "passed_cases": 0,
+                "total_cases": 1,
+            },
+        ) as mock_gate,
+    ):
+        mock_apps.return_value.get_app_by_display_name.return_value = None
+        mock_evals_cls.return_value.list_evaluations.return_value = [fake_eval]
+        mock_evals_cls.return_value.run_evaluation.return_value = fake_op
+
+        with pytest.raises(SystemExit) as excinfo:
+            main_cli.ci_test(ci_args)
+
+    assert excinfo.value.code == 1
+    assert mock_evals_cls.return_value.run_evaluation.call_count == 2
+    mock_gate.assert_called_once()
+
+
+def test_ci_test_single_run_snapshot_freezes_once_and_finishes_in_finally(
+    tmp_path: typing.Any,
+) -> None:
+    """Single-run `ci-test --snapshot` freezes once (no N+1 subprocess freeze) and calls report_finish."""
+    import cxas_scrapi.utils.reporting as reporting_mod  # noqa: PLC0415
+
+    app_name = "projects/p/locations/us/apps/temp-snap"
+    eval_id = f"{app_name}/evaluations/e1"
+    fake_snap_ctx = mock.MagicMock(pinned_version=f"{app_name}/versions/v1")
+    fake_op = mock.MagicMock()
+    fake_op.result.return_value = mock.MagicMock(
+        evaluation_run=f"{app_name}/evaluationRuns/r1"
+    )
+
+    with (
+        mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps,
+        mock.patch("cxas_scrapi.cli.app.app_push", return_value=app_name),
+        mock.patch(
+            "cxas_scrapi.core.evaluations.Evaluations"
+        ) as mock_evals_cls,
+        mock.patch(
+            "cxas_scrapi.collab.snapshot_testing.begin_run",
+            return_value=fake_snap_ctx,
+        ) as mock_begin,
+        mock.patch(
+            "cxas_scrapi.collab.snapshot_testing.report_finish"
+        ) as mock_finish,
+        mock.patch(
+            "cxas_scrapi.cli.main.subprocess.run",
+            return_value=mock.MagicMock(returncode=0),
+        ) as mock_subproc,
+        mock.patch.object(
+            reporting_mod,
+            "load_golden_results",
+            return_value=[{"case": "smoke", "passed": True}],
+        ),
+        mock.patch.object(
+            reporting_mod,
+            "summarize_and_gate_evals",
+            return_value={
+                "gate_passed": True,
+                "passed_cases": 1,
+                "total_cases": 1,
+            },
+        ),
+    ):
+        mock_apps.return_value.get_app_by_display_name.return_value = None
+        mock_evals_cls.return_value.get_evaluations_map.return_value = {
+            "goldens": {"smoke": eval_id},
+            "scenarios": {},
+        }
+        mock_evals_cls.return_value.run_evaluation.return_value = fake_op
+        main_cli.ci_test(
+            argparse.Namespace(
+                app_dir=str(tmp_path),
+                project_id="p",
+                location="us",
+                display_name="[CI] PR-9",
+                env_file=None,
+                target=None,
+                allow_protected=False,
+                lint=False,
+                evals_dir=None,
+                tags=[],
+                evals_from_impact=None,
+                snapshot=True,
+                snapshot_label="pr-9",
+                runs=1,
+                min_run_passes=None,
+                min_pass_rate=None,
+            )
+        )
+
+    mock_begin.assert_called_once_with(app_name, snapshot=True, label="pr-9")
+    mock_finish.assert_called_once_with(fake_snap_ctx)
+    mock_evals_cls.return_value.run_evaluation.assert_called_once()
+    mock_subproc.assert_not_called()
+
+
+def test_ci_test_validation_and_fail_closed_and_impact_real_keys(
+    tmp_path: typing.Any,
+) -> None:
+    """Verify ci-test rejects invalid flags, fails closed on 0 gated evals, and parses real eval YAML keys."""
+    import json as json_mod  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    # 1. _resolve_impact_eval_display_names parses real golden (`conversation:`) and milestone (`name:`) keys
+    golden_yaml = tmp_path / "golden.yaml"
+    golden_yaml.write_text(
+        yaml.safe_dump({"conversations": [{"conversation": "Golden Refund"}]}),
+        encoding="utf-8",
+    )
+    milestone_yaml = tmp_path / "milestone.yaml"
+    milestone_yaml.write_text(
+        yaml.safe_dump({"evals": [{"name": "Contract Billing"}]}),
+        encoding="utf-8",
+    )
+    impact_file = tmp_path / "impact.json"
+    impact_file.write_text(
+        json_mod.dumps(
+            {
+                "affected_evaluations": [
+                    str(golden_yaml),
+                    str(milestone_yaml),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert main_cli._resolve_impact_eval_display_names(str(impact_file)) == {
+        "Golden Refund",
+        "Contract Billing",
+    }
+
+    base_kwargs = {
+        "app_dir": str(tmp_path),
+        "project_id": "p",
+        "location": "us",
+        "display_name": "[CI] PR-1",
+        "env_file": None,
+        "target": None,
+        "allow_protected": False,
+        "lint": False,
+        "evals_dir": None,
+        "tags": [],
+        "evals_from_impact": None,
+        "snapshot": False,
+        "snapshot_label": None,
+        "runs": 1,
+        "min_run_passes": None,
+        "min_pass_rate": None,
+    }
+
+    # 2. --runs <= 0 exits 1
+    with pytest.raises(SystemExit) as excinfo:
+        main_cli.ci_test(argparse.Namespace(**{**base_kwargs, "runs": 0}))
+    assert excinfo.value.code == 1
+
+    # 3. --snapshot-label without --snapshot exits 1
+    with pytest.raises(SystemExit) as excinfo:
+        main_cli.ci_test(
+            argparse.Namespace(**{**base_kwargs, "snapshot_label": "lbl"})
+        )
+    assert excinfo.value.code == 1
+
+    # 4. nonexistent explicit --evals-dir exits 1
+    with pytest.raises(SystemExit) as excinfo:
+        main_cli.ci_test(
+            argparse.Namespace(
+                **{**base_kwargs, "evals_dir": str(tmp_path / "does-not-exist")}
+            )
+        )
+    assert excinfo.value.code == 1
+
+    # 5. --min-pass-rate with 0 evals fails closed (exit 1)
+    app_name = "projects/p/locations/us/apps/temp-empty"
+    with (
+        mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps,
+        mock.patch("cxas_scrapi.cli.app.app_push", return_value=app_name),
+        mock.patch(
+            "cxas_scrapi.core.evaluations.Evaluations"
+        ) as mock_evals_cls,
+    ):
+        mock_apps.return_value.get_app_by_display_name.return_value = None
+        mock_evals_cls.return_value.get_evaluations_map.return_value = {}
+        with pytest.raises(SystemExit) as excinfo:
+            main_cli.ci_test(
+                argparse.Namespace(**{**base_kwargs, "min_pass_rate": 0.9})
+            )
+    assert excinfo.value.code == 1
+
+
+def test_push_eval_directory_preserves_nested_milestones_and_goldens(
+    tmp_path: typing.Any,
+) -> None:
+    """push_eval on evals/ syncs nested evals/contracts/*.yaml milestones AND co-located goldens."""
+    import yaml  # noqa: PLC0415
+
+    from cxas_scrapi.utils.eval_utils import EvalUtils  # noqa: PLC0415
+
+    evals_dir = tmp_path / "evals"
+    contracts_dir = evals_dir / "contracts"
+    contracts_dir.mkdir(parents=True)
+
+    # Nested milestone eval in evals/contracts/
+    (contracts_dir / "billing.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "evals": [
+                    {
+                        "name": "Billing Contract",
+                        "user_goal": "Check bill",
+                        "expectations": ["Answers clearly"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Co-located golden eval in evals/
+    (evals_dir / "smoke.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "conversations": [
+                    {
+                        "conversation": "Smoke Greeting",
+                        "turns": [{"user": "Hi", "agent": "Hello!"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Verify convert_sim_evals_to_milestone_yaml recursively finds evals/contracts/billing.yaml
+    converted = yaml.safe_load(
+        EvalUtils.convert_sim_evals_to_milestone_yaml(str(evals_dir))
+    )
+    assert [e["name"] for e in converted["evals"]] == ["Billing Contract"]
+
+    # Verify push_eval pushes BOTH milestone evals AND golden evals
+    app_name = "projects/p/locations/us/apps/a1"
+    with (
+        mock.patch("cxas_scrapi.core.evaluations.Evaluations") as mock_evals,
+        mock.patch(
+            "cxas_scrapi.utils.eval_utils.EvalUtils.push_milestone_evals_from_yaml"
+        ) as mock_push_ms,
+        mock.patch(
+            "cxas_scrapi.utils.eval_utils.EvalUtils.load_golden_evals_from_yaml",
+            return_value=[{"display_name": "Smoke Greeting"}],
+        ) as mock_load_golden,
+    ):
+        main_cli.push_eval(
+            argparse.Namespace(
+                app_name=app_name,
+                file=str(evals_dir),
+                prune=False,
+                prune_tag=None,
+                dry_run=False,
+            )
+        )
+    mock_push_ms.assert_called_once()
+    mock_load_golden.assert_called_once()
+    mock_evals.return_value.update_evaluation.assert_called_once()
+
+
+def test_deployments_promote_derives_live_deployment_from_target_and_blocks_env_conflict(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Legacy promote derives live_deployment_resource_name and guards CXAS_TARGET conflicts."""
+    import json as json_mod  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json_mod.dumps({"displayName": "Base", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "gecx-config.json").write_text(
+        json_mod.dumps({"gcp_project_id": "cfg-proj", "location": "us"}),
+        encoding="utf-8",
+    )
+    targets_dir = tmp_path / ".cxas" / "targets"
+    targets_dir.mkdir(parents=True)
+    (targets_dir / "prod.yml").write_text(
+        yaml.safe_dump(
+            {
+                "protected": True,
+                "target": {"app_id": "prod-app", "deployment_id": "live-dep"},
+                "app_dir": "agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+
+    # 1. Explicit --app-resource-name / --project-id / --deployment-id with CXAS_TARGET fail fast
+    monkeypatch.setenv("CXAS_TARGET", "prod")
+    for flag, val in (
+        ("--app-resource-name", "projects/other/locations/us/apps/other"),
+        ("--project-id", "other-proj"),
+        ("--deployment-id", "other-dep"),
+        (
+            "--live-deployment-resource-name",
+            "projects/other/locations/us/apps/other/deployments/other-dep",
+        ),
+    ):
+        conflict_args = main_cli.get_parser().parse_args(
+            ["deployments", "promote", flag, val, "--allow-protected"]
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            main_cli.deployments_promote(conflict_args)
+        assert excinfo.value.code == 1
+        assert flag in capsys.readouterr().err
+
+    # 2. --target prod derives live_deployment_resource_name from partial target + gecx-config
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    expected_app = "projects/cfg-proj/locations/us/apps/prod-app"
+    mock_lro = mock.MagicMock()
+    mock_lro.result.return_value = mock.MagicMock(
+        name=expected_app, warnings=[]
+    )
+    mock_version = mock.MagicMock()
+    mock_version.name = f"{expected_app}/versions/v2"
+
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps") as mock_apps_cls,
+        mock.patch("cxas_scrapi.cli.app.Versions") as mock_versions_cls,
+        mock.patch("cxas_scrapi.core.deployments.Deployments") as mock_deps_cls,
+    ):
+        mock_apps_cls.return_value.import_app.return_value = mock_lro
+        mock_versions_cls.return_value.create_version.return_value = (
+            mock_version
+        )
+        args = main_cli.get_parser().parse_args(
+            ["deployments", "promote", "--target", "prod", "--allow-protected"]
+        )
+        main_cli.deployments_promote(args)
+
+    mock_apps_cls.return_value.import_app.assert_called_once()
+    mock_deps_cls.return_value.update_deployment.assert_called_once_with(
+        deployment_id="live-dep",
+        app_version=f"{expected_app}/versions/v2",
+    )
+    out = capsys.readouterr().out
+    assert out.count("Target: prod ->") == 1
+
+
+def test_unset_target_ignores_invalid_gecx_project_env(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_eval, combined_evals_report_cmd, and ci_test skip target loading when unset."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+    monkeypatch.setenv("GECX_PROJECT", "nonexistent-project-dir")
+
+    # 1. run_eval
+    with (
+        mock.patch("cxas_scrapi.core.evaluations.Evaluations") as mock_evals,
+        mock.patch("cxas_scrapi.utils.eval_utils.EvalUtils"),
+    ):
+        mock_evals.return_value.list_evaluations.return_value = []
+        args = main_cli.get_parser().parse_args(
+            [
+                "run",
+                "--app-name",
+                "projects/p/locations/us/apps/a",
+                "--display-name-prefix",
+                "smoke",
+            ]
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            main_cli.run_eval(args)
+        # Reached normal "No matching evaluations found" exit (not TargetError)
+        assert excinfo.value.code == 0
+
+    # 2. combined_evals_report_cmd
+    with mock.patch(
+        "cxas_scrapi.utils.reporting.generate_combined_report_from_dir"
+    ) as mock_gen:
+        args = main_cli.get_parser().parse_args(
+            [
+                "evals",
+                "report",
+                "--output-dir",
+                str(tmp_path),
+                "--app-name",
+                "projects/p/locations/us/apps/a",
+            ]
+        )
+        main_cli.combined_evals_report_cmd(args)
+        mock_gen.assert_called_once()
+
+    # 3. ci_test
+    with (
+        mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps_cls,
+        mock.patch(
+            "cxas_scrapi.cli.app.app_push",
+            return_value="projects/p/locations/us/apps/tmp-1",
+        ),
+        mock.patch("cxas_scrapi.core.evaluations.Evaluations") as mock_evals,
+    ):
+        mock_apps_cls.return_value.get_app_by_display_name.return_value = None
+        mock_evals.return_value.get_evaluations_map.return_value = {}
+        args = main_cli.get_parser().parse_args(
+            [
+                "ci-test",
+                "--project-id",
+                "p",
+                "--location",
+                "us",
+                "--app-dir",
+                str(tmp_path),
+            ]
+        )
+        main_cli.ci_test(args)
+        mock_apps_cls.return_value.get_app_by_display_name.assert_called_once()
+
+
+def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrubs_env(
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """ci_test guards protected target before API calls, pins displayName, scrubs CXAS_TARGET, passes --modality."""
+    import io  # noqa: PLC0415
+    import json as json_mod  # noqa: PLC0415
+    import zipfile  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json_mod.dumps({"displayName": "Base Agent", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    targets_dir = tmp_path / ".cxas" / "targets"
+    targets_dir.mkdir(parents=True)
+    (targets_dir / "prod.yml").write_text(
+        yaml.safe_dump(
+            {
+                "protected": True,
+                "target": {"project_id": "prod-proj", "location": "us"},
+                "app_dir": "agent",
+                "overrides": {
+                    "app.json": {"displayName": "Prod Override Name"},
+                    "gecx-config.json": {"modality": "audio"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+    monkeypatch.setenv("CXAS_TARGET", "prod")
+
+    # 1. Protected target blocks BEFORE get_app_by_display_name is called
+    args = main_cli.get_parser().parse_args(
+        ["ci-test", "--display-name", "[CI] PR-42"]
+    )
+    with (
+        mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps_cls,
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        main_cli.ci_test(args)
+    assert excinfo.value.code == 1
+    assert "protected target" in capsys.readouterr().err
+    mock_apps_cls.assert_not_called()
+
+    # 2. With --allow-protected: preserves [CI] PR-42 displayName on re-run,
+    #    scrubs CXAS_TARGET from subprocess env, and passes --modality audio.
+    existing_app = mock.MagicMock()
+    existing_app.name = "projects/prod-proj/locations/us/apps/ci-42"
+    imported_app = mock.MagicMock(warnings=[])
+    imported_app.name = existing_app.name
+    mock_lro = mock.MagicMock()
+    mock_lro.result.return_value = imported_app
+    subproc_calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        check: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> mock.MagicMock:
+        subproc_calls.append((cmd, env))
+        res = mock.MagicMock()
+        res.returncode = 0
+        return res
+
+    with (
+        mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps_cls,
+        mock.patch("cxas_scrapi.cli.app.Apps") as mock_push_apps_cls,
+        mock.patch("cxas_scrapi.core.evaluations.Evaluations") as mock_evals,
+        mock.patch("subprocess.run", side_effect=_fake_run),
+    ):
+        mock_apps_cls.return_value.get_app_by_display_name.return_value = (
+            existing_app
+        )
+        mock_push_apps_cls.return_value.import_app.return_value = mock_lro
+        mock_evals.return_value.get_evaluations_map.return_value = {
+            "goldens": {"g1": "eval-1"},
+            "scenarios": {},
+        }
+        args = main_cli.get_parser().parse_args(
+            ["ci-test", "--display-name", "[CI] PR-42", "--allow-protected"]
+        )
+        main_cli.ci_test(args)
+
+    # Staged app.json kept [CI] PR-42 instead of "Prod Override Name"
+    zip_bytes = mock_push_apps_cls.return_value.import_app.call_args[1][
+        "app_content"
+    ]
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        staged_app = json_mod.loads(zf.read("agent/app.json").decode("utf-8"))
+    assert staged_app["displayName"] == "[CI] PR-42"
+
+    # Subprocess had CXAS_TARGET scrubbed and received --modality audio
+    assert len(subproc_calls) == 1
+    cmd, env = subproc_calls[0]
+    assert "--modality" in cmd
+    assert cmd[cmd.index("--modality") + 1] == "audio"
+    assert env is not None
+    assert "CXAS_TARGET" not in env

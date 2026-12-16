@@ -50,6 +50,22 @@ def test_resolve_gcp_credentials_from_env(monkeypatch: typing.Any) -> None:
     assert loc == "env-loc"
 
 
+def test_resolve_gcp_credentials_ignores_ces_only_env_location(
+    monkeypatch: typing.Any, tmp_path: typing.Any
+) -> None:
+    """A CES multi-region in LOCATION/REGION must not reach Vertex AI."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PROJECT_ID", "env-proj")
+    for env_value in ("us", "EU"):
+        monkeypatch.setenv("LOCATION", env_value)
+        _, loc = resolve_gcp_credentials(tmp_path / "agent")
+        assert loc == "us-central1"
+    monkeypatch.delenv("LOCATION")
+    monkeypatch.setenv("REGION", "us")
+    _, loc = resolve_gcp_credentials(tmp_path / "agent")
+    assert loc == "us-central1"
+
+
 def test_resolve_gcp_credentials_from_config(tmp_path: typing.Any) -> None:
     """Test resolving credentials from walking up to gecx-config.json."""
     agent_dir = tmp_path / "agents" / "my-agent"
@@ -644,3 +660,163 @@ def test_build_agent_config_context_resolves_child_display_name_and_deep_yaml_va
         "Declared App Variables: customer, customer.billing, customer.billing.address"
         in ctx
     )
+
+
+@mock.patch("cxas_scrapi.cli.llm_lint.GeminiGenerate", autospec=True)
+def test_llm_lint_app_dir_iterates_all_sub_agents(
+    mock_gemini_cls: typing.Any, tmp_path: typing.Any
+) -> None:
+    """Verify `cxas llm-lint --app-dir` lints every sub-agent under agents/."""
+    for name in ("agent_a", "agent_b"):
+        sub = tmp_path / "agents" / name
+        sub.mkdir(parents=True)
+        (sub / "instruction.txt").write_text(
+            f"Instructions for {name}.", encoding="utf-8"
+        )
+    mock_gemini_cls.return_value.generate.return_value = "## OK"
+
+    args = argparse.Namespace(
+        agent_dir=None,
+        app_dir=str(tmp_path),
+        project_id="test-proj",
+        location="us-central1",
+        model="gemini-2.5-flash",
+        output=None,
+        target=None,
+    )
+    llm_lint(args)
+
+    assert mock_gemini_cls.return_value.generate.call_count == 2
+    assert (tmp_path / "agents" / "agent_a" / "llm_lint_report.md").is_file()
+    assert (tmp_path / "agents" / "agent_b" / "llm_lint_report.md").is_file()
+
+
+@mock.patch("cxas_scrapi.cli.llm_lint.GeminiGenerate", autospec=True)
+def test_llm_lint_app_dir_honors_output_dir(
+    mock_gemini_cls: typing.Any, tmp_path: typing.Any
+) -> None:
+    """`--app-dir` with `--output` writes reports under the output directory."""
+    app_dir = tmp_path / "app"
+    for name in ("agent_a", "agent_b"):
+        sub = app_dir / "agents" / name
+        sub.mkdir(parents=True)
+        (sub / "instruction.txt").write_text(
+            f"Instructions for {name}.", encoding="utf-8"
+        )
+    mock_gemini_cls.return_value.generate.return_value = "## OK"
+    out_dir = tmp_path / "reports"
+
+    args = argparse.Namespace(
+        agent_dir=None,
+        app_dir=str(app_dir),
+        project_id="test-proj",
+        location="us-central1",
+        model="gemini-2.5-flash",
+        output=str(out_dir),
+        target=None,
+    )
+    llm_lint(args)
+
+    assert (out_dir / "agent_a" / "llm_lint_report.md").is_file()
+    assert (out_dir / "agent_b" / "llm_lint_report.md").is_file()
+    assert not list(app_dir.rglob("llm_lint_report*.md"))
+
+
+def test_llm_lint_inferred_agent_dir_prints_resolved_path_not_none(
+    tmp_path: typing.Any,
+    monkeypatch: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    """When agent_dir is inferred from --target, messages print resolved path."""
+    import pytest  # noqa: PLC0415
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    agent_dir = tmp_path / "src" / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    # Empty instruction.txt triggers the warning path that previously printed 'None'.
+    (agent_dir / "instruction.txt").write_text("   \n", encoding="utf-8")
+
+    targets_dir = tmp_path / ".cxas" / "targets"
+    targets_dir.mkdir(parents=True)
+    (targets_dir / "dev.yml").write_text(
+        yaml.safe_dump(
+            {
+                "target": {"project_id": "dev-proj", "location": "us"},
+                "app_dir": "src",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_TARGET", raising=False)
+
+    args = argparse.Namespace(
+        agent_dir=None,
+        project_id=None,
+        location=None,
+        model="gemini-2.5-flash",
+        output=None,
+        target="dev",
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        llm_lint(args)
+
+    assert excinfo.value.code == 0
+    err = capsys.readouterr().err
+    assert str(agent_dir) in err
+    assert "'None'" not in err
+
+
+@mock.patch("cxas_scrapi.cli.llm_lint.GeminiGenerate", autospec=True)
+def test_llm_lint_app_dir_continues_past_empty_instruction_and_handles_single_output_dir(
+    mock_gemini_cls: typing.Any, tmp_path: typing.Any
+) -> None:
+    """Empty instruction.txt in one sub-agent does not abort sweep; single sub-agent honors --output dir."""
+    app_dir = tmp_path / "app"
+    sub_a = app_dir / "agents" / "agent_a"
+    sub_b = app_dir / "agents" / "agent_b"
+    sub_a.mkdir(parents=True)
+    sub_b.mkdir(parents=True)
+    (sub_a / "instruction.txt").write_text("   \n", encoding="utf-8")
+    (sub_b / "instruction.txt").write_text(
+        "Real instructions for B.", encoding="utf-8"
+    )
+    mock_gemini_cls.return_value.generate.return_value = "## OK"
+
+    llm_lint(
+        argparse.Namespace(
+            agent_dir=None,
+            app_dir=str(app_dir),
+            project_id="test-proj",
+            location="us-central1",
+            model="gemini-2.5-flash",
+            output=None,
+            target=None,
+        )
+    )
+    assert mock_gemini_cls.return_value.generate.call_count == 1
+    assert (sub_b / "llm_lint_report.md").is_file()
+
+    # Single sub-agent with --app-dir and --output directory must not raise IsADirectoryError
+    single_app = tmp_path / "single_app"
+    only_sub = single_app / "agents" / "solo"
+    only_sub.mkdir(parents=True)
+    (only_sub / "instruction.txt").write_text("Solo agent.", encoding="utf-8")
+    out_dir = tmp_path / "reports"
+    out_dir.mkdir()
+
+    llm_lint(
+        argparse.Namespace(
+            agent_dir=None,
+            app_dir=str(single_app),
+            project_id="test-proj",
+            location="us-central1",
+            model="gemini-2.5-flash",
+            output=str(out_dir),
+            target=None,
+        )
+    )
+    assert (out_dir / "solo" / "llm_lint_report.md").is_file()
