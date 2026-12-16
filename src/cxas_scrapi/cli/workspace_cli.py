@@ -217,9 +217,10 @@ def workspace_down_cmd(args: argparse.Namespace) -> None:
         print("Error: --branch cannot be blank.", file=sys.stderr)
         sys.exit(1)
 
-    # Priority: explicit --pr / name / --branch -> current Git feature branch
-    # -> explicit CLI local --env fallback (only on shared branch or detached
-    # HEAD / non-Git dir).
+    # Priority: explicit --pr / name / --branch -> explicit CLI local --env
+    # (envs/.local/<name>.yaml) -> current Git feature branch. Shared envs
+    # (like --env dev) and stale CXAS_ENV vars only supply project/location so
+    # they never select a permanent app or override the active feature branch.
     identifier: str | None = None
     if pr_num is None:
         if name:
@@ -257,13 +258,14 @@ def workspace_down_cmd(args: argparse.Namespace) -> None:
         app = pr_matches[0]
     else:
         if not identifier:
-            eff_branch = ws.current_git_branch()
-            if eff_branch and eff_branch.lower() not in ws.SHARED_BRANCHES:
-                identifier = ws.default_workspace_display_name(
-                    current_user(), eff_branch
-                )
-            elif env is not None and env.is_local and env.source_kind == "cli":
+            if env is not None and env.is_local and env.source_kind == "cli":
                 identifier = env.app_resource_name or env.display_name
+            else:
+                eff_branch = ws.current_git_branch()
+                if eff_branch and eff_branch.lower() not in ws.SHARED_BRANCHES:
+                    identifier = ws.default_workspace_display_name(
+                        current_user(), eff_branch
+                    )
 
         if not identifier:
             print(

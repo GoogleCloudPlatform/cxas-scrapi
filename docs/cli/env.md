@@ -26,7 +26,7 @@ envs/
 
 ## Env Discovery Order
 
-Every env-aware command (`push`, `pull`, `delete`, `app-lock`, `app-unlock`, `app-lock-status`, `rollback`, `ci-test`, `run`, `evals report`, `llm-lint`, `deployments promote`) and foundry eval script resolves `--env <ref>` (or `CXAS_ENV` when `--env` is omitted) in this order:
+Every env-aware command (`push`, `pull`, `delete`, `app-lock`, `app-unlock`, `app-lock-status`, `rollback`, `workspace`, `ci-test`, `run`, `evals report`, `llm-lint`, `deployments promote`) and foundry eval script resolves `--env <ref>` (or `CXAS_ENV` when `--env` is omitted) in this order:
 
 1. **Explicit file path** when `<ref>` looks like a file path (ends in `.yaml`/`.yml`/`.json`, contains `/` or `\`, or starts with `.`/`~`) — a plain name like `dev` always resolves under `envs/` so a local file cannot shadow a named env.
 2. **Named folder env** at `<project_or_repo_root>/envs/<name>/config.{yaml,yml,json}` (precedence: `.yaml` > `.yml` > `.json`; active `GECX_PROJECT` / `.active-project` root first, then workspace root). Dotfiles such as `.local` or `..` are rejected as folder env names.
@@ -66,7 +66,7 @@ overrides:
 
 ## Guardrails
 
-- **Protected environments (`protected: true`):** Mutating commands (`push`, `delete`, `app-lock`, `app-unlock`, `rollback`, `ci-test`, `deployments promote`, `evals report --run` with goldens or `--snapshot`, `run --snapshot`, and mutating foundry scripts) refuse to run against a `protected: true` env unless `--allow-protected` is passed or `CXAS_ALLOW_PROTECTED=1` is set (bare `CI=true` does not bypass protection). Every mutation prints a 1-line banner `Env: <name> -> <project>/<location>/<app>` first.
+- **Protected environments (`protected: true`):** Mutating commands (`push`, `delete`, `app-lock`, `app-unlock`, `rollback`, `workspace up`, `ci-test`, `deployments promote`, `evals report --run` with goldens or `--snapshot`, `run --snapshot`, and mutating foundry scripts) refuse to run against a `protected: true` env unless `--allow-protected` is passed or `CXAS_ALLOW_PROTECTED=1` is set (bare `CI=true` does not bypass protection). Every mutation prints a 1-line banner `Env: <name> -> <project>/<location>/<app>` first.
 - **Declarative edit lock (`locked: true`):** When an env sets `locked: true`, `cxas push` and `cxas push --patch` automatically enable `--with-lock` (atomically unlocking before pushing and re-locking native `App.locked=true` afterward, including brand-new apps created on first push). `cxas app-lock-status --env <name>` checks live `App.locked` against the declared policy, printing a mismatch warning and reporting `expected_locked` / `lock_policy_mismatch` in `--json` output if the live app is unlocked.
 - **Workspace containment & safe paths:** `extends:` is restricted to `envs/` (absolute paths and `../` traversal escaping `envs/` are rejected); `app_dir`, `env_file`, `GECX_PROJECT`, and `.active-project` must resolve inside the workspace root; `env_file` does not expand `${ENV_VAR}` references from env YAML.
 - **No silent env-var hijacking:** Passing an explicit app selector (such as `--to`, `--app-name`, `--display-name`, `--app-resource-name`, `--project-id`, `--location`, or `--deployment-id`) on the CLI while an env is active only via `CXAS_ENV` fails fast so personal `app.json` overrides and `env_file` are never silently injected onto another app.
@@ -132,3 +132,4 @@ cxas env validate --all
 - [`cxas pull`](pull.md) — Pull safely with `--env` (preserves overridden base keys).
 - [`cxas app-lock`](app-lock.md) — Acquire, release, and inspect native CES edit locks.
 - [`cxas rollback`](rollback.md) — Roll back a deployment to an earlier app version.
+- [`cxas workspace`](workspace.md) — Ephemeral branch-scoped sandboxes (`envs/.local/ws-<branch>.yaml`).

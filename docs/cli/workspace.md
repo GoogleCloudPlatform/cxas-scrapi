@@ -51,7 +51,7 @@ Lists workspace apps in the project/location.
 
 Deletes a workspace app and removes any matching generated `envs/.local/ws*.yaml` files. Refuses to delete non-workspace apps (`NotAWorkspaceError`) and refuses to delete another user's workspace unless `--force` is passed.
 
-Workspace resolution order is `--pr NUM`, then positional `name`, then `--branch BRANCH`, then the current Git feature branch (`ws/<user>/<branch-slug>`). `--env` / `CXAS_ENV` supplies GCP `project_id`/`location` (so `cxas workspace down --env dev --yes` tears down your current feature branch's workspace rather than `dev`'s permanent app, and a stale `CXAS_ENV` never overrides your current feature branch). Only when on a shared branch or detached HEAD does an explicit CLI `--env <local-ws>` (`envs/.local/<name>.yaml`) act as a fallback identifier.
+Workspace resolution order is `--pr NUM`, then positional `name`, then `--branch BRANCH`, then an explicit CLI local workspace env (`--env <local-ws>` pointing at `envs/.local/<name>.yaml`), then the current Git feature branch (`ws/<user>/<branch-slug>`). Shared envs (`--env dev`) and `CXAS_ENV` only supply GCP `project_id`/`location` (so `cxas workspace down --env dev --yes` tears down your current feature branch's workspace rather than `dev`'s permanent app, and a stale `CXAS_ENV` never hijacks teardown).
 
 | Option | Default | Description |
 |--------|---------|-------------|

@@ -424,6 +424,63 @@ def test_workspace_down_uses_current_branch_not_shared_env_or_stale_cxas_env(
     assert not new_env.exists()
     assert old_env.is_file()
 
+    # 3. On active feature branch feat/active with explicit CLI --env ws-feat-old ->
+    #    deletes ws/alice/feat-old (NOT feat/active!).
+    active_env = local_dir / "ws-feat-active.yaml"
+    active_env.write_text(
+        yaml.safe_dump(
+            {
+                "protected": False,
+                "locked": False,
+                "gcp": {"project_id": "test-proj", "location": "us"},
+                "app_id": "ws-active",
+                "display_name": "ws/alice/feat-active",
+            }
+        ),
+        encoding="utf-8",
+    )
+    active_app = types.App(
+        name=f"{APP_PREFIX}/ws-active",
+        display_name="ws/alice/feat-active",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/active"}
+            )
+        },
+    )
+    all_apps.append(active_app)
+    by_name[active_app.name] = active_app
+    fake_apps.list_apps.return_value = all_apps
+    fake_apps.delete_app.reset_mock()
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
+        ),
+        mock.patch(
+            "cxas_scrapi.collab.workspace.current_git_branch",
+            return_value="feat/active",
+        ),
+    ):
+        workspace_cli.workspace_down_cmd(
+            argparse.Namespace(
+                name=None,
+                branch=None,
+                pr=None,
+                force=False,
+                yes=True,
+                project_id=None,
+                location=None,
+                env="ws-feat-old",
+            )
+        )
+
+    fake_apps.delete_app.assert_called_once_with(
+        app_name=old_app.name, force=True
+    )
+    assert not old_env.exists()
+    assert active_env.is_file()
+
 
 @pytest.mark.parametrize("current_branch", ["main", None])
 def test_workspace_down_local_cli_env_fallback_on_shared_or_detached_branch(
