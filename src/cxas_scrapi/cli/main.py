@@ -29,6 +29,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.cli.arc_cli import register as register_arc_subparser
+from cxas_scrapi.cli.diff_cli import register as register_diff_subparser
 from cxas_scrapi.cli.hot_patch_cli import (
     attach_hot_patch_args,
 )
@@ -65,6 +66,7 @@ if TYPE_CHECKING:
         apps_list,
     )
     from cxas_scrapi.cli.create_local import handle_local_create
+    from cxas_scrapi.cli.diff_cli import app_diff
     from cxas_scrapi.cli.llm_lint import llm_lint
     from cxas_scrapi.cli.versions_cli import (
         app_versions_compare,
@@ -88,6 +90,7 @@ else:
     handle_local_create = LazyCallable(
         "cxas_scrapi.cli.create_local", "handle_local_create"
     )
+    app_diff = LazyCallable("cxas_scrapi.cli.diff_cli", "app_diff")
     llm_lint = LazyCallable("cxas_scrapi.cli.llm_lint", "llm_lint")
     app_versions_list = LazyCallable(
         "cxas_scrapi.cli.versions_cli", "app_versions_list"
@@ -3673,6 +3676,9 @@ def get_parser() -> argparse.ArgumentParser:
 
     # Subparsers for 'redaction' — verify logging redaction against a policy.
     register_redaction_subparser(subparsers)
+
+    # Subparser for 'diff' — stateless, read-only 2-way app diff.
+    register_diff_subparser(subparsers, handler=app_diff)
 
     return parser
 
