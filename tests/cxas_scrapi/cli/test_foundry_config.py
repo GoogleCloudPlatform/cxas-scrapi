@@ -483,3 +483,83 @@ def test_gate_check_enforces_protected_env_and_forwards_env_and_env_file(
     assert push_cmd_env[1:] == ["push", "--env", "prod"]
     assert seen[2][1].get("CXAS_ALLOW_PROTECTED") == "1"
     assert "CXAS_ENV" not in seen[2][1]
+
+
+def test_gate_check_default_cxas_app_dir_forwards_pull_destination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When neither gecx-config nor env sets app_dir, pull/lint/push all use cxas_app."""
+    proj = _setup_project(
+        tmp_path,
+        {
+            "gcp_project_id": "base-p",
+            "location": "us",
+            "deployed_app_id": "base-a",
+        },
+        envs={
+            "dev": {
+                "gcp": {"project_id": "dev-p", "location": "us"},
+                "app_id": "dev-a",
+            }
+        },
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    monkeypatch.setattr(sys, "argv", ["gate-check.py", "--env", "dev"])
+    monkeypatch.syspath_prepend(str(FOUNDRY_SCRIPTS_DIR))
+
+    config_mod = _load_foundry_config_module()
+    monkeypatch.setitem(sys.modules, "config", config_mod)
+
+    spec = importlib.util.spec_from_file_location(
+        "foundry_gate_check_default_dir_test",
+        FOUNDRY_SCRIPTS_DIR / "gate-check.py",
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_mod)
+
+    seen: list[list[str]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        env: dict[str, str] | None = None,
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(gate_mod.subprocess, "run", _fake_run)
+
+    cfg = config_mod.load_config()
+    assert "app_dir" not in cfg
+    res = gate_mod.gate1_pull_lint_push(
+        cfg, config_mod.format_app_name(cfg), skip_push=False
+    )
+    assert res.passed is True
+    assert len(seen) == 5
+    pull_cmd, lint_cmd, push_cmd, repull_cmd, relint_cmd = seen
+    expected_app_dir = proj.resolve() / "cxas_app"
+
+    assert pull_cmd[1:] == [
+        "pull",
+        "--env",
+        "dev",
+        "--target-dir",
+        str(expected_app_dir.parent),
+        "--app-dir-name",
+        "cxas_app",
+    ]
+    assert repull_cmd == pull_cmd
+    assert lint_cmd[1:3] == ["lint", "--app-dir"]
+    assert Path(lint_cmd[3]).resolve() == expected_app_dir
+    assert relint_cmd == lint_cmd
+    assert push_cmd[1:4] == ["push", "--env", "dev"]
+    assert "--app-dir" in push_cmd
+    assert (
+        Path(push_cmd[push_cmd.index("--app-dir") + 1]).resolve()
+        == expected_app_dir
+    )

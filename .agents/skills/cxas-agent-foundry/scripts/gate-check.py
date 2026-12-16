@@ -30,6 +30,7 @@ import argparse
 import datetime
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import uuid
@@ -124,6 +125,10 @@ def gate1_pull_lint_push(
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
+    has_configured_app_dir = bool(
+        (resolved_env is not None and resolved_env.app_dir is not None)
+        or config.get("app_dir")
+    )
     raw_app_dir = (
         str(resolved_env.app_dir)
         if resolved_env is not None and resolved_env.app_dir is not None
@@ -192,6 +197,16 @@ def gate1_pull_lint_push(
     ]
     if effective_env_ref:
         pull_cmd = [cxas_bin, "pull", "--env", effective_env_ref]
+        if not has_configured_app_dir:
+            resolved_app_dir = Path(app_dir).resolve()
+            pull_cmd.extend(
+                [
+                    "--target-dir",
+                    str(resolved_app_dir.parent),
+                    "--app-dir-name",
+                    resolved_app_dir.name,
+                ]
+            )
     if not _run(pull_cmd, "pull"):
         r.passed = False
         r.error = "Initial pull failed"
@@ -229,10 +244,7 @@ def gate1_pull_lint_push(
         ]
         if effective_env_ref:
             push_cmd = [cxas_bin, "push", "--env", effective_env_ref]
-            if not (
-                (resolved_env is not None and resolved_env.app_dir is not None)
-                or config.get("app_dir")
-            ):
+            if not has_configured_app_dir:
                 push_cmd.extend(["--app-dir", app_dir])
             if allow_protected:
                 push_cmd.append("--allow-protected")
