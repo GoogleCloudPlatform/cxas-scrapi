@@ -997,3 +997,221 @@ class CompositeToolConversationalPacing(Rule):
             ]
 
         return []
+
+
+# --- T022: Silent broad try/except mock or success fallback ----------------
+
+_BROAD_EXCEPTION_NAMES: frozenset[str] = frozenset(
+    {"Exception", "BaseException"}
+)
+_ERROR_SIGNAL_KEYS: frozenset[str] = frozenset(
+    {
+        "error",
+        "errors",
+        "error_message",
+        "error_code",
+        "exception",
+        "failure",
+        "traceback",
+    }
+)
+_SUCCESS_STATUS_KEYS: frozenset[str] = frozenset(
+    {"status", "result", "outcome"}
+)
+_SUCCESS_STATUS_VALUES: frozenset[str] = frozenset(
+    {"ok", "success", "succeeded", "completed"}
+)
+_MOCK_DICT_KEYS: frozenset[str] = frozenset(
+    {
+        "mock",
+        "is_mock",
+        "mocked",
+        "fake",
+        "is_fake",
+        "dummy",
+        "stub",
+        "fallback",
+        "is_fallback",
+    }
+)
+_MOCK_IDENT_TOKENS: frozenset[str] = frozenset(
+    {"mock", "mocked", "fake", "dummy", "stub"}
+)
+_CAMEL_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|_|$)|[A-Z]?[a-z]+|\d+")
+
+
+def _is_broad_exception_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in _BROAD_EXCEPTION_NAMES
+    if isinstance(expr, ast.Attribute):
+        return (
+            expr.attr in _BROAD_EXCEPTION_NAMES
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id == "builtins"
+        )
+    if isinstance(expr, ast.Tuple):
+        return any(_is_broad_exception_expr(elt) for elt in expr.elts)
+    return False
+
+
+def _is_broad_except_handler(handler: ast.ExceptHandler) -> bool:
+    return handler.type is None or _is_broad_exception_expr(handler.type)
+
+
+def _collect_handler_scope_nodes(stmts: list[ast.stmt]) -> list[ast.AST]:
+    """Collect AST nodes in an except body without entering nested scopes."""
+    collected: list[ast.AST] = []
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Lambda,
+                ast.ExceptHandler,
+            ),
+        ):
+            continue
+        collected.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return collected
+
+
+def _is_success_status_value(node: ast.expr) -> bool:
+    if not isinstance(node, ast.Constant):
+        return False
+    if node.value is True:
+        return True
+    if isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value == 200
+    if isinstance(node.value, str):
+        return node.value.strip().lower() in _SUCCESS_STATUS_VALUES
+    return False
+
+
+def _is_truthy_mock_value(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return bool(node.elts)
+    if isinstance(node, ast.Dict):
+        return bool(node.keys)
+    return True
+
+
+def _dict_is_silent_fallback(node: ast.Dict) -> bool:
+    entries: dict[str, ast.expr] = {}
+    for key_node, val_node in zip(node.keys, node.values, strict=False):
+        if isinstance(key_node, ast.Constant) and isinstance(
+            key_node.value, str
+        ):
+            entries[key_node.value.strip().lower()] = val_node
+
+    if any(k in _ERROR_SIGNAL_KEYS for k in entries):
+        return False
+
+    for k, val_node in entries.items():
+        if k in _SUCCESS_STATUS_KEYS and _is_success_status_value(val_node):
+            return True
+        if k in _MOCK_DICT_KEYS and _is_truthy_mock_value(val_node):
+            return True
+
+    return False
+
+
+def _ident_has_mock_token(name: str) -> bool:
+    tokens = {tok.lower() for tok in _CAMEL_TOKEN_RE.findall(name)}
+    return bool(tokens & _MOCK_IDENT_TOKENS)
+
+
+def _expr_is_mock_reference(node: ast.expr) -> bool:
+    cur: ast.expr = node
+    while True:
+        if isinstance(cur, ast.Name):
+            return _ident_has_mock_token(cur.id)
+        if isinstance(cur, ast.Attribute):
+            if _ident_has_mock_token(cur.attr):
+                return True
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Subscript):
+            cur = cur.value
+            continue
+        return False
+
+
+@rule("tools")
+class ToolSilentExceptionFallback(Rule):
+    id = "T022"
+    name = "tool-silent-mock-fallback"
+    description = (
+        "Broad try/except handler swallows exceptions and returns a mock "
+        "or success fallback payload"
+    )
+    default_severity = Severity.WARNING
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        if file_path.suffix != ".py":
+            return []
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(content)
+        except SyntaxError:
+            return []
+
+        rel = str(file_path.relative_to(context.project_root))
+        results: list[LintResult] = []
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            if not _is_broad_except_handler(node):
+                continue
+
+            scope_nodes = _collect_handler_scope_nodes(node.body)
+            if any(isinstance(n, ast.Raise) for n in scope_nodes):
+                continue
+
+            returns = sorted(
+                (
+                    n
+                    for n in scope_nodes
+                    if isinstance(n, ast.Return) and n.value is not None
+                ),
+                key=lambda n: n.lineno,
+            )
+            for ret in returns:
+                assert ret.value is not None
+                is_fallback = (
+                    _dict_is_silent_fallback(ret.value)
+                    if isinstance(ret.value, ast.Dict)
+                    else _expr_is_mock_reference(ret.value)
+                )
+                if is_fallback:
+                    results.append(
+                        self.make_result(
+                            file=rel,
+                            line=ret.lineno,
+                            message=(
+                                "Broad exception handler swallows runtime "
+                                "errors and returns a mock or success "
+                                "fallback payload, which masks failures (such "
+                                "as sandbox network errors) and can leak fake "
+                                "data into live sessions."
+                            ),
+                            fix=(
+                                "Return an explicit error status and error "
+                                "field (e.g. {'status': 'error', 'error': "
+                                "str(exc)}) or re-raise the exception instead "
+                                "of returning mock or success data."
+                            ),
+                        )
+                    )
+
+        return results

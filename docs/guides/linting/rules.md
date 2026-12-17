@@ -175,7 +175,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | C011 | `state-none-assignment` | Warning | Session state keys should not be assigned `None` (callbacks and tools) |
     | C012 | `after-model-unreturned-response` | Error | `after_model_callback` mutates or constructs `LlmResponse` without returning it |
     | C018 | `callback-llm-response-traps` | Error | Catches `Part.from_text(partial=...)`, `Part.from_end_session(session_escalated=...)`, `partial=True` hazards, and empty `parts=[]` |
-    | C019 | `sandbox-typing-and-imports` | Error | Unimported `typing` annotations, blocked sandbox HTTP/process imports, or `ThreadPoolExecutor` + `tools.*` (callbacks and tools) |
+    | C019 | `sandbox-typing-and-imports` | Error | Unimported `typing` annotations, blocked sandbox HTTP/network/process imports (`requests`, `socket`, `httpx`, `aiohttp`, `urllib3`, `http.client`, `urllib` except `urllib.parse`, `subprocess`), or `ThreadPoolExecutor` + `tools.*` (callbacks and tools) |
 
     ---
 
@@ -269,6 +269,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | T012 | `tool-json-missing-description` | Error | Tool JSON configuration must include description |
     | T015 | `tool-entry-first-def` | Error | Entry tool function must be the first top-level `def` in `python_code.py` |
     | T016 | `tool-return-dict-annotation` | Warning | Python tool entry function should declare a `-> dict` return annotation |
+    | T022 | `tool-silent-mock-fallback` | Warning | Broad `try/except` handler swallows exceptions and returns a mock or success fallback payload |
 
     ---
 
@@ -317,6 +318,14 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     *Triggers:* The description field is missing or empty in the tool's JSON configuration (and, for `pythonFunction` tools, the Python tool function also lacks a docstring).
 
     *Fix:* Add a docstring to the Python tool function or a `'description'` key within the tool type object (`pythonFunction`, `remoteAgentTool`, `widgetTool`, etc.) in the tool's JSON file.
+
+    ---
+
+    **T022 — tool-silent-mock-fallback**
+
+    Broad `except:` / `except Exception:` / `except BaseException:` handlers that swallow runtime errors and return a success-like dictionary or mock/fake/dummy/stub fallback payload mask real failures (such as sandbox network errors) and can leak fake data into live sessions.
+
+    *Fix:* Return an explicit error status/field (e.g., `{'status': 'error', 'error': str(exc)}`) or re-raise the exception.
 
 === "E — Evals"
 
