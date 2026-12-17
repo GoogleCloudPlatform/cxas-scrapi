@@ -328,7 +328,9 @@ def test_deployments_promote(
     mock_deps_inst = mock_deps_cls.return_value
     mock_deps_inst.get_deployment.return_value = mock.MagicMock()
 
-    main_cli.deployments_promote(args)
+    with mock.patch("cxas_scrapi.core.versions.Versions") as mock_versions_cls:
+        mock_versions_cls.return_value.resolve_version_name.return_value = "v2"
+        main_cli.deployments_promote(args)
 
     mock_app_push.assert_called_once()
     called_args = mock_app_push.call_args[0][0]
@@ -411,7 +413,9 @@ def test_deployments_promote_with_split(mock_deps_cls: typing.Any) -> None:
     mock_deps_inst = mock_deps_cls.return_value
     mock_deps_inst.get_deployment.return_value = mock.MagicMock()
 
-    main_cli.deployments_promote(args)
+    with mock.patch("cxas_scrapi.core.versions.Versions") as mock_versions_cls:
+        mock_versions_cls.return_value.resolve_version_name.return_value = "v2"
+        main_cli.deployments_promote(args)
 
     mock_deps_cls.assert_called_once_with(
         app_name="projects/test-project/locations/global/apps/test-app"
@@ -1437,11 +1441,15 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
         res.returncode = 0
         return res
 
+    monkeypatch.setenv("CXAS_USER", "ci@example.com")
     with (
         mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps_cls,
         mock.patch("cxas_scrapi.cli.app.Apps") as mock_push_apps_cls,
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
         mock.patch("cxas_scrapi.core.evaluations.Evaluations") as mock_evals,
-        mock.patch("subprocess.run", side_effect=_fake_run),
+        mock.patch(
+            "cxas_scrapi.cli.main.subprocess.run", side_effect=_fake_run
+        ),
     ):
         mock_apps_cls.return_value.get_app_by_display_name.return_value = (
             existing_app

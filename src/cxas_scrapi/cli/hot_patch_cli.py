@@ -32,6 +32,8 @@ from rich.table import Table
 
 if TYPE_CHECKING:
     import argparse
+    import contextlib
+    from collections.abc import Callable
 
     from cxas_scrapi.core.hot_patch import HotPatchReport
 
@@ -304,6 +306,8 @@ def run_hot_patch_cli(
     *,
     forbid_app_config_deltas: bool = False,
     forbid_app_config_reason: str | None = None,
+    before_mutate: Callable[[], contextlib.AbstractContextManager[Any]]
+    | None = None,
 ) -> str | None:
     """Executes ``cxas push --patch`` from parsed CLI arguments."""
     from cxas_scrapi.core.hot_patch import (
@@ -336,6 +340,7 @@ def run_hot_patch_cli(
             expected_etag=getattr(args, "expected_etag", None),
             forbid_app_config_deltas=forbid_app_config_deltas,
             forbid_app_config_reason=forbid_app_config_reason,
+            before_mutate=before_mutate,
         )
         render_hot_patch_report(report)
         return app_name
