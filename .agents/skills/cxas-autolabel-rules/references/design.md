@@ -13,7 +13,7 @@
 
 ## 1. Executive Summary
 
-This document specifies a new agent skill (`cxas-autolabel-rules`) and corresponding Core SDK / CLI enhancements in `cxas-scrapi` dedicated exclusively to **Contact Center AI (CCAI) Insights Autolabeling Rules**.
+This document specifies a new agent skill (`cxas-autolabel-rules`) and corresponding Core SDK / CLI enhancements in `cxas-scrapi` dedicated exclusively to **CX Insights Autolabeling Rules**.
 
 Autolabeling rules enrich ingested conversations with custom key-value metadata evaluated via Common Expression Language (CEL). This design provides a streamlined declarative (GitOps / IaC) workflow allowing developers and AI agents to:
 1. **Define & Author** CEL labeling rules from natural language specifications with automatic syntax and helper function validation.
@@ -25,7 +25,7 @@ Autolabeling rules enrich ingested conversations with custom key-value metadata 
 ## 2. Background & Problem Statement
 
 ### 2.1 What are Autolabeling Rules?
-CCAI Insights evaluates `AutoLabelingRule` resources at conversation ingestion/import time. Each rule specifies:
+CX Insights evaluates `AutoLabelingRule` resources at conversation ingestion/import time. Each rule specifies:
 * `labelKey`: The key name of the label (e.g., `escalation_risk`, `agent_category`, `customer_tier`).
 * `labelKeyType`: Custom (`LABEL_KEY_TYPE_CUSTOM`) or standard.
 * `conditions`: An ordered list of `LabelingCondition` objects containing:
@@ -113,7 +113,7 @@ autolabeling_rules:
 
 ## 5. Core SDK Enhancements (`src/cxas_scrapi/core/insights.py`)
 
-Extend `Insights` with native `AutoLabelingRule` operations verified against the Google Cloud CCAI Insights REST / RPC specifications:
+Extend `Insights` with native `AutoLabelingRule` operations verified against the Google Cloud CX Insights REST / RPC specifications:
 
 | Method | HTTP Endpoint | Description |
 | :--- | :--- | :--- |
@@ -159,7 +159,7 @@ The `cxas insights autolabel` subcommands provide terminal operations for GitOps
 ### 7.2 Key Capabilities in `SKILL.md`
 
 #### A. Natural Language to CEL Formulation
-The skill converts business objectives into valid CEL syntax using verified CCAI Insights helper functions:
+The skill converts business objectives into valid CEL syntax using verified CX Insights helper functions:
 * **Session Parameter Extraction**: `get_session_params('param_key')`
 * **Sub-Agent Tracking**: `get_last_subagent(['escalation_handler'])`
 * **Caller History**: `has_same_caller_conversation_in_n_hours(-24)`

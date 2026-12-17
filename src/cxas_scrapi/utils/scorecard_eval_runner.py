@@ -119,7 +119,7 @@ class ScorecardEvalRunner:
             return conversation_data
 
         if isinstance(conversation_data, dict):
-            # If standard CCAI Insights conversation JSON
+            # If standard CX Insights conversation JSON
             transcript = conversation_data.get("transcript")
             if transcript:
                 return transcript

@@ -22,7 +22,7 @@ from cxas_scrapi.core.insights import Insights
 
 
 class MetricsExtractor:
-    """Extracts and flattens metrics from CCAI Insights analyses."""
+    """Extracts and flattens metrics from CX Insights analyses."""
 
     def __init__(self, insights_client: Insights) -> None:
         self.insights_client = insights_client

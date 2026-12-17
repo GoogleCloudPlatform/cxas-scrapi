@@ -1,14 +1,14 @@
 ---
 name: cxas-autolabel-rules
 description: >-
-  Author, validate, and manage Contact Center AI (CCAI) Insights Autolabeling Rules.
+  Author, validate, and manage CX Insights Autolabeling Rules.
   Use when users want to translate business labeling logic into CEL condition expressions,
   maintain declarative autolabel_rules.yaml configurations, or synchronize rules to GCP projects.
 ---
 
-# CCAI Insights Autolabeling Rules Skill
+# CX Insights Autolabeling Rules Skill
 
-This skill guides you in authoring, refining, validating, and synchronizing **Contact Center AI (CCAI) Insights Autolabeling Rules**.
+This skill guides you in authoring, refining, validating, and synchronizing **CX Insights Autolabeling Rules**.
 
 Autolabeling rules enrich ingested conversations with custom key-value metadata evaluated via Common Expression Language (CEL).
 

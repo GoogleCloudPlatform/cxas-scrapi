@@ -25,7 +25,7 @@ Issue = dict[str, Any]
 
 
 class IssueModels(Insights):
-    """Core Class for managing CCAI Insights Topic Models (IssueModels)."""
+    """Core Class for managing CX Insights Topic Models (IssueModels)."""
 
     def __init__(
         self,

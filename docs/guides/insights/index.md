@@ -5,13 +5,13 @@ description: Working with CXAS Insights and Quality AI scorecards.
 
 # Insights
 
-CXAS Insights provides conversation analytics and quality evaluation for your CX Agent Studio agents. It connects to the CCAI Insights API to give you aggregate metrics, quality scores, and the ability to automate quality assessment at scale.
+CXAS Insights provides conversation analytics and quality evaluation for your CX Agent Studio agents. It connects to the CX Insights API to give you aggregate metrics, quality scores, and the ability to automate quality assessment at scale.
 
 ---
 
 ## What CXAS Insights offers
 
-CXAS Insights is built on **CCAI Insights** (Contact Center AI Insights), Google's conversation analytics platform. SCRAPI provides Python classes and CLI commands to interact with the Insights API directly from your agent development workflow.
+CXAS Insights is built on **CX Insights** (Customer Experience Insights), Google's conversation analytics platform. SCRAPI provides Python classes and CLI commands to interact with the Insights API directly from your agent development workflow.
 
 The main capabilities SCRAPI exposes:
 
@@ -58,7 +58,7 @@ insights = Insights(
 )
 ```
 
-`Insights` handles authentication (refreshing tokens when needed), pagination, and the base HTTP request pattern for the CCAI Insights REST API.
+`Insights` handles authentication (refreshing tokens when needed), pagination, and the base HTTP request pattern for the CX Insights REST API.
 
 You typically don't use `Insights` directly — instead, you use `Scorecards`, which inherits from it.
 
