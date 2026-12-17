@@ -13,14 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""View and update app-level golden eval scoring thresholds.
+"""View and update app-level golden and scenario eval scoring thresholds.
 
 Usage:
   python scripts/app-thresholds.py show
   python scripts/app-thresholds.py set --similarity 2
   python scripts/app-thresholds.py set --tool-invocation 0.5
+  python scripts/app-thresholds.py set --tool-param-correctness 0.8
   python scripts/app-thresholds.py set --extra-tools allow
-  python scripts/app-thresholds.py set --hallucination disabled
+  python scripts/app-thresholds.py set --hallucination enabled
+  python scripts/app-thresholds.py set --scenario-hallucination enabled
   python scripts/app-thresholds.py set --similarity 2 --extra-tools allow --hallucination disabled
 """
 import typing
@@ -34,8 +36,28 @@ import sys
 from config import load_app_name, load_config, get_project_path
 
 
-HALLUCINATION_VALUES = {"unspecified": 0, "disabled": 1, "enabled_strict": 2, "enabled": 2}
-EXTRA_TOOL_VALUES = {"allow": 1, "deny": 2}
+# Aligned with google.cloud.ces_v1beta.types.EvaluationMetricsThresholds enums:
+# HallucinationMetricBehavior: UNSPECIFIED=0, DISABLED=1, ENABLED=2
+# ExtraToolCallBehavior: UNSPECIFIED=0, FAIL=1, ALLOW=2
+HALLUCINATION_VALUES = {
+    "unspecified": 0,
+    "disabled": 1,
+    "enabled_strict": 2,
+    "enabled": 2,
+}
+HALLUCINATION_JSON_NAMES = {
+    "unspecified": "HALLUCINATION_METRIC_BEHAVIOR_UNSPECIFIED",
+    "disabled": "DISABLED",
+    "enabled_strict": "ENABLED",
+    "enabled": "ENABLED",
+}
+EXTRA_TOOL_VALUES = {"unspecified": 0, "fail": 1, "deny": 1, "allow": 2}
+EXTRA_TOOL_JSON_NAMES = {
+    "unspecified": "EXTRA_TOOL_CALL_BEHAVIOR_UNSPECIFIED",
+    "fail": "FAIL",
+    "deny": "FAIL",
+    "allow": "ALLOW",
+}
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/app-thresholds"
 
@@ -94,25 +116,48 @@ def cmd_set(args: typing.Any) -> typing.Any:
             .turn_level_metrics_thresholds.overall_tool_invocation_correctness_threshold = val
         changes.append(f"tool_invocation → {val}")
 
+    if getattr(args, "tool_param_correctness", None) is not None:
+        val = args.tool_param_correctness
+        if val < 0 or val > 1:
+            print("Error: --tool-param-correctness must be 0.0-1.0")
+            sys.exit(1)
+        app.evaluation_metrics_thresholds.golden_evaluation_metrics_thresholds \
+            .expectation_level_metrics_thresholds.tool_invocation_parameter_correctness_threshold = val
+        changes.append(f"tool_param_correctness → {val}")
+
     if args.extra_tools is not None:
-        val = EXTRA_TOOL_VALUES.get(args.extra_tools.lower())
+        key = args.extra_tools.lower()
+        val = EXTRA_TOOL_VALUES.get(key)
         if val is None:
-            print(f"Error: --extra-tools must be 'allow' or 'deny'")
+            print("Error: --extra-tools must be 'allow', 'fail', 'deny', or 'unspecified'")
             sys.exit(1)
         app.evaluation_metrics_thresholds.golden_evaluation_metrics_thresholds \
             .tool_matching_settings.extra_tool_call_behavior = val
-        changes.append(f"extra_tool_call_behavior → {args.extra_tools.upper()}")
+        changes.append(f"extra_tool_call_behavior → {EXTRA_TOOL_JSON_NAMES[key]}")
 
     if args.hallucination is not None:
-        val = HALLUCINATION_VALUES.get(args.hallucination.lower())
+        key = args.hallucination.lower()
+        val = HALLUCINATION_VALUES.get(key)
         if val is None:
-            print(f"Error: --hallucination must be 'disabled', 'enabled_strict', or 'unspecified'")
+            print("Error: --hallucination must be 'disabled', 'enabled', 'enabled_strict', or 'unspecified'")
             sys.exit(1)
         app.evaluation_metrics_thresholds.golden_hallucination_metric_behavior = val
-        changes.append(f"hallucination → {args.hallucination.upper()}")
+        changes.append(f"golden_hallucination → {HALLUCINATION_JSON_NAMES[key]}")
+
+    if getattr(args, "scenario_hallucination", None) is not None:
+        key = args.scenario_hallucination.lower()
+        val = HALLUCINATION_VALUES.get(key)
+        if val is None:
+            print("Error: --scenario-hallucination must be 'disabled', 'enabled', 'enabled_strict', or 'unspecified'")
+            sys.exit(1)
+        app.evaluation_metrics_thresholds.scenario_hallucination_metric_behavior = val
+        changes.append(f"scenario_hallucination → {HALLUCINATION_JSON_NAMES[key]}")
 
     if not changes:
-        print("No changes specified. Use --similarity, --tool-invocation, --extra-tools, or --hallucination.")
+        print(
+            "No changes specified. Use --similarity, --tool-invocation, "
+            "--tool-param-correctness, --extra-tools, --hallucination, or --scenario-hallucination."
+        )
         sys.exit(1)
 
     mask = field_mask_pb2.FieldMask(paths=["evaluation_metrics_thresholds"])
@@ -179,13 +224,24 @@ def _sync_thresholds_to_local(args: typing.Any) -> typing.Any:
         turn_level["overallToolInvocationCorrectnessThreshold"] = args.tool_invocation
         changed = True
 
+    if getattr(args, "tool_param_correctness", None) is not None:
+        exp_level = golden.setdefault("expectationLevelMetricsThresholds", {})
+        exp_level["toolInvocationParameterCorrectnessThreshold"] = args.tool_param_correctness
+        changed = True
+
     if args.extra_tools is not None:
-        tool_matching["extraToolCallBehavior"] = args.extra_tools.upper()
+        key = args.extra_tools.lower()
+        tool_matching["extraToolCallBehavior"] = EXTRA_TOOL_JSON_NAMES.get(key, key.upper())
         changed = True
 
     if args.hallucination is not None:
-        behavior_map = {"unspecified": "UNSPECIFIED", "disabled": "DISABLED", "enabled_strict": "ENABLED_STRICT", "enabled": "ENABLED"}
-        thresholds["goldenHallucinationMetricBehavior"] = behavior_map.get(args.hallucination.lower(), args.hallucination.upper())
+        key = args.hallucination.lower()
+        thresholds["goldenHallucinationMetricBehavior"] = HALLUCINATION_JSON_NAMES.get(key, key.upper())
+        changed = True
+
+    if getattr(args, "scenario_hallucination", None) is not None:
+        key = args.scenario_hallucination.lower()
+        thresholds["scenarioHallucinationMetricBehavior"] = HALLUCINATION_JSON_NAMES.get(key, key.upper())
         changed = True
 
     if changed:
@@ -215,10 +271,14 @@ def main() -> typing.Any:
                        help="Semantic similarity threshold (1-4). Lower = more lenient.")
     p_set.add_argument("--tool-invocation", type=float, default=None,
                        help="Tool invocation correctness threshold (0.0-1.0)")
+    p_set.add_argument("--tool-param-correctness", type=float, default=None,
+                       help="Tool invocation parameter correctness threshold (0.0-1.0)")
     p_set.add_argument("--extra-tools", default=None,
-                       help="Extra tool call behavior: 'allow' or 'deny'")
+                       help="Extra tool call behavior: 'allow', 'fail' (or 'deny'), or 'unspecified'")
     p_set.add_argument("--hallucination", default=None,
-                       help="Hallucination metric: 'disabled', 'enabled_strict', or 'unspecified'")
+                       help="Golden hallucination metric: 'disabled', 'enabled', 'enabled_strict', or 'unspecified'")
+    p_set.add_argument("--scenario-hallucination", default=None,
+                       help="Scenario hallucination metric: 'disabled', 'enabled', 'enabled_strict', or 'unspecified'")
 
     args = parser.parse_args()
     if not args.command:
