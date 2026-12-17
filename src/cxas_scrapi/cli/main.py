@@ -1469,9 +1469,19 @@ def deployments_list(args: argparse.Namespace) -> None:
         print([str(d) for d in deployments])
 
 
+def _resolve_version_arg(versions_client: Any, version_identifier: str) -> str:
+    """Resolves a version display name, bare ID, or full resource name."""
+    try:
+        return versions_client.resolve_version_name(version_identifier)
+    except ValueError as e:
+        print(f"Error resolving version '{version_identifier}': {e}")
+        sys.exit(1)
+
+
 def deployments_create(args: argparse.Namespace) -> None:
     """Creates a deployment."""
     from cxas_scrapi.core.deployments import Deployments
+    from cxas_scrapi.core.versions import Versions
 
     print(f"Creating deployment {args.deployment_id} for App: {args.app_name}")
 
@@ -1481,8 +1491,8 @@ def deployments_create(args: argparse.Namespace) -> None:
             split_parts = args.traffic_split.split(",")
             traffic_split = {}
             for part in split_parts:
-                k, v = part.split(":")
-                traffic_split[k] = int(v)
+                k, v = part.rsplit(":", maxsplit=1)
+                traffic_split[k.strip()] = int(v)
         except Exception as e:
             print(f"Error parsing traffic-split: {e}")
             sys.exit(1)
@@ -1511,6 +1521,18 @@ def deployments_create(args: argparse.Namespace) -> None:
         telephony_kwargs["telephony_region"] = args.telephony_region
 
     deployments_client = Deployments(app_name=args.app_name)
+    versions_client = Versions(
+        app_name=args.app_name,
+        creds=getattr(deployments_client, "creds", None),
+    )
+    if version_id:
+        version_id = _resolve_version_arg(versions_client, version_id)
+    if traffic_split:
+        traffic_split = {
+            _resolve_version_arg(versions_client, k): v
+            for k, v in traffic_split.items()
+        }
+
     deployment = deployments_client.create_deployment(
         deployment_id=args.deployment_id,
         display_name=display_name,
@@ -1535,6 +1557,7 @@ def deployments_create(args: argparse.Namespace) -> None:
 def deployments_update(args: argparse.Namespace) -> None:
     """Updates deployment configuration and channel settings."""
     from cxas_scrapi.core.deployments import Deployments
+    from cxas_scrapi.core.versions import Versions
 
     kwargs = {}
     if getattr(args, "display_name", None):
@@ -1542,8 +1565,6 @@ def deployments_update(args: argparse.Namespace) -> None:
     version_id = getattr(args, "version", None) or getattr(
         args, "version_id", None
     )
-    if version_id:
-        kwargs["app_version"] = version_id
     if getattr(args, "channel_type", None):
         kwargs["channel_type"] = args.channel_type
     if getattr(args, "persona_property", None):
@@ -1552,6 +1573,15 @@ def deployments_update(args: argparse.Namespace) -> None:
         kwargs["noise_suppression_level"] = args.noise_suppression_level
 
     deployments_client = Deployments(app_name=args.app_name)
+    if version_id:
+        versions_client = Versions(
+            app_name=args.app_name,
+            creds=getattr(deployments_client, "creds", None),
+        )
+        kwargs["app_version"] = _resolve_version_arg(
+            versions_client, version_id
+        )
+
     deployment = deployments_client.update_deployment(
         deployment_id=args.deployment_id, **kwargs
     )
@@ -1564,6 +1594,7 @@ def deployments_promote(args: argparse.Namespace) -> None:
 
     from cxas_scrapi.cli.app import app_push
     from cxas_scrapi.core.deployments import Deployments
+    from cxas_scrapi.core.versions import Versions
 
     has_id = getattr(args, "deployment_id", None)
     has_split_or_ver = getattr(args, "version", None) or getattr(
@@ -1582,17 +1613,26 @@ def deployments_promote(args: argparse.Namespace) -> None:
                 split_parts = args.traffic_split.split(",")
                 traffic_split = {}
                 for part in split_parts:
-                    k, v = part.split(":")
-                    traffic_split[k] = int(v)
+                    k, v = part.rsplit(":", maxsplit=1)
+                    traffic_split[k.strip()] = int(v)
             except Exception as e:
                 print(f"Error parsing traffic-split: {e}")
                 sys.exit(1)
 
+        versions_client = Versions(
+            app_name=app_name,
+            creds=getattr(deployments_client, "creds", None),
+        )
         kwargs = {}
         if getattr(args, "version", None):
-            kwargs["app_version"] = args.version
+            kwargs["app_version"] = _resolve_version_arg(
+                versions_client, args.version
+            )
         if traffic_split:
-            kwargs["traffic_split"] = traffic_split
+            kwargs["traffic_split"] = {
+                _resolve_version_arg(versions_client, k): v
+                for k, v in traffic_split.items()
+            }
 
         try:
             deployments_client.update_deployment(

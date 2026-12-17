@@ -281,12 +281,21 @@ def test_deployments_list(mock_deps_cls: typing.Any) -> None:
     mock_deps_inst.list_deployments.assert_called_once()
 
 
+@mock.patch("cxas_scrapi.core.versions.Versions", autospec=True)
 @mock.patch("cxas_scrapi.core.deployments.Deployments", autospec=True)
-def test_deployments_create(mock_deps_cls: typing.Any) -> None:
+def test_deployments_create(
+    mock_deps_cls: typing.Any, mock_versions_cls: typing.Any
+) -> None:
+    version_path = (
+        "projects/test-project/locations/global/apps/test-app/versions/v1"
+    )
+    mock_versions_cls.return_value.resolve_version_name.return_value = (
+        version_path
+    )
     args = argparse.Namespace(
         app_name="projects/test-project/locations/global/apps/test-app",
         deployment_id="test-dep",
-        version_id="projects/test-project/locations/global/apps/test-app/versions/v1",
+        version_id=version_path,
     )
     mock_deps_inst = mock_deps_cls.return_value
 
@@ -295,10 +304,13 @@ def test_deployments_create(mock_deps_cls: typing.Any) -> None:
     mock_deps_cls.assert_called_once_with(
         app_name="projects/test-project/locations/global/apps/test-app"
     )
+    mock_versions_cls.return_value.resolve_version_name.assert_called_once_with(
+        version_path
+    )
     mock_deps_inst.create_deployment.assert_called_once_with(
         deployment_id="test-dep",
         display_name="test-dep",
-        app_version="projects/test-project/locations/global/apps/test-app/versions/v1",
+        app_version=version_path,
         channel_type="API",
         traffic_split=None,
         persona_property=None,
@@ -369,10 +381,21 @@ def test_get_parser_run_session_use_tool_fakes() -> None:
     assert args.use_tool_fakes is True
 
 
+@mock.patch("cxas_scrapi.core.versions.Versions", autospec=True)
 @mock.patch("cxas_scrapi.core.deployments.Deployments", autospec=True)
-def test_deployments_create_with_split(mock_deps_cls: typing.Any) -> None:
+def test_deployments_create_with_split(
+    mock_deps_cls: typing.Any, mock_versions_cls: typing.Any
+) -> None:
+    app = "projects/test-project/locations/global/apps/test-app"
+    resolved = {
+        "v1": f"{app}/versions/uuid-1",
+        "v2": f"{app}/versions/uuid-2",
+    }
+    mock_versions_cls.return_value.resolve_version_name.side_effect = (
+        lambda name: resolved[name]
+    )
     args = argparse.Namespace(
-        app_name="projects/test-project/locations/global/apps/test-app",
+        app_name=app,
         deployment_id="test-dep",
         version="v1",
         version_id=None,
@@ -382,27 +405,39 @@ def test_deployments_create_with_split(mock_deps_cls: typing.Any) -> None:
 
     main_cli.deployments_create(args)
 
-    mock_deps_cls.assert_called_once_with(
-        app_name="projects/test-project/locations/global/apps/test-app"
-    )
+    mock_deps_cls.assert_called_once_with(app_name=app)
     mock_deps_inst.create_deployment.assert_called_once_with(
         deployment_id="test-dep",
         display_name="test-dep",
-        app_version="v1",
+        app_version=f"{app}/versions/uuid-1",
         channel_type="API",
-        traffic_split={"v1": 90, "v2": 10},
+        traffic_split={
+            f"{app}/versions/uuid-1": 90,
+            f"{app}/versions/uuid-2": 10,
+        },
         persona_property=None,
         noise_suppression_level=None,
     )
 
 
+@mock.patch("cxas_scrapi.core.versions.Versions", autospec=True)
 @mock.patch("cxas_scrapi.core.deployments.Deployments", autospec=True)
-def test_deployments_promote_with_split(mock_deps_cls: typing.Any) -> None:
+def test_deployments_promote_with_split(
+    mock_deps_cls: typing.Any, mock_versions_cls: typing.Any
+) -> None:
+    app = "projects/test-project/locations/global/apps/test-app"
+    resolved = {
+        "v1": f"{app}/versions/uuid-1",
+        "v2": f"{app}/versions/uuid-2",
+    }
+    mock_versions_cls.return_value.resolve_version_name.side_effect = (
+        lambda name: resolved[name]
+    )
     args = argparse.Namespace(
         app_resource_name=None,
         app_dir=None,
         live_deployment_resource_name=None,
-        app_name="projects/test-project/locations/global/apps/test-app",
+        app_name=app,
         deployment_id="live-dep",
         version="v2",
         traffic_split="v1:50,v2:50",
@@ -413,13 +448,113 @@ def test_deployments_promote_with_split(mock_deps_cls: typing.Any) -> None:
 
     main_cli.deployments_promote(args)
 
-    mock_deps_cls.assert_called_once_with(
-        app_name="projects/test-project/locations/global/apps/test-app"
-    )
+    mock_deps_cls.assert_called_once_with(app_name=app)
     mock_deps_inst.update_deployment.assert_called_once_with(
         deployment_id="live-dep",
-        app_version="v2",
-        traffic_split={"v1": 50, "v2": 50},
+        app_version=f"{app}/versions/uuid-2",
+        traffic_split={
+            f"{app}/versions/uuid-1": 50,
+            f"{app}/versions/uuid-2": 50,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "api_method", "args"),
+    [
+        (
+            main_cli.deployments_create,
+            "create_deployment",
+            argparse.Namespace(
+                app_name="projects/test-project/locations/global/apps/test-app",
+                deployment_id="test-dep",
+                version="v1",
+                version_id=None,
+                traffic_split=None,
+            ),
+        ),
+        (
+            main_cli.deployments_update,
+            "update_deployment",
+            argparse.Namespace(
+                app_name="projects/test-project/locations/global/apps/test-app",
+                deployment_id="test-dep",
+                version="v1",
+                version_id=None,
+            ),
+        ),
+        (
+            main_cli.deployments_promote,
+            "update_deployment",
+            argparse.Namespace(
+                app_resource_name=None,
+                app_dir=None,
+                live_deployment_resource_name=None,
+                app_name="projects/test-project/locations/global/apps/test-app",
+                deployment_id="test-dep",
+                version="v1",
+                traffic_split=None,
+            ),
+        ),
+    ],
+    ids=["create", "update", "promote"],
+)
+@mock.patch("cxas_scrapi.core.versions.Versions", autospec=True)
+@mock.patch("cxas_scrapi.core.deployments.Deployments", autospec=True)
+def test_deployments_version_resolution_error_exits(
+    mock_deps_cls: typing.Any,
+    mock_versions_cls: typing.Any,
+    command: typing.Any,
+    api_method: str,
+    args: argparse.Namespace,
+) -> None:
+    """Ambiguous or missing version display name exits 1 without calling API."""
+    mock_versions_cls.return_value.resolve_version_name.side_effect = (
+        ValueError("Multiple versions found with display name 'v1'")
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        command(args)
+
+    assert exc.value.code == 1
+    getattr(mock_deps_cls.return_value, api_method).assert_not_called()
+
+
+@mock.patch("cxas_scrapi.core.versions.Versions", autospec=True)
+@mock.patch("cxas_scrapi.core.deployments.Deployments", autospec=True)
+def test_deployments_create_traffic_split_colon_in_display_name(
+    mock_deps_cls: typing.Any, mock_versions_cls: typing.Any
+) -> None:
+    """Traffic split splits on the last colon so display names with ':' work."""
+    app = "projects/test-project/locations/global/apps/test-app"
+    resolved = {
+        "release:1.0": f"{app}/versions/uuid-1",
+        "v2": f"{app}/versions/uuid-2",
+    }
+    mock_versions_cls.return_value.resolve_version_name.side_effect = (
+        lambda name: resolved[name]
+    )
+    args = argparse.Namespace(
+        app_name=app,
+        deployment_id="test-dep",
+        version=None,
+        version_id=None,
+        traffic_split="release:1.0:90, v2:10",
+    )
+
+    main_cli.deployments_create(args)
+
+    mock_deps_cls.return_value.create_deployment.assert_called_once_with(
+        deployment_id="test-dep",
+        display_name="test-dep",
+        app_version=None,
+        channel_type="API",
+        traffic_split={
+            f"{app}/versions/uuid-1": 90,
+            f"{app}/versions/uuid-2": 10,
+        },
+        persona_property=None,
+        noise_suppression_level=None,
     )
 
 
@@ -605,14 +740,18 @@ def test_parser_deployments_create_with_channel_settings() -> None:
         assert parsed_args.noise_suppression_level == "low"
 
 
+@mock.patch("cxas_scrapi.core.versions.Versions")
 @mock.patch("cxas_scrapi.core.deployments.Deployments")
 def test_deployments_create_func_with_channel_settings(
-    mock_deps_cls: typing.Any,
+    mock_deps_cls: typing.Any, mock_versions_cls: typing.Any
 ) -> None:
     """Test that deployments_create forwards channel settings to the client."""
     mock_instance = mock_deps_cls.return_value
     mock_instance.create_deployment.return_value = mock.MagicMock(
         name="dep_res"
+    )
+    mock_versions_cls.return_value.resolve_version_name.return_value = (
+        "projects/p/locations/l/apps/a/versions/uuid-v1"
     )
 
     args = argparse.Namespace(
@@ -631,7 +770,7 @@ def test_deployments_create_func_with_channel_settings(
     mock_instance.create_deployment.assert_called_once_with(
         deployment_id="dep_1",
         display_name="My Dep",
-        app_version="v1",
+        app_version="projects/p/locations/l/apps/a/versions/uuid-v1",
         channel_type="API",
         persona_property="CONCISE",
         noise_suppression_level="low",
@@ -835,12 +974,18 @@ def test_parser_deployments_update_with_channel_settings() -> None:
         assert parsed_args.noise_suppression_level == "moderate"
 
 
+@mock.patch("cxas_scrapi.core.versions.Versions")
 @mock.patch("cxas_scrapi.core.deployments.Deployments")
-def test_deployments_update_func(mock_deps_cls: typing.Any) -> None:
+def test_deployments_update_func(
+    mock_deps_cls: typing.Any, mock_versions_cls: typing.Any
+) -> None:
     """Test that deployments_update forwards options to the client."""
     mock_instance = mock_deps_cls.return_value
     mock_instance.update_deployment.return_value = mock.MagicMock(
         name="dep_res"
+    )
+    mock_versions_cls.return_value.resolve_version_name.return_value = (
+        "projects/p/locations/l/apps/a/versions/uuid-v2"
     )
 
     args = argparse.Namespace(
@@ -858,10 +1003,41 @@ def test_deployments_update_func(mock_deps_cls: typing.Any) -> None:
     mock_instance.update_deployment.assert_called_once_with(
         deployment_id="dep_1",
         display_name="Updated Dep",
-        app_version="v2",
+        app_version="projects/p/locations/l/apps/a/versions/uuid-v2",
         channel_type="API",
         persona_property="CHATTY",
         noise_suppression_level="moderate",
+    )
+
+
+@mock.patch("cxas_scrapi.core.versions.Versions")
+@mock.patch("cxas_scrapi.core.deployments.Deployments")
+def test_deployments_update_without_version_skips_resolution(
+    mock_deps_cls: typing.Any, mock_versions_cls: typing.Any
+) -> None:
+    """Updating non-version fields does not query Versions."""
+    mock_instance = mock_deps_cls.return_value
+    mock_instance.update_deployment.return_value = mock.MagicMock(
+        name="dep_res"
+    )
+
+    args = argparse.Namespace(
+        app_name="projects/p/locations/l/apps/a",
+        deployment_id="dep_1",
+        version=None,
+        version_id=None,
+        display_name=None,
+        channel_type=None,
+        persona_property="CONCISE",
+        noise_suppression_level="low",
+    )
+    main_cli.deployments_update(args)
+
+    mock_versions_cls.assert_not_called()
+    mock_instance.update_deployment.assert_called_once_with(
+        deployment_id="dep_1",
+        persona_property="CONCISE",
+        noise_suppression_level="low",
     )
 
 
