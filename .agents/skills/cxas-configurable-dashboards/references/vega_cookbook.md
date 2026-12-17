@@ -1,9 +1,9 @@
-# Vega-Lite & SQL Recipes for CCAI Insights Configurable Dashboards
+# Vega-Lite & SQL Recipes for CX Insights Configurable Dashboards
 
-This cookbook provides ready-to-use **Vega-Lite specifications** and **BigQuery SQL queries** for authoring charts in CCAI Insights Configurable Dashboards.
+This cookbook provides ready-to-use **Vega-Lite specifications** and **BigQuery SQL queries** for authoring charts in CX Insights Configurable Dashboards.
 
 > [!NOTE]
-> - Every `sql_query` must query `FROM {INSIGHT_DASH_VIEW}`, which CCAI Insights binds to the project's conversations view at query time.
+> - Every `sql_query` must query `FROM {INSIGHT_DASH_VIEW}`, which CX Insights binds to the project's conversations view at query time.
 > - Include `data: {values: []}` in each `chart_spec`. `cxas insights push-dashboards` injects `$schema` and `data: {values: []}` onto non-empty `chart_spec` mappings when omitted, while direct REST calls require both to pass server-side Vega-Lite validation.
 
 ---

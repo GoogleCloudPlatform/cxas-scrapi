@@ -13,13 +13,13 @@
 
 ## 1. Executive Summary
 
-This document specifies a new agent skill (`cxas-configurable-dashboards`) and corresponding Core SDK / CLI enhancements in `cxas-scrapi` dedicated to **Contact Center AI (CCAI) Insights Configurable Dashboards**.
+This document specifies a new agent skill (`cxas-configurable-dashboards`) and corresponding Core SDK / CLI enhancements in `cxas-scrapi` dedicated to **CX Insights Configurable Dashboards**.
 
-CCAI Insights introduces **Configurable Dashboards** (Next-Gen Visualizations), allowing users to build flexible multi-tab analytics dashboards with rich visual widgets (Score Cards, Bar/Line charts, Pie charts, Tables, Sankey diagrams) powered by Vega-Lite specifications and SQL queries against conversation metrics.
+CX Insights introduces **Configurable Dashboards** (Next-Gen Visualizations), allowing users to build flexible multi-tab analytics dashboards with rich visual widgets (Score Cards, Bar/Line charts, Pie charts, Tables, Sankey diagrams) powered by Vega-Lite specifications and SQL queries against conversation metrics.
 
 This design provides a streamlined declarative (GitOps / Dashboard-as-Code) workflow allowing developers and AI agents to:
 1. **Define & Author** multi-tab dashboard layouts, tile containers, Vega-Lite visual specs, and SQL metrics queries in a declarative YAML schema (`dashboards.yaml`).
-2. **Validate & Diff** dashboard structures locally with structural pre-flight checks against CCAI Insights backend constraints.
+2. **Validate & Diff** dashboard structures locally with structural pre-flight checks against CX Insights backend constraints.
 3. **Synchronize & Deploy** dashboards to GCP projects (`pull`, `push`, `diff`) with safe preview (`--dry-run`) and deletion protection (`--force`).
 
 ---
@@ -27,7 +27,7 @@ This design provides a streamlined declarative (GitOps / Dashboard-as-Code) work
 ## 2. Background & Problem Statement
 
 ### 2.1 What are Configurable Dashboards?
-CCAI Insights `Dashboard` resources (`google.cloud.contactcenterinsights.v1main.Dashboard`) represent customizable analytics reporting views. Each dashboard contains:
+CX Insights `Dashboard` resources (`google.cloud.contactcenterinsights.v1main.Dashboard`) represent customizable analytics reporting views. Each dashboard contains:
 * **Metadata**: `displayName`, `description`, optional dashboard-level `filter`, and default `dateRangeConfig` (relative date ranges like last 7 days, or absolute query intervals).
 * **Root Container**: The top-level widget container (`root_container`).
 * **Nested Containers (Tabs & Sections)**: Top-level widgets within the root container represent tabs or layout sections with dimensions (`width`, `height` in grid units).
@@ -76,7 +76,7 @@ CCAI Insights `Dashboard` resources (`google.cloud.contactcenterinsights.v1main.
 
 ## 4. Resource Data Model & Hierarchy
 
-The CCAI Insights dashboard model (`google.cloud.contactcenterinsights.v1main.Dashboard`) uses a hierarchical container-and-widget tree structure:
+The CX Insights dashboard model (`google.cloud.contactcenterinsights.v1main.Dashboard`) uses a hierarchical container-and-widget tree structure:
 
 ```mermaid
 graph TD

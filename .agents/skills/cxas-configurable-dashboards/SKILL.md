@@ -1,16 +1,16 @@
 ---
 name: cxas-configurable-dashboards
 description: >-
-  Author, validate, and manage Contact Center AI (CCAI) Insights Configurable Dashboards.
+  Author, validate, and manage CX Insights Configurable Dashboards.
   Use when users want to define multi-tab analytics dashboards, configure Vega-Lite charts
   and SQL queries, maintain declarative dashboards.yaml configurations, or synchronize dashboards to GCP projects.
 ---
 
-# CCAI Insights Configurable Dashboards Skill
+# CX Insights Configurable Dashboards Skill
 
-This skill guides you in authoring, refining, validating, and synchronizing **Contact Center AI (CCAI) Insights Configurable Dashboards**.
+This skill guides you in authoring, refining, validating, and synchronizing **CX Insights Configurable Dashboards**.
 
-CCAI Insights Configurable Dashboards allow users to build customizable, multi-tab reporting views with rich visualization widgets (Score Cards, Bar/Line charts, Pie charts, Tables, Sankey diagrams) powered by Vega-Lite specifications and SQL queries against conversation metrics.
+CX Insights Configurable Dashboards allow users to build customizable, multi-tab reporting views with rich visualization widgets (Score Cards, Bar/Line charts, Pie charts, Tables, Sankey diagrams) powered by Vega-Lite specifications and SQL queries against conversation metrics.
 
 ______________________________________________________________________
 
@@ -85,12 +85,12 @@ dashboards:
 1. **Root Container Constraint** (`ValidateDashboardStructure`):
    - Every dashboard must have a `root_container`.
    - Direct widgets in `root_container` **must all be `Container` widgets** representing tabs/sections.
-   - Top-level tab containers inherit the dashboard's `date_range` and `filter` when they do not set their own override, preventing the CCAI Insights Console from defaulting unset tabs to 1 week or dropping root filters.
+   - Top-level tab containers inherit the dashboard's `date_range` and `filter` when they do not set their own override, preventing the CX Insights Console from defaulting unset tabs to 1 week or dropping root filters.
 1. **Widgets within Tabs**:
    - Each tab container contains child widgets (`container` for sub-grouping, `chart` for visualizations, or `chart_reference` for linked charts).
 1. **Chart Visualizations**:
    - `chart_visualization_type`: `SCORE_CARD`, `BAR`, `LINE`, `AREA`, `PIE`, `SCATTER`, `TABLE`, `SANKEY`.
-   - `data_source`: Contains `generative_insights` with `sql_query` targeting `FROM {INSIGHT_DASH_VIEW}` (bound automatically by CCAI Insights at query time) and a Vega-Lite `chart_spec` including `data: {values: []}` (`dashboard_sync` injects `$schema` and `data: {values: []}` onto non-empty `chart_spec` mappings when omitted, while direct REST calls require both).
+   - `data_source`: Contains `generative_insights` with `sql_query` targeting `FROM {INSIGHT_DASH_VIEW}` (bound automatically by CX Insights at query time) and a Vega-Lite `chart_spec` including `data: {values: []}` (`dashboard_sync` injects `$schema` and `data: {values: []}` onto non-empty `chart_spec` mappings when omitted, while direct REST calls require both).
 
 ______________________________________________________________________
 
@@ -162,7 +162,7 @@ uv run cxas insights push-dashboards --file dashboards.yaml --dry-run
 
 ### Step 5: Push to GCP
 
-Deploy new and updated dashboards to Contact Center AI Insights:
+Deploy new and updated dashboards to CX Insights:
 
 ```bash
 uv run cxas insights push-dashboards --file dashboards.yaml

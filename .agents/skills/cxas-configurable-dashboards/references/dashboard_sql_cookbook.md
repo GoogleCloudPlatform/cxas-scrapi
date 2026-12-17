@@ -1,15 +1,15 @@
-# CCAI Insights Configurable Dashboards: BigQuery SQL Cookbook & `{INSIGHT_DASH_VIEW}` Schema Reference
+# CX Insights Configurable Dashboards: BigQuery SQL Cookbook & `{INSIGHT_DASH_VIEW}` Schema Reference
 
-This reference guide documents the `{INSIGHT_DASH_VIEW}` BigQuery view schema in Contact Center AI (CCAI) Insights, followed by SQL recipes for **Configurable Dashboards**.
+This reference guide documents the `{INSIGHT_DASH_VIEW}` BigQuery view schema in CX Insights, followed by SQL recipes for **Configurable Dashboards**.
 
 > [!IMPORTANT]
-> Every Configurable Dashboard `generative_insights.sql_query` must query `FROM {INSIGHT_DASH_VIEW}`. CCAI Insights binds `{INSIGHT_DASH_VIEW}` to the project's deduplicated conversations view at query time. Querying `FROM conversations` directly fails in Configurable Dashboards.
+> Every Configurable Dashboard `generative_insights.sql_query` must query `FROM {INSIGHT_DASH_VIEW}`. CX Insights binds `{INSIGHT_DASH_VIEW}` to the project's deduplicated conversations view at query time. Querying `FROM conversations` directly fails in Configurable Dashboards.
 
 ---
 
 ## 1. `{INSIGHT_DASH_VIEW}` Column Definitions
 
-`{INSIGHT_DASH_VIEW}` provides a denormalized, queryable record for each processed customer conversation in CCAI Insights.
+`{INSIGHT_DASH_VIEW}` provides a denormalized, queryable record for each processed customer conversation in CX Insights.
 
 > [!NOTE]
 > Projects without full conversation metadata export enabled omit fields such as `custom_labels`, `agent_display_name`, `agent_team`, and per-question text or rationale from `{INSIGHT_DASH_VIEW}`. Use `agent_id` and `normalized_score` when targeting restricted views.
