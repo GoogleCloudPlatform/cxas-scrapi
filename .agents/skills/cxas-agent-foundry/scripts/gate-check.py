@@ -550,12 +550,226 @@ def gate6_multi_turn_smoke(app_name: typing.Any, prompts_file: typing.Any) -> Ga
     return r
 
 
+def _load_eval_metrics(eval_summary_path: str | None, config: dict) -> dict:
+    """Load golden/sim pass rates and hallucination failure counts from a JSON
+    summary file or latest eval-reports artifacts.
+    """
+    metrics: dict[str, typing.Any] = {
+        "golden_pass_rate": None,
+        "sim_pass_rate": None,
+        "hallucination_failures": 0,
+        "sources": [],
+    }
+    if eval_summary_path and os.path.isfile(eval_summary_path):
+        with open(eval_summary_path, encoding="utf-8") as f:
+            data = json.load(f)
+        metrics["sources"].append(eval_summary_path)
+        if "golden_pass_rate" in data:
+            metrics["golden_pass_rate"] = float(data["golden_pass_rate"])
+        if "sim_pass_rate" in data:
+            metrics["sim_pass_rate"] = float(data["sim_pass_rate"])
+        if "hallucination_failures" in data:
+            metrics["hallucination_failures"] = int(data["hallucination_failures"])
+        # Also support triage / combined summary structures
+        goldens = data.get("goldens")
+        if isinstance(goldens, dict) and metrics["golden_pass_rate"] is None:
+            if "pass_rate" in goldens:
+                rate = float(goldens["pass_rate"])
+                metrics["golden_pass_rate"] = rate / 100.0 if rate > 1.0 else rate
+            elif goldens.get("total"):
+                metrics["golden_pass_rate"] = float(goldens.get("passed", 0)) / float(goldens["total"])
+        sims = data.get("simulations") or data.get("sims")
+        if isinstance(sims, dict) and metrics["sim_pass_rate"] is None:
+            if "pass_rate" in sims:
+                rate = float(sims["pass_rate"])
+                metrics["sim_pass_rate"] = rate / 100.0 if rate > 1.0 else rate
+            elif sims.get("total"):
+                metrics["sim_pass_rate"] = float(sims.get("passed", 0)) / float(sims["total"])
+        cats = data.get("categories") or data.get("failure_categories") or {}
+        if isinstance(cats, dict) and "HALLUCINATION" in cats and not metrics["hallucination_failures"]:
+            val = cats["HALLUCINATION"]
+            metrics["hallucination_failures"] = len(val) if isinstance(val, list) else int(val)
+        return metrics
+
+    # Auto-discover latest sim_results*.json in <project>/eval-reports
+    reports_dir = os.path.join(config.get("_project_dir", "."), "eval-reports")
+    if os.path.isdir(reports_dir):
+        sim_files = sorted(
+            f for f in os.listdir(reports_dir)
+            if f.startswith("sim_results") and f.endswith(".json")
+        )
+        if sim_files:
+            latest = os.path.join(reports_dir, sim_files[-1])
+            with open(latest, encoding="utf-8") as f:
+                raw = json.load(f)
+            results = raw.get("results", raw) if isinstance(raw, dict) else raw
+            if isinstance(results, list) and results:
+                passed = sum(1 for item in results if isinstance(item, dict) and item.get("passed"))
+                metrics["sim_pass_rate"] = passed / len(results)
+                metrics["sources"].append(latest)
+    return metrics
+
+
+def gate7_eval_readiness(
+    config: dict,
+    app_name: str,
+    enabled: bool = False,
+    eval_summary_path: str | None = None,
+    min_golden_pass_rate: float | None = None,
+    min_sim_pass_rate: float | None = None,
+    max_hallucination_failures: int | None = None,
+    require_hallucination_enabled: bool = False,
+    min_tool_invocation_threshold: float | None = None,
+) -> GateResult:
+    """Gate 7: Production-readiness evaluation & threshold compliance gate."""
+    r = GateResult(7, "Production-Readiness Evaluation Gate")
+    _print_gate_header(r.gate, r.name)
+
+    gate_cfg = config.get("prod_readiness_gate") or {}
+    if not enabled and not eval_summary_path and not gate_cfg:
+        r.skipped = True
+        print("  Skipped (pass --eval-gate or configure prod_readiness_gate in gecx-config.json)")
+        _print_gate_footer(r)
+        return r
+
+    eff_min_golden = (
+        min_golden_pass_rate
+        if min_golden_pass_rate is not None
+        else float(gate_cfg.get("min_golden_pass_rate", 0.90))
+    )
+    eff_min_sim = (
+        min_sim_pass_rate
+        if min_sim_pass_rate is not None
+        else float(gate_cfg.get("min_sim_pass_rate", 0.85))
+    )
+    eff_max_hall = (
+        max_hallucination_failures
+        if max_hallucination_failures is not None
+        else int(gate_cfg.get("max_hallucination_failures", 0))
+    )
+    eff_req_hall = bool(
+        require_hallucination_enabled
+        or gate_cfg.get("require_hallucination_enabled", False)
+    )
+    eff_min_tool = (
+        min_tool_invocation_threshold
+        if min_tool_invocation_threshold is not None
+        else gate_cfg.get("min_tool_invocation_threshold")
+    )
+
+    failures: list[dict[str, typing.Any]] = []
+    metrics = _load_eval_metrics(eval_summary_path, config)
+
+    if metrics["golden_pass_rate"] is None and metrics["sim_pass_rate"] is None:
+        failures.append(
+            {
+                "check": "eval_results_present",
+                "message": "No golden or simulation evaluation results found. Run evals or pass --eval-summary.",
+            }
+        )
+    else:
+        if metrics["golden_pass_rate"] is not None:
+            print(
+                f"  Golden pass rate: {metrics['golden_pass_rate']:.1%} "
+                f"(min: {eff_min_golden:.1%})"
+            )
+            if metrics["golden_pass_rate"] < eff_min_golden:
+                failures.append(
+                    {
+                        "check": "min_golden_pass_rate",
+                        "actual": metrics["golden_pass_rate"],
+                        "threshold": eff_min_golden,
+                    }
+                )
+        if metrics["sim_pass_rate"] is not None:
+            print(
+                f"  Sim pass rate:    {metrics['sim_pass_rate']:.1%} "
+                f"(min: {eff_min_sim:.1%})"
+            )
+            if metrics["sim_pass_rate"] < eff_min_sim:
+                failures.append(
+                    {
+                        "check": "min_sim_pass_rate",
+                        "actual": metrics["sim_pass_rate"],
+                        "threshold": eff_min_sim,
+                    }
+                )
+        hall_fails = metrics["hallucination_failures"]
+        print(
+            f"  Hallucination failures: {hall_fails} (max: {eff_max_hall})"
+        )
+        if hall_fails > eff_max_hall:
+            failures.append(
+                {
+                    "check": "max_hallucination_failures",
+                    "actual": hall_fails,
+                    "threshold": eff_max_hall,
+                }
+            )
+
+    if eff_req_hall or eff_min_tool is not None:
+        try:
+            from cxas_scrapi.core.apps import Apps
+
+            parts = app_name.split("/")
+            app = Apps(
+                project_id=parts[1],
+                location=parts[3],
+                user_agent_extension=USER_AGENT_EXTENSION,
+            ).get_app(app_name=app_name)
+            t = app.evaluation_metrics_thresholds
+            if eff_req_hall:
+                if int(t.golden_hallucination_metric_behavior) != 2:
+                    failures.append(
+                        {
+                            "check": "golden_hallucination_enabled",
+                            "actual": int(t.golden_hallucination_metric_behavior),
+                            "expected": 2,
+                        }
+                    )
+                if int(t.scenario_hallucination_metric_behavior) != 2:
+                    failures.append(
+                        {
+                            "check": "scenario_hallucination_enabled",
+                            "actual": int(t.scenario_hallucination_metric_behavior),
+                            "expected": 2,
+                        }
+                    )
+            if eff_min_tool is not None:
+                actual_tool = float(
+                    t.golden_evaluation_metrics_thresholds.turn_level_metrics_thresholds.overall_tool_invocation_correctness_threshold
+                    or 0.0
+                )
+                if actual_tool < float(eff_min_tool):
+                    failures.append(
+                        {
+                            "check": "min_tool_invocation_threshold",
+                            "actual": actual_tool,
+                            "threshold": float(eff_min_tool),
+                        }
+                    )
+        except Exception as e:
+            failures.append(
+                {
+                    "check": "app_thresholds_fetch",
+                    "message": str(e),
+                }
+            )
+
+    r.findings = failures
+    r.passed = len(failures) == 0
+    if failures:
+        r.error = f"{len(failures)} production-readiness check(s) failed"
+    _print_gate_footer(r)
+    return r
+
+
 # ---------- Main ----------
 
 
 def main() -> typing.Any:
     parser = argparse.ArgumentParser(
-        description="Run the 6 build-verification gates against a deployed GECX app."
+        description="Run the 6 build-verification gates (plus optional Gate 7 production-readiness eval gate) against a deployed GECX app."
     )
     parser.add_argument(
         "--skip-push",
@@ -566,6 +780,47 @@ def main() -> typing.Any:
         "--multi-turn",
         default=None,
         help="Path to a JSON file of prompts to run for Gate 6 (otherwise Gate 6 is skipped)",
+    )
+    parser.add_argument(
+        "--eval-gate",
+        action="store_true",
+        default=False,
+        help="Enable Gate 7 (Production-Readiness Evaluation Gate) enforcing pass-rate, hallucination, and tool-threshold minimums.",
+    )
+    parser.add_argument(
+        "--eval-summary",
+        default=None,
+        help="Path to a JSON evaluation summary file for Gate 7 (implies --eval-gate).",
+    )
+    parser.add_argument(
+        "--min-golden-pass-rate",
+        type=float,
+        default=None,
+        help="Minimum golden pass rate (0.0-1.0) for Gate 7 (default: 0.90 or gecx-config.json).",
+    )
+    parser.add_argument(
+        "--min-sim-pass-rate",
+        type=float,
+        default=None,
+        help="Minimum simulation/milestone pass rate (0.0-1.0) for Gate 7 (default: 0.85 or gecx-config.json).",
+    )
+    parser.add_argument(
+        "--max-hallucination-failures",
+        type=int,
+        default=None,
+        help="Maximum allowed hallucination failures for Gate 7 (default: 0).",
+    )
+    parser.add_argument(
+        "--require-hallucination-enabled",
+        action="store_true",
+        default=False,
+        help="Require both golden and scenario hallucination metrics to be ENABLED on the app.",
+    )
+    parser.add_argument(
+        "--min-tool-invocation-threshold",
+        type=float,
+        default=None,
+        help="Minimum app-level overall_tool_invocation_correctness_threshold (0.0-1.0) for Gate 7.",
     )
     parser.add_argument(
         "--json",
@@ -602,6 +857,17 @@ def main() -> typing.Any:
         gate4_callback_inventory(app_name),
         gate5_single_turn_smoke(app_name),
         gate6_multi_turn_smoke(app_name, args.multi_turn),
+        gate7_eval_readiness(
+            config,
+            app_name,
+            enabled=args.eval_gate,
+            eval_summary_path=args.eval_summary,
+            min_golden_pass_rate=args.min_golden_pass_rate,
+            min_sim_pass_rate=args.min_sim_pass_rate,
+            max_hallucination_failures=args.max_hallucination_failures,
+            require_hallucination_enabled=args.require_hallucination_enabled,
+            min_tool_invocation_threshold=args.min_tool_invocation_threshold,
+        ),
     ]
 
     summary = {
