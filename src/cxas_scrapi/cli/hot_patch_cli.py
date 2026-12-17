@@ -301,9 +301,13 @@ def run_hot_patch_cli(
     args: argparse.Namespace,
     apps_client: Any = None,
     target_app_name: str | None = None,
+    *,
+    forbid_app_config_deltas: bool = False,
+    forbid_app_config_reason: str | None = None,
 ) -> str | None:
     """Executes ``cxas push --patch`` from parsed CLI arguments."""
     from cxas_scrapi.core.hot_patch import (
+        AppConfigOverrideBlockedError,
         EtagConflictError,
         HotPatchApplyError,
         HotPatchEngine,
@@ -330,9 +334,14 @@ def run_hot_patch_cli(
             skip_lint=bool(getattr(args, "skip_lint", False)),
             force_etag=bool(getattr(args, "force_etag", False)),
             expected_etag=getattr(args, "expected_etag", None),
+            forbid_app_config_deltas=forbid_app_config_deltas,
+            forbid_app_config_reason=forbid_app_config_reason,
         )
         render_hot_patch_report(report)
         return app_name
+    except AppConfigOverrideBlockedError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     except ScopedLintError as exc:
         render_hot_patch_report(exc.report)
         console.print(
@@ -472,7 +481,11 @@ def attach_hot_patch_args(push_parser: argparse.ArgumentParser) -> None:
     push_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="With --patch, compile SHA-256 diffs and lint without sending RPCs.",
+        help=(
+            "Preview without sending CES RPCs: prints resolved env, env_file, "
+            "and unified config diffs (or with --patch, compiles SHA-256 "
+            "diffs and runs scoped lint)."
+        ),
     )
     push_parser.add_argument(
         "--force-etag",

@@ -29,6 +29,9 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.cli.arc_cli import register as register_arc_subparser
+from cxas_scrapi.cli.env_cli import (
+    register as register_env_subparser,
+)
 from cxas_scrapi.cli.hot_patch_cli import (
     attach_hot_patch_args,
 )
@@ -531,7 +534,52 @@ def run_eval(args: argparse.Namespace) -> None:
     import pandas as pd
 
     from cxas_scrapi.core.evaluations import Evaluations
+    from cxas_scrapi.utils.envs import (
+        ENV_NAME_VAR,
+        EnvError,
+        guard_env_var_conflict,
+        print_env_warnings,
+        resolve_runtime_config,
+    )
     from cxas_scrapi.utils.eval_utils import EvalUtils
+
+    explicit_app_name = getattr(args, "app_name", None)
+    runtime = None
+    if getattr(args, "env", None) or os.environ.get(ENV_NAME_VAR, "").strip():
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "env", None),
+                cli_overrides={
+                    "app_name": explicit_app_name,
+                    "modality": getattr(args, "modality", None),
+                },
+            )
+            guard_env_var_conflict(
+                runtime.env,
+                explicit_selectors={"--app-name": explicit_app_name},
+            )
+        except EnvError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    if runtime is not None and runtime.env is not None:
+        print_env_warnings(runtime.warnings)
+        print(runtime.env.format_banner())
+        if not getattr(args, "app_name", None) and runtime.app_name:
+            args.app_name = runtime.app_name
+        if not getattr(args, "modality", None) and runtime.modality:
+            args.modality = runtime.modality
+
+    if not getattr(args, "modality", None):
+        args.modality = "text"
+
+    if not getattr(args, "app_name", None):
+        print(
+            "Error: --app-name is required (or configure 'gcp' / 'app_id' in "
+            "an --env / CXAS_ENV).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     print(f"Triggering evaluation for App: {args.app_name}")
     eval_client = Evaluations(app_name=args.app_name)
@@ -805,9 +853,74 @@ def evals_trends_cmd(args: argparse.Namespace) -> None:
 
 def combined_evals_report_cmd(args: argparse.Namespace) -> None:
     """Handles the 'evals report' command."""
+    from cxas_scrapi.utils.envs import (  # noqa: PLC0415
+        ENV_NAME_VAR,
+        EnvError,
+        guard_env_var_conflict,
+        guard_protected_mutation,
+        print_env_warnings,
+        resolve_runtime_config,
+    )
     from cxas_scrapi.utils.reporting import (  # noqa: PLC0415
         generate_combined_report_from_dir,
     )
+
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_deployment_id = getattr(args, "deployment_id", None)
+    runtime = None
+    if getattr(args, "env", None) or os.environ.get(ENV_NAME_VAR, "").strip():
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "env", None),
+                cli_overrides={
+                    "app_name": explicit_app_name,
+                    "app_dir": getattr(args, "app_dir", None),
+                    "modality": getattr(args, "modality", None),
+                    "deployment_id": explicit_deployment_id,
+                },
+            )
+            guard_env_var_conflict(
+                runtime.env,
+                explicit_selectors={
+                    "--app-name": explicit_app_name,
+                    "--deployment-id": explicit_deployment_id,
+                },
+            )
+        except EnvError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    include_list = args.include.split(",") if args.include else []
+    mutates_goldens = bool(getattr(args, "run", False)) and (
+        not include_list
+        or any(c.strip().lower() == "goldens" for c in include_list)
+    )
+
+    if runtime is not None and runtime.env is not None:
+        print_env_warnings(runtime.warnings)
+        if mutates_goldens:
+            try:
+                guard_protected_mutation(
+                    runtime.env,
+                    command="evals report",
+                    allow_protected=getattr(args, "allow_protected", False),
+                )
+            except EnvError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(1)
+        else:
+            print(runtime.env.format_banner())
+        if not getattr(args, "app_name", None) and runtime.app_name:
+            args.app_name = runtime.app_name
+        if not getattr(args, "app_dir", None) and runtime.app_dir:
+            args.app_dir = runtime.app_dir
+        if not getattr(args, "deployment_id", None) and runtime.deployment_id:
+            args.deployment_id = runtime.deployment_id
+        if not getattr(args, "modality", None) and runtime.modality:
+            args.modality = runtime.modality
+
+    if not getattr(args, "modality", None):
+        args.modality = "text"
 
     output_dir = args.output_dir
     timestamp = None
@@ -815,8 +928,6 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
     output_path = args.gcs_path or args.output
-
-    include_list = args.include.split(",") if args.include else []
     filter_files_list = (
         args.filter_files.split(",")
         if getattr(args, "filter_files", None)
@@ -1156,6 +1267,78 @@ def ci_test(args: argparse.Namespace) -> None:
     from cxas_scrapi.cli.app import app_push
     from cxas_scrapi.core.apps import Apps
     from cxas_scrapi.core.evaluations import Evaluations
+    from cxas_scrapi.utils.envs import (
+        ENV_NAME_VAR,
+        EnvError,
+        guard_env_var_conflict,
+        guard_protected_mutation,
+        print_env_warnings,
+        resolve_runtime_config,
+    )
+
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+    explicit_display_name = getattr(args, "display_name", None)
+    runtime = None
+    if getattr(args, "env", None) or os.environ.get(ENV_NAME_VAR, "").strip():
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "env", None),
+                cli_overrides={
+                    "project_id": explicit_project_id,
+                    "location": explicit_location,
+                    "app_dir": getattr(args, "app_dir", None),
+                    "env_file": getattr(args, "env_file", None),
+                    "modality": getattr(args, "modality", None),
+                },
+            )
+            if runtime.env is not None:
+                guard_env_var_conflict(
+                    runtime.env,
+                    explicit_selectors={
+                        "--app-name": explicit_app_name,
+                        "--project-id": explicit_project_id,
+                        "--location": explicit_location,
+                        "--display-name": explicit_display_name,
+                    },
+                )
+                guard_protected_mutation(
+                    runtime.env,
+                    command="ci-test",
+                    allow_protected=getattr(args, "allow_protected", False),
+                )
+        except EnvError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    if runtime is not None and runtime.env is not None:
+        print_env_warnings(runtime.warnings)
+        if not getattr(args, "project_id", None) and runtime.project_id:
+            args.project_id = runtime.project_id
+        if not getattr(args, "location", None) and runtime.location:
+            args.location = runtime.location
+        if not getattr(args, "app_dir", None) and runtime.app_dir:
+            args.app_dir = runtime.app_dir
+        if not getattr(args, "env_file", None) and runtime.env_file:
+            args.env_file = runtime.env_file
+
+    resolved_modality = getattr(args, "modality", None) or (
+        runtime.modality if runtime is not None else None
+    )
+
+    if not getattr(args, "app_dir", None):
+        args.app_dir = "."
+
+    if not getattr(args, "project_id", None) or not getattr(
+        args, "location", None
+    ):
+        print(
+            "Error: --project-id and --location are required (or configure "
+            "'gcp' in an --env / CXAS_ENV).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # Resolve cxas binary path relative to the current python interpreter
     cxas_bin = os.path.join(os.path.dirname(sys.executable), "cxas")
@@ -1171,6 +1354,9 @@ def ci_test(args: argparse.Namespace) -> None:
 
     args.display_name = temp_display_name
     args.app_name = None  # Force create by default
+    args._ci_test_ephemeral = True
+    if runtime is not None and runtime.env is not None:
+        args._env_already_guarded = True
 
     apps_client = Apps(project_id=args.project_id, location=args.location)
 
@@ -1184,6 +1370,11 @@ def ci_test(args: argparse.Namespace) -> None:
     if not temp_app_name:
         print("Failed to get deployed temp app name. CI Test aborting.")
         sys.exit(1)
+
+    # Scrub CXAS_ENV from child subprocesses so they don't re-apply or
+    # conflict with the env when invoked with explicit --app-name.
+    subproc_env = os.environ.copy()
+    subproc_env.pop(ENV_NAME_VAR, None)
 
     try:
         # Run test-tools
@@ -1200,7 +1391,7 @@ def ci_test(args: argparse.Namespace) -> None:
                 test_file,
             ]
             print(f"Executing: {' '.join(cmd)}")
-            res = subprocess.run(cmd, check=False)
+            res = subprocess.run(cmd, check=False, env=subproc_env)
             if res.returncode != 0:
                 print("Tool tests failed.")
                 sys.exit(1)
@@ -1230,8 +1421,10 @@ def ci_test(args: argparse.Namespace) -> None:
                     "--wait",
                     "--filter-auto-metrics",
                 ]
+                if resolved_modality:
+                    cmd.extend(["--modality", resolved_modality])
                 print(f"Executing: {' '.join(cmd)}")
-                res = subprocess.run(cmd, check=False)
+                res = subprocess.run(cmd, check=False, env=subproc_env)
                 if res.returncode != 0:
                     print(f"Evaluation '{eval_id}' failed.")
                     sys.exit(1)
@@ -1564,6 +1757,94 @@ def deployments_promote(args: argparse.Namespace) -> None:
 
     from cxas_scrapi.cli.app import app_push
     from cxas_scrapi.core.deployments import Deployments
+    from cxas_scrapi.utils.envs import (
+        ENV_NAME_VAR,
+        EnvError,
+        guard_env_var_conflict,
+        guard_protected_mutation,
+        print_env_warnings,
+        resolve_runtime_config,
+    )
+
+    explicit_app_resource_name = getattr(args, "app_resource_name", None)
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+    explicit_deployment_id = getattr(args, "deployment_id", None)
+    explicit_live_deployment = getattr(
+        args, "live_deployment_resource_name", None
+    )
+    explicit_app_dir = getattr(args, "app_dir", None)
+
+    runtime = None
+    env = None
+    if getattr(args, "env", None) or os.environ.get(ENV_NAME_VAR, "").strip():
+        start_dir = (
+            explicit_app_dir
+            if explicit_app_dir and os.path.isdir(explicit_app_dir)
+            else None
+        )
+        try:
+            runtime = resolve_runtime_config(
+                getattr(args, "env", None),
+                start_dir=start_dir,
+                cli_overrides={
+                    "project_id": explicit_project_id,
+                    "location": explicit_location,
+                    "app_name": explicit_app_name or explicit_app_resource_name,
+                    "deployment_id": explicit_deployment_id,
+                    "app_dir": explicit_app_dir,
+                    "env_file": getattr(args, "env_file", None),
+                },
+            )
+            env = runtime.env
+            guard_env_var_conflict(
+                env,
+                explicit_selectors={
+                    "--app-resource-name": explicit_app_resource_name,
+                    "--app-name": explicit_app_name,
+                    "--project-id": explicit_project_id,
+                    "--location": explicit_location,
+                    "--deployment-id": explicit_deployment_id,
+                    "--live-deployment-resource-name": explicit_live_deployment,
+                },
+            )
+            guard_protected_mutation(
+                env,
+                command="deployments promote",
+                allow_protected=getattr(args, "allow_protected", False),
+            )
+        except EnvError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    if env is not None and runtime is not None:
+        print_env_warnings(runtime.warnings)
+        if not getattr(args, "project_id", None) and runtime.project_id:
+            args.project_id = runtime.project_id
+        if not getattr(args, "location", None) and runtime.location:
+            args.location = runtime.location
+        if not getattr(args, "app_name", None) and runtime.app_name:
+            args.app_name = runtime.app_name
+        if not getattr(args, "app_resource_name", None) and runtime.app_name:
+            args.app_resource_name = runtime.app_name
+        if not getattr(args, "deployment_id", None) and runtime.deployment_id:
+            args.deployment_id = runtime.deployment_id
+        if not getattr(args, "app_dir", None) and runtime.app_dir:
+            args.app_dir = runtime.app_dir
+        if not getattr(args, "env_file", None) and runtime.env_file:
+            args.env_file = runtime.env_file
+        if (
+            not getattr(args, "live_deployment_resource_name", None)
+            and getattr(args, "app_resource_name", None)
+            and getattr(args, "deployment_id", None)
+        ):
+            dep_id = args.deployment_id
+            args.live_deployment_resource_name = (
+                dep_id
+                if str(dep_id).startswith("projects/")
+                else f"{args.app_resource_name}/deployments/{dep_id}"
+            )
 
     has_id = getattr(args, "deployment_id", None)
     has_split_or_ver = getattr(args, "version", None) or getattr(
@@ -1571,9 +1852,8 @@ def deployments_promote(args: argparse.Namespace) -> None:
     )
     if has_id and has_split_or_ver:
         app_name = args.app_name or getattr(args, "app_resource_name", None)
-        print(
-            f"Updating deployment {args.deployment_id} for App: {app_name}..."
-        )
+        dep_id = str(args.deployment_id).rsplit("/deployments/", 1)[-1]
+        print(f"Updating deployment {dep_id} for App: {app_name}...")
         deployments_client = Deployments(app_name=app_name)
 
         traffic_split = None
@@ -1595,9 +1875,7 @@ def deployments_promote(args: argparse.Namespace) -> None:
             kwargs["traffic_split"] = traffic_split
 
         try:
-            deployments_client.update_deployment(
-                deployment_id=args.deployment_id, **kwargs
-            )
+            deployments_client.update_deployment(deployment_id=dep_id, **kwargs)
             print("Successfully updated deployment traffic.")
             return
         except Exception as e:
@@ -1629,10 +1907,13 @@ def deployments_promote(args: argparse.Namespace) -> None:
         app_name=None,
         display_name=None,
         env_file=getattr(args, "env_file", None),
-        project_id=None,
-        location=None,
+        project_id=getattr(args, "project_id", None),
+        location=getattr(args, "location", None),
         create_version=True,
         version_description=f"Promote {time.strftime('%Y%m%d%H%M%S')}",
+        env=str(env.source_path) if env is not None else None,
+        allow_protected=True,
+        _env_already_guarded=env is not None,
     )
 
     try:
@@ -1750,6 +2031,32 @@ def get_parser() -> argparse.ArgumentParser:
             required=required,
             help=f"The GCP Location (e.g., global, us-central1).{help_suffix}",
         )
+
+    def _add_env_args(
+        subparser: argparse.ArgumentParser,
+        *,
+        include_allow_protected: bool = False,
+    ) -> None:
+        """Helper to add --env (and optionally --allow-protected)."""
+        subparser.add_argument(
+            "--env",
+            default=None,
+            help=(
+                "Runtime environment name (envs/<name>/config.yaml or "
+                "envs/.local/<name>.yaml) or file path. "
+                "Falls back to CXAS_ENV env var."
+            ),
+        )
+        if include_allow_protected:
+            subparser.add_argument(
+                "--allow-protected",
+                action="store_true",
+                default=False,
+                help=(
+                    "Allow mutating an env marked protected: true "
+                    "(or set CXAS_ALLOW_PROTECTED=1)."
+                ),
+            )
 
     subparsers = parser.add_subparsers(
         title="Commands", dest="command", required=True
@@ -2186,7 +2493,7 @@ def get_parser() -> argparse.ArgumentParser:
     parser_report.add_argument(
         "--modality",
         choices=["text", "audio"],
-        default="text",
+        default=None,
         help="Evaluation execution modality (text or audio). Defaults to text.",
     )
     parser_report.add_argument(
@@ -2522,6 +2829,7 @@ def get_parser() -> argparse.ArgumentParser:
             "checked against the existing dataset."
         ),
     )
+    _add_env_args(parser_report, include_allow_protected=True)
     parser_report.set_defaults(func=combined_evals_report_cmd)
 
     parser_trends = evals_subparsers.add_parser(
@@ -2758,7 +3066,8 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser_run.add_argument(
         "--app-name",
-        required=True,
+        required=False,
+        default=None,
         help="The CXAS App ID (projects/.../locations/.../apps/...).",
     )
     parser_run.add_argument(
@@ -2772,7 +3081,7 @@ def get_parser() -> argparse.ArgumentParser:
     parser_run.add_argument(
         "--modality",
         choices=["text", "audio"],
-        default="text",
+        default=None,
         help="Evaluation execution modality (text or audio). Defaults to text.",
     )
     parser_run.add_argument(
@@ -2846,6 +3155,7 @@ def get_parser() -> argparse.ArgumentParser:
         default=None,
         help="Minimum fraction of evaluations (0.0-1.0) that must pass; fails closed if 0 run.",
     )
+    _add_env_args(parser_run)
 
     parser_run.set_defaults(func=run_eval)
 
@@ -2877,9 +3187,10 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser_ci_test.add_argument(
         "--app-dir",
-        default=".",
+        default=None,
         help=(
-            "Path to the app directory to test. Defaults to current directory."
+            "Path to the app directory to test. Defaults to env app_dir or "
+            "current directory."
         ),
     )
     parser_ci_test.add_argument(
@@ -2896,7 +3207,8 @@ def get_parser() -> argparse.ArgumentParser:
             "file to include as environment.json."
         ),
     )
-    _add_project_location_args(parser_ci_test)
+    _add_project_location_args(parser_ci_test, required=False)
+    _add_env_args(parser_ci_test, include_allow_protected=True)
     parser_ci_test.set_defaults(func=ci_test)
 
     # Parser for 'delete'
@@ -2923,6 +3235,7 @@ def get_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force delete even if there are child resources.",
     )
+    _add_env_args(parser_delete, include_allow_protected=True)
     parser_delete.set_defaults(func=app_delete)
 
     # Parser for 'local-test'
@@ -2948,9 +3261,18 @@ def get_parser() -> argparse.ArgumentParser:
     parser_pull = subparsers.add_parser(
         "pull", help="Export an app to a local directory."
     )
-    parser_pull.add_argument("app", help="App Resource Name or Display Name.")
     parser_pull.add_argument(
-        "--target-dir", default=".", help="Directory to extract to."
+        "app",
+        nargs="?",
+        default=None,
+        help="App Resource Name or Display Name (optional when using --env).",
+    )
+    parser_pull.add_argument(
+        "--target-dir",
+        default=None,
+        help=(
+            "Directory to extract to (defaults to the --env app_dir, else '.')."
+        ),
     )
     parser_pull.add_argument(
         "--app-dir-name",
@@ -2979,7 +3301,18 @@ def get_parser() -> argparse.ArgumentParser:
             "the exported app will be deleted."
         ),
     )
+    parser_pull.add_argument(
+        "--accept-env-overrides",
+        action="store_true",
+        default=False,
+        help=(
+            "When pulling with --env, allow remote values to overwrite "
+            "keys managed by overrides.app.json / app.yaml instead of "
+            "preserving local tracked values."
+        ),
+    )
     _add_project_location_args(parser_pull, required=False)
+    _add_env_args(parser_pull)
     parser_pull.set_defaults(func=app_pull)
 
     # Parser for 'push'
@@ -2987,7 +3320,9 @@ def get_parser() -> argparse.ArgumentParser:
         "push", help="Import local files back to CXAS."
     )
     parser_push.add_argument(
-        "--app-dir", default=".", help="Local app directory."
+        "--app-dir",
+        default=None,
+        help="Local app directory (defaults to env app_dir or '.').",
     )
     parser_push.add_argument(
         "--to", help="Target App Resource Name or Display Name."
@@ -3041,6 +3376,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     attach_hot_patch_args(parser_push)
+    _add_env_args(parser_push, include_allow_protected=True)
     parser_push.set_defaults(func=app_push)
 
     # Parser for 'lint'
@@ -3161,7 +3497,8 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser_llm_lint.add_argument(
         "--agent-dir",
-        required=True,
+        required=False,
+        default=None,
         help="Path to the sub-agent directory containing instruction.txt.",
     )
     parser_llm_lint.add_argument(
@@ -3170,7 +3507,7 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser_llm_lint.add_argument(
         "--location",
-        default="us-central1",
+        default=None,
         help="GCP location for Vertex AI queries (default: us-central1).",
     )
     parser_llm_lint.add_argument(
@@ -3182,6 +3519,7 @@ def get_parser() -> argparse.ArgumentParser:
         "--output",
         help="Optional path to write the markdown lint report.",
     )
+    _add_env_args(parser_llm_lint)
     parser_llm_lint.set_defaults(func=llm_lint)
 
     # Parser for 'help'
@@ -3506,6 +3844,7 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_project_location_args(parser_deps_promote, required=False)
+    _add_env_args(parser_deps_promote, include_allow_protected=True)
     parser_deps_promote.set_defaults(func=deployments_promote)
 
     # Subparsers for 'local'
@@ -3681,6 +4020,9 @@ def get_parser() -> argparse.ArgumentParser:
 
     # Subparsers for 'redaction' — verify logging redaction against a policy.
     register_redaction_subparser(subparsers)
+
+    # Subparsers for 'env' — runtime environments.
+    register_env_subparser(subparsers)
 
     return parser
 

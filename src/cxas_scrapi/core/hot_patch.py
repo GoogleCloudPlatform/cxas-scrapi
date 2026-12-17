@@ -579,6 +579,14 @@ class HotPatchApplyError(HotPatchError):
         super().__init__(message)
 
 
+class AppConfigOverrideBlockedError(HotPatchError):
+    """Raised when ``--patch`` hits app-config deltas under active overrides."""
+
+    def __init__(self, message: str, report: HotPatchReport):
+        self.report = report
+        super().__init__(message)
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -2640,6 +2648,8 @@ class HotPatchEngine:
         force_etag: bool = False,
         expected_etag: str | None = None,
         post_patch_validator: Callable[[HotPatchReport], None] | None = None,
+        forbid_app_config_deltas: bool = False,
+        forbid_app_config_reason: str | None = None,
     ) -> HotPatchReport:
         """Executes differential hot-patching & DAG creation with rollback."""
         t_start = time.perf_counter()
@@ -2790,6 +2800,21 @@ class HotPatchEngine:
             report.status = "noop"
             report.total_ms = (time.perf_counter() - t_start) * 1000.0
             return report
+
+        if forbid_app_config_deltas:
+            app_cfg_deltas = [
+                d for d in deltas if d.kind == PatchTargetKind.APP_CONFIG
+            ]
+            if app_cfg_deltas:
+                files = ", ".join(sorted({d.rel_path for d in app_cfg_deltas}))
+                msg = forbid_app_config_reason or (
+                    f"'cxas push --patch' detected changes to {files}, which "
+                    "cannot be patched while env app overrides are active."
+                )
+                report.status = "aborted"
+                report.total_ms = (time.perf_counter() - t_start) * 1000.0
+                report.error_message = msg
+                raise AppConfigOverrideBlockedError(msg, report)
 
         # ── Step 2: Scoped Pre-Flight Linter (<50ms) ─────────────────────────
         if not skip_lint:

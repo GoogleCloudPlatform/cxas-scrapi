@@ -46,7 +46,7 @@ import os
 import shutil
 import sys
 
-from config import get_project_path, load_app_name
+from config import add_env_arg, clean_env_arg, get_project_path, load_app_name
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/sync-callbacks"
 
@@ -328,6 +328,7 @@ def main() -> typing.Any:
         action="store_true",
         help="Show what would be synced without writing files",
     )
+    add_env_arg(parser)
     args = parser.parse_args()
 
     if args.from_local:
@@ -345,7 +346,7 @@ def main() -> typing.Any:
         )
         sys.exit(1)
 
-    app_name = load_app_name()
+    app_name = load_app_name(env=clean_env_arg(args))
 
     # List agents
     from cxas_scrapi.core.agents import Agents  # noqa: PLC0415

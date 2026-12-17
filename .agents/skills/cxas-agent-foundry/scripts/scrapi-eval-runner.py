@@ -41,7 +41,15 @@ from rich.progress import track
 console = Console()
 from cxas_scrapi.core.evaluations import Evaluations
 from cxas_scrapi.utils.eval_utils import EvalUtils
-from config import load_app_name, get_project_path
+from config import (
+    add_allow_protected_arg,
+    add_env_arg,
+    clean_env_arg,
+    get_project_path,
+    guard_foundry_mutation,
+    load_app_name,
+    load_config as _load_shared_config,
+)
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/scrapi-eval-runner"
 
@@ -65,16 +73,16 @@ def save_yaml(data: typing.Any) -> typing.Any:
                   sort_keys=False, width=200)
 
 
-def get_app_name() -> typing.Any:
-    return load_app_name()
+def get_app_name(env: typing.Optional[str] = None) -> typing.Any:
+    return load_app_name(env=env)
 
 
-def get_evals_client() -> typing.Any:
-    return Evaluations(app_name=load_app_name(), user_agent_extension=USER_AGENT_EXTENSION)
+def get_evals_client(env: typing.Optional[str] = None) -> typing.Any:
+    return Evaluations(app_name=load_app_name(env=env), user_agent_extension=USER_AGENT_EXTENSION)
 
 
-def get_eval_utils() -> typing.Any:
-    return EvalUtils(app_name=load_app_name())
+def get_eval_utils(env: typing.Optional[str] = None) -> typing.Any:
+    return EvalUtils(app_name=load_app_name(env=env))
 
 
 def filter_evals(data: typing.Any, priority: typing.Any=None, tag: typing.Any=None) -> typing.Any:
@@ -91,7 +99,7 @@ def filter_evals(data: typing.Any, priority: typing.Any=None, tag: typing.Any=No
 def cmd_status(args: typing.Any) -> typing.Any:
     """Show sync status between YAML and platform."""
     data = load_yaml()
-    client = get_evals_client()
+    client = get_evals_client(env=clean_env_arg(args))
     evals_map = client.get_evaluations_map(reverse=True)
 
     # Flatten platform evals (both goldens and scenarios)
@@ -123,10 +131,16 @@ def cmd_status(args: typing.Any) -> typing.Any:
 
 def cmd_push(args: typing.Any) -> typing.Any:
     """Push YAML evals to platform (create or delete-and-recreate)."""
+    env_ref = clean_env_arg(args)
+    guard_foundry_mutation(
+        env=env_ref,
+        command="scrapi-eval-runner push",
+        allow_protected=bool(getattr(args, "allow_protected", False)),
+    )
     data = load_yaml()
-    client = get_evals_client()
+    client = get_evals_client(env=env_ref)
     meta = data.get("meta", {})
-    app_name = get_app_name()
+    app_name = get_app_name(env=env_ref)
 
     # Get current platform state
     evals_map = client.get_evaluations_map(reverse=True)
@@ -199,9 +213,10 @@ def cmd_push(args: typing.Any) -> typing.Any:
 
 def cmd_run(args: typing.Any) -> typing.Any:
     """Trigger an eval run."""
+    env_ref = clean_env_arg(args)
     data = load_yaml()
-    client = get_evals_client()
-    app_name = get_app_name()
+    client = get_evals_client(env=env_ref)
+    app_name = get_app_name(env=env_ref)
 
     yaml_evals = filter_evals(data, args.priority, getattr(args, 'tag', None))
     eval_names = [ev["name"] for ev in yaml_evals if ev.get("eval_id")]
@@ -257,9 +272,10 @@ def _is_error(result: typing.Any) -> bool:
 
 def cmd_results(args: typing.Any) -> typing.Any:
     """Fetch and score results for a specific run."""
+    env_ref = clean_env_arg(args)
     data = load_yaml()
-    utils = get_eval_utils()
-    app_name = get_app_name()
+    utils = get_eval_utils(env=env_ref)
+    app_name = get_app_name(env=env_ref)
     run_id = args.run_id
     audio = getattr(args, "audio", False)
 
@@ -350,9 +366,10 @@ def cmd_results(args: typing.Any) -> typing.Any:
 
 def cmd_report(args: typing.Any) -> typing.Any:
     """Generate a markdown report for a run."""
+    env_ref = clean_env_arg(args)
     data = load_yaml()
-    utils = get_eval_utils()
-    app_name = get_app_name()
+    utils = get_eval_utils(env=env_ref)
+    app_name = get_app_name(env=env_ref)
     run_id = args.run_id
 
     if not run_id.startswith("projects/"):
@@ -504,9 +521,15 @@ def cmd_push_goldens(args: typing.Any) -> typing.Any:
     With --force-recreate, every existing eval is delete + create regardless
     of diff. Use this to bypass the diff (debugging, suspicious state, etc.).
     """
-    utils = get_eval_utils()
-    client = get_evals_client()
-    app_name = get_app_name()
+    env_ref = clean_env_arg(args)
+    guard_foundry_mutation(
+        env=env_ref,
+        command="scrapi-eval-runner push-goldens",
+        allow_protected=bool(getattr(args, "allow_protected", False)),
+    )
+    utils = get_eval_utils(env=env_ref)
+    client = get_evals_client(env=env_ref)
+    app_name = get_app_name(env=env_ref)
 
     source = args.source or GOLDEN_EVALS_DIR
 
@@ -586,11 +609,11 @@ def cmd_push_goldens(args: typing.Any) -> typing.Any:
 
 def cmd_run_goldens(args: typing.Any) -> typing.Any:
     """Run all golden evals on the platform."""
-    client = get_evals_client()
-    app_name = get_app_name()
+    env_ref = clean_env_arg(args)
+    client = get_evals_client(env=env_ref)
+    app_name = get_app_name(env=env_ref)
 
-    from config import load_config as _load_shared_config
-    raw = _load_shared_config()
+    raw = _load_shared_config(env=env_ref)
     modality = raw.get("modality", "text")
 
     if args.channel and args.channel != modality:
@@ -625,20 +648,26 @@ def main() -> typing.Any:
         sys.exit(1)
 
     parser = argparse.ArgumentParser(description="Eval runner using cxas-scrapi")
+    add_env_arg(parser)
+    add_allow_protected_arg(parser)
     sub = parser.add_subparsers(dest="command")
 
     # status
     p_status = sub.add_parser("status", help="Show sync status")
+    add_env_arg(p_status, suppress_default=True)
     p_status.add_argument("--priority", default=None)
     p_status.add_argument("--tag", default=None, help="Filter by tag (e.g. outage, escalation)")
 
     # push
     p_push = sub.add_parser("push", help="Push evals to platform")
+    add_env_arg(p_push, suppress_default=True)
+    add_allow_protected_arg(p_push, suppress_default=True)
     p_push.add_argument("--priority", default=None)
     p_push.add_argument("--tag", default=None, help="Filter by tag")
 
     # run
     p_run = sub.add_parser("run", help="Trigger eval run")
+    add_env_arg(p_run, suppress_default=True)
     p_run.add_argument("--priority", default=None)
     p_run.add_argument("--tag", default=None, help="Filter by tag")
     p_run.add_argument("--channel", default="text", choices=["text", "audio"])
@@ -646,6 +675,8 @@ def main() -> typing.Any:
 
     # push-goldens
     p_push_g = sub.add_parser("push-goldens", help="Push golden evals from YAML (diff-aware upsert)")
+    add_env_arg(p_push_g, suppress_default=True)
+    add_allow_protected_arg(p_push_g, suppress_default=True)
     p_push_g.add_argument("source", nargs="?", default=None,
                            help="YAML file or directory (default: evals/goldens/)")
     p_push_g.add_argument("--force-recreate", action="store_true", default=False,
@@ -654,17 +685,20 @@ def main() -> typing.Any:
 
     # run-goldens
     p_run_g = sub.add_parser("run-goldens", help="Run all golden evals")
+    add_env_arg(p_run_g, suppress_default=True)
     p_run_g.add_argument("--channel", default="text", choices=["text", "audio"])
     p_run_g.add_argument("--runs", type=int, default=1)
 
     # results
     p_results = sub.add_parser("results", help="Fetch and score results")
+    add_env_arg(p_results, suppress_default=True)
     p_results.add_argument("run_id", help="Run ID or full resource name")
     p_results.add_argument("--audio", action="store_true",
                            help="Use audio scoring (goal+expectations, skip taskCompleted)")
 
     # report
     p_report = sub.add_parser("report", help="Generate markdown report")
+    add_env_arg(p_report, suppress_default=True)
     p_report.add_argument("run_id", help="Run ID or full resource name")
 
     args = parser.parse_args()
