@@ -231,6 +231,76 @@ The wrapper approach also makes testing simpler: you have one tool to test inste
 
 ---
 
+## Resilient MCP Toolsets (App-Level Facade Pattern)
+
+When integrating an MCP server via `toolsets/<name>/<name>.json`, keep two platform invariants in mind (`A020`, `T023`):
+
+1. **Always set an explicit top-level `"timeout"` (`"20s"`–`"30s"`).** Although `Toolset.timeout` documents a 30s default, MCP runtime requests default to 10s when `timeout` is omitted, causing premature failures on slower servers or cold starts.
+2. **Prefer App-level definition + Python tool facade over agent `toolsets[]` attachment.** When an MCP toolset is listed in an agent's `toolsets[]`, the platform eagerly initializes the MCP session and runs tool discovery before `before_model_callback` executes — so any handshake failure aborts the turn before Python recovery logic can run. Keeping the toolset at the App level (under `toolsets/`, detached from `agents/<Agent>/<Agent>.json`) lets a Python tool facade invoke `tools.<toolset>_<tool>(...)` inside `try/except` while avoiding redundant per-turn `initialize` and `tools/list` handshakes.
+
+```json
+// toolsets/orders_mcp/orders_mcp.json
+{
+  "displayName": "orders_mcp",
+  "timeout": "25s",
+  "mcpToolset": {
+    "serverAddress": "https://mcp.example.com/mcp/"
+  }
+}
+```
+
+In your Python tool facade:
+
+- Wrap the call in `try/except`, checking **both** warm-cache `status_code == 0` JSON error payloads and HTTP `>= 400` responses.
+- Cap retries to **at most 1 retry within `<= 10s`** so total execution stays safely under the 30s sandbox timeout.
+- Generate a fresh per-call `uuid.uuid4()` correlation ID (never reuse a static `Correlation-Id` across calls or retries).
+- Return an explicit error dict (`{"status": "error", "error": ...}`) rather than a silent fallback.
+
+```python
+import json
+import time
+import uuid
+
+
+def fetch_order_summary(order_id: str) -> dict:
+    """Fetch order summary via the App-level orders_mcp toolset with resilient error handling."""
+    max_attempts = 2  # initial call + at most 1 retry within <= 10s
+    deadline = time.monotonic() + 10.0
+
+    for attempt in range(max_attempts):
+        correlation_id = str(uuid.uuid4())
+        try:
+            raw = tools.orders_mcp_get_order(
+                order_id=order_id,
+                correlation_id=correlation_id,
+            )
+            payload = json.loads(raw) if isinstance(raw, str) else raw
+            status_code = int((payload or {}).get("status_code", 200))
+            has_error = bool((payload or {}).get("error"))
+            if (status_code == 0 and has_error) or status_code >= 400:
+                if attempt == 0 and time.monotonic() < deadline:
+                    continue
+                return {
+                    "status": "error",
+                    "error": f"Upstream order service returned status {status_code}.",
+                }
+            return {"status": "ok", "order": payload}
+        except Exception as exc:
+            if attempt == 0 and time.monotonic() < deadline:
+                continue
+            return {
+                "status": "error",
+                "error": f"Order lookup failed: {exc}",
+            }
+
+    return {"status": "error", "error": "Order lookup timed out."}
+```
+
+!!! tip "Dynamic tool hiding (`hide_tool`) and `{@TOOL: ...}` references (`T024`)"
+    If you dynamically hide tools in `before_model_callback` via `llm_request.config.hide_tool("my_tool")` (or `excluded_tools`), avoid static `{@TOOL: my_tool}` tags in `instruction.txt`. Because hidden tools are removed from active declarations on that turn, static `{@TOOL: ...}` tags trigger undeclared-tool error badges in the Console. Use plain backticks (`` `my_tool` ``) in static instructions or inject the tool reference dynamically from `before_model_callback` only when the tool is exposed.
+
+---
+
 ## Accessing session state
 
 Tools access session state through the platform-injected `context` global (`context.state`), **never** as a function parameter. Read verified identity/account identifiers directly from `context.state` rather than trusting LLM-supplied arguments (IDOR prevention).
