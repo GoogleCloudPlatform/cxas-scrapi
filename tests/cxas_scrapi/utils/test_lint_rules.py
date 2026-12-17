@@ -2046,6 +2046,82 @@ def test_get_required_fields_distinguishes_optional_from_required() -> None:
     assert fields == ["required_field"]
 
 
+def test_get_required_fields_handles_inline_and_wrapped_docstrings() -> None:
+    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
+        _get_required_fields,
+    )
+
+    class ReformattedProto:
+        """Mock proto with reformatted Google-style Attributes.
+
+        Attributes:
+            display_name (str): Required. User-defined display name.
+            optional_field (str): Optional. Not required.
+            optional_next_line (str): Optional.
+                Required. Only when enabled.
+            blank_after_colon (str):
+
+                Required. Separate paragraph, not a field marker.
+            export_format
+                (example.types.ExportFormat): Required. Output format.
+            turns
+                (MutableSequence[example.types.Turn]):
+                Required. The turns to replay.
+        """
+
+    assert _get_required_fields(ReformattedProto) == [
+        "display_name",
+        "export_format",
+        "turns",
+    ]
+
+    class ReflowedProto:
+        """Mock proto whose Attributes block was reflowed onto shared lines.
+
+        Attributes: oauth_grant_type
+            (example.types.GrantType): Required. Grant type. threshold
+            (example.types.Threshold): Required. Block threshold.
+        """
+
+    assert _get_required_fields(ReflowedProto) == [
+        "oauth_grant_type",
+        "threshold",
+    ]
+
+
+def test_get_required_fields_respects_meta_fields_and_exclusions() -> None:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from cxas_scrapi.utils.lint_rules.schema import (  # noqa: PLC0415
+        _get_required_fields,
+    )
+
+    class VariableDeclaration:
+        """Mock VariableDeclaration.
+
+        Attributes:
+            name (str): Required. Variable name.
+            description (str): Required. Excluded by linter policy.
+            note (str): Optional. See example (str): Required.
+        """
+
+        meta = SimpleNamespace(fields={"name": object(), "description": None})
+
+    class LlmPolicy:
+        """Mock LlmPolicy.
+
+        Attributes:
+            prompt (str): Required. Policy prompt.
+            policy_scope
+                (example.types.PolicyScope): Required. Excluded by policy.
+        """
+
+        meta = SimpleNamespace(fields={"prompt": None, "policy_scope": None})
+
+    assert _get_required_fields(VariableDeclaration) == ["name"]
+    assert _get_required_fields(LlmPolicy) == ["prompt"]
+
+
 # ── Structure Rules ──────────────────────────────────────────────────────
 
 
