@@ -1441,11 +1441,15 @@ def test_ci_test_protected_guard_before_api_and_preserves_display_name_and_scrub
         res.returncode = 0
         return res
 
+    monkeypatch.setenv("CXAS_USER", "ci@example.com")
     with (
         mock.patch("cxas_scrapi.core.apps.Apps") as mock_apps_cls,
         mock.patch("cxas_scrapi.cli.app.Apps") as mock_push_apps_cls,
+        mock.patch("cxas_scrapi.cli.app.record_last_push"),
         mock.patch("cxas_scrapi.core.evaluations.Evaluations") as mock_evals,
-        mock.patch("subprocess.run", side_effect=_fake_run),
+        mock.patch(
+            "cxas_scrapi.cli.main.subprocess.run", side_effect=_fake_run
+        ),
     ):
         mock_apps_cls.return_value.get_app_by_display_name.return_value = (
             existing_app

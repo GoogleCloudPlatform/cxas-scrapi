@@ -45,6 +45,7 @@ from cxas_scrapi.collab.drift import (
 from cxas_scrapi.collab.metadata import (
     LAST_PUSH_KEY,
     LOCK_KEY,
+    LOCK_POLICY_KEY,
     METADATA_PREFIX,
     AppMetadataStore,
     LockHeldError,
@@ -993,43 +994,53 @@ def app_push(args: argparse.Namespace) -> str | None:
             and existing_state.active_lock
             and existing_state.active_lock.get("by") == caller
         )
-        with _atomic_push_lock(
-            meta_store=patch_meta_store,
-            with_lock=patch_with_lock,
-            was_natively_locked=existing_state.native_locked,
-            active_lock=existing_state.active_lock,
-            caller=caller,
-            unlock_for_owner=True,
-        ):
-            if will_unlock_before_patch and existing_state.etag:
-                _sync_hot_patch_manifest_etag(
-                    app_dir,
-                    patch_app_name,
-                    gate_apps,
-                    only_if_matches_etag=existing_state.etag,
-                )
-            patch_result = run_hot_patch_cli(
-                args,
-                apps_client=scoped_client,
-                target_app_name=patch_app_name,
-                **patch_override_kwargs,
-            )
-            try:
-                record_last_push(
-                    patch_app_name,
-                    store=patch_meta_store,
-                    user=caller,
-                    app_dir=app_dir,
-                )
-            except Exception as rec_err:  # noqa: BLE001
-                print(
-                    "Warning: Could not record cxas.last_push baseline after "
-                    f"--patch: {rec_err}",
-                    file=sys.stderr,
-                )
-        # Refresh state_manifest.json app_etag after record_last_push() and
+        mutated = False
+
+        @contextlib.contextmanager
+        def _patch_mutation_lock() -> Iterator[None]:
+            nonlocal mutated
+            with _atomic_push_lock(
+                meta_store=patch_meta_store,
+                with_lock=patch_with_lock,
+                was_natively_locked=existing_state.native_locked,
+                active_lock=existing_state.active_lock,
+                caller=caller,
+            ):
+                if will_unlock_before_patch and existing_state.etag:
+                    _sync_hot_patch_manifest_etag(
+                        app_dir,
+                        patch_app_name,
+                        gate_apps,
+                        only_if_matches_etag=existing_state.etag,
+                    )
+                yield
+                mutated = True
+                try:
+                    record_last_push(
+                        patch_app_name,
+                        store=patch_meta_store,
+                        user=caller,
+                        app_dir=app_dir,
+                    )
+                except Exception as rec_err:  # noqa: BLE001
+                    print(
+                        "Warning: Could not record cxas.last_push baseline "
+                        f"after --patch: {rec_err}",
+                        file=sys.stderr,
+                    )
+
+        patch_result = run_hot_patch_cli(
+            args,
+            apps_client=scoped_client,
+            target_app_name=patch_app_name,
+            before_mutate=_patch_mutation_lock,
+            **patch_override_kwargs,
+        )
+        # Refresh state_manifest.json app_etag ONLY when mutations actually
+        # ran (not on noop/aborted runs), after record_last_push() and
         # _atomic_push_lock's native re-lock finish rotating App.etag on CES.
-        _sync_hot_patch_manifest_etag(app_dir, patch_app_name, gate_apps)
+        if mutated:
+            _sync_hot_patch_manifest_etag(app_dir, patch_app_name, gate_apps)
         return patch_result
 
     if getattr(args, "dry_run", False):
@@ -1146,9 +1157,12 @@ def _sync_hot_patch_manifest_etag(
     """
     if not app_dir or not app_name or apps_client is None:
         return
-    from cxas_scrapi.core.hot_patch import StateManifest  # noqa: PLC0415
+    from cxas_scrapi.core.hot_patch import (  # noqa: PLC0415
+        StateManifest,
+        resolve_app_root,
+    )
 
-    app_root = Path(app_dir)
+    app_root = resolve_app_root(app_dir)
     manifest = StateManifest.load(app_root, app_name)
     if manifest is None:
         return
@@ -1288,29 +1302,22 @@ def _atomic_push_lock(
     was_natively_locked: bool,
     active_lock: dict[str, Any] | None,
     caller: str,
-    unlock_for_owner: bool = False,
 ) -> Iterator[tuple[bool, dict[str, Any] | None, Callable[[], None]]]:
     """Context manager for lock-safe pushes: CAS check/unlock -> push -> re-lock.
 
     Yields ``(ignore_app_lock, active_push_lock, clear_ephemeral_lock)`` so
     callers can inject the in-flight ``cxas.lock`` into staged config during
     ``Apps.import_app()`` and clear an ephemeral ``--with-lock`` lease right
-    before ``Versions.create_version()`` runs.
+    before ``Versions.create_version()`` runs. Always yields
+    ``ignore_app_lock=False`` after unlocking so any concurrent forced lock
+    taken during staging/upload fails closed at ``ImportApp``.
     """
 
     def _noop() -> None:
         return None
 
     if meta_store is None:
-        yield (
-            bool(
-                was_natively_locked
-                and active_lock
-                and active_lock.get("by") == caller
-            ),
-            active_lock,
-            _noop,
-        )
+        yield False, active_lock, _noop
         return
 
     if not with_lock:
@@ -1323,24 +1330,31 @@ def _atomic_push_lock(
             yield False, active_lock, _noop
             return
 
-        if unlock_for_owner:
+        def _verify_and_unlock(d: dict[str, Any]) -> None:
+            existing = AppMetadataStore._active_lock(d.get(LOCK_KEY))
+            if existing and existing.get("by") != caller:
+                raise LockHeldError(existing)
+            if existing is None or not _same_lock(existing, active_lock):
+                raise LockHeldError(
+                    existing or {"by": "unknown", "until": "released"},
+                    f"Lock held by {caller} was released or replaced before "
+                    "push started.",
+                )
 
-            def _verify_and_unlock(d: dict[str, Any]) -> None:
-                existing = AppMetadataStore._active_lock(d.get(LOCK_KEY))
-                if existing and existing.get("by") != caller:
-                    raise LockHeldError(existing)
-
-            meta_store.update(
-                _verify_and_unlock, native_lock=False, check_lock=False
-            )
+        meta_store.update(
+            _verify_and_unlock,
+            native_lock=False,
+            check_lock=False,
+            _forbid_untracked_native_lock=True,
+        )
 
         try:
-            yield True, active_lock, _noop
+            yield False, active_lock, _noop
         finally:
 
             def _restore_owner_native(d: dict[str, Any]) -> None:
                 current_lock = AppMetadataStore._active_lock(d.get(LOCK_KEY))
-                if current_lock is not None and not _same_lock(
+                if current_lock is None or not _same_lock(
                     current_lock, active_lock
                 ):
                     raise _LockOwnershipLost
@@ -1349,12 +1363,15 @@ def _atomic_push_lock(
 
             try:
                 meta_store.update(
-                    _restore_owner_native, native_lock=True, check_lock=False
+                    _restore_owner_native,
+                    native_lock=True,
+                    check_lock=False,
+                    _forbid_untracked_native_lock=True,
                 )
-            except _LockOwnershipLost:
+            except (_LockOwnershipLost, LockHeldError):
                 logger.warning(
                     "Lock ownership changed during push; skipping native lock "
-                    "restoration to avoid clobbering the new lock."
+                    "restoration to avoid clobbering the current lock state."
                 )
             except Exception as relock_err:  # noqa: BLE001
                 logger.warning(
@@ -1371,6 +1388,8 @@ def _atomic_push_lock(
     nonce = uuid.uuid4().hex
     acquired_for_push = False
     held_lock: dict[str, Any] | None = None
+    ephemeral_cleared = False
+    ownership_lost = False
 
     def _acquire_and_unlock(d: dict[str, Any]) -> None:
         nonlocal acquired_for_push, held_lock
@@ -1389,10 +1408,14 @@ def _atomic_push_lock(
                 "nonce": nonce,
             }
             d[LOCK_KEY] = held_lock
+            d.pop(LOCK_POLICY_KEY, None)
 
     try:
         meta_store.update(
-            _acquire_and_unlock, native_lock=False, check_lock=False
+            _acquire_and_unlock,
+            native_lock=False,
+            check_lock=False,
+            _forbid_untracked_native_lock=True,
         )
     except gexc.NotFound:
         # App does not exist yet (first push to a configured app_id): skip
@@ -1400,9 +1423,13 @@ def _atomic_push_lock(
         try:
             yield False, None, _noop
         finally:
+
+            def _set_policy_lock(d: dict[str, Any]) -> None:
+                d[LOCK_POLICY_KEY] = "managed"
+
             try:
                 meta_store.update(
-                    lambda _: None, native_lock=True, check_lock=False
+                    _set_policy_lock, native_lock=True, check_lock=False
                 )
             except gexc.NotFound:
                 # Import failed before creating the app; nothing to lock.
@@ -1417,14 +1444,13 @@ def _atomic_push_lock(
         return
 
     def _clear_ephemeral_lock() -> None:
+        nonlocal ephemeral_cleared, ownership_lost
         if not acquired_for_push:
             return
 
         def _pop_ephemeral(d: dict[str, Any]) -> None:
             current_lock = AppMetadataStore._active_lock(d.get(LOCK_KEY))
-            if current_lock is not None and not _same_lock(
-                current_lock, held_lock
-            ):
+            if current_lock is None or not _same_lock(current_lock, held_lock):
                 raise _LockOwnershipLost
             d.pop(LOCK_KEY, None)
 
@@ -1432,40 +1458,58 @@ def _atomic_push_lock(
             meta_store.update(
                 _pop_ephemeral, native_lock=False, check_lock=False
             )
+            ephemeral_cleared = True
         except _LockOwnershipLost:
+            ownership_lost = True
             logger.warning(
                 "Lock ownership changed during --with-lock push; keeping the "
-                "new lock untouched before version creation."
+                "current lock state untouched before version creation."
             )
 
     try:
-        yield True, held_lock, _clear_ephemeral_lock
+        yield False, held_lock, _clear_ephemeral_lock
     finally:
-
-        def _restore_lock(d: dict[str, Any]) -> None:
-            current_lock = AppMetadataStore._active_lock(d.get(LOCK_KEY))
-            if current_lock is not None and not _same_lock(
-                current_lock, held_lock
-            ):
-                raise _LockOwnershipLost
-            if acquired_for_push:
-                d.pop(LOCK_KEY, None)
-            elif held_lock is not None:
-                d[LOCK_KEY] = held_lock
-
-        try:
-            meta_store.update(_restore_lock, native_lock=True, check_lock=False)
-        except _LockOwnershipLost:
+        if ownership_lost:
             logger.warning(
-                "Lock ownership changed during --with-lock push; skipping "
-                "lock restoration to avoid clobbering the new lock."
+                "Lock ownership was lost during --with-lock push; skipping "
+                "lock restoration to avoid clobbering the current lock state."
             )
-        except Exception as relock_err:  # noqa: BLE001
-            logger.warning(
-                "Could not restore native lock after --with-lock push: %s",
-                relock_err,
-            )
-            meta_store._relock_best_effort()
+        else:
+
+            def _restore_lock(d: dict[str, Any]) -> None:
+                current_lock = AppMetadataStore._active_lock(d.get(LOCK_KEY))
+                if acquired_for_push and ephemeral_cleared:
+                    if current_lock is not None:
+                        raise _LockOwnershipLost
+                elif current_lock is None or not _same_lock(
+                    current_lock, held_lock
+                ):
+                    raise _LockOwnershipLost
+                if acquired_for_push:
+                    d.pop(LOCK_KEY, None)
+                    d[LOCK_POLICY_KEY] = "managed"
+                elif held_lock is not None:
+                    d[LOCK_KEY] = held_lock
+
+            try:
+                meta_store.update(
+                    _restore_lock,
+                    native_lock=True,
+                    check_lock=False,
+                    _forbid_untracked_native_lock=True,
+                )
+            except (_LockOwnershipLost, LockHeldError):
+                logger.warning(
+                    "Lock ownership changed during --with-lock push; skipping "
+                    "lock restoration to avoid clobbering the current lock "
+                    "state."
+                )
+            except Exception as relock_err:  # noqa: BLE001
+                logger.warning(
+                    "Could not restore native lock after --with-lock push: %s",
+                    relock_err,
+                )
+                meta_store._relock_best_effort()
 
 
 def _enforce_push_gates(
@@ -1485,6 +1529,21 @@ def _enforce_push_gates(
     if active_lock and active_lock.get("by") != caller:
         err = LockHeldError(active_lock)
         print(f"Error: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    has_lock_policy = bool(_decode_cxas(existing_meta).get(LOCK_POLICY_KEY))
+    if (
+        app_name
+        and is_natively_locked
+        and active_lock is None
+        and not has_lock_policy
+    ):
+        print(
+            f"Error: App '{app_name}' is natively locked outside cxas "
+            "(no cxas.lock metadata). Run `cxas app-unlock --force` first "
+            "(or unlock in Cloud Console) before pushing.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     if (
@@ -1757,15 +1816,15 @@ def _app_push(
             was_natively_locked=is_natively_locked,
             active_lock=active_lock,
             caller=caller,
-            unlock_for_owner=bool(create_version),
         ) as (ignore_app_lock, active_push_lock, clear_ephemeral_lock):
             # Preserve server-side cxas.* metadata keys (including any lock
             # acquired for this --with-lock window) and strip stale local
             # cxas.* keys so import_app never wipes or pollutes collab state.
             # When --create-version is enabled, omit volatile cxas.last_push
-            # from the imported snapshot so consecutive unchanged pushes
-            # present identical App.metadata to CreateAppVersion (record_last_push
-            # rewrites it right after create_version finishes).
+            # and cxas.lock_policy from the imported snapshot so consecutive
+            # unchanged pushes present identical App.metadata to
+            # CreateAppVersion (record_last_push and the resting policy lock
+            # are rewritten right after create_version finishes).
             staged_meta = dict(existing_meta)
             stripped_last_push = False
             if create_version:
@@ -1773,6 +1832,9 @@ def _app_push(
                     staged_meta.pop(f"{METADATA_PREFIX}{LAST_PUSH_KEY}", None)
                     is not None
                 )
+                staged_meta.pop(f"{METADATA_PREFIX}{LOCK_POLICY_KEY}", None)
+            if not is_natively_locked or active_push_lock is not None:
+                staged_meta.pop(f"{METADATA_PREFIX}{LOCK_POLICY_KEY}", None)
             if active_push_lock is not None:
                 staged_meta[f"{METADATA_PREFIX}{LOCK_KEY}"] = json.dumps(
                     active_push_lock, separators=(",", ":"), sort_keys=True
@@ -1915,9 +1977,13 @@ def _app_push(
                     new_lock_store = AppMetadataStore(
                         app_name, apps=apps_client, user=caller
                     )
+
+                    def _set_new_policy_lock(d: dict[str, Any]) -> None:
+                        d[LOCK_POLICY_KEY] = "managed"
+
                     try:
                         new_lock_store.update(
-                            lambda _: None,
+                            _set_new_policy_lock,
                             native_lock=True,
                             check_lock=False,
                         )

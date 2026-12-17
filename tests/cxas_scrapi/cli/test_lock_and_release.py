@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import io
 import json
@@ -844,8 +845,10 @@ def test_push_with_lock_preserves_preowned_lock(
         state["etag"] += "x"
         return _get_app(request.app.name)
 
-    def _import_app(**_kwargs: object) -> mock.MagicMock:
-        state["metadata"] = {}
+    def _import_app(**kwargs: Any) -> mock.MagicMock:
+        with zipfile.ZipFile(io.BytesIO(kwargs["app_content"])) as zf:
+            staged = json.loads(zf.read("agent/app.json").decode("utf-8"))
+        state["metadata"] = dict(staged.get("metadata") or {})
         lro = mock.MagicMock()
         lro.result.return_value = SimpleNamespace(name=APP_NAME, warnings=[])
         return lro
@@ -1512,8 +1515,12 @@ def test_push_env_locked_true_auto_enables_with_lock(
     monkeypatch.delenv("CXAS_ENV", raising=False)
     monkeypatch.setenv("CXAS_USER", "alice@example.com")
 
-    # 1. Existing natively locked app (no --with-lock passed): unlocks -> pushes -> re-locks.
-    state: dict[str, Any] = {"locked": True, "metadata": {}, "etag": "e1"}
+    # 1. Existing policy-locked app (no --with-lock passed): unlocks -> pushes -> re-locks.
+    state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.lock_policy": json.dumps("managed")},
+        "etag": "e1",
+    }
     locked_during_import: list[bool] = []
     fake_apps = _make_stateful_apps(state)
 
@@ -1540,9 +1547,10 @@ def test_push_env_locked_true_auto_enables_with_lock(
         )
 
     assert locked_during_import == [False]
-    assert fake_apps.import_app.call_args.kwargs.get("ignore_app_lock") is True
+    assert not fake_apps.import_app.call_args.kwargs.get("ignore_app_lock")
     assert state["locked"] is True
     assert "cxas.lock" not in state["metadata"]
+    assert json.loads(state["metadata"]["cxas.lock_policy"]) == "managed"
 
     # 2. Existing unlocked app: reconciles to locked=True after push.
     state.update({"locked": False, "metadata": {}, "etag": "e1"})
@@ -1560,9 +1568,16 @@ def test_push_env_locked_true_auto_enables_with_lock(
             )
         )
     assert state["locked"] is True
+    assert json.loads(state["metadata"]["cxas.lock_policy"]) == "managed"
 
     # 3. Import failure mid-push: finally still re-locks the app.
-    state.update({"locked": True, "metadata": {}, "etag": "e1"})
+    state.update(
+        {
+            "locked": True,
+            "metadata": {"cxas.lock_policy": json.dumps("managed")},
+            "etag": "e1",
+        }
+    )
     fake_apps.import_app.side_effect = RuntimeError("simulated CES crash")
     with (
         mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
@@ -1848,13 +1863,24 @@ def test_push_patch_env_locked_true_auto_enables_with_lock(
     monkeypatch.delenv("CXAS_ENV", raising=False)
     monkeypatch.setenv("CXAS_USER", "alice@example.com")
 
-    state: dict[str, Any] = {"locked": True, "metadata": {}, "etag": "e1"}
+    state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.lock_policy": json.dumps("managed")},
+        "etag": "e1",
+    }
     fake_apps = _make_stateful_apps(state)
     locked_during_patch: list[bool] = []
 
-    def _fake_hot_patch(*_a: object, **_kw: object) -> str:
-        locked_during_patch.append(bool(state["locked"]))
-        return "patched"
+    def _fake_hot_patch(*_a: object, **kw: Any) -> str:
+        before_mutate = kw.get("before_mutate")
+        cm = (
+            before_mutate()
+            if before_mutate is not None
+            else contextlib.nullcontext()
+        )
+        with cm:
+            locked_during_patch.append(bool(state["locked"]))
+            return "patched"
 
     # 1. Success path: unlocked during hot-patch, re-locked afterward.
     with (
@@ -1883,10 +1909,28 @@ def test_push_patch_env_locked_true_auto_enables_with_lock(
     assert locked_during_patch == [False]
     assert state["locked"] is True
     assert "cxas.lock" not in state["metadata"]
+    assert json.loads(state["metadata"]["cxas.lock_policy"]) == "managed"
     mock_rec.assert_called_once()
 
-    # 2. Failure path: hot-patch raises, finally still re-locks.
-    state.update({"locked": True, "metadata": {}, "etag": "e1"})
+    # 2. Failure path: hot-patch raises inside mutation window, finally still re-locks.
+    state.update(
+        {
+            "locked": True,
+            "metadata": {"cxas.lock_policy": json.dumps("managed")},
+            "etag": "e1",
+        }
+    )
+
+    def _fake_hot_patch_fail(*_a: object, **kw: Any) -> str:
+        before_mutate = kw.get("before_mutate")
+        cm = (
+            before_mutate()
+            if before_mutate is not None
+            else contextlib.nullcontext()
+        )
+        with cm:
+            raise RuntimeError("patch failed")
+
     with (
         mock.patch(
             "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
@@ -1894,9 +1938,10 @@ def test_push_patch_env_locked_true_auto_enables_with_lock(
         ),
         mock.patch(
             "cxas_scrapi.cli.hot_patch_cli.run_hot_patch_cli",
-            side_effect=RuntimeError("patch failed"),
+            side_effect=_fake_hot_patch_fail,
         ),
         mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        mock.patch("cxas_scrapi.cli.app.record_last_push") as mock_rec_fail,
         pytest.raises(RuntimeError, match="patch failed"),
     ):
         cli_app.app_push(
@@ -1911,6 +1956,7 @@ def test_push_patch_env_locked_true_auto_enables_with_lock(
         )
     assert state["locked"] is True
     assert "cxas.lock" not in state["metadata"]
+    mock_rec_fail.assert_not_called()
 
     # 3. Ephemeral ci-test --patch skips locked: true auto-with-lock.
     state.update({"locked": False, "metadata": {}, "etag": "e1"})
@@ -2320,7 +2366,11 @@ def test_atomic_push_lock_relocks_on_two_step_metadata_503(
     from cxas_scrapi.collab.metadata import AppMetadataStore  # noqa: PLC0415
 
     monkeypatch.setenv("CXAS_USER", "alice@example.com")
-    state: dict[str, Any] = {"locked": True, "metadata": {}, "etag": "e1"}
+    state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.lock_policy": json.dumps("managed")},
+        "etag": "e1",
+    }
     fake_apps = _make_stateful_apps(state)
     orig_update = fake_apps.client.update_app.side_effect
 
@@ -2426,7 +2476,10 @@ def test_push_with_lock_create_version_strips_ephemeral_lock_and_preserves_dedup
 
     state: dict[str, Any] = {
         "locked": True,
-        "metadata": {"cxas.team": json.dumps("payments")},
+        "metadata": {
+            "cxas.team": json.dumps("payments"),
+            "cxas.lock_policy": json.dumps("managed"),
+        },
         "etag": "e1",
     }
     fake_apps = _make_stateful_apps(state)
@@ -2786,3 +2839,310 @@ def test_lock_and_rollback_resolve_partial_app_id_envs_via_gecx_config_and_cli(
         deployment_id="live-from-gecx",
         app_version=f"{full_app_name}/versions/1",
     )
+
+
+def test_atomic_push_lock_edge_cases_ignore_app_lock_and_emergency_unlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#634-X1: always yield ignore_app_lock=False, CAS-unlock owner path, never resurrect emergency unlock."""
+    from cxas_scrapi.collab.metadata import (  # noqa: PLC0415
+        AppMetadataStore,
+        LockHeldError,
+    )
+
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    future = (
+        datetime.datetime.now(datetime.timezone.utc)
+        + datetime.timedelta(minutes=30)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    alice_lock = {"by": "alice@example.com", "until": future, "reason": "work"}
+
+    # 1. Owner push without --with-lock and without --create-version:
+    #    runs CAS check+unlock, yields ignore_app_lock=False, and refuses if stolen before enter.
+    stolen_state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {
+            "cxas.lock": json.dumps(
+                {"by": "ops@example.com", "until": future, "reason": "incident"}
+            )
+        },
+        "etag": "e2",
+    }
+    stolen_store = AppMetadataStore(
+        APP_NAME,
+        apps=_make_stateful_apps(stolen_state),
+        retry_backoff=0.0,
+        user="alice@example.com",
+    )
+    with (
+        pytest.raises(LockHeldError, match=r"ops@example\.com"),
+        cli_app._atomic_push_lock(
+            meta_store=stolen_store,
+            with_lock=False,
+            was_natively_locked=True,
+            active_lock=alice_lock,
+            caller="alice@example.com",
+        ),
+    ):
+        pass
+    assert stolen_state["locked"] is True
+
+    # 2. Emergency `cxas app-unlock --force` mid-push during owner push is NOT resurrected in finally.
+    owner_state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.lock": json.dumps(alice_lock)},
+        "etag": "e1",
+    }
+    owner_store = AppMetadataStore(
+        APP_NAME,
+        apps=_make_stateful_apps(owner_state),
+        retry_backoff=0.0,
+        user="alice@example.com",
+    )
+    with cli_app._atomic_push_lock(
+        meta_store=owner_store,
+        with_lock=False,
+        was_natively_locked=True,
+        active_lock=alice_lock,
+        caller="alice@example.com",
+    ) as (ignore_app_lock, _held, _clear):
+        assert ignore_app_lock is False
+        assert owner_state["locked"] is False
+        # Simulate emergency `cxas app-unlock --force` mid-push.
+        owner_state["metadata"].pop("cxas.lock", None)
+        owner_state["locked"] = False
+        owner_state["etag"] = "e99"
+
+    assert owner_state["locked"] is False
+    assert "cxas.lock" not in owner_state["metadata"]
+
+    # 3. Emergency `cxas app-unlock --force` mid-push during `--with-lock` is NOT resurrected.
+    wl_state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.lock_policy": json.dumps("managed")},
+        "etag": "e1",
+    }
+    wl_store = AppMetadataStore(
+        APP_NAME,
+        apps=_make_stateful_apps(wl_state),
+        retry_backoff=0.0,
+        user="alice@example.com",
+    )
+    with cli_app._atomic_push_lock(
+        meta_store=wl_store,
+        with_lock=True,
+        was_natively_locked=True,
+        active_lock=None,
+        caller="alice@example.com",
+    ) as (ignore_app_lock, _held, _clear):
+        assert ignore_app_lock is False
+        assert wl_state["locked"] is False
+        assert "cxas.lock" in wl_state["metadata"]
+        # Simulate emergency `cxas app-unlock --force` mid-push.
+        wl_state["metadata"].pop("cxas.lock", None)
+        wl_state["locked"] = False
+        wl_state["etag"] = "e99"
+
+    assert wl_state["locked"] is False
+    assert "cxas.lock" not in wl_state["metadata"]
+    assert "cxas.lock_policy" not in wl_state["metadata"]
+
+    # 4. Emergency `cxas app-unlock --force` BEFORE `clear_ephemeral_lock()` in `--with-lock --create-version`
+    #    is NOT resurrected either.
+    wl_ver_state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.lock_policy": json.dumps("managed")},
+        "etag": "e1",
+    }
+    wl_ver_store = AppMetadataStore(
+        APP_NAME,
+        apps=_make_stateful_apps(wl_ver_state),
+        retry_backoff=0.0,
+        user="alice@example.com",
+    )
+    with cli_app._atomic_push_lock(
+        meta_store=wl_ver_store,
+        with_lock=True,
+        was_natively_locked=True,
+        active_lock=None,
+        caller="alice@example.com",
+    ) as (_ignore, _held, clear_ephemeral):
+        wl_ver_state["metadata"].pop("cxas.lock", None)
+        wl_ver_state["locked"] = False
+        wl_ver_state["etag"] = "e99"
+        clear_ephemeral()
+
+    assert wl_ver_state["locked"] is False
+    assert "cxas.lock_policy" not in wl_ver_state["metadata"]
+
+    # 5. Normal `--with-lock --create-version` (with clear_ephemeral_lock()) DOES re-lock with policy marker!
+    normal_ver_state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.lock_policy": json.dumps("managed")},
+        "etag": "e1",
+    }
+    normal_ver_store = AppMetadataStore(
+        APP_NAME,
+        apps=_make_stateful_apps(normal_ver_state),
+        retry_backoff=0.0,
+        user="alice@example.com",
+    )
+    with cli_app._atomic_push_lock(
+        meta_store=normal_ver_store,
+        with_lock=True,
+        was_natively_locked=True,
+        active_lock=None,
+        caller="alice@example.com",
+    ) as (ignore_app_lock, _held, clear_ephemeral):
+        assert ignore_app_lock is False
+        clear_ephemeral()
+        assert "cxas.lock" not in normal_ver_state["metadata"]
+        assert "cxas.lock_policy" not in normal_ver_state["metadata"]
+
+    assert normal_ver_state["locked"] is True
+    assert (
+        json.loads(normal_ver_state["metadata"]["cxas.lock_policy"])
+        == "managed"
+    )
+    del tmp_path
+
+
+def test_policy_locked_status_unlock_and_untracked_console_lock_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#634-X2: policy-locked apps report managed status & unlock cleanly; Console locks block push --with-lock."""
+    app_dir = _make_app_dir(tmp_path)
+    _write_env(
+        tmp_path,
+        "prod",
+        {
+            "protected": True,
+            "locked": True,
+            "gcp": {"project_id": "test-proj", "location": "us"},
+            "app_id": "test-app",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    parser = get_parser()
+
+    # 1. Policy-locked resting state after `cxas push --env prod` -> status shows Policy-locked
+    #    and `cxas app-unlock --env prod --allow-protected` works WITHOUT --force.
+    state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {"cxas.lock_policy": json.dumps("managed")},
+        "etag": "e1",
+    }
+    fake_apps = _make_stateful_apps(state)
+    with mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps):
+        args_st = parser.parse_args(["app-lock-status", "--env", "prod"])
+        args_st.func(args_st)
+        out = capsys.readouterr().out
+        assert "Policy-locked by cxas" in out
+        assert "outside cxas" not in out
+
+        args_st_json = parser.parse_args(
+            ["app-lock-status", "--env", "prod", "--json"]
+        )
+        args_st_json.func(args_st_json)
+        parsed = json.loads(capsys.readouterr().out)
+        assert parsed["policy_locked"] is True
+        assert parsed["native_locked"] is True
+
+        args_unlock = parser.parse_args(
+            ["app-unlock", "--env", "prod", "--allow-protected"]
+        )
+        args_unlock.func(args_unlock)
+        assert state["locked"] is False
+        assert "cxas.lock_policy" not in state["metadata"]
+
+        # Mismatch warning for protected env includes --allow-protected hint.
+        args_mm = parser.parse_args(["app-lock-status", "--env", "prod"])
+        args_mm.func(args_mm)
+        err = capsys.readouterr().err
+        assert "--allow-protected" in err
+
+    # 2. Untracked Cloud Console native lock (App.locked=True, no cxas.lock, no cxas.lock_policy)
+    #    MUST block `cxas push --env prod --allow-protected` (even though locked: true auto-enables --with-lock).
+    console_state: dict[str, Any] = {
+        "locked": True,
+        "metadata": {},
+        "etag": "e1",
+    }
+    console_apps = _make_stateful_apps(console_state)
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=console_apps),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(
+            _push_args(
+                app_dir,
+                to=None,
+                env="prod",
+                allow_protected=True,
+                with_lock=True,
+                on_console_diff="overwrite",
+            )
+        )
+    assert excinfo.value.code == 1
+    assert "natively locked outside cxas" in capsys.readouterr().err
+    console_apps.import_app.assert_not_called()
+    assert console_state["locked"] is True
+
+
+def test_run_and_evals_report_snapshot_guard_protected_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`cxas run --snapshot` and `cxas evals report --snapshot` enforce protected: true."""
+    _write_env(
+        tmp_path,
+        "prod",
+        {
+            "protected": True,
+            "gcp": {"project_id": "test-proj", "location": "us"},
+            "app_id": "test-app",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    parser = get_parser()
+    # 1. `cxas run --env prod --snapshot` refuses without --allow-protected.
+    args_run = parser.parse_args(
+        ["run", "--env", "prod", "--eval-type", "goldens", "--snapshot"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        args_run.func(args_run)
+    assert excinfo.value.code == 1
+    assert "protected" in capsys.readouterr().err.lower()
+
+    # 2. `cxas evals report --env prod --include scenarios --snapshot` refuses without --allow-protected.
+    args_rep = parser.parse_args(
+        [
+            "evals",
+            "report",
+            "--env",
+            "prod",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--include",
+            "scenarios",
+            "--snapshot",
+        ]
+    )
+    with pytest.raises(SystemExit) as excinfo2:
+        args_rep.func(args_rep)
+    assert excinfo2.value.code == 1
+    assert "protected" in capsys.readouterr().err.lower()

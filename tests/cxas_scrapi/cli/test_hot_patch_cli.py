@@ -615,7 +615,11 @@ def test_cxas_push_patch_records_last_push_and_honours_with_lock(
     _edit_billing(workspace)
     backend = _CliFakeBackend()
 
-    state: dict[str, object] = {"locked": True, "metadata": {}, "etag": "e1"}
+    state: dict[str, object] = {
+        "locked": True,
+        "metadata": {"cxas.lock_policy": json.dumps("managed")},
+        "etag": "e1",
+    }
     gate_apps = mock.MagicMock()
 
     def _get_app(_name: str) -> types.App:
@@ -664,6 +668,8 @@ class _StatefulSharedEtagBackend(_CliFakeBackend):
         super().__init__()
         self._app_seq = 1
         self.app.locked = locked
+        if locked:
+            self.app.metadata = {"cxas.lock_policy": json.dumps("managed")}
         self.app.etag = "etag-app-1"
 
     def update_app(self, *, request: types.UpdateAppRequest) -> types.App:
@@ -794,3 +800,70 @@ def test_cxas_push_patch_syncs_manifest_etag_across_consecutive_unlocked_and_loc
         assert excinfo.value.code == 1
         assert backend_l.app.global_instruction == "Console edited!"
         assert backend_l.app.locked is True
+
+
+def test_cxas_push_patch_noop_skips_lock_churn_and_preserves_console_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#634-X3: noop --patch does 0 lock/metadata writes so Console drift stays detectable."""
+    from cxas_scrapi.core.hot_patch import StateManifest  # noqa: PLC0415
+
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    ws = _setup_cli_workspace(tmp_path)
+    backend = _StatefulSharedEtagBackend(locked=True)
+    adapter = _CliClientAdapter(backend)
+    fake_changelogs = mock.MagicMock()
+    fake_changelogs.list_changelogs.return_value = []
+
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(adapter, APP_NAME),
+        ),
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=adapter),
+        mock.patch(
+            "cxas_scrapi.collab.drift._get_changelogs_client",
+            return_value=fake_changelogs,
+        ),
+    ):
+        # 1. Warm up state_manifest.json with a real edit.
+        (ws / "global_instruction.txt").write_text(
+            "Global v2.", encoding="utf-8"
+        )
+        args1 = _patch_args(ws, "--with-lock")
+        args1.func(args1)
+        m_before = StateManifest.load(ws, APP_NAME)
+        assert m_before is not None
+        etag_before = backend.app.etag
+        seq_before = backend._app_seq
+
+        # 2. Simulate an out-of-band Console edit (rotating live App.etag).
+        backend.app.global_instruction = "Console hotfix!"
+        backend.app.etag = "etag-console-drift"
+
+        # 3. Run `--patch --with-lock` with ZERO local deltas (noop):
+        #    must NOT unlock/relock, must NOT call record_last_push, and must NOT advance manifest app_etag!
+        with mock.patch("cxas_scrapi.cli.app.record_last_push") as mock_rec:
+            args_noop = _patch_args(ws, "--with-lock")
+            args_noop.func(args_noop)
+        mock_rec.assert_not_called()
+        assert (
+            backend._app_seq == seq_before
+        )  # 0 UpdateApp RPCs (0 lock churn!)
+        assert backend.app.locked is True
+        assert backend.app.etag == "etag-console-drift"
+        m_after_noop = StateManifest.load(ws, APP_NAME)
+        assert m_after_noop is not None
+        assert m_after_noop.app_etag == m_before.app_etag == etag_before
+
+        # 4. Next local edit STILL triggers EtagConflictError because Console drift was preserved!
+        (ws / "global_instruction.txt").write_text(
+            "Global v3.", encoding="utf-8"
+        )
+        args_conflict = _patch_args(ws, "--with-lock")
+        with pytest.raises(SystemExit) as excinfo:
+            args_conflict.func(args_conflict)
+        assert excinfo.value.code == 1
+        assert backend.app.global_instruction == "Console hotfix!"
+        assert backend.app.locked is True

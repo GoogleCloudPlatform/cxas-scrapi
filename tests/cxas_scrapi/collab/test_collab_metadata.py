@@ -325,3 +325,39 @@ def test_write_with_unlock_relocks_when_metadata_write_fails_with_desired_locked
         (["locked"], True),
     ]
     assert fake.locked is True
+
+
+def test_policy_locked_distinguished_from_untracked_console_lock() -> None:
+    """cxas.lock_policy allows lock/unlock without --force while Console locks still require it."""
+    fake = _FakeApps(
+        metadata={"cxas.lock_policy": json.dumps("managed")},
+        locked=True,
+    )
+    store = AppMetadataStore(
+        APP_NAME, apps=fake, retry_backoff=0.0, user="alice"
+    )
+    state = store.lock_state()
+    assert state["native_locked"] is True
+    assert state["lock"] is None
+    assert state["stale"] is False
+    assert state["policy_locked"] is True
+
+    # Operator can unlock a policy-locked app WITHOUT --force; policy marker is cleared.
+    assert store.release_lock(user="alice") is True
+    assert fake.locked is False
+    assert "cxas.lock_policy" not in fake.metadata
+
+    # Re-locking outside cxas (Cloud Console) is once again untracked and requires --force.
+    fake.locked = True
+    assert store.lock_state()["policy_locked"] is False
+    with pytest.raises(LockHeldError, match="natively locked outside cxas"):
+        store.release_lock(user="alice")
+    with pytest.raises(LockHeldError, match="natively locked outside cxas"):
+        store.acquire_lock(user="alice")
+
+    # Taking an explicit lock on a policy-locked app also works without --force and clears policy key.
+    fake.metadata = {"cxas.lock_policy": json.dumps("managed")}
+    store.acquire_lock(user="alice", reason="hotfix")
+    assert "cxas.lock_policy" not in fake.metadata
+    assert json.loads(fake.metadata["cxas.lock"])["by"] == "alice"
+    assert store.lock_state()["policy_locked"] is False

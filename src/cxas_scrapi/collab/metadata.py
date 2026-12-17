@@ -48,6 +48,7 @@ logger = logging.getLogger(__name__)
 METADATA_PREFIX = "cxas."
 
 LOCK_KEY = "lock"
+LOCK_POLICY_KEY = "lock_policy"
 LAST_PUSH_KEY = "last_push"
 PARENT_KEY = "parent"
 TEAM_KEY = "team"
@@ -323,6 +324,7 @@ class AppMetadataStore:
                 _forbid_untracked_native_lock
                 and app.locked
                 and pre_lock is None
+                and not current.get(LOCK_POLICY_KEY)
             ):
                 raise LockHeldError(
                     {
@@ -473,12 +475,22 @@ class AppMetadataStore:
     def lock_state(self) -> dict[str, Any]:
         """Full lock picture in one read."""
         app = self._fetch()
-        raw = _decode_cxas(app.metadata).get(LOCK_KEY)
+        cxas = _decode_cxas(app.metadata)
+        raw = cxas.get(LOCK_KEY)
+        active = self._active_lock(raw)
         native = bool(app.locked)
+        stale = native and self._is_stale_lock(raw)
+        policy_locked = (
+            native
+            and active is None
+            and not stale
+            and bool(cxas.get(LOCK_POLICY_KEY))
+        )
         return {
-            "lock": self._active_lock(raw),
+            "lock": active,
             "native_locked": native,
-            "stale": native and self._is_stale_lock(raw),
+            "stale": stale,
+            "policy_locked": policy_locked,
         }
 
     def clear_stale_lock(self) -> bool:
@@ -489,6 +501,7 @@ class AppMetadataStore:
             nonlocal cleared
             if self._is_stale_lock(d.get(LOCK_KEY)):
                 d.pop(LOCK_KEY, None)
+                d.pop(LOCK_POLICY_KEY, None)
                 cleared = True
             else:
                 cleared = False
@@ -538,6 +551,7 @@ class AppMetadataStore:
             if existing and existing.get("by") != user and not force:
                 raise LockHeldError(existing)
             d[LOCK_KEY] = new_lock
+            d.pop(LOCK_POLICY_KEY, None)
 
         self.update(
             _fn,
@@ -553,8 +567,11 @@ class AppMetadataStore:
 
         def _on_app(app: types.App) -> None:
             nonlocal had_lock
-            had_lock = bool(app.locked) or (
-                LOCK_KEY in _decode_cxas(app.metadata)
+            cxas_meta = _decode_cxas(app.metadata)
+            had_lock = (
+                bool(app.locked)
+                or (LOCK_KEY in cxas_meta)
+                or (LOCK_POLICY_KEY in cxas_meta)
             )
 
         def _fn(d: dict[str, Any]) -> None:
@@ -566,6 +583,7 @@ class AppMetadataStore:
                     "release it.",
                 )
             d.pop(LOCK_KEY, None)
+            d.pop(LOCK_POLICY_KEY, None)
 
         self.update(
             _fn,

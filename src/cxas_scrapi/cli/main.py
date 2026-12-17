@@ -540,6 +540,7 @@ def run_eval(args: argparse.Namespace) -> None:
         ENV_NAME_VAR,
         EnvError,
         guard_env_var_conflict,
+        guard_protected_mutation,
         print_env_warnings,
         resolve_runtime_config,
     )
@@ -564,9 +565,21 @@ def run_eval(args: argparse.Namespace) -> None:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
+    snapshot = bool(getattr(args, "snapshot", False))
     if runtime is not None and runtime.env is not None:
         print_env_warnings(runtime.warnings)
-        print(runtime.env.format_banner())
+        if snapshot:
+            try:
+                guard_protected_mutation(
+                    runtime.env,
+                    command="run --snapshot",
+                    allow_protected=getattr(args, "allow_protected", False),
+                )
+            except EnvError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(1)
+        else:
+            print(runtime.env.format_banner())
         if not getattr(args, "app_name", None) and runtime.app_name:
             args.app_name = runtime.app_name
         if not getattr(args, "modality", None) and runtime.modality:
@@ -582,7 +595,6 @@ def run_eval(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
-    snapshot = bool(getattr(args, "snapshot", False))
     snapshot_label = getattr(args, "snapshot_label", None)
     if snapshot_label and not snapshot:
         from cxas_scrapi.collab.snapshot_testing import (
@@ -928,14 +940,17 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
             sys.exit(1)
 
     include_list = args.include.split(",") if args.include else []
-    mutates_goldens = bool(getattr(args, "run", False)) and (
-        not include_list
-        or any(c.strip().lower() == "goldens" for c in include_list)
-    )
+    mutates_ces = (
+        bool(getattr(args, "run", False))
+        and (
+            not include_list
+            or any(c.strip().lower() == "goldens" for c in include_list)
+        )
+    ) or bool(getattr(args, "snapshot", False))
 
     if runtime is not None and runtime.env is not None:
         print_env_warnings(runtime.warnings)
-        if mutates_goldens:
+        if mutates_ces:
             try:
                 guard_protected_mutation(
                     runtime.env,
@@ -3243,7 +3258,7 @@ def get_parser() -> argparse.ArgumentParser:
         help="Minimum fraction of evaluations (0.0-1.0) that must pass; fails closed if 0 run.",
     )
     add_snapshot_args(parser_run)
-    _add_env_args(parser_run)
+    _add_env_args(parser_run, include_allow_protected=True)
 
     parser_run.set_defaults(func=run_eval)
 

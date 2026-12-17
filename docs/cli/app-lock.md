@@ -39,9 +39,9 @@ cxas app-lock-status [APP] [--env ENV] [--json]
 |--------|---------|-------------|
 | `app` / `--app-name` | `--env` app | App resource name or display name. |
 | `--env ENV` | `$CXAS_ENV` | Runtime environment name (`envs/<name>/config.yaml` or `envs/.local/<name>.yaml`) or file path. |
-| `--json` | `false` | Emit JSON lock status (`lock`, `native_locked`, `stale`, plus `expected_locked` and `lock_policy_mismatch` when `--env` / `$CXAS_ENV` is loaded). |
+| `--json` | `false` | Emit JSON lock status (`lock`, `native_locked`, `stale`, `policy_locked`, plus `expected_locked` and `lock_policy_mismatch` when `--env` / `$CXAS_ENV` is loaded). |
 
-When an env config declares `locked: true` and live CES `App.locked` is `False`, `cxas app-lock-status` emits a policy-mismatch warning on `stderr` (keeping `--json` `stdout` pure JSON) and sets `"lock_policy_mismatch": true` in JSON output.
+When an env config declares `locked: true` and live CES `App.locked` is `False`, `cxas app-lock-status` emits a policy-mismatch warning on `stderr` (keeping `--json` `stdout` pure JSON) and sets `"lock_policy_mismatch": true` in JSON output. Resting locks placed by `locked: true` / `--with-lock` record `cxas.lock_policy = "managed"` so `cxas app-lock-status` reports `Policy-locked by cxas (managed resting lock)` (and `cxas app-lock`/`app-unlock` work without `--force`), while untracked Cloud Console native locks still require `--force` on `app-lock`/`app-unlock` and block `push --with-lock`.
 
 ## Atomic Locked Releases
 

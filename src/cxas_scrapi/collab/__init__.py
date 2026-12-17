@@ -22,6 +22,7 @@ from cxas_scrapi.collab.drift import (
     record_last_push,
 )
 from cxas_scrapi.collab.metadata import (
+    LOCK_POLICY_KEY,
     AppMetadataStore,
     ConcurrentModificationError,
     LockHeldError,
@@ -30,6 +31,7 @@ from cxas_scrapi.collab.metadata import (
 )
 
 __all__ = [
+    "LOCK_POLICY_KEY",
     "AppMetadataStore",
     "ConcurrentModificationError",
     "DriftDetectedError",

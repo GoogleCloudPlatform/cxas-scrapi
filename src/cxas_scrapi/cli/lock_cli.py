@@ -172,10 +172,12 @@ def cmd_lock_status(args: argparse.Namespace) -> None:
     )
 
     if env is not None and lock_policy_mismatch:
+        allow_flag = " --allow-protected" if env.protected else ""
         print(
             f"Warning: Env '{env.name}' declares locked: true, but live CES "
-            f"App.locked is False. Run `cxas app-lock --env {env.name}` "
-            f"(or `cxas push --env {env.name}`) to enforce the lock.",
+            f"App.locked is False. Run `cxas app-lock --env {env.name}"
+            f"{allow_flag}` (or `cxas push --env {env.name}{allow_flag}`) "
+            "to enforce the lock.",
             file=sys.stderr,
         )
 
@@ -206,6 +208,8 @@ def cmd_lock_status(args: argparse.Namespace) -> None:
         )
     elif stale:
         print("Status       : STALE (expired cxas.lock left App.locked=True)")
+    elif state.get("policy_locked"):
+        print("Status       : Policy-locked by cxas (managed resting lock)")
     elif native:
         print(
             "Status       : Natively locked outside cxas (e.g. Cloud Console)"
