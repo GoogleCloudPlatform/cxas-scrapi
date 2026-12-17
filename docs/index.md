@@ -88,7 +88,7 @@ CXAS SCRAPI is a high-level Python library and CLI that wraps the official `goog
 
     ---
 
-    Analyze conversation quality with CCAI Insights scorecards. Import, export, and manage scorecards programmatically or via the CLI.
+    Analyze conversation quality with CX Insights scorecards. Import, export, and manage scorecards programmatically or via the CLI.
 
     [Insights Guide →](guides/insights/index.md)
 

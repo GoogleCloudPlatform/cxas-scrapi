@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync declarative configurable dashboards with CCAI Insights."""
+"""Sync declarative configurable dashboards with CX Insights."""
 
 # Copyright 2026 Google LLC
 #
@@ -30,7 +30,7 @@ from cxas_scrapi.core.insights import Insights
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sync configurable dashboards with CCAI Insights."
+        description="Sync configurable dashboards with CX Insights."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

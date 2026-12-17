@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helper script to sync declarative autolabel rules with CCAI Insights."""
+"""Helper script to sync declarative autolabel rules with CX Insights."""
 
 # Copyright 2026 Google LLC
 #
@@ -30,7 +30,7 @@ from cxas_scrapi.core.insights import Insights
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sync declarative autolabeling rules with CCAI Insights."
+        description="Sync declarative autolabeling rules with CX Insights."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

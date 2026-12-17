@@ -27,7 +27,7 @@ from cxas_scrapi.core.common import Common
 
 
 class Insights(Common):
-    """Core Class for managing CCAI Insights Resources and base operations."""
+    """Core Class for managing CX Insights Resources and base operations."""
 
     def __init__(
         self,

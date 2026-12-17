@@ -10,7 +10,7 @@ For industry-specific intents, confusable pairs, acronyms, and entity masks acro
 
 ### Source A: Brownfield Extraction (Existing CXAS Agent, Traces, or Evals)
 1. **Topology & Instruction Mining**: Run `scripts/bootstrap_from_scrapi.py` or inspect `app.json`, `agents/*/*.json` (`transferRules`, `description`), and `agents/*/instruction.txt` to map every specialist workflow. Split coarse catch-all sub-agents (such as `billing_and_fraud`) into distinct `action_object` intents (`billing_dispute` vs. `report_fraud`).
-2. **Eval & Trace Mining**: Extract real user turns from `evaluations/`, CCAI Insights loss clusters, or `uv run cxas trace search`.
+2. **Eval & Trace Mining**: Extract real user turns from `evaluations/`, CX Insights loss clusters, or `uv run cxas trace search`.
 3. **Mandatory PII/PHI Scrubbing**: Replace all real names, phone numbers, emails, SSNs, member/order/card numbers, and street addresses before adding any live utterance to `training_phrases.csv`.
 
 ### Source B: Greenfield Domain Derivation (PRD Only)

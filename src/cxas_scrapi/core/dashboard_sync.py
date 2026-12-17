@@ -1,4 +1,4 @@
-"""Declarative YAML sync and diff engine for CCAI dashboards."""
+"""Declarative YAML sync and diff engine for CX Insights dashboards."""
 
 # Copyright 2026 Google LLC
 #
@@ -142,7 +142,8 @@ def _validate_container(
             )
             return
 
-        # CCAI Constraint: direct widgets in root container must be Containers
+        # CX Insights constraint: direct widgets in root_container must be
+        # Containers.
         for idx, w in enumerate(widgets):
             if not isinstance(w, dict) or (
                 "container" not in w and "Container" not in w
@@ -191,7 +192,7 @@ def _validate_container(
 
 
 def validate_dashboards_dict(data: dict[str, Any]) -> list[str]:
-    """Validates dashboards YAML dict against CCAI Insights requirements.
+    """Validates dashboards YAML dict against CX Insights requirements.
 
     Args:
         data: The dictionary structure loaded from YAML.
@@ -465,7 +466,7 @@ def _normalize_container(container_dict: dict[str, Any]) -> dict[str, Any]:
 def yaml_dashboard_to_api_payload(
     dashboard_dict: dict[str, Any],
 ) -> tuple[str, dict[str, Any]]:
-    """Converts a declarative YAML dashboard dictionary to a CCAI API payload.
+    """Converts a declarative YAML dashboard dict to a CX Insights API payload.
 
     Args:
         dashboard_dict: The dictionary representation of a dashboard from YAML.
@@ -515,7 +516,7 @@ def yaml_dashboard_to_api_payload(
     if root_c and isinstance(root_c, dict):
         payload["rootContainer"] = _normalize_container(root_c)
         # Propagate default dateRangeConfig and filter to top-level tab
-        # containers that do not specify an override. CCAI Insights drops
+        # containers that do not specify an override. CX Insights drops
         # top-level Dashboard.filter and Dashboard.dateRangeConfig on storage
         # and reads each tab container's own settings (defaulting unset tab
         # date ranges to 1 WEEK).
@@ -537,7 +538,7 @@ def api_dashboard_to_yaml_dashboard(api_dash: dict[str, Any]) -> dict[str, Any]:
     """Converts an API response dictionary to a clean YAML dictionary.
 
     Args:
-        api_dash: The dictionary response from the CCAI Insights API.
+        api_dash: The dictionary response from the CX Insights API.
 
     Returns:
         A formatted YAML dashboard dictionary.
@@ -731,7 +732,7 @@ def diff_dashboards(
 
     Args:
         local_data: Parsed local YAML dictionary.
-        remote_dashboards: List of active dashboards from CCAI Insights API.
+        remote_dashboards: List of active dashboards from CX Insights API.
 
     Returns:
         A diff dictionary with keys:
@@ -777,7 +778,7 @@ def diff_dashboards(
                 payload.setdefault("description", "")
                 changed_fields.append("description")
 
-            # CCAI Insights UpdateDashboard only accepts displayName,
+            # CX Insights UpdateDashboard only accepts displayName,
             # description, and rootContainer in updateMask, and persists
             # filter and dateRangeConfig on tab containers inside rootContainer.
             norm_local_root = _strip_container_server_fields(

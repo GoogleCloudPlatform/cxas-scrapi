@@ -1,13 +1,13 @@
 ---
 name: cxas-loss-analysis
 description: >-
-  Retrieves non-contained CCAI Insights conversations (losses), uses agent intelligence to cluster them into common failure patterns, and generates a markdown report.
+  Retrieves non-contained CX Insights conversations (losses), uses agent intelligence to cluster them into common failure patterns, and generates a markdown report.
   Use when you need to analyze failure patterns and build targeted regression/evaluation reports.
 ---
 
 # Insights Loss Analysis & Report Generator
 
-This skill instructs you (the AI Agent) to retrieve recent conversations from CCAI Insights, isolate escalated/non-contained sessions (losses), analyze their root causes to group them into failure patterns, and write a professional Markdown report.
+This skill instructs you (the AI Agent) to retrieve recent conversations from CX Insights, isolate escalated/non-contained sessions (losses), analyze their root causes to group them into failure patterns, and write a professional Markdown report.
 
 ---
 
