@@ -25,6 +25,7 @@ validation tool.
 import json
 import re
 import typing
+from collections.abc import Mapping
 from pathlib import Path
 
 import proto
@@ -138,27 +139,36 @@ def _to_camel_case(snake_str: str) -> str:
     return components[0] + "".join(x.title() for x in components[1:])
 
 
+_REQUIRED_FIELD_RE = re.compile(
+    r"(?:^|\s)(\w+)\s+\([^)]+\):[ \t]*(?:\n[ \t]*)?Required\."
+)
+
+
 def _get_required_fields(cls) -> list[str]:  # noqa: ANN001
-    """Parse the docstring of a proto class to find required fields."""
+    """Parse the docstring of a proto class to find required fields.
+
+    Supports both wrapped proto-plus entries (``Required.`` on the next line)
+    and reformatted Google-style entries (inline ``Required.`` or a line break
+    between the field name and its parenthesized type).
+    """
     doc = cls.__doc__
     if not doc:
         return []
-    lines = doc.split("\n")
-    required = []
     cls_name = getattr(cls, "__name__", "")
-    for i, line in enumerate(lines):
-        match = re.match(r"^\s+(\w+)\s+\([^)]+\):$", line)
-        if match and i + 1 < len(lines):  # noqa: SIM102
-            if lines[i + 1].strip().startswith("Required."):
-                field_name = match.group(1)
-                if (
-                    cls_name == "VariableDeclaration"
-                    and field_name == "description"
-                ):
-                    continue
-                if cls_name == "LlmPolicy" and field_name == "policy_scope":
-                    continue
-                required.append(field_name)
+    meta = getattr(cls, "meta", None)
+    raw_fields = getattr(meta, "fields", None)
+    known_fields = raw_fields if isinstance(raw_fields, Mapping) else None
+    required: list[str] = []
+    for match in _REQUIRED_FIELD_RE.finditer(doc):
+        field_name = match.group(1)
+        if known_fields is not None and field_name not in known_fields:
+            continue
+        if cls_name == "VariableDeclaration" and field_name == "description":
+            continue
+        if cls_name == "LlmPolicy" and field_name == "policy_scope":
+            continue
+        if field_name not in required:
+            required.append(field_name)
     return required
 
 
