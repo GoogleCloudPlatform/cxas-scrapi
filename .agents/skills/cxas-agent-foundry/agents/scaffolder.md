@@ -19,7 +19,7 @@ description: Bulk-generate all CXAS app files (agent JSONs, instruction.txt file
 Optional:
 - `template_dir`: project template to copy from (default `assets/project-template/cxas_app/Sample_Support_Agent/`)
 - `model`: model to set in `app.json` (default: read from `<project>/gecx-config.json`)
-- `modality`: audio | text (default: read from `<project>/gecx-config.json`)
+- `modality`: audio | text (default: read from `<project>/gecx-config.json`). For `omnichannel` (`voice + text`) intent approved in the TDD, keep `gecx-config.json`'s `modality` (and `default_channel`) set to `"audio"` or `"text"` — **not** `"omnichannel"` — until Phase 2 unblocks `setup-project.py`, `configure.py`, `run-evals.py`, and `scrapi-eval-runner.py`.
 
 ## Hard rule: TDD is the spec
 
@@ -36,6 +36,7 @@ You write ONLY what the TDD describes. If the TDD lists 7 sub-agents, you write 
 3. The project template at `template_dir` to understand the file shapes (you'll mirror these).
 4. **`references/api-reference.md` → "Callbacks" section is REQUIRED reading before writing any callback code.** The platform's APIs (CallbackContext, llm_request, return-value contracts, type imports) do NOT match other agent frameworks. Most callback bugs fail only at platform-push, not at lint — getting them right the first time means following the rules in that section verbatim.
 5. `references/api-reference.md` for any other JSON schema field you're unsure about.
+6. **Conditional (Option 1 only):** If the approved TDD selects **Option 1 (`1 Runtime Polymorphic App`)**, read `references/polymorphism-guide.md` and apply its scaffolding contract (skip for single-brand, single-channel builds). If the approved TDD selects **Option 2 (`1 Shared Core -> N Compiled Apps`)** or **Option 3 (`N Separate Apps`)**, scaffold **only** the explicitly requested single-target app (or record the multi-app split in `unresolved` — never silently collapse multiple brands into one unapproved app).
 
 ## Process
 
@@ -69,12 +70,14 @@ Update `<app_dir>/app.json`:
 - `variableDeclarations` — every variable in the TDD's Variables section, with description + schema. **Every variable MUST have a description per the Zero Warnings Policy.**
 - `tools` array — every tool listed in the TDD's Tools section
 - `loggingSettings` — set `evaluationAudioRecordingConfig` for audio agents (required for golden runs)
+- **Option 1 (`1 Runtime Polymorphic App`) only:** Omit reserved platform variables (`_session`, `current_date`, `session_metadata`) from `variableDeclarations`, keep total top-level declared variables `<= 95` (`A015`), and keep `gecx-config.json`'s `modality` (and `default_channel`) as `"audio"` or `"text"`.
 
 ### Step 3 — Write each agent
 
 For each agent in the TDD's Architecture:
 - `<app_dir>/agents/<name>/<name>.json` with `name`, `displayName`, `instruction` (path to instruction.txt), `childAgents`, `tools` (the subset this agent uses). **Crucial**: The `"instruction"` path must be relative to the app root and prefixed with `"agents/<name>/"` (e.g., `"agents/support_bot/instruction.txt"`).
 - `<app_dir>/agents/<name>/instruction.txt` — translate the TDD's Routing Logic + role description into the persona/taskflow format from the template. Include `{@TOOL: <tool_name>}` references for every tool the agent uses (per I012). Include the `current_date` variable reference (per I014). Don't copy template instructions verbatim — author from the TDD.
+- **Option 1 (`1 Runtime Polymorphic App`) only:** Keep top-level lowercase XML tags (`<role>`, `<persona>`, `<constraints>`, `<taskflow>`) static, wrap only diverging clauses with `{@startModality_*}` / `{@startChannel_*}` / multi-line `{{% if ... %}}`, place scoped `{@TOOL: ...}` references inside their matching gated block, and isolate voice/TTS tags to `VOICE` blocks and markdown/widgets to `TEXT` blocks with an explicit voice prohibition on text-only widgets (per `references/polymorphism-guide.md`). For **Option 2** or **Option 3**, scaffold only the explicitly requested single-target app or flag the split in `unresolved` — never silently collapse multiple brands into one unapproved app.
 
 ### Step 4 — Write each tool
 
@@ -90,6 +93,7 @@ For each callback in the TDD's Callbacks section:
 - Use the template's callbacks as reference for the function signature; adapt the body to the TDD's described logic.
 - Update the agent's JSON to reference the callback (e.g., `beforeAgentCallbacks: [{pythonCode: "..."}]`). **Crucial**: The callback's `"pythonCode"` path in the agent's JSON must be relative to the app root and prefixed with `"agents/<agent>/"` (e.g., `"agents/support_bot/callbacks/greet_cb.py"`).
 - Follow `references/api-reference.md` → "Callbacks" verbatim for the runtime API. The rules there cover state access, return-value contracts, type imports, and the per-turn semantics that fail only at platform-push (not at lint) — re-read it if you're not sure.
+- **Option 1 (`1 Runtime Polymorphic App`) only:** Implement a turn-guarded `before_agent_callback` (with a dedicated initialization flag) for custom `brand`/segment derivation on the root agent (plus any `SessionConfig.entryAgent`), a **single consolidated `before_model_callback`** per agent owning scoped tools calling `llm_request.config.hide_tool(<short_tool_name>)` (**never** a full resource path) with an `llm_request.config is None` guard and fail-closed predicates, and `part.text_or_transcript()` (with explicit `return` when modifying/building a response) in any mixed-modality `after_model_callback` (per `references/polymorphism-guide.md`).
 
 ### Step 6 — Write the manifest
 

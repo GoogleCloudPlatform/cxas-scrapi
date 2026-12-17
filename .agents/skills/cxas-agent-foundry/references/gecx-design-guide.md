@@ -472,7 +472,7 @@ Encoding state-tracked retry counters, multi-step `IF/ELSE` trees, or turn-count
 
 #### Don't fight the LLM
 GUIDE, don't PREVENT:
-- `hide_tool()` reduces tool awareness -> worse instruction-following
+- `hide_tool()` reduces tool awareness -> worse instruction-following — do **not** use `hide_tool()` to prevent empty-arg calls; **do** use `llm_request.config.hide_tool(<short_tool_name>)` in `before_model_callback` to mask modality-only or brand-only tools in runtime polymorphic apps (see `references/polymorphism-guide.md`)
 - "Do NOT call this tool" confuses the LLM
 - Removing tools breaks instructions and goldens that reference them
 - Complex programmatic logic in instructions -> LLM handles natural language better
@@ -501,7 +501,7 @@ These patterns cause regressions in practice. Avoid them.
 | Overly specific trigger keywords ("EXPLICITLY said 'current line'") | Makes the agent rigid and keyword-dependent instead of understanding intent naturally | Use natural language triggers. Trust the LLM's understanding of context |
 | Escalation tool calls in instruction only | LLM sometimes says text but forgets to call tools, or calls them with empty args | Use trigger pattern: instruction sets a state trigger via a state-setting tool, callback returns tools |
 | Escalation trigger callbacks on root agent only | Sub-agent flows bypass root callbacks -- trigger never fires | Add trigger-handling `before_model_callback` to ALL agents |
-| Using `hide_tool()` to prevent empty-arg calls | Reduces LLM's tool awareness, causes worse instruction-following overall | Use better docstrings + tool-level state fallback + trigger pattern instead. |
+| Using `hide_tool()` to prevent empty-arg calls | Reduces LLM's tool awareness, causes worse instruction-following overall | Use better docstrings + tool-level state fallback + trigger pattern instead. Do **not** use `hide_tool()` to prevent empty-arg calls; **do** use `llm_request.config.hide_tool(<short_tool_name>)` in `before_model_callback` to mask modality-only or brand-only tools in runtime polymorphic apps (see `references/polymorphism-guide.md`). |
 | "Do NOT call this tool" in instructions | Confuses the LLM, often reduces tool calling reliability | Guide with positive instructions ("call {@TOOL: state_setting_tool} with...") not negative constraints |
 
 ## Source Control
