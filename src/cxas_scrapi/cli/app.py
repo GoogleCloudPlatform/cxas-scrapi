@@ -924,6 +924,16 @@ def app_push(args: argparse.Namespace) -> str | None:
 
     identifier = to_app or app_name_arg
 
+    if getattr(args, "lint", False):
+        lint_report = _lint_app_dir(
+            Path(app_dir).resolve(),
+            env_file=env_file,
+            direct_app_only=True,
+        )
+        if lint_report.errors:
+            lint_report.print_and_exit()
+        lint_report.print_report()
+
     if getattr(args, "patch", False):
         from cxas_scrapi.cli.hot_patch_cli import (  # noqa: PLC0415
             resolve_patch_target,
@@ -1089,16 +1099,6 @@ def app_push(args: argparse.Namespace) -> str | None:
         except EnvError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
-
-    if getattr(args, "lint", False):
-        lint_report = _lint_app_dir(
-            Path(app_dir).resolve(),
-            env_file=env_file,
-            direct_app_only=True,
-        )
-        if lint_report.errors:
-            lint_report.print_and_exit()
-        lint_report.print_report()
 
     print(f"Pushing app from {app_dir}...")
 
