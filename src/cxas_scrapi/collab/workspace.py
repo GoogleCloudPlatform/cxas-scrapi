@@ -48,6 +48,7 @@ import yaml
 from cxas_scrapi.collab.metadata import (
     EXPIRY_KEY,
     LOCK_KEY,
+    LOCK_POLICY_KEY,
     METADATA_PREFIX,
     TEAM_KEY,
     WORKSPACE_KEY,
@@ -280,6 +281,7 @@ class WorkspaceInfo:
     team: str | None = None
     owner: str | None = None
     branch: str | None = None
+    source_env: str | None = None
     expiry: str | None = None
     last_change: str = ""
     create_time: str = ""
@@ -362,6 +364,7 @@ def workspace_info_from_app(app: Any) -> WorkspaceInfo:
         team=_as_nonempty_str(meta.get(TEAM_KEY)),
         owner=_as_nonempty_str(ws_dict.get("owner")),
         branch=_as_nonempty_str(ws_dict.get("branch")),
+        source_env=_as_nonempty_str(ws_dict.get("source_env")),
         expiry=_as_nonempty_str(meta.get(EXPIRY_KEY)),
         last_change=_timestamp_to_iso(getattr(app, "update_time", None)),
         create_time=_timestamp_to_iso(getattr(app, "create_time", None)),
@@ -506,16 +509,14 @@ def delete_workspace(
             "not you. Pass --force to delete another user's workspace."
         )
     auth_meta = decode_cxas_metadata(app_obj)
-    if getattr(app_obj, "locked", False) is True or LOCK_KEY in auth_meta:
+    if (
+        getattr(app_obj, "locked", False) is True
+        or LOCK_KEY in auth_meta
+        or LOCK_POLICY_KEY in auth_meta
+    ):
         caller = user or current_user()
-
-        def _clear_lock(d: dict[str, Any]) -> None:
-            d.pop(LOCK_KEY, None)
-
-        AppMetadataStore(info.name, apps=apps, user=caller).update(
-            _clear_lock,
-            native_lock=False,
-            check_lock=not force,
+        AppMetadataStore(info.name, apps=apps, user=caller).release_lock(
+            caller, force=force
         )
     apps.delete_app(app_name=info.name, force=True)
     return auth_info
@@ -822,15 +823,23 @@ def _write_ws_local_env(
         payload["app_dir"] = app_dir
     if env_file:
         payload["env_file"] = env_file
-    inherited_overrides: dict[str, dict[str, Any]] = (
-        copy.deepcopy(base_env.overrides)
-        if base_env is not None and base_env.overrides
+    inherited_overrides: dict[str, dict[str, Any]] = {}
+    app_override = (
+        copy.deepcopy(base_env.app_overrides)
+        if base_env is not None and base_env.app_overrides
         else {}
     )
     # Always keep the workspace displayName so subsequent
     # `cxas push --env ws-<branch>` never renames the workspace back to
-    # tracked app.json's displayName.
-    _pin_display_name(inherited_overrides, display_name)
+    # tracked app.json's displayName. Serialize the already-folded
+    # app_overrides under "app.json" so parent app.yaml never overrides a
+    # child's app.json across extends:.
+    _pin_app_dict_display_name(app_override, display_name)
+    inherited_overrides["app.json"] = app_override
+    if base_env is not None and base_env.gecx_config_overrides:
+        inherited_overrides["gecx-config.json"] = copy.deepcopy(
+            base_env.gecx_config_overrides
+        )
     payload["overrides"] = inherited_overrides
 
     env_path.parent.mkdir(parents=True, exist_ok=True)
@@ -948,23 +957,52 @@ def workspace_up(
     else:
         display_name = clean_name
 
-    # Resolve env_file with shared-dev isolation guard:
-    # --env-file > --no-env-file > envs/.local/environment.json > base env
+    # Resolve env_file with shared-dev and multi-env isolation guard:
+    # --env-file > --no-env-file > envs/.local/<env>/environment.json
+    # > envs/.local/environment.json (warns when overriding a base env_file)
+    # > base env env_file
+    local_env_root = (project_root / WS_LOCAL_ENV_DIR).resolve()
     isolated_ws_env = project_root / WS_LOCAL_ENV_DIR / ENV_SIBLING_ENV_FILE
+    per_env_local_env: Path | None = None
+    if resolved_env is not None and resolved_env.name:
+        candidate = (
+            project_root
+            / WS_LOCAL_ENV_DIR
+            / resolved_env.name
+            / ENV_SIBLING_ENV_FILE
+        )
+        if candidate.is_file() and candidate.resolve().is_relative_to(
+            local_env_root
+        ):
+            per_env_local_env = candidate.resolve()
+
     if env_file:
         eff_env_file_path: Path | None = Path(env_file).expanduser().resolve()
     elif not use_base_env_file:
         eff_env_file_path = None
+    elif per_env_local_env is not None:
+        eff_env_file_path = per_env_local_env
     elif isolated_ws_env.is_file():
         eff_env_file_path = isolated_ws_env.resolve()
+        if resolved_env is not None and resolved_env.env_file:
+            print(
+                f"Warning: Global '{WS_LOCAL_ENV_DIR}/{ENV_SIBLING_ENV_FILE}' "
+                f"is overriding env '{resolved_env.name}' env_file "
+                f"('{resolved_env.env_file}'). For per-env isolation, place "
+                f"it at '{WS_LOCAL_ENV_DIR}/{resolved_env.name}/"
+                f"{ENV_SIBLING_ENV_FILE}' or pass --env-file explicitly.",
+                file=sys.stderr,
+            )
     elif resolved_env and resolved_env.env_file:
         eff_env_file_path = Path(resolved_env.env_file).expanduser().resolve()
         print(
             f"Warning: Workspace '{display_name}' is inheriting shared "
             f"env_file '{eff_env_file_path}' from env "
             f"'{resolved_env.name}'. To avoid writing into shared dev "
-            "resources (e.g. BQ/GCS), create 'envs/.local/environment.json', "
-            "pass --env-file <isolated.json>, or pass --no-env-file.",
+            f"resources (e.g. BQ/GCS), create '{WS_LOCAL_ENV_DIR}/"
+            f"{resolved_env.name}/{ENV_SIBLING_ENV_FILE}' (or "
+            f"'{WS_LOCAL_ENV_DIR}/{ENV_SIBLING_ENV_FILE}'), pass "
+            "--env-file <isolated.json>, or pass --no-env-file.",
             file=sys.stderr,
         )
     else:
@@ -1039,16 +1077,20 @@ def workspace_up(
 
     def _stamp(d: dict[str, Any]) -> None:
         existing_ws = d.get(WORKSPACE_KEY)
-        created_at = (
-            existing_ws.get("created")
-            if isinstance(existing_ws, dict) and existing_ws.get("created")
-            else now_iso
+        ws_payload: dict[str, Any] = (
+            dict(existing_ws) if isinstance(existing_ws, dict) else {}
         )
-        d[WORKSPACE_KEY] = {
-            "owner": caller,
-            "branch": eff_branch or "",
-            "created": created_at,
-        }
+        created_at = ws_payload.get("created") or now_iso
+        ws_payload.update(
+            {
+                "owner": caller,
+                "branch": eff_branch or "",
+                "created": created_at,
+            }
+        )
+        if resolved_env is not None:
+            ws_payload["source_env"] = resolved_env.name
+        d[WORKSPACE_KEY] = ws_payload
         d[EXPIRY_KEY] = expiry
         if team:
             d[TEAM_KEY] = team

@@ -15,9 +15,9 @@ cxas workspace cleanup [--team TEAM] [--all-users] [--include-ci] [--ci-ttl-hour
 
 ### `cxas workspace up`
 
-Idempotently creates or updates an ephemeral workspace app named `ws/<user>/<branch-slug>` (or `--name`), inherits `gcp.project_id`, `gcp.location`, `app_dir`, and `overrides` from `--env` if provided, stamps `cxas.workspace` + `cxas.expiry` metadata, and writes `envs/.local/ws-<branch-slug>.yaml` (with `protected: false` and `locked: false` so ephemeral sandboxes are never locked even when based on a locked env).
+Idempotently creates or updates an ephemeral workspace app named `ws/<user>/<branch-slug>` (or `--name`), inherits `gcp.project_id`, `gcp.location`, `app_dir`, and folded `overrides` from `--env` if provided, stamps additive `cxas.workspace` (`owner`, `branch`, `created`, and `source_env` when `--env` is used) + `cxas.expiry` metadata, and writes `envs/.local/ws-<branch-slug>.yaml` (with `protected: false` and `locked: false` so ephemeral sandboxes are never locked even when based on a locked env).
 
-If `--env-file` is not passed, `workspace up` checks for an isolated `envs/.local/environment.json` first; if it falls back to inheriting a shared `env_file` from `--env`, it prints a warning recommending `envs/.local/environment.json`, `--env-file`, or `--no-env-file` so ephemeral workspaces do not accidentally write into shared `dev` backends.
+If `--env-file` is not passed, `workspace up` checks per-env `envs/.local/<env>/environment.json` first, then global `envs/.local/environment.json` (warning if it overrides a base env's `env_file`), and finally falls back to the base `--env`'s `env_file` (warning so ephemeral workspaces do not accidentally write into shared `dev` backends).
 
 Refuses shared branches (`main`, `master`, `dev`, `qa`, `uat`, `prod`, `production`) unless `--name` is passed explicitly. Refuses protected envs (`protected: true`) unless `--allow-protected` (or `CXAS_ALLOW_PROTECTED=1`) is set, and refuses to overwrite non-workspace apps or workspaces owned by another user.
 
@@ -49,7 +49,7 @@ Lists workspace apps in the project/location.
 
 ### `cxas workspace down` (alias: `delete`)
 
-Deletes a workspace app and removes any matching generated `envs/.local/ws*.yaml` files. Refuses to delete non-workspace apps (`NotAWorkspaceError`) and refuses to delete another user's workspace unless `--force` is passed.
+Deletes a workspace app and removes any matching generated `envs/.local/ws*.yaml` files. Refuses to delete non-workspace apps (`NotAWorkspaceError`), refuses to delete another user's workspace unless `--force` is passed, and refuses to clear foreign `cxas.lock` or untracked Cloud Console native locks unless `--force` is passed.
 
 Workspace resolution order is `--pr NUM`, then positional `name`, then `--branch BRANCH`, then an explicit CLI local workspace env (`--env <local-ws>` pointing at `envs/.local/<name>.yaml`), then the current Git feature branch (`ws/<user>/<branch-slug>`). Shared envs (`--env dev`) and `CXAS_ENV` only supply GCP `project_id`/`location` (so `cxas workspace down --env dev --yes` tears down your current feature branch's workspace rather than `dev`'s permanent app, and a stale `CXAS_ENV` never hijacks teardown).
 

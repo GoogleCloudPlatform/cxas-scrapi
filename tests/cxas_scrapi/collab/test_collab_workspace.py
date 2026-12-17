@@ -543,7 +543,7 @@ def test_workspace_up_env_file_isolation_and_parallel_branches(
         assert res_b.env_path.is_file()
         assert seen_env_files[-1] is None
 
-        # 3. envs/.local/environment.json is auto-selected over shared dev env_file with no warning
+        # 3. Global envs/.local/environment.json overrides shared dev env_file with a warning
         ws_env = local_dir / "environment.json"
         ws_env.write_text("{}", encoding="utf-8")
         res_c = ws.workspace_up(
@@ -552,18 +552,45 @@ def test_workspace_up_env_file_isolation_and_parallel_branches(
             apps=fake_apps,
             user="alice@example.com",
         )
-        assert capsys.readouterr().err == ""
+        err_c = capsys.readouterr().err
+        assert "overriding env 'dev' env_file" in err_c
+        assert "envs/.local/dev/environment.json" in err_c
         assert seen_env_files[-1] == str(ws_env.resolve())
         assert res_c.env_path is not None
 
+        # 4. Per-env envs/.local/dev/environment.json wins over global with ZERO warning
+        #    and is NOT misdetected as an env by list_envs().
+        per_env_file = local_dir / "dev" / "environment.json"
+        per_env_file.parent.mkdir(parents=True, exist_ok=True)
+        per_env_file.write_text('{"isolated": true}', encoding="utf-8")
+        res_d = ws.workspace_up(
+            env="dev",
+            branch="feat/branch-d",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+        assert capsys.readouterr().err == ""
+        assert seen_env_files[-1] == str(per_env_file.resolve())
+        assert res_d.env_path is not None
+
+        from cxas_scrapi.utils.envs import list_envs  # noqa: PLC0415
+
+        listed_names = [s.name for s in list_envs()]
+        assert "environment" not in listed_names
+        assert "dev.environment" not in listed_names
+
         # Reloading branch-b stays None (no auto-discovery for envs/.local/);
-        # reloading branch-c resolves to envs/.local/environment.json.
+        # reloading branch-c resolves to envs/.local/environment.json;
+        # reloading branch-d resolves to envs/.local/dev/environment.json.
         reloaded_b = load_env(res_b.env_path.stem)
         reloaded_c = load_env(res_c.env_path.stem)
+        reloaded_d = load_env(res_d.env_path.stem)
         assert reloaded_b is not None
         assert reloaded_b.env_file is None
         assert reloaded_c is not None
         assert reloaded_c.env_file == ws_env.resolve()
+        assert reloaded_d is not None
+        assert reloaded_d.env_file == per_env_file.resolve()
 
 
 def test_workspace_up_refuses_non_workspace_foreign_owner_and_protected_env(
@@ -1400,3 +1427,209 @@ def test_workspace_up_external_env_file_and_app_dir_omitted_for_containment(
         validated_dir, dir_errors, _ = validate_env(res_dir.env_path.stem)
         assert validated_dir is not None
         assert dir_errors == []
+
+
+def test_delete_workspace_refuses_console_native_lock_without_force() -> None:
+    """#635-X1: delete_workspace refuses untracked Cloud Console native locks without --force."""
+    from cxas_scrapi.collab.metadata import LockHeldError  # noqa: PLC0415
+
+    app_name = "projects/p/locations/us/apps/ws-console-locked"
+    state: dict[str, Any] = {
+        "locked": True,
+        "etag": "e1",
+        "metadata": {
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/x"}
+            )
+        },
+    }
+
+    def _get_app(app_name: str) -> types.App:
+        return types.App(
+            name=app_name,
+            display_name="ws/alice/feat-x",
+            locked=state["locked"],
+            metadata=dict(state["metadata"]),
+            etag=state["etag"],
+        )
+
+    def _update_app(request: types.UpdateAppRequest) -> types.App:
+        paths = set(request.update_mask.paths)
+        if "metadata" in paths:
+            state["metadata"] = dict(request.app.metadata)
+        if "locked" in paths:
+            state["locked"] = bool(request.app.locked)
+        state["etag"] += "x"
+        return _get_app(request.app.name)
+
+    apps = mock.MagicMock()
+    apps.get_app.side_effect = _get_app
+    apps.client.update_app.side_effect = _update_app
+
+    # Without --force: refused!
+    with pytest.raises(LockHeldError, match="natively locked outside cxas"):
+        ws.delete_workspace(
+            apps, _get_app(app_name), user="alice@example.com", force=False
+        )
+    apps.delete_app.assert_not_called()
+    assert state["locked"] is True
+
+    # With --force: unlocks and deletes cleanly.
+    ws.delete_workspace(
+        apps, _get_app(app_name), user="alice@example.com", force=True
+    )
+    assert state["locked"] is False
+    apps.delete_app.assert_called_once_with(app_name=app_name, force=True)
+
+
+def test_write_ws_local_env_preserves_extends_app_yaml_vs_app_json_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#635-X2: parent app.yaml override never clobbers child app.json in generated ws-*.yaml."""
+    from cxas_scrapi.utils.envs import (  # noqa: PLC0415
+        load_env,
+        merge_app_config_data,
+    )
+
+    (tmp_path / ".git").mkdir()
+    base_dir = tmp_path / "envs" / "base"
+    base_dir.mkdir(parents=True)
+    (base_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {"project_id": "p1", "location": "us"},
+                "overrides": {
+                    "app.yaml": {
+                        "modelSettings": {"model": "parent-yaml-model"},
+                        "loggingSettings": {"enabled": True},
+                    },
+                    "gecx-config.json": {"modality": "audio"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "extends": "base",
+                "overrides": {
+                    "app.json": {
+                        "modelSettings": {"model": "child-json-model"},
+                        "loggingSettings": None,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = []
+    fake_apps.get_app.side_effect = lambda name: types.App(
+        name=name, metadata={}, locked=False, etag="e1"
+    )
+    fake_apps.client.update_app.side_effect = lambda request: types.App(
+        name=request.app.name,
+        metadata=dict(request.app.metadata),
+        locked=False,
+        etag="e2",
+    )
+
+    with mock.patch(
+        "cxas_scrapi.cli.app._app_push",
+        return_value="projects/p1/locations/us/apps/ws-prec",
+    ):
+        res = ws.workspace_up(
+            env="dev",
+            branch="feat/prec",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+
+    assert res.env_path is not None
+    written = yaml.safe_load(res.env_path.read_text(encoding="utf-8"))
+    # Serialized folded app_overrides under app.json only (no separate app.yaml key).
+    assert "app.yaml" not in written["overrides"]
+    assert written["overrides"]["gecx-config.json"] == {"modality": "audio"}
+
+    reloaded = load_env(res.env_path.stem)
+    assert reloaded is not None
+    merged = merge_app_config_data(
+        {"displayName": "Tracked", "loggingSettings": {"enabled": False}},
+        reloaded.app_overrides,
+    )
+    assert merged["displayName"] == "ws/alice/feat-prec"
+    assert merged["modelSettings"]["model"] == "child-json-model"
+    assert "loggingSettings" not in merged
+
+
+def test_workspace_up_stamps_source_env_and_preserves_additive_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#635-X3: cxas.workspace stamps source_env and preserves additive phase-2 keys like dist."""
+    (tmp_path / ".git").mkdir()
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump({"gcp": {"project_id": "p1", "location": "us"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    app_name = "projects/p1/locations/us/apps/ws-add"
+    state: dict[str, Any] = {
+        "locked": False,
+        "etag": "e1",
+        "metadata": {
+            "cxas.workspace": json.dumps(
+                {
+                    "owner": "alice@example.com",
+                    "branch": "feat/add",
+                    "created": "2026-12-01T00:00:00Z",
+                    "dist": "brand-a",
+                }
+            )
+        },
+    }
+
+    def _get_app(_name: str) -> types.App:
+        return types.App(
+            name=app_name,
+            display_name="ws/alice/feat-add",
+            locked=state["locked"],
+            metadata=dict(state["metadata"]),
+            etag=state["etag"],
+        )
+
+    def _update_app(request: types.UpdateAppRequest) -> types.App:
+        if "metadata" in request.update_mask.paths:
+            state["metadata"] = dict(request.app.metadata)
+        state["etag"] += "x"
+        return _get_app(app_name)
+
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.side_effect = lambda: [_get_app(app_name)]
+    fake_apps.get_app.side_effect = _get_app
+    fake_apps.client.update_app.side_effect = _update_app
+
+    with mock.patch("cxas_scrapi.cli.app._app_push", return_value=app_name):
+        ws.workspace_up(
+            env="dev",
+            branch="feat/add",
+            apps=fake_apps,
+            user="alice@example.com",
+        )
+
+    stamped = json.loads(state["metadata"]["cxas.workspace"])
+    assert stamped["owner"] == "alice@example.com"
+    assert stamped["branch"] == "feat/add"
+    assert stamped["created"] == "2026-12-01T00:00:00Z"
+    assert stamped["source_env"] == "dev"
+    assert stamped["dist"] == "brand-a"
+
+    info = ws.workspace_info_from_app(_get_app(app_name))
+    assert info.source_env == "dev"
