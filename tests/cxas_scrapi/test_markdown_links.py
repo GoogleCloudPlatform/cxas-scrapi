@@ -9,6 +9,8 @@ import requests
 ROOT_DIR = pathlib.Path(__file__).parent.parent.parent
 DOCS_DIR = ROOT_DIR / "docs"
 README_PATH = ROOT_DIR / "README.md"
+AGENTS_PATH = ROOT_DIR / "AGENTS.md"
+SKILLS_DIR = ROOT_DIR / ".agents" / "skills"
 
 
 def extract_links(text: typing.Any) -> typing.Any:
@@ -24,7 +26,9 @@ def is_external(url: typing.Any) -> typing.Any:
 
 
 def is_ignored(url: typing.Any) -> typing.Any:
-    ignored_patterns = ["mailto:", "#", "127.0.0.1", "localhost"]
+    if url.startswith("#"):
+        return True
+    ignored_patterns = ["mailto:", "127.0.0.1", "localhost"]
     return any(pattern in url for pattern in ignored_patterns)
 
 
@@ -32,8 +36,12 @@ def get_markdown_files() -> typing.Any:
     files = []
     if README_PATH.exists():
         files.append(README_PATH)
+    if AGENTS_PATH.exists():
+        files.append(AGENTS_PATH)
     if DOCS_DIR.exists():
-        files.extend(DOCS_DIR.glob("**/*.md"))
+        files.extend(sorted(DOCS_DIR.glob("**/*.md")))
+    if SKILLS_DIR.exists():
+        files.extend(sorted(SKILLS_DIR.glob("**/*.md")))
     return files
 
 
