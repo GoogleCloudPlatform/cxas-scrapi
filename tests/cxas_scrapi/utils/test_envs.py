@@ -1715,3 +1715,159 @@ class TestReviewFixes:
         assert (
             rt_same.app_name == "projects/prod-proj/locations/us/apps/prod-app"
         )
+
+        # 4. Bare deployed_app_id in gecx-config.json is ALSO dropped when env
+        #    overrides gcp.project_id or gcp.location to differ from base_config.
+        _write_json(
+            tmp_path / "gecx-config.json",
+            {
+                "gcp_project_id": "prod-proj",
+                "location": "us",
+                "deployed_app_id": "bare-prod-id",
+            },
+        )
+        rt_bare_proj = resolve_runtime_config("dev_other_proj")
+        assert rt_bare_proj.app_id is None
+        assert rt_bare_proj.app_name is None
+        assert "deployed_app_id" not in rt_bare_proj.gecx_config
+
+        rt_bare_loc = resolve_runtime_config("dev_other_loc")
+        assert rt_bare_loc.app_id is None
+        assert rt_bare_loc.app_name is None
+        assert "deployed_app_id" not in rt_bare_loc.gecx_config
+
+        rt_bare_same = resolve_runtime_config("same_coords")
+        assert (
+            rt_bare_same.app_name
+            == "projects/prod-proj/locations/us/apps/bare-prod-id"
+        )
+
+    def test_sibling_environment_json_inherited_across_extends_including_local(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """envs/.local/alice.yaml extending dev inherits envs/dev/environment.json; null opts out."""
+        (tmp_path / ".git").mkdir()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
+
+        dev_env_file = _write_json(
+            tmp_path / "envs" / "dev" / "environment.json",
+            {"variables": {"tier": "dev"}},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {"gcp": {"project_id": "dev-p", "location": "us"}, "app_id": "d1"},
+        )
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "alice.yaml",
+            {"extends": "dev", "app_id": "alice-1"},
+        )
+        _write_yaml(
+            tmp_path / "envs" / ".local" / "alice_null.yaml",
+            {"extends": "dev", "app_id": "alice-2", "env_file": None},
+        )
+        # envs/.local/environment.json must STILL never be auto-discovered by load_env.
+        _write_json(
+            tmp_path / "envs" / ".local" / "environment.json",
+            {"variables": {"tier": "local-should-not-auto"}},
+        )
+
+        alice = load_env("alice")
+        assert alice is not None
+        assert alice.env_file == dev_env_file.resolve()
+        assert alice.env_file_source == "auto"
+
+        alice_null = load_env("alice_null")
+        assert alice_null is not None
+        assert alice_null.env_file is None
+        assert alice_null.env_file_source is None
+
+    def test_evals_report_run_guards_protected_env_when_goldens_included(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """cxas evals report --run --env prod guards protected: true when goldens are enabled."""
+        from unittest import mock  # noqa: PLC0415
+
+        from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+        (tmp_path / ".git").mkdir()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
+        monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+        _write_yaml(
+            tmp_path / "envs" / "prod" / "config.yaml",
+            {
+                "protected": True,
+                "gcp": {"project_id": "prod-p", "location": "us"},
+                "app_id": "prod-a",
+            },
+        )
+        out_dir = str(tmp_path / "reports")
+
+        parser = get_parser()
+        # 1. --run (default includes goldens) refuses without --allow-protected
+        args_blocked = parser.parse_args(
+            [
+                "evals",
+                "report",
+                "--output-dir",
+                out_dir,
+                "--run",
+                "--env",
+                "prod",
+            ]
+        )
+        with (
+            mock.patch(
+                "cxas_scrapi.utils.reporting.generate_combined_report_from_dir"
+            ) as mock_gen,
+            pytest.raises(SystemExit) as excinfo,
+        ):
+            args_blocked.func(args_blocked)
+        assert excinfo.value.code == 1
+        assert "protected env" in capsys.readouterr().err
+        mock_gen.assert_not_called()
+
+        # 2. --run --include sims (no goldens mutation) is allowed without --allow-protected
+        args_sims = parser.parse_args(
+            [
+                "evals",
+                "report",
+                "--output-dir",
+                out_dir,
+                "--run",
+                "--include",
+                "sims",
+                "--env",
+                "prod",
+            ]
+        )
+        with mock.patch(
+            "cxas_scrapi.utils.reporting.generate_combined_report_from_dir",
+            return_value=str(tmp_path / "report.html"),
+        ) as mock_gen2:
+            args_sims.func(args_sims)
+        mock_gen2.assert_called_once()
+
+        # 3. --run --allow-protected succeeds
+        args_ok = parser.parse_args(
+            [
+                "evals",
+                "report",
+                "--output-dir",
+                out_dir,
+                "--run",
+                "--env",
+                "prod",
+                "--allow-protected",
+            ]
+        )
+        with mock.patch(
+            "cxas_scrapi.utils.reporting.generate_combined_report_from_dir",
+            return_value=str(tmp_path / "report.html"),
+        ) as mock_gen3:
+            args_ok.func(args_ok)
+        mock_gen3.assert_called_once()

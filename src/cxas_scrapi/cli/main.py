@@ -857,6 +857,7 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
         ENV_NAME_VAR,
         EnvError,
         guard_env_var_conflict,
+        guard_protected_mutation,
         print_env_warnings,
         resolve_runtime_config,
     )
@@ -889,9 +890,26 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
+    include_list = args.include.split(",") if args.include else []
+    mutates_goldens = bool(getattr(args, "run", False)) and (
+        not include_list
+        or any(c.strip().lower() == "goldens" for c in include_list)
+    )
+
     if runtime is not None and runtime.env is not None:
         print_env_warnings(runtime.warnings)
-        print(runtime.env.format_banner())
+        if mutates_goldens:
+            try:
+                guard_protected_mutation(
+                    runtime.env,
+                    command="evals report",
+                    allow_protected=getattr(args, "allow_protected", False),
+                )
+            except EnvError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(1)
+        else:
+            print(runtime.env.format_banner())
         if not getattr(args, "app_name", None) and runtime.app_name:
             args.app_name = runtime.app_name
         if not getattr(args, "app_dir", None) and runtime.app_dir:
@@ -910,8 +928,6 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
     output_path = args.gcs_path or args.output
-
-    include_list = args.include.split(",") if args.include else []
     filter_files_list = (
         args.filter_files.split(",")
         if getattr(args, "filter_files", None)
@@ -2813,7 +2829,7 @@ def get_parser() -> argparse.ArgumentParser:
             "checked against the existing dataset."
         ),
     )
-    _add_env_args(parser_report)
+    _add_env_args(parser_report, include_allow_protected=True)
     parser_report.set_defaults(func=combined_evals_report_cmd)
 
     parser_trends = evals_subparsers.add_parser(

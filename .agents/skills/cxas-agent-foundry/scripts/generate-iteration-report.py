@@ -33,7 +33,13 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(__file__))
-from config import add_env_arg, load_config, load_app_name, get_project_path
+from config import (
+    add_env_arg,
+    clean_env_arg,
+    get_project_path,
+    load_app_name,
+    load_config,
+)
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/generate-iteration-report"
 
@@ -187,7 +193,7 @@ def do_snapshot(config: dict) -> int:
 # Eval results (triage)
 # ---------------------------------------------------------------------------
 
-def _fetch_eval_results() -> Optional[Dict[str, Any]]:
+def _fetch_eval_results(env: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Fetch latest golden eval results using triage-results logic.
 
     Returns a triage dict or None if results unavailable.
@@ -205,7 +211,7 @@ def _fetch_eval_results() -> Optional[Dict[str, Any]]:
         return None
 
     try:
-        app_name = load_app_name()
+        app_name = load_app_name(env=env)
         client = Evaluations(app_name=app_name, user_agent_extension=USER_AGENT_EXTENSION)
     except Exception as e:
         print(f"  Warning: Could not initialize Evaluations client: {e}")
@@ -1370,7 +1376,7 @@ def do_report(config: dict, iteration: Optional[int] = None, message: Optional[s
 
     # Fetch eval results
     print("Fetching eval results...")
-    triage = _fetch_eval_results()
+    triage = _fetch_eval_results(env=config.get("_env_ref"))
 
     # Save raw results
     results_path = os.path.join(iter_dir, "results.json")
@@ -1500,7 +1506,7 @@ def main() -> typing.Any:
         sys.exit(1)
 
     try:
-        config = load_config()
+        config = load_config(env=clean_env_arg(args))
     except SystemExit:
         print("Error: Could not load gecx-config.json. Ensure you are in the project root.")
         sys.exit(1)

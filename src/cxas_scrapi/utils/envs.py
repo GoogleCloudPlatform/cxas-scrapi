@@ -239,7 +239,11 @@ class ResolvedEnv:
         return copy.deepcopy(self.overrides.get("gecx-config.json", {}))
 
     def _should_drop_base_deployed_app_id(
-        self, base_deployed_app_id: Any
+        self,
+        base_deployed_app_id: Any,
+        *,
+        base_project_id: Any = None,
+        base_location: Any = None,
     ) -> bool:
         """Return True if base ``deployed_app_id`` must not be inherited."""
         if self.app_id is not None:
@@ -249,17 +253,29 @@ class ResolvedEnv:
         parsed = _parse_full_app_resource_name(base_deployed_app_id)
         if parsed is not None:
             res_project, res_location, _ = parsed
-            if (
-                self.gcp.project_id is not None
-                and res_project != self.gcp.project_id
-            ):
-                return True
-            if (
-                self.gcp.location is not None
-                and res_location != self.gcp.location
-            ):
-                return True
-        return False
+            return bool(
+                (
+                    self.gcp.project_id is not None
+                    and res_project != self.gcp.project_id
+                )
+                or (
+                    self.gcp.location is not None
+                    and res_location != self.gcp.location
+                )
+            )
+        if (
+            self.gcp.project_id is not None
+            and isinstance(base_project_id, str)
+            and base_project_id.strip()
+            and base_project_id.strip() != self.gcp.project_id
+        ):
+            return True
+        return bool(
+            self.gcp.location is not None
+            and isinstance(base_location, str)
+            and base_location.strip()
+            and base_location.strip() != self.gcp.location
+        )
 
     def resolve_gecx_config(
         self,
@@ -268,8 +284,11 @@ class ResolvedEnv:
         warnings_out: list[str] | None = None,
     ) -> dict[str, Any]:
         """Merge ``gecx-config.json`` overrides and project env coordinates."""
+        base = base_config or {}
+        base_project_id = base.get("gcp_project_id")
+        base_location = base.get("location")
         merged = deep_merge(
-            base_config or {},
+            base,
             self.gecx_config_overrides,
             warnings_out=warnings_out,
         )
@@ -280,7 +299,9 @@ class ResolvedEnv:
         if self.app_id is not None:
             merged["deployed_app_id"] = self.app_id
         elif self._should_drop_base_deployed_app_id(
-            merged.get("deployed_app_id")
+            merged.get("deployed_app_id"),
+            base_project_id=base_project_id,
+            base_location=base_location,
         ):
             merged.pop("deployed_app_id", None)
         if self.deployment_id is not None:
@@ -1251,22 +1272,24 @@ def _load_env_with_roots(
                 workspace_root=workspace_root,
             )
             env_file_source = "explicit"
-    elif (
-        env_file_state == "unset"
-        and _is_folder_env_config(leaf_path)
-        and not is_local
-    ):
-        sibling = leaf_path.parent / ENV_SIBLING_ENV_FILE
-        if sibling.is_file() or sibling.is_symlink():
-            resolved_sibling = _resolve_contained_path(
-                ENV_SIBLING_ENV_FILE,
-                base_dir=leaf_path.parent,
-                workspace_root=workspace_root,
-                field_name="env_file",
-            )
-            if resolved_sibling.is_file():
-                env_file = resolved_sibling
-                env_file_source = "auto"
+    elif env_file_state == "unset":
+        for cfg_path in reversed(chain):
+            if not _is_folder_env_config(cfg_path) or _is_local_env_path(
+                cfg_path
+            ):
+                continue
+            sibling = cfg_path.parent / ENV_SIBLING_ENV_FILE
+            if sibling.is_file() or sibling.is_symlink():
+                resolved_sibling = _resolve_contained_path(
+                    ENV_SIBLING_ENV_FILE,
+                    base_dir=cfg_path.parent,
+                    workspace_root=workspace_root,
+                    field_name="env_file",
+                )
+                if resolved_sibling.is_file():
+                    env_file = resolved_sibling
+                    env_file_source = "auto"
+                    break
 
     overrides: dict[str, dict[str, Any]] = {}
     for fname, fdata in (merged.get("overrides") or {}).items():

@@ -23,9 +23,12 @@ import time
 from datetime import datetime
 
 from config import (
+    add_allow_protected_arg,
     add_env_arg,
+    clean_env_arg,
     format_app_name,
     get_project_path,
+    guard_foundry_mutation,
     load_config as _load_shared_config,
 )
 
@@ -33,9 +36,9 @@ from config import (
 REPORTS_DIR = get_project_path("eval-reports")
 
 
-def load_config() -> typing.Any:
+def load_config(env: typing.Optional[str] = None) -> typing.Any:
     """Load app config from gecx-config.json via shared config loader."""
-    raw = _load_shared_config()
+    raw = _load_shared_config(env=env)
     app_resource = format_app_name(raw)
     parts = app_resource.split("/")
     project = raw.get("gcp_project_id") or (parts[1] if len(parts) == 6 else "")
@@ -50,6 +53,8 @@ def load_config() -> typing.Any:
         ),
         "modality": raw.get("modality", "text"),
         "app_resource": app_resource,
+        "_env_ref": raw.get("_env_ref"),
+        "_project_dir": raw.get("_project_dir"),
     }
     print(
         f"Config loaded from gecx-config.json (app: {config['app_name_short']})"
@@ -121,10 +126,19 @@ def main() -> typing.Any:
         help="Keep one persistent bidi WebSocket open per audio simulation instead of one connection per turn (the default).",
     )
     add_env_arg(parser)
+    add_allow_protected_arg(parser)
     args = parser.parse_args()
 
     # Load config
-    config = load_config()
+    env_ref = clean_env_arg(args)
+    config = load_config(env=env_ref)
+    if not args.skip_goldens:
+        guard_foundry_mutation(
+            env=env_ref,
+            command="run-evals",
+            allow_protected=bool(getattr(args, "allow_protected", False)),
+            config=config,
+        )
 
     if args.channel and args.channel != config.get("modality", "text"):
         print(

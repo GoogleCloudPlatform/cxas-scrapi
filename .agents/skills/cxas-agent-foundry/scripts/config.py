@@ -149,15 +149,86 @@ def add_env_arg(
     )
 
 
-def _extract_cli_env_arg() -> typing.Optional[str]:
-    """Extract ``--env <val>`` or ``--env=<val>`` from ``sys.argv``."""
-    argv = sys.argv[1:]
-    for idx, tok in enumerate(argv):
-        if tok == "--env" and idx + 1 < len(argv):
-            return argv[idx + 1]
-        if tok.startswith("--env="):
-            return tok.split("=", 1)[1]
+def add_allow_protected_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_default: bool = False,
+) -> None:
+    """Register ``--allow-protected`` on a mutating foundry script parser."""
+    parser.add_argument(
+        "--allow-protected",
+        action="store_true",
+        default=argparse.SUPPRESS if suppress_default else False,
+        help=(
+            "Allow mutating an env marked protected: true "
+            "(or set CXAS_ALLOW_PROTECTED=1)."
+        ),
+    )
+
+
+def clean_env_arg(args: typing.Any) -> typing.Optional[str]:
+    """Extract a validated ``--env`` string from parsed ``argparse`` args."""
+    val = getattr(args, "env", None)
+    if isinstance(val, str):
+        stripped = val.strip()
+        return stripped or None
     return None
+
+
+def guard_foundry_mutation(
+    env: typing.Optional[str] = None,
+    *,
+    command: str,
+    allow_protected: bool = False,
+    project_dir: typing.Optional[str] = None,
+    config: typing.Optional[typing.Mapping[str, typing.Any]] = None,
+) -> None:
+    """Enforce ``protected: true`` guard before mutating CES from foundry scripts."""
+    env_ref = env
+    if not env_ref and config is not None:
+        raw_ref = config.get("_env_ref")
+        if isinstance(raw_ref, str) and raw_ref.strip():
+            env_ref = raw_ref.strip()
+    if not env_ref:
+        env_ref = os.environ.get("CXAS_ENV", "").strip() or None
+    if not env_ref:
+        return
+
+    try:
+        from cxas_scrapi.utils.envs import (
+            EnvError,
+            guard_protected_mutation,
+            load_env,
+        )
+    except ImportError as e:
+        print(
+            f"Error: env '{env_ref}' requested, but "
+            f"cxas_scrapi.utils.envs could not be imported ({e}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    start_dir = project_dir
+    if not start_dir and config is not None:
+        raw_dir = config.get("_project_dir")
+        if isinstance(raw_dir, str) and raw_dir.strip():
+            start_dir = raw_dir.strip()
+    if not start_dir:
+        try:
+            start_dir = resolve_project_dir()
+        except SystemExit:
+            start_dir = os.getcwd()
+
+    try:
+        resolved = load_env(env_ref, start_dir=start_dir)
+        guard_protected_mutation(
+            resolved,
+            command=command,
+            allow_protected=allow_protected,
+        )
+    except EnvError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def _is_full_app_resource_name(app_id: str) -> bool:
@@ -211,9 +282,9 @@ def load_config(env: typing.Optional[str] = None) -> typing.Any:
     with open(config_file) as f:
         config = json.load(f)
 
+    explicit_env = env.strip() if isinstance(env, str) and env.strip() else None
     effective_env = (
-        env
-        or _extract_cli_env_arg()
+        explicit_env
         or os.environ.get("CXAS_ENV", "").strip()
         or None
     )

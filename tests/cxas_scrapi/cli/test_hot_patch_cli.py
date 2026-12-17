@@ -431,3 +431,73 @@ def test_cxas_push_patch_fails_on_app_json_delta_with_env_overrides_and_warns_en
     assert "env_file" in err
     assert "app.json" in err
     assert "overrides.app.json" in err
+
+
+def test_cxas_push_patch_cold_display_name_env_blocks_app_config_delta_but_allows_prompt_patch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Cold / display_name --patch fails closed on APP_CONFIG deltas under app_overrides, allows prompt edits."""
+    import yaml  # noqa: PLC0415
+
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    (tmp_path / ".git").mkdir()
+    nested = tmp_path / "cxas_app"
+    nested.mkdir()
+    workspace = _setup_cli_workspace(nested)
+    (tmp_path / "gecx-config.json").write_text(
+        json.dumps({"app_dir": "cxas_app"}), encoding="utf-8"
+    )
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {
+                    "project_id": "demo-proj",
+                    "location": "us-central1",
+                },
+                "display_name": "Support App",
+                "overrides": {"app.json": {"displayName": "Dev Override"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    parser = get_parser()
+
+    # 1. Cold run where ONLY agent instruction changed -> SUCCEEDS (no APP_CONFIG delta).
+    backend_ok = _CliFakeBackend()
+    (workspace / "agents" / "billing_agent" / "instruction.txt").write_text(
+        "Prompt-only cold edit!", encoding="utf-8"
+    )
+    args_ok = parser.parse_args(["push", "--patch", "--env", "dev"])
+    with mock.patch(
+        "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+        return_value=(_CliClientAdapter(backend_ok), APP_NAME),
+    ):
+        args_ok.func(args_ok)
+    assert backend_ok.agent.instruction == "Prompt-only cold edit!"
+
+    # 2. Cold run with an APP_CONFIG delta (guardrails mismatch) -> FAILS CLOSED (0 write RPCs).
+    (workspace / ".cxas" / "state_manifest.json").unlink()
+    (workspace / "app.json").write_text(
+        json.dumps({"displayName": "Support App", "guardrails": ["new-gr"]}),
+        encoding="utf-8",
+    )
+    backend_blocked = _CliFakeBackend()
+    args_blocked = parser.parse_args(["push", "--patch", "--env", "dev"])
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(_CliClientAdapter(backend_blocked), APP_NAME),
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        args_blocked.func(args_blocked)
+    assert excinfo.value.code == 1
+    assert "overrides.app.json" in capsys.readouterr().err

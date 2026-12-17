@@ -33,7 +33,7 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from config import add_env_arg, load_app_name
+from config import add_env_arg, clean_env_arg, load_app_name
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/triage-results"
 
@@ -1015,7 +1015,7 @@ def main() -> typing.Any:
     add_env_arg(parser)
     args = parser.parse_args()
 
-    app_name = load_app_name()
+    app_name = load_app_name(env=clean_env_arg(args))
 
     from cxas_scrapi.core.evaluations import Evaluations
     client = Evaluations(app_name=app_name, user_agent_extension=USER_AGENT_EXTENSION)

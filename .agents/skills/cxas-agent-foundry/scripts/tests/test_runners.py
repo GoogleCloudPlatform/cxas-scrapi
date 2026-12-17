@@ -51,13 +51,24 @@ def setup_stubs(config_mock: typing.Any) -> typing.Any:
     Prevents script imports from triggering project lookups.
     """
     fake = types.ModuleType("config")
-    fake.load_app_name = lambda: "projects/test-proj/locations/us/apps/test-app"
-    fake.load_config = lambda: config_mock
+    fake.load_app_name = (
+        lambda env=None: "projects/test-proj/locations/us/apps/test-app"
+    )
+    fake.load_config = lambda env=None: config_mock
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
     fake.resolve_project_dir = lambda: "/tmp/fakeproj"
     fake.add_env_arg = lambda parser, **kwargs: parser.add_argument(
         "--env", default=None
     )
+    fake.add_allow_protected_arg = lambda parser, **kwargs: parser.add_argument(
+        "--allow-protected", action="store_true", default=False
+    )
+    fake.clean_env_arg = lambda args: (
+        v.strip()
+        if isinstance((v := getattr(args, "env", None)), str) and v.strip()
+        else None
+    )
+    fake.guard_foundry_mutation = lambda *a, **kw: None
     fake.format_app_name = (
         lambda cfg: cfg.get("deployed_app_id")
         if str(cfg.get("deployed_app_id", "")).startswith("projects/")

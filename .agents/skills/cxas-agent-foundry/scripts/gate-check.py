@@ -35,7 +35,13 @@ import subprocess
 import sys
 import uuid
 
-from config import add_env_arg, format_app_name, load_config, get_project_path
+from config import (
+    add_env_arg,
+    clean_env_arg,
+    format_app_name,
+    get_project_path,
+    load_config,
+)
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/gate-check"
 
@@ -685,10 +691,11 @@ def main() -> typing.Any:
         )
         sys.exit(1)
 
-    config = load_config()
+    cli_env = clean_env_arg(args)
+    config = load_config(env=cli_env)
     app_name = format_app_name(config)
 
-    env_ref = args.env or config.get("_env_ref")
+    env_ref = cli_env or config.get("_env_ref")
     resolved_env = None
     if env_ref:
         from cxas_scrapi.utils.envs import (

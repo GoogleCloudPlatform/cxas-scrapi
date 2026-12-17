@@ -146,18 +146,35 @@ def main() -> typing.Any:
         "--env", default=None,
         help="Runtime environment name (envs/<name>/config.yaml or envs/.local/<name>.yaml) or file path (forwarded to child scripts; defaults to $CXAS_ENV)."
     )
+    parser.add_argument(
+        "--allow-protected", action="store_true", default=False,
+        help="Allow mutating an env marked protected: true (or set CXAS_ALLOW_PROTECTED=1)."
+    )
 
     args = parser.parse_args()
     python = sys.executable
     env_args = ["--env", args.env] if args.env else []
+    allow_protected_args = ["--allow-protected"] if args.allow_protected else []
 
-    # Check cxas_scrapi is available
+    # Check cxas_scrapi is available and enforce protected: true before Step 1
+    # (both push-goldens and run-evals mutate platform evaluations).
     if not args.dry_run:
         try:
             import cxas_scrapi  # noqa: F401
         except ImportError:
             print("Error: cxas-scrapi is not installed. Activate venv (source .venv/bin/activate) and install cxas-scrapi first.")
             sys.exit(1)
+
+        if SCRIPTS_DIR not in sys.path:
+            sys.path.insert(0, SCRIPTS_DIR)
+        from config import guard_foundry_mutation
+
+        guard_foundry_mutation(
+            env=args.env,
+            command="run-and-report",
+            allow_protected=bool(args.allow_protected),
+            project_dir=_resolve_project_dir(),
+        )
 
     print(f"\nHillclimb iteration: {args.message}")
     print(f"{'—' * 60}")
@@ -177,7 +194,7 @@ def main() -> typing.Any:
     else:
         push_cmd = [
             python, os.path.join(SCRIPTS_DIR, "scrapi-eval-runner.py"),
-            "push-goldens", *env_args,
+            "push-goldens", *env_args, *allow_protected_args,
         ]
         result = _run(push_cmd, "Step 2/5: Push local goldens to platform", dry_run=args.dry_run)
         if result.returncode != 0:
@@ -185,7 +202,10 @@ def main() -> typing.Any:
             print("  If you edited golden YAMLs locally, those edits are NOT live on the platform.")
 
     # Step 3: Run all evals
-    eval_cmd = [python, os.path.join(SCRIPTS_DIR, "run-evals.py"), *env_args]
+    eval_cmd = [
+        python, os.path.join(SCRIPTS_DIR, "run-evals.py"),
+        *env_args, *allow_protected_args,
+    ]
     if args.channel:
         eval_cmd.extend(["--channel", args.channel])
     if args.runs:

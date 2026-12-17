@@ -34,7 +34,7 @@ import yaml
 from typing import Any, Dict, List, Optional
 
 from cxas_scrapi.core.sessions import Sessions
-from config import add_env_arg, load_app_name, get_project_path
+from config import add_env_arg, clean_env_arg, load_app_name, get_project_path
 
 GOLDENS_DIR = get_project_path("evals", "goldens")
 TRANSCRIPTS_DIR = get_project_path("evals", "goldens", "transcripts")
@@ -190,7 +190,7 @@ def main() -> typing.Any:
         print("No golden YAML files found in evals/goldens/")
         return
 
-    app_name = load_app_name()
+    app_name = load_app_name(env=clean_env_arg(args))
     os.makedirs(TRANSCRIPTS_DIR, exist_ok=True)
 
     names = list(scripts.keys())

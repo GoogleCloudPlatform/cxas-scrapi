@@ -38,7 +38,13 @@ SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Add scripts dir to path so we can import config
 sys.path.insert(0, SCRIPTS_DIR)
-from config import add_env_arg, load_app_name, load_config, get_project_path
+from config import (
+    add_env_arg,
+    clean_env_arg,
+    get_project_path,
+    load_app_name,
+    load_config,
+)
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/bootstrap-evals"
 
@@ -298,11 +304,16 @@ def generate_tool_tests(app_name: typing.Any, dry_run: typing.Any=False) -> typi
         return False
 
 
-def sync_callbacks(dry_run: typing.Any=False) -> typing.Any:
+def sync_callbacks(
+    dry_run: typing.Any = False,
+    env: typing.Optional[str] = None,
+) -> typing.Any:
     """Sync callback code from platform to local test directories."""
     python = sys.executable
     script = os.path.join(SCRIPTS_DIR, "sync-callbacks.py")
     cmd = [python, script]
+    if env:
+        cmd.extend(["--env", env])
     if dry_run:
         cmd.append("--dry-run")
     return _run(cmd, "Sync callback code from platform", dry_run=dry_run)
@@ -355,7 +366,8 @@ def main() -> typing.Any:
             print("Error: cxas-scrapi not installed. Activate venv first (source .venv/bin/activate).")
             sys.exit(1)
 
-    app_name = load_app_name()
+    env_ref = clean_env_arg(args)
+    app_name = load_app_name(env=env_ref)
     project_dir = get_project_path()
 
     print(f"\nBootstrapping eval files for: {app_name}")
@@ -392,7 +404,7 @@ def main() -> typing.Any:
 
     # Step 3: Sync callbacks
     if not args.skip_callbacks:
-        results["callbacks"] = sync_callbacks(args.dry_run)
+        results["callbacks"] = sync_callbacks(args.dry_run, env=env_ref)
     else:
         print("\n  Step 3/4: Sync callbacks -- SKIPPED")
         results["callbacks"] = None

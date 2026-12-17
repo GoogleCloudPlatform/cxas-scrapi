@@ -231,17 +231,23 @@ def _check_patch_env_compatibility(
     if not env.app_overrides:
         return
 
-    app_root = Path(app_dir)
-    if not app_root.is_dir():
-        return
-
     from cxas_scrapi.core.hot_patch import (  # noqa: PLC0415
         StateManifest,
+        resolve_app_root,
         scan_workspace_hashes,
     )
 
+    try:
+        app_root = resolve_app_root(app_dir)
+    except (FileNotFoundError, OSError):
+        app_root = Path(app_dir)
+    if not app_root.is_dir():
+        return
+
     current = scan_workspace_hashes(app_root)
-    present_cfgs = [c for c in ("app.json", "app.yaml") if c in current]
+    present_cfgs = [
+        c for c in ("app.json", "app.yaml", "app.yml") if c in current
+    ]
     if not present_cfgs:
         return
 
@@ -271,7 +277,8 @@ def _check_patch_env_compatibility(
         print(
             f"Warning: Env '{env.name}' defines app overrides "
             "(overrides.app.json / app.yaml), which 'cxas push --patch' does "
-            f"not apply. Run a full 'cxas push --env {env.name}' if "
+            "not apply; any app-config delta will fail closed. Run a full "
+            f"'cxas push --env {env.name}' if "
             f"{', '.join(present_cfgs)} changed.",
             file=sys.stderr,
         )
@@ -711,8 +718,20 @@ def app_push(args: argparse.Namespace) -> str | None:
         if env is not None:
             _check_patch_env_compatibility(app_dir, identifier, env, env_file)
 
+        patch_override_kwargs: dict[str, Any] = {}
+        if env is not None and env.app_overrides:
+            patch_override_kwargs = {
+                "forbid_app_config_deltas": True,
+                "forbid_app_config_reason": (
+                    f"'cxas push --patch' detected app-config changes, but "
+                    f"env '{env.name}' defines app overrides "
+                    "(overrides.app.json / app.yaml) that --patch does not "
+                    f"apply. Run a full 'cxas push --env {env.name}' instead."
+                ),
+            }
+
         if getattr(args, "dry_run", False):
-            return run_hot_patch_cli(args)
+            return run_hot_patch_cli(args, **patch_override_kwargs)
 
         # --patch mutates CES too: apply the same protected-env guard as
         # a full push before hot-patching.
@@ -726,7 +745,7 @@ def app_push(args: argparse.Namespace) -> str | None:
             except EnvError as e:
                 print(f"Error: {e}", file=sys.stderr)
                 sys.exit(1)
-        return run_hot_patch_cli(args)
+        return run_hot_patch_cli(args, **patch_override_kwargs)
 
     if getattr(args, "dry_run", False):
         print("[DRY RUN] Resolved push configuration (no CES API calls):")

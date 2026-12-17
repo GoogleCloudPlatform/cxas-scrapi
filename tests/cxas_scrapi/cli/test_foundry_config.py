@@ -150,10 +150,10 @@ class TestFormatAndLoadAppName:
         )
         monkeypatch.chdir(tmp_path)
         monkeypatch.delenv("CXAS_ENV", raising=False)
-        monkeypatch.setattr(sys, "argv", ["script.py", "--env", "sandbox"])
+        monkeypatch.setattr(sys, "argv", ["script.py"])
 
         mod = _load_foundry_config_module()
-        assert mod.load_app_name() == full_name
+        assert mod.load_app_name(env="sandbox") == full_name
 
     def test_run_evals_load_config_handles_full_resource_name_without_project_id(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -209,15 +209,26 @@ class TestEnvResolutionAndFailClosedImportError:
         )
         monkeypatch.chdir(tmp_path)
         monkeypatch.delenv("CXAS_ENV", raising=False)
-        monkeypatch.setattr(sys, "argv", ["script.py", "--env=dev"])
+        # Verify raw sys.argv (e.g. a --message value containing "--env=prod")
+        # is NOT scraped by load_config() when explicit env= is passed.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["script.py", "--message", "--env=nonexistent", "--env=dev"],
+        )
 
         mod = _load_foundry_config_module()
-        cfg = mod.load_config()
+        cfg = mod.load_config(env="dev")
         assert cfg["gcp_project_id"] == "dev-p"
         assert cfg["deployed_app_id"] == "dev-a"
         assert cfg["_env"] == "dev"
 
-    @pytest.mark.parametrize("mode", ["cli_arg", "env_var", "param"])
+        # Without explicit env= or CXAS_ENV, raw sys.argv is ignored.
+        cfg_base = mod.load_config()
+        assert cfg_base["gcp_project_id"] == "base-p"
+        assert cfg_base["deployed_app_id"] == "base-a"
+
+    @pytest.mark.parametrize("mode", ["env_var", "param"])
     def test_import_error_fails_closed_when_env_requested(
         self,
         mode: str,
@@ -237,9 +248,7 @@ class TestEnvResolutionAndFailClosedImportError:
         monkeypatch.delenv("CXAS_ENV", raising=False)
         monkeypatch.setattr(sys, "argv", ["script.py"])
 
-        if mode == "cli_arg":
-            monkeypatch.setattr(sys, "argv", ["script.py", "--env", "dev"])
-        elif mode == "env_var":
+        if mode == "env_var":
             monkeypatch.setenv("CXAS_ENV", "dev")
 
         real_import = builtins.__import__
@@ -435,8 +444,7 @@ def test_gate_check_enforces_protected_env_and_forwards_env_and_env_file(
     assert "protected env" in capsys.readouterr().err
     assert seen == []
 
-    cfg = config_mod.load_config()
-    assert cfg["_env_ref"] == "prod"
+    cfg = config_mod.load_config(env="prod")
     with pytest.raises(SystemExit) as excinfo:
         gate_mod.gate1_pull_lint_push(
             cfg, config_mod.format_app_name(cfg), skip_push=False
@@ -534,7 +542,7 @@ def test_gate_check_default_cxas_app_dir_forwards_pull_destination(
 
     monkeypatch.setattr(gate_mod.subprocess, "run", _fake_run)
 
-    cfg = config_mod.load_config()
+    cfg = config_mod.load_config(env="dev")
     assert "app_dir" not in cfg
     res = gate_mod.gate1_pull_lint_push(
         cfg, config_mod.format_app_name(cfg), skip_push=False
@@ -637,7 +645,7 @@ def test_gate_check_runs_child_cxas_in_auto_detected_project_dir(
     with pytest.raises(EnvNotFoundError):
         load_env("dev", start_dir=tmp_path)
 
-    cfg = config_mod.load_config()
+    cfg = config_mod.load_config(env="dev")
     res = gate_mod.gate1_pull_lint_push(
         cfg, config_mod.format_app_name(cfg), skip_push=False
     )
@@ -667,10 +675,144 @@ def test_gate_check_runs_child_cxas_in_auto_detected_project_dir(
     monkeypatch.setattr(
         sys, "argv", ["gate-check.py", "--env", "./custom/ext.yaml"]
     )
-    cfg_rel = config_mod.load_config()
+    cfg_rel = config_mod.load_config(env="./custom/ext.yaml")
     res_rel = gate_mod.gate1_pull_lint_push(
         cfg_rel, config_mod.format_app_name(cfg_rel), skip_push=False
     )
     assert res_rel.passed is True
     assert seen[0][0][1:] == ["pull", "--env", str(rel_env.resolve())]
     assert seen[2][0][1:] == ["push", "--env", str(rel_env.resolve())]
+
+
+def test_mutating_foundry_scripts_guard_protected_env_and_forward_allow_protected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mutating foundry scripts refuse protected: true without --allow-protected."""
+    _setup_project(
+        tmp_path,
+        {
+            "gcp_project_id": "base-p",
+            "location": "us",
+            "deployed_app_id": "base-a",
+            "modality": "text",
+        },
+        envs={
+            "prod": {
+                "protected": True,
+                "gcp": {"project_id": "prod-p", "location": "us"},
+                "app_id": "prod-a",
+            }
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+    monkeypatch.syspath_prepend(str(FOUNDRY_SCRIPTS_DIR))
+
+    def _load_script(name: str, mod_name: str) -> Any:
+        config_mod = _load_foundry_config_module()
+        monkeypatch.setitem(sys.modules, "config", config_mod)
+        spec = importlib.util.spec_from_file_location(
+            mod_name, FOUNDRY_SCRIPTS_DIR / name
+        )
+        assert spec is not None
+        assert spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # 1. app-thresholds.py set --env prod refuses before touching CES
+    thresh_mod = _load_script("app-thresholds.py", "foundry_thresh_guard_test")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["app-thresholds.py", "set", "--similarity", "2", "--env", "prod"],
+    )
+    with pytest.raises(SystemExit) as exc1:
+        thresh_mod.main()
+    assert exc1.value.code == 1
+    assert "protected env" in capsys.readouterr().err
+
+    # 2. scrapi-eval-runner.py push & push-goldens refuse before touching CES
+    eval_mod = _load_script("scrapi-eval-runner.py", "foundry_eval_guard_test")
+    for subcmd in ("push", "push-goldens"):
+        monkeypatch.setattr(
+            sys, "argv", ["scrapi-eval-runner.py", subcmd, "--env", "prod"]
+        )
+        with pytest.raises(SystemExit) as exc2:
+            eval_mod.main()
+        assert exc2.value.code == 1
+        assert "protected env" in capsys.readouterr().err
+
+    # 3. run-evals.py --env prod refuses when goldens are enabled
+    run_evals_mod = _load_script("run-evals.py", "foundry_run_evals_guard_test")
+    monkeypatch.setattr(sys, "argv", ["run-evals.py", "--env", "prod"])
+    with pytest.raises(SystemExit) as exc3:
+        run_evals_mod.main()
+    assert exc3.value.code == 1
+    assert "protected env" in capsys.readouterr().err
+
+    # 4. run-and-report.py --env prod refuses even with --no-push-goldens, and
+    #    forwards --allow-protected when approved
+    rr_mod = _load_script("run-and-report.py", "foundry_rr_guard_test")
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        rr_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: (
+            seen_cmds.append(list(cmd))
+            or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run-and-report.py",
+            "--message",
+            "test",
+            "--no-push-goldens",
+            "--env",
+            "prod",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc4:
+        rr_mod.main()
+    assert exc4.value.code == 1
+    assert "protected env" in capsys.readouterr().err
+    assert seen_cmds == []
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run-and-report.py",
+            "--message=--env=ignored",
+            "--env",
+            "prod",
+            "--allow-protected",
+        ],
+    )
+    rr_mod.main()
+    push_goldens_cmds = [c for c in seen_cmds if "push-goldens" in c]
+    run_evals_cmds = [
+        c for c in seen_cmds if any("run-evals.py" in tok for tok in c)
+    ]
+    assert push_goldens_cmds
+    assert "--allow-protected" in push_goldens_cmds[0]
+    assert run_evals_cmds
+    assert "--allow-protected" in run_evals_cmds[0]
+
+    # 5. bootstrap-evals.py forwards --env to sync-callbacks.py
+    bs_mod = _load_script("bootstrap-evals.py", "foundry_bs_env_test")
+    bs_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        bs_mod,
+        "_run",
+        lambda cmd, _desc, dry_run=False: bs_cmds.append(list(cmd)) or True,
+    )
+    bs_mod.sync_callbacks(dry_run=False, env="prod")
+    assert bs_cmds
+    assert bs_cmds[0][-2:] == ["--env", "prod"]
