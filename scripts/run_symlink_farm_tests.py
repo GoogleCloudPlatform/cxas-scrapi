@@ -26,6 +26,8 @@ import tempfile
 # Tests that require non-packaged repo-root directories (.agents/, docs/,
 # examples/) not present in the src/+tests/ runfiles tree.
 _REPO_ROOT_IGNORE_PATHS = (
+    # Imports .agents/skills/cxas-agent-foundry/scripts
+    "tests/cxas_scrapi/cli/test_foundry_config.py",
     # Imports .agents/skills/cxas-loss-analysis/scripts
     "tests/cxas_scrapi/evals/test_fetch_losses.py",
     # Imports .agents/skills/cxas-self-steering-agent
@@ -45,6 +47,7 @@ _REPO_ROOT_K_EXCLUSIONS = (
     "and not test_sample_support_agent_template_lints_clean_on_composite_v2",
     "and not test_docs_and_foundry_callback_examples_avoid_partial_kwarg",
     "and not test_arc_cli_reference_markdown_is_in_sync",
+    "and not test_foundry_config_respects_cxas_env_and_fallback",
 )
 
 

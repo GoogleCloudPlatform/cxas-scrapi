@@ -24,7 +24,16 @@ from pathlib import Path
 import yaml
 
 from cxas_scrapi.prompts import LLM_LINT_SYSTEM_PROMPT, LLM_LINT_USER_PROMPT
+from cxas_scrapi.utils.envs import (
+    EnvError,
+    guard_env_var_conflict,
+    load_env,
+    print_env_warnings,
+)
 from cxas_scrapi.utils.gemini import GeminiGenerate
+
+# CES multi-region codes that are NOT valid Vertex AI regional endpoints.
+_CES_ONLY_LOCATIONS = frozenset({"us", "eu", "au"})
 
 
 def discover_agent_callbacks(agent_dir: Path) -> list[tuple[str, Path]]:
@@ -236,24 +245,20 @@ def build_agent_config_context(agent_dir: Path) -> str:
     )
 
 
-_CES_CONTROL_PLANE_REGIONS = frozenset({"us", "eu", "au", "<YOUR_GCP_REGION>"})
-
-
 def _extract_config_location(
     config_data: dict[str, typing.Any],
 ) -> str | None:
     """Extracts a Gemini-compatible location from gecx-config.json data."""
-    for key in ("gemini_location", "vertex_location"):
+    for key in ("gemini_location", "vertex_location", "location"):
         val = config_data.get(key)
         if isinstance(val, str):
             stripped = val.strip()
-            if stripped and stripped != "<YOUR_GCP_REGION>":
+            if (
+                stripped
+                and stripped != "<YOUR_GCP_REGION>"
+                and stripped.lower() not in _CES_ONLY_LOCATIONS
+            ):
                 return stripped
-    cfg_loc = config_data.get("location")
-    if isinstance(cfg_loc, str):
-        stripped = cfg_loc.strip()
-        if stripped and stripped not in _CES_CONTROL_PLANE_REGIONS:
-            return stripped
     return None
 
 
@@ -287,12 +292,17 @@ def resolve_gcp_credentials(
             "GOOGLE_CLOUD_PROJECT"
         )
     if not location:
-        location = (
-            (os.environ.get("GOOGLE_CLOUD_LOCATION") or "").strip()
-            or (os.environ.get("LOCATION") or "").strip()
-            or (os.environ.get("REGION") or "").strip()
-            or None
-        )
+        gcl = (os.environ.get("GOOGLE_CLOUD_LOCATION") or "").strip()
+        if gcl:
+            location = gcl
+        else:
+            # CES multi-regions (us/eu/au) are not valid Vertex AI regions;
+            # ignore them so a CES-oriented LOCATION=us doesn't break llm-lint.
+            for env_key in ("LOCATION", "REGION"):
+                env_loc = (os.environ.get(env_key) or "").strip()
+                if env_loc and env_loc.lower() not in _CES_ONLY_LOCATIONS:
+                    location = env_loc
+                    break
 
     # 3. Search for gecx-config.json by walking up from the agent directory
     current_dir = agent_dir.resolve()
@@ -351,11 +361,71 @@ def resolve_gcp_credentials(
 
 def llm_lint(args: argparse.Namespace) -> None:
     """Executes the main linter flow."""
-    agent_path = Path(args.agent_dir)
+    explicit_app_name = getattr(args, "app_name", None)
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+    env = None
+    try:
+        env = load_env(getattr(args, "env", None))
+        guard_env_var_conflict(
+            env,
+            explicit_selectors={
+                "--app-name": explicit_app_name,
+                "--project-id": explicit_project_id,
+                "--location": explicit_location,
+            },
+        )
+    except EnvError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if env is not None:
+        print_env_warnings(env.warnings)
+        print(env.format_banner())
+        if not getattr(args, "project_id", None) and env.gcp.project_id:
+            args.project_id = env.gcp.project_id
+        # Never map CES multi-regions ('us'/'eu'/'au') into Gemini --location;
+        # only honor an explicit gemini_location / vertex_location override.
+        if not getattr(args, "location", None):
+            for key in ("gemini_location", "vertex_location"):
+                vloc = env.gecx_config_overrides.get(key)
+                if isinstance(vloc, str):
+                    stripped = vloc.strip()
+                    if (
+                        stripped
+                        and stripped != "<YOUR_GCP_REGION>"
+                        and stripped.lower() not in _CES_ONLY_LOCATIONS
+                    ):
+                        args.location = stripped
+                        break
+
+    agent_dir_arg = getattr(args, "agent_dir", None)
+    if not agent_dir_arg and env is not None and env.app_dir:
+        candidate_dir = env.app_dir
+        if (candidate_dir / "instruction.txt").is_file():
+            agent_dir_arg = str(candidate_dir)
+        elif (candidate_dir / "agents").is_dir():
+            subdirs = [
+                d
+                for d in sorted((candidate_dir / "agents").iterdir())
+                if d.is_dir() and (d / "instruction.txt").is_file()
+            ]
+            if len(subdirs) == 1:
+                agent_dir_arg = str(subdirs[0])
+
+    if not agent_dir_arg:
+        print(
+            "Error: --agent-dir is required (could not infer a single agent "
+            "directory from env).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    agent_path = Path(agent_dir_arg)
 
     if not agent_path.exists():
         print(
-            f"Error: Agent directory '{args.agent_dir}' does not exist.",
+            f"Error: Agent directory '{agent_dir_arg}' does not exist.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -363,7 +433,7 @@ def llm_lint(args: argparse.Namespace) -> None:
     instruction_file = agent_path / "instruction.txt"
     if not instruction_file.exists():
         print(
-            f"Error: Could not find instruction.txt in '{args.agent_dir}'.",
+            f"Error: Could not find instruction.txt in '{agent_dir_arg}'.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -413,7 +483,7 @@ def llm_lint(args: argparse.Namespace) -> None:
 
     if not instruction_content.strip():
         print(
-            f"Warning: instruction.txt in '{args.agent_dir}' is empty.",
+            f"Warning: instruction.txt in '{agent_dir_arg}' is empty.",
             file=sys.stderr,
         )
         sys.exit(0)

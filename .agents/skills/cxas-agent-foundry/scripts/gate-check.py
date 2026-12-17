@@ -30,11 +30,18 @@ import argparse
 import datetime
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import uuid
 
-from config import load_config, get_project_path
+from config import (
+    add_env_arg,
+    clean_env_arg,
+    format_app_name,
+    get_project_path,
+    load_config,
+)
 
 USER_AGENT_EXTENSION = "skill/cxas-agent-foundry/gate-check"
 
@@ -87,17 +94,81 @@ def _print_gate_footer(result: GateResult) -> typing.Any:
 # ---------- Gates ----------
 
 
-def gate1_pull_lint_push(config: typing.Any, app_name: typing.Any, skip_push: typing.Any=False) -> GateResult:
+def gate1_pull_lint_push(
+    config: typing.Any,
+    app_name: typing.Any,
+    skip_push: typing.Any = False,
+    *,
+    allow_protected: bool = False,
+    env_ref: typing.Optional[str] = None,
+    resolved_env: typing.Any = None,
+) -> GateResult:
     """Pull platform state, lint, optionally push, re-pull, re-lint."""
     r = GateResult(1, "Pull, Lint and Push")
     _print_gate_header(r.gate, r.name)
 
-    project_dir = config["_project_dir"]
-    app_dir = os.path.join(project_dir, config.get("app_dir", "cxas_app/"))
-    project_id = config["gcp_project_id"]
-    location = config["location"]
+    project_dir = os.path.abspath(config["_project_dir"])
+    effective_env_ref = env_ref or config.get("_env_ref")
+    if effective_env_ref and resolved_env is None:
+        from cxas_scrapi.utils.envs import (
+            EnvError,
+            guard_protected_mutation,
+            load_env,
+        )
 
-    env = {**os.environ, "GOOGLE_CLOUD_PROJECT": project_id}
+        try:
+            resolved_env = load_env(effective_env_ref, start_dir=project_dir)
+            if resolved_env is not None:
+                if not skip_push:
+                    guard_protected_mutation(
+                        resolved_env,
+                        command="gate-check",
+                        allow_protected=allow_protected,
+                    )
+                else:
+                    print(resolved_env.format_banner())
+        except EnvError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    child_env_ref = effective_env_ref
+    if (
+        effective_env_ref
+        and resolved_env is not None
+        and (
+            effective_env_ref.endswith((".yaml", ".yml", ".json"))
+            or "/" in effective_env_ref
+            or "\\" in effective_env_ref
+            or effective_env_ref.startswith((".", "~"))
+        )
+    ):
+        child_env_ref = str(resolved_env.source_path)
+
+    has_configured_app_dir = bool(
+        (resolved_env is not None and resolved_env.app_dir is not None)
+        or config.get("app_dir")
+    )
+    raw_app_dir = (
+        str(resolved_env.app_dir)
+        if resolved_env is not None and resolved_env.app_dir is not None
+        else config.get("app_dir", "cxas_app/")
+    )
+    app_dir = os.path.abspath(os.path.join(project_dir, raw_app_dir))
+    parts = str(app_name).split("/")
+    project_id = config.get("gcp_project_id") or (
+        parts[1] if len(parts) >= 6 and parts[0] == "projects" else ""
+    )
+    location = config.get("location") or (
+        parts[3] if len(parts) >= 6 and parts[2] == "locations" else ""
+    )
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "CXAS_ENV"
+    }
+    if project_id:
+        env["GOOGLE_CLOUD_PROJECT"] = project_id
 
     # Resolve cxas binary
     cxas_bin = os.path.join(os.path.dirname(sys.executable), "cxas")
@@ -107,7 +178,9 @@ def gate1_pull_lint_push(config: typing.Any, app_name: typing.Any, skip_push: ty
     def _run(cmd: typing.Any, label: typing.Any) -> typing.Any:
         print(f"  $ {' '.join(cmd)}")
         try:
-            result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            result = subprocess.run(
+                cmd, env=env, cwd=project_dir, capture_output=True, text=True
+            )
             if result.returncode != 0:
                 r.findings.append(
                     {
@@ -143,6 +216,18 @@ def gate1_pull_lint_push(config: typing.Any, app_name: typing.Any, skip_push: ty
         "--target-dir",
         app_dir,
     ]
+    if child_env_ref:
+        pull_cmd = [cxas_bin, "pull", "--env", child_env_ref]
+        if not has_configured_app_dir:
+            resolved_app_dir = Path(app_dir).resolve()
+            pull_cmd.extend(
+                [
+                    "--target-dir",
+                    str(resolved_app_dir.parent),
+                    "--app-dir-name",
+                    resolved_app_dir.name,
+                ]
+            )
     if not _run(pull_cmd, "pull"):
         r.passed = False
         r.error = "Initial pull failed"
@@ -151,6 +236,12 @@ def gate1_pull_lint_push(config: typing.Any, app_name: typing.Any, skip_push: ty
 
     # 2. Lint
     lint_cmd = [cxas_bin, "lint", "--app-dir", app_dir]
+    if (
+        resolved_env is not None
+        and resolved_env.env_file is not None
+        and resolved_env.env_file.is_file()
+    ):
+        lint_cmd.extend(["--env-file", str(resolved_env.env_file)])
     lint_clean = _run(lint_cmd, "lint")
 
     if not lint_clean:
@@ -172,6 +263,12 @@ def gate1_pull_lint_push(config: typing.Any, app_name: typing.Any, skip_push: ty
             "--location",
             location,
         ]
+        if child_env_ref:
+            push_cmd = [cxas_bin, "push", "--env", child_env_ref]
+            if not has_configured_app_dir:
+                push_cmd.extend(["--app-dir", app_dir])
+            if allow_protected:
+                push_cmd.append("--allow-protected")
         if not _run(push_cmd, "push"):
             r.passed = False
             r.error = "Push failed"
@@ -577,6 +674,13 @@ def main() -> typing.Any:
         default=None,
         help="Save JSON result to a specific path (default: <project>/eval-reports/gate-check-<timestamp>.json)",
     )
+    add_env_arg(parser)
+    parser.add_argument(
+        "--allow-protected",
+        action="store_true",
+        default=False,
+        help="Allow mutating an env marked protected: true (or set CXAS_ALLOW_PROTECTED=1)",
+    )
     args = parser.parse_args()
 
     try:
@@ -587,16 +691,45 @@ def main() -> typing.Any:
         )
         sys.exit(1)
 
-    config = load_config()
-    project_id = config["gcp_project_id"]
-    location = config["location"]
-    app_id = config["deployed_app_id"]
-    app_name = f"projects/{project_id}/locations/{location}/apps/{app_id}"
+    cli_env = clean_env_arg(args)
+    config = load_config(env=cli_env)
+    app_name = format_app_name(config)
+
+    env_ref = cli_env or config.get("_env_ref")
+    resolved_env = None
+    if env_ref:
+        from cxas_scrapi.utils.envs import (
+            EnvError,
+            guard_protected_mutation,
+            load_env,
+        )
+
+        try:
+            resolved_env = load_env(env_ref, start_dir=config["_project_dir"])
+            if resolved_env is not None:
+                if not args.skip_push:
+                    guard_protected_mutation(
+                        resolved_env,
+                        command="gate-check",
+                        allow_protected=args.allow_protected,
+                    )
+                else:
+                    print(resolved_env.format_banner())
+        except EnvError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
     print(f"\nGate-check for: {app_name}")
 
     results = [
-        gate1_pull_lint_push(config, app_name, skip_push=args.skip_push),
+        gate1_pull_lint_push(
+            config,
+            app_name,
+            skip_push=args.skip_push,
+            allow_protected=args.allow_protected,
+            env_ref=env_ref,
+            resolved_env=resolved_env,
+        ),
         gate2_agent_hierarchy(app_name),
         gate3_tool_associations(app_name),
         gate4_callback_inventory(app_name),
