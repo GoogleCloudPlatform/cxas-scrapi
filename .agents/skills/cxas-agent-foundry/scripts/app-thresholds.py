@@ -31,7 +31,16 @@ import json
 import os
 import sys
 
-from config import load_app_name, load_config, get_project_path
+from config import (
+    add_allow_protected_arg,
+    add_env_arg,
+    clean_env_arg,
+    format_app_name,
+    get_project_path,
+    guard_foundry_mutation,
+    load_app_name,
+    load_config,
+)
 
 
 HALLUCINATION_VALUES = {"unspecified": 0, "disabled": 1, "enabled_strict": 2, "enabled": 2}
@@ -48,7 +57,7 @@ def get_app(project: typing.Any, location: typing.Any) -> typing.Any:
 
 def cmd_show(args: typing.Any) -> typing.Any:
     """Show current scoring thresholds."""
-    app_name = load_app_name()
+    app_name = load_app_name(env=clean_env_arg(args))
 
     from cxas_scrapi.core.evaluations import Evaluations
     try:
@@ -64,7 +73,15 @@ def cmd_set(args: typing.Any) -> typing.Any:
     from google.cloud.ces_v1beta import types
     from google.protobuf import field_mask_pb2
 
-    app_name = load_app_name()
+    env_ref = clean_env_arg(args)
+    cfg = load_config(env=env_ref)
+    guard_foundry_mutation(
+        env=env_ref,
+        command="app-thresholds set",
+        allow_protected=bool(getattr(args, "allow_protected", False)),
+        config=cfg,
+    )
+    app_name = format_app_name(cfg)
     parts = app_name.split("/")
     project, location = parts[1], parts[3]
     a = get_app(project, location)
@@ -131,9 +148,9 @@ def cmd_set(args: typing.Any) -> typing.Any:
     _sync_thresholds_to_local(args)
 
 
-def _find_local_app_json() -> typing.Any:
+def _find_local_app_json(env: typing.Optional[str] = None) -> typing.Any:
     """Find the local app.json file in the project's cxas_app directory."""
-    config = load_config()
+    config = load_config(env=env)
     app_dir = get_project_path(config.get("app_dir", "cxas_app/"))
     matches = glob.glob(os.path.join(app_dir, "*/app.json"))
     if len(matches) == 1:
@@ -151,7 +168,7 @@ def _find_local_app_json() -> typing.Any:
 
 def _sync_thresholds_to_local(args: typing.Any) -> typing.Any:
     """Update the local app.json evaluationMetricsThresholds to match what was just set on the platform."""
-    app_json_path = _find_local_app_json()
+    app_json_path = _find_local_app_json(env=clean_env_arg(args))
     if not app_json_path:
         print("  (no local app.json found — skipping local sync)")
         return
@@ -206,11 +223,16 @@ def main() -> typing.Any:
     parser = argparse.ArgumentParser(
         description="View and update golden eval scoring thresholds"
     )
+    add_env_arg(parser)
+    add_allow_protected_arg(parser)
     sub = parser.add_subparsers(dest="command")
 
-    sub.add_parser("show", help="Show current thresholds")
+    p_show = sub.add_parser("show", help="Show current thresholds")
+    add_env_arg(p_show, suppress_default=True)
 
     p_set = sub.add_parser("set", help="Update thresholds")
+    add_env_arg(p_set, suppress_default=True)
+    add_allow_protected_arg(p_set, suppress_default=True)
     p_set.add_argument("--similarity", type=int, default=None,
                        help="Semantic similarity threshold (1-4). Lower = more lenient.")
     p_set.add_argument("--tool-invocation", type=float, default=None,

@@ -41,6 +41,10 @@ When you pass a display name (e.g., `"My Support Agent"`) instead of a resource 
 |---------|-------------|
 | [`cxas pull`](pull.md) | Export an app from CX Agent Studio to a local directory. |
 | [`cxas push`](push.md) | Upload a local agent directory back to CX Agent Studio. |
+| [`cxas env`](env.md) | List, inspect, and validate runtime environments (`envs/`). |
+| [`cxas app-lock`](app-lock.md) | Acquire, release, or inspect native CES edit locks (`app-lock`, `app-unlock`, `app-lock-status`). |
+| [`cxas rollback`](rollback.md) | Roll back a deployment to a previous app version. |
+| [`cxas workspace`](workspace.md) | Create, list, tear down, and sweep ephemeral GitOps workspaces (`up`, `list`, `down`, `cleanup`). |
 | [`cxas create`](create.md) | Create a brand-new app in CX Agent Studio. |
 | [`cxas delete`](delete.md) | Permanently delete an app. |
 | [`cxas branch`](branch.md) | Clone an existing app into a new one (pull → create → push). |
@@ -61,6 +65,7 @@ When you pass a display name (e.g., `"My Support Agent"`) instead of a resource 
 | [`cxas insights`](insights.md) | Manage QA scorecards via the Insights API. |
 | [`cxas trace`](trace.md) | Inspect, analyze, and report on individual conversations (deployed/build/eval) — list, fetch report, merge Cloud Logs, download/analyze audio with Gemini, replay against current agent, aggregate stats, and flag platform bugs. |
 | [`cxas arc`](arc.md) | Chat with Arc, the CX Agent Studio AI assistant — design contracts, build agents from PRDs, answer confirmation cards, poll evaluation runs, and manage assistant sessions. |
+| [`cxas redaction`](redaction.md) | Verify logging redaction against a declarative `redaction_policy.yaml` — replay eval transcripts through the app's DLP templates or compare live sessions with their persisted, redacted conversations. |
 
 ---
 

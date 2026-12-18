@@ -286,7 +286,9 @@ class ConversationHistory(Common):
             traces, context_type="conversation"
         )
 
-    def get_conversation(self, conversation_id: str) -> types.Conversation:
+    def get_conversation(
+        self, conversation_id: str, *, timeout: float | None = None
+    ) -> types.Conversation:
         """Gets a specific conversation by its ID or full resource name."""
         if conversation_id.startswith("projects/"):
             name = conversation_id
@@ -294,6 +296,10 @@ class ConversationHistory(Common):
             name = f"{self.app_name}/conversations/{conversation_id}"
 
         request = types.GetConversationRequest(name=name)
+        if timeout is not None:
+            return self.client.get_conversation(
+                request=request, timeout=timeout
+            )
         return self.client.get_conversation(request=request)
 
     def delete_conversation(self, conversation_id: str) -> None:

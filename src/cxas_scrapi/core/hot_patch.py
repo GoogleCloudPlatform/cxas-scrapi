@@ -579,6 +579,14 @@ class HotPatchApplyError(HotPatchError):
         super().__init__(message)
 
 
+class AppConfigOverrideBlockedError(HotPatchError):
+    """Raised when ``--patch`` hits app-config deltas under active overrides."""
+
+    def __init__(self, message: str, report: HotPatchReport):
+        self.report = report
+        super().__init__(message)
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -2640,6 +2648,10 @@ class HotPatchEngine:
         force_etag: bool = False,
         expected_etag: str | None = None,
         post_patch_validator: Callable[[HotPatchReport], None] | None = None,
+        forbid_app_config_deltas: bool = False,
+        forbid_app_config_reason: str | None = None,
+        before_mutate: Callable[[], contextlib.AbstractContextManager[Any]]
+        | None = None,
     ) -> HotPatchReport:
         """Executes differential hot-patching & DAG creation with rollback."""
         t_start = time.perf_counter()
@@ -2791,6 +2803,21 @@ class HotPatchEngine:
             report.total_ms = (time.perf_counter() - t_start) * 1000.0
             return report
 
+        if forbid_app_config_deltas:
+            app_cfg_deltas = [
+                d for d in deltas if d.kind == PatchTargetKind.APP_CONFIG
+            ]
+            if app_cfg_deltas:
+                files = ", ".join(sorted({d.rel_path for d in app_cfg_deltas}))
+                msg = forbid_app_config_reason or (
+                    f"'cxas push --patch' detected changes to {files}, which "
+                    "cannot be patched while env app overrides are active."
+                )
+                report.status = "aborted"
+                report.total_ms = (time.perf_counter() - t_start) * 1000.0
+                report.error_message = msg
+                raise AppConfigOverrideBlockedError(msg, report)
+
         # ── Step 2: Scoped Pre-Flight Linter (<50ms) ─────────────────────────
         if not skip_lint:
             t_lint0 = time.perf_counter()
@@ -2812,6 +2839,78 @@ class HotPatchEngine:
             report.total_ms = (time.perf_counter() - t_start) * 1000.0
             return report
 
+        mutation_cm = (
+            before_mutate()
+            if before_mutate is not None
+            else contextlib.nullcontext()
+        )
+        with mutation_cm:
+            if before_mutate is not None:
+                if manifest is not None:
+                    refreshed = StateManifest.load(self.app_root, self.app_name)
+                    if refreshed is not None and refreshed.app_etag:
+                        seeded_app_etag = refreshed.app_etag
+                else:
+                    # Cold run: before_mutate may have rotated live App.etag
+                    # (e.g. unlocking a locked app). Drop the pre-unlock
+                    # cached app so Step 3 reads the fresh post-unlock etag.
+                    preloaded_app = None
+                    seeded_app_etag = ""
+                    seeded_global_inst = None
+                    seeded_app_guardrails = None
+            return self._execute_verified_patch(
+                report=report,
+                t_start=t_start,
+                deltas=deltas,
+                current_files=current_files,
+                preloaded_app=preloaded_app,
+                preloaded_agents=preloaded_agents,
+                preloaded_tools=preloaded_tools,
+                preloaded_guardrails=preloaded_guardrails,
+                seeded_agent_etags=seeded_agent_etags,
+                seeded_agent_snaps=seeded_agent_snaps,
+                seeded_tool_etags=seeded_tool_etags,
+                seeded_tool_snaps=seeded_tool_snaps,
+                seeded_guardrail_etags=seeded_guardrail_etags,
+                seeded_guardrail_snaps=seeded_guardrail_snaps,
+                seeded_app_etag=seeded_app_etag,
+                seeded_app_display=seeded_app_display,
+                seeded_global_inst=seeded_global_inst,
+                seeded_app_guardrails=seeded_app_guardrails,
+                seeded_app_root_agent=seeded_app_root_agent,
+                seeded_app_description=seeded_app_description,
+                force_etag=force_etag,
+                expected_etag=expected_etag,
+                post_patch_validator=post_patch_validator,
+            )
+
+    def _execute_verified_patch(
+        self,
+        *,
+        report: HotPatchReport,
+        t_start: float,
+        deltas: list[FileDelta],
+        current_files: dict[str, dict[str, Any]],
+        preloaded_app: Any,
+        preloaded_agents: dict[str, Any] | None,
+        preloaded_tools: dict[str, Any] | None,
+        preloaded_guardrails: dict[str, Any] | None,
+        seeded_agent_etags: dict[str, dict[str, str]],
+        seeded_agent_snaps: dict[str, AgentStateSnapshot],
+        seeded_tool_etags: dict[str, dict[str, str]],
+        seeded_tool_snaps: dict[str, ToolStateSnapshot],
+        seeded_guardrail_etags: dict[str, dict[str, str]],
+        seeded_guardrail_snaps: dict[str, GuardrailStateSnapshot],
+        seeded_app_etag: str,
+        seeded_app_display: str,
+        seeded_global_inst: str | None,
+        seeded_app_guardrails: list[str] | None,
+        seeded_app_root_agent: str | None,
+        seeded_app_description: str | None,
+        force_etag: bool,
+        expected_etag: str | None,
+        post_patch_validator: Callable[[HotPatchReport], None] | None,
+    ) -> HotPatchReport:
         # ── Step 3: Fast In-Memory Snapshot & DAG Discovery ──────────────────
         t_snap0 = time.perf_counter()
         snapshot = PrePatchSnapshot(

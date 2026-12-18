@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import typing
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
 from pydantic import ValidationError
 
+from cxas_scrapi.evals import runner
 from cxas_scrapi.evals.tool_evals import (
     SUMMARY_SCHEMA_COLUMNS,
     Expectation,
@@ -478,3 +480,81 @@ def test_generate_report() -> None:
     assert len(report_df) == 1
     assert report_df.iloc[0]["total_tests"] == 1
     assert report_df.iloc[0]["pass_rate"] == 1.0
+
+
+def test_load_tool_test_cases_from_yaml_preserves_tags() -> None:
+    tu = ToolEvals.__new__(ToolEvals)
+    yaml_content = """
+tests:
+  - name: tagged_case
+    tool: lookup_order
+    tags: [High, P0]
+    args: {}
+  - name: untagged_case
+    tool: lookup_order
+    args: {}
+  - name: empty_tags_case
+    tool: lookup_order
+    tags:
+    args: {}
+"""
+    cases = tu.load_tool_test_cases_from_yaml(yaml_content)
+
+    assert len(cases) == 3
+    assert cases[0].tags == ["High", "P0"]
+    assert cases[1].tags == []
+    assert cases[2].tags == []
+
+
+def test_run_all_evals_filters_tool_tests_by_tags(tmp_path: Path) -> None:
+    yaml_file = tmp_path / "sample_tool_tests.yaml"
+    yaml_file.write_text(
+        """
+tests:
+  - name: high_case
+    tool: lookup_order
+    tags: [High]
+    args: {}
+  - name: low_case
+    tool: lookup_order
+    tags: [Low]
+    args: {}
+  - name: untagged_case
+    tool: lookup_order
+    args: {}
+""",
+        encoding="utf-8",
+    )
+
+    executed: list[ToolTestCase] = []
+
+    class FakeToolEvals(ToolEvals):
+        def __init__(self, app_name: str, **kwargs: typing.Any) -> None:
+            self.app_name = app_name
+
+        def run_tool_tests(
+            self, test_cases: list[ToolTestCase], debug: bool = False
+        ) -> typing.Any:
+            executed.extend(test_cases)
+            result = MagicMock()
+            result.to_dict.return_value = [
+                {
+                    "test_name": tc.name,
+                    "tool": tc.tool,
+                    "status": "PASSED",
+                }
+                for tc in test_cases
+            ]
+            return result
+
+    with patch.object(runner, "ToolEvals", FakeToolEvals):
+        results = runner.run_all_evals(
+            app_name="projects/p/locations/eu/apps/a",
+            tool_test_file=str(tmp_path),
+            include=["tools"],
+            filter_tags=["High"],
+        )
+
+    assert [tc.name for tc in executed] == ["high_case"]
+    assert len(results["tool"]) == 1
+    assert results["tool"][0]["test_name"] == "high_case"

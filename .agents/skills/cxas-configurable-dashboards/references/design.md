@@ -13,13 +13,13 @@
 
 ## 1. Executive Summary
 
-This document specifies a new agent skill (`cxas-configurable-dashboards`) and corresponding Core SDK / CLI enhancements in `cxas-scrapi` dedicated to **Contact Center AI (CCAI) Insights Configurable Dashboards**.
+This document specifies a new agent skill (`cxas-configurable-dashboards`) and corresponding Core SDK / CLI enhancements in `cxas-scrapi` dedicated to **CX Insights Configurable Dashboards**.
 
-CCAI Insights introduces **Configurable Dashboards** (Next-Gen Visualizations), allowing users to build flexible multi-tab analytics dashboards with rich visual widgets (Score Cards, Bar/Line charts, Pie charts, Tables, Sankey diagrams) powered by Vega-Lite specifications and SQL queries against conversation metrics.
+CX Insights introduces **Configurable Dashboards** (Next-Gen Visualizations), allowing users to build flexible multi-tab analytics dashboards with rich visual widgets (Score Cards, Bar/Line charts, Pie charts, Tables, Sankey diagrams) powered by Vega-Lite specifications and SQL queries against conversation metrics.
 
 This design provides a streamlined declarative (GitOps / Dashboard-as-Code) workflow allowing developers and AI agents to:
 1. **Define & Author** multi-tab dashboard layouts, tile containers, Vega-Lite visual specs, and SQL metrics queries in a declarative YAML schema (`dashboards.yaml`).
-2. **Validate & Diff** dashboard structures locally with structural pre-flight checks against CCAI Insights backend constraints.
+2. **Validate & Diff** dashboard structures locally with structural pre-flight checks against CX Insights backend constraints.
 3. **Synchronize & Deploy** dashboards to GCP projects (`pull`, `push`, `diff`) with safe preview (`--dry-run`) and deletion protection (`--force`).
 
 ---
@@ -27,7 +27,7 @@ This design provides a streamlined declarative (GitOps / Dashboard-as-Code) work
 ## 2. Background & Problem Statement
 
 ### 2.1 What are Configurable Dashboards?
-CCAI Insights `Dashboard` resources (`google.cloud.contactcenterinsights.v1main.Dashboard`) represent customizable analytics reporting views. Each dashboard contains:
+CX Insights `Dashboard` resources (`google.cloud.contactcenterinsights.v1main.Dashboard`) represent customizable analytics reporting views. Each dashboard contains:
 * **Metadata**: `displayName`, `description`, optional dashboard-level `filter`, and default `dateRangeConfig` (relative date ranges like last 7 days, or absolute query intervals).
 * **Root Container**: The top-level widget container (`root_container`).
 * **Nested Containers (Tabs & Sections)**: Top-level widgets within the root container represent tabs or layout sections with dimensions (`width`, `height` in grid units).
@@ -76,7 +76,7 @@ CCAI Insights `Dashboard` resources (`google.cloud.contactcenterinsights.v1main.
 
 ## 4. Resource Data Model & Hierarchy
 
-The CCAI Insights dashboard model (`google.cloud.contactcenterinsights.v1main.Dashboard`) uses a hierarchical container-and-widget tree structure:
+The CX Insights dashboard model (`google.cloud.contactcenterinsights.v1main.Dashboard`) uses a hierarchical container-and-widget tree structure:
 
 ```mermaid
 graph TD
@@ -142,7 +142,7 @@ dashboards:
   - dashboard_id: "agent_performance_kpi"
     display_name: "Agent Performance & Quality KPIs"
     description: "Key operational and quality metrics across human and automated agents."
-    filter: "agent_id != ''"
+    filter: 'medium="PHONE_CALL"'
     date_range:
       relative:
         quantity: 7
@@ -166,9 +166,9 @@ dashboards:
                     generative_insights:
                       sql_query: >-
                         SELECT COUNT(DISTINCT conversation_id) AS total_conversations
-                        FROM conversations
-                        WHERE TRUE
+                        FROM {INSIGHT_DASH_VIEW}
                       chart_spec:
+                        data: {values: []}
                         mark: "text"
                         encoding:
                           text: {field: "total_conversations", type: "quantitative"}
@@ -185,12 +185,15 @@ dashboards:
                       sql_query: >-
                         SELECT
                           ROUND(SAFE_DIVIDE(
-                            COUNTIF(turn_count > 1 AND NOT REGEXP_CONTAINS(labels, 'Escalated')),
-                            COUNT(1)
+                            COUNTIF(
+                              EXISTS(SELECT 1 FROM UNNEST(agent_dimension_metadata) WHERE agent_type = 'AUTOMATED_AGENT')
+                              AND NOT COALESCE(dialogflow_interaction_aggregated_metadata.contains_live_agent_handoff, FALSE)
+                            ),
+                            COUNTIF(EXISTS(SELECT 1 FROM UNNEST(agent_dimension_metadata) WHERE agent_type = 'AUTOMATED_AGENT'))
                           ) * 100, 1) AS containment_percentage
-                        FROM conversations
-                        WHERE TRUE
+                        FROM {INSIGHT_DASH_VIEW}
                       chart_spec:
+                        data: {values: []}
                         mark: "text"
                         encoding:
                           text: {field: "containment_percentage", type: "quantitative"}
@@ -206,14 +209,16 @@ dashboards:
                     generative_insights:
                       sql_query: >-
                         SELECT
-                          issue_category,
+                          issue.issue_display_name AS issue_category,
                           COUNT(1) AS conversation_count
-                        FROM conversations
-                        WHERE issue_category IS NOT NULL
+                        FROM {INSIGHT_DASH_VIEW}
+                        CROSS JOIN UNNEST(issue_dimension_metadata) AS issue
+                        WHERE issue.issue_display_name IS NOT NULL
                         GROUP BY 1
                         ORDER BY conversation_count DESC
                         LIMIT 10
                       chart_spec:
+                        data: {values: []}
                         mark: "bar"
                         encoding:
                           x: {field: "conversation_count", type: "quantitative", title: "Conversations"}
@@ -232,13 +237,15 @@ dashboards:
                     generative_insights:
                       sql_query: >-
                         SELECT
-                          DATE(start_timestamp) AS date,
-                          AVG(qa_score) AS average_score
-                        FROM conversations
-                        WHERE qa_score IS NOT NULL
+                          DATE(conversation_start_time) AS date,
+                          AVG(qa.normalized_score) AS average_score
+                        FROM {INSIGHT_DASH_VIEW}
+                        CROSS JOIN UNNEST(qa_scorecard_results) AS qa
+                        WHERE qa.normalized_score IS NOT NULL
                         GROUP BY 1
                         ORDER BY date ASC
                       chart_spec:
+                        data: {values: []}
                         mark: "line"
                         encoding:
                           x: {field: "date", type: "temporal", title: "Date"}

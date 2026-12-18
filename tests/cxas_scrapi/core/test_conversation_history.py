@@ -95,6 +95,17 @@ def test_conversation_get(mock_client_cls: typing.Any) -> None:
     mock_client.get_conversation.assert_called_once()
 
 
+@patch("cxas_scrapi.core.conversation_history.AgentServiceClient")
+def test_conversation_get_forwards_timeout(mock_client_cls: typing.Any) -> None:
+    """Explicit timeout is forwarded to the underlying GAPIC RPC."""
+    mock_client = mock_client_cls.return_value
+    conv_client = ConversationHistory(app_name="projects/p/locations/l/apps/a")
+
+    conv_client.get_conversation("c1", timeout=20.0)
+
+    assert mock_client.get_conversation.call_args.kwargs["timeout"] == 20.0
+
+
 def test_conversation_dict_to_yaml() -> None:
     """Test static method conversation_dict_to_yaml."""
     conv_dict = {

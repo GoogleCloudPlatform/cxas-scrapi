@@ -940,6 +940,9 @@ class ToolTestCase(BaseModel):
 
     name: str
     tool: str
+    tags: Annotated[list[str], BeforeValidator(Common.empty_to_list)] = Field(
+        default_factory=list
+    )
 
     # We wrap the type in Annotated to add the BeforeValidator
     args: Annotated[dict[str, Any], BeforeValidator(Common.empty_to_dict)] = (

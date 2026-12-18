@@ -5,27 +5,32 @@ Use `cxas pull` to download a CX Agent Studio app to your local machine — it's
 ## Usage
 
 ```
-cxas pull <app> [--target-dir DIR] [--app-dir-name NAME] [--version-id VERSION] [--project-id PROJECT] [--location LOCATION] [--overwrite]
+cxas pull [app] [--env ENV] [--accept-env-overrides]
+          [--target-dir DIR] [--app-dir-name NAME] [--version-id VERSION]
+          [--project-id PROJECT] [--location LOCATION] [--overwrite]
 ```
 
 ## Arguments
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `app` | Yes | The app to pull. Accepts either a full resource name (`projects/{project}/locations/{location}/apps/{app}`) or a display name (e.g., `"My Support Agent"`). When using a display name you must also provide `--project-id` and `--location`. |
+| `app` | No* | The app to pull. Accepts either a full resource name (`projects/{project}/locations/{location}/apps/{app}`) or a display name (e.g., `"My Support Agent"`). When using a display name you must also provide `--project-id` and `--location`. Optional when `--env` or `CXAS_ENV` supplies the app. |
 
 ## Options
 
 | Option | Required | Default | Description |
 |--------|----------|---------|-------------|
-| `--target-dir DIR` | No | `.` (current directory) | The local directory to extract the app into. The directory is created if it does not exist. |
+| `--env ENV` | No | `$CXAS_ENV` | Runtime environment name (`envs/<name>/config.yaml` or `envs/.local/<name>.yaml`) or file path. Supplies the app resource, project/location, and default destination `app_dir`, while preserving tracked base values for keys overridden by `overrides.app.json`/`app.yaml`. |
+| `--accept-env-overrides` | No | `False` | When pulling with `--env`, allow remote values to overwrite keys managed by `overrides.app.json` / `app.yaml` instead of preserving local tracked values. |
+| `--target-dir DIR` | No | Env `app_dir` parent, else `.` | The local directory to extract the app into. The directory is created if it does not exist. With `--env`, defaults to the env's `app_dir` (unless `--target-dir` or `--app-dir-name` is passed). |
 | `--app-dir-name NAME` | No | Exported app folder name | Override the top-level folder name created inside `--target-dir`. Useful when pulling multiple dev or staging apps into a single shared local directory. |
 | `--version-id VERSION` | No | — | Optional. Export a specific app version instead of the live app. Can be a version display name (e.g., `'v1.0'`), a bare version ID (e.g., `'001'`), or a full resource name (`projects/.../locations/.../apps/.../versions/001`). |
 | `--project-id PROJECT` | No* | — | GCP project ID. Required when `app` is a display name rather than a full resource name. |
 | `--location LOCATION` | No* | — | GCP location (e.g., `global`, `us-central1`). Required when `app` is a display name. |
 | `--overwrite` | No | `False` | Remove local resource files missing from the export after extraction. |
+| `--branch NAME` | No | — | Create and switch to a clean Git branch before pulling remote Console tweaks (fails if working tree is dirty). |
 
-*Required when `app` is specified as a display name.
+*`app` is required unless `--env` or `CXAS_ENV` is set; `--project-id` and `--location` are required when `app` is specified as a display name.
 
 ## What Gets Downloaded
 
@@ -96,8 +101,21 @@ cxas pull "my-support-agent-dev" \
   --overwrite
 ```
 
+**Pull using a runtime environment (preserves tracked values for env-overridden keys):**
+
+```bash
+cxas pull --env alice
+```
+
+To accept the remote values for keys managed by `overrides.app.json` / `app.yaml` instead of restoring the local tracked values:
+
+```bash
+cxas pull --env alice --accept-env-overrides
+```
+
 ## Related Commands
 
+- [`cxas env`](env.md) — Manage runtime environments (`envs/`) for zero-stash pulling and pushing.
 - [`cxas push`](push.md) — Upload local changes back to CX Agent Studio.
 - [`cxas branch`](branch.md) — Clone an app into a new one without touching your local filesystem.
 - [`cxas apps`](apps.md) — List apps to find the resource name you need.

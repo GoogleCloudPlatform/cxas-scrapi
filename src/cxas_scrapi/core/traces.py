@@ -34,14 +34,16 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
 from google import genai
 from google.cloud import bigquery
@@ -58,6 +60,7 @@ from cxas_scrapi.utils.tracing.audio_analysis import (
     ANALYSIS_REGISTRY,
     AudioAnalysis,
     ScorecardAudioAnalysis,
+    filter_nonempty_wav_entries,
     load_audio_questions,
 )
 from cxas_scrapi.utils.tracing.audio_drift import (
@@ -70,6 +73,7 @@ from cxas_scrapi.utils.tracing.audio_drift import (
 )
 from cxas_scrapi.utils.tracing.audio_metrics import (
     measure_call,
+    require_audio_metrics_deps,
     try_render_join_steps,
 )
 from cxas_scrapi.utils.tracing.audio_transcription import (
@@ -83,6 +87,17 @@ from cxas_scrapi.utils.tracing.cloud_logging import CloudLogsClient
 from cxas_scrapi.utils.tracing.trace_config import TraceConfig
 
 logger = logging.getLogger(__name__)
+_GCS_UTILS_CLS = GCSUtils
+_LAZY_INIT_LOCK = threading.Lock()
+
+
+def _is_permanent_remote_bucket_error(exc: Exception) -> bool:
+    return isinstance(exc, PermissionError) or type(exc).__name__ in {
+        "PermissionDenied",
+        "Unauthenticated",
+        "NotFound",
+        "Forbidden",
+    }
 
 
 REPROCESSED_TRANSCRIPTS_SCHEMA = [
@@ -100,6 +115,60 @@ REPROCESSED_TRANSCRIPTS_SCHEMA = [
     bigquery.SchemaField("model", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("reprocessed_at", "TIMESTAMP", mode="NULLABLE"),
 ]
+
+
+def resolve_audio_analyses(
+    trace_config: TraceConfig,
+    *,
+    trace_config_path: str | None = None,
+    questions_path: str | None = None,
+    questions: list[dict[str, Any]] | None = None,
+) -> dict[str, AudioAnalysis]:
+    """Merges built-in analyses, custom files, and config metrics."""
+    registry: dict[str, AudioAnalysis] = dict(ANALYSIS_REGISTRY)
+
+    cfg_questions_file: str | None = None
+    if questions_path:
+        cfg_questions_file = questions_path
+    elif trace_config.audio.questions_file:
+        cleaned = trace_config.audio.questions_file.strip()
+        if cleaned:
+            if trace_config_path:
+                sibling = Path(trace_config_path).parent / cleaned
+                cfg_questions_file = (
+                    str(sibling) if sibling.is_file() else cleaned
+                )
+            else:
+                cfg_questions_file = cleaned
+    if cfg_questions_file:
+        registry.update(load_audio_questions(cfg_questions_file))
+
+    if questions:
+        for q in questions:
+            analysis = ScorecardAudioAnalysis.from_question(q)
+            registry[str(analysis.name)] = analysis
+
+    for name, override in trace_config.gemini.audio_metrics.items():
+        override_dict = override.to_question_dict(name)
+        if name in registry:
+            existing = registry[name]
+            if isinstance(existing, ScorecardAudioAnalysis):
+                merged_q = {**existing.to_question_dict(), **override_dict}
+                registry[name] = ScorecardAudioAnalysis.from_question(merged_q)
+            else:
+                merged_q = {
+                    "abbreviation": str(existing.name),
+                    "prompt": existing.prompt,
+                    **override_dict,
+                }
+                registry[name] = ScorecardAudioAnalysis(
+                    question=merged_q,
+                    fallback_filter=existing.filter_files,
+                )
+        else:
+            registry[name] = ScorecardAudioAnalysis.from_question(override_dict)
+
+    return registry
 
 
 class Traces(Common):
@@ -136,6 +205,13 @@ class Traces(Common):
         self._remote_audio_buckets_cache: (
             tuple[str | None, str | None] | None
         ) = None
+        self._cache_lock = threading.Lock()
+        self._gcs_local = threading.local()
+        self._gemini_cache: dict[
+            tuple[Any, str | None, str], tuple[Any, GeminiGenerate]
+        ] = {}
+        self._audio_executor: ThreadPoolExecutor | None = None
+        self._last_listed_audio_files: dict[str, list[str]] = {}
         self.history = ConversationHistory(
             app_name=app_name,
             creds_path=creds_path,
@@ -145,6 +221,9 @@ class Traces(Common):
             **kwargs,
         )
         self.trace_config = TraceConfig.load(trace_config_path)
+        self._trace_config_path: str | None = (
+            trace_config_path or TraceConfig._pick_path(None)
+        )
         # AppConfig is optional — `cxas trace list` works without a pulled app.
         self.app_config: AppConfig | None
         try:
@@ -408,42 +487,99 @@ class Traces(Common):
 
     # ------------------------------- audio ----------------------------------
 
+    def _get_gcs_utils(self) -> GCSUtils:
+        local = self.__dict__.get("_gcs_local")
+        if local is None:
+            with _LAZY_INIT_LOCK:
+                local = self.__dict__.setdefault(
+                    "_gcs_local", threading.local()
+                )
+        cached = getattr(local, "gcs_cache", None)
+        if (
+            cached is not None
+            and cached[0] is GCSUtils
+            and cached[1] is self.creds
+        ):
+            return cached[2]
+        gcs = GCSUtils(creds=self.creds)
+        local.gcs_cache = (GCSUtils, self.creds, gcs)
+        return gcs
+
+    def _get_gemini_client(self, effective_model: str) -> GeminiGenerate:
+        cache = self.__dict__.get("_gemini_cache")
+        lock = self.__dict__.get("_cache_lock")
+        if cache is None or lock is None:
+            with _LAZY_INIT_LOCK:
+                cache = self.__dict__.setdefault("_gemini_cache", {})
+                lock = self.__dict__.setdefault("_cache_lock", threading.Lock())
+        key = (GeminiGenerate, self.project_id, effective_model)
+        cached = cache.get(key)
+        if cached is not None and cached[0] is self.creds:
+            return cached[1]
+        with lock:
+            cached = cache.get(key)
+            if cached is not None and cached[0] is self.creds:
+                return cached[1]
+            gem = GeminiGenerate(
+                project_id=self.project_id,
+                credentials=self.creds,
+                model_name=effective_model,
+            )
+            cache[key] = (self.creds, gem)
+            return gem
+
     def _get_remote_audio_buckets(self) -> tuple[str | None, str | None]:
         """Resolves (live_bucket, eval_bucket) from remote logging settings."""
-        if self._remote_audio_buckets_cache is not None:
-            return self._remote_audio_buckets_cache
-        if not self.app_name or not self.project_id or not self.location:
-            self._remote_audio_buckets_cache = (None, None)
-            return self._remote_audio_buckets_cache
-        live_bucket: str | None = None
-        eval_bucket: str | None = None
-        try:
-            apps = Apps(
-                project_id=self.project_id,
-                location=self.location,
-                creds=self.creds,
-            )
-            app = apps.get_app(self.app_name)
-            logging_settings = getattr(app, "logging_settings", None)
-            if logging_settings:
-                audio_config = getattr(
-                    logging_settings, "audio_recording_config", None
+        cached = self.__dict__.get("_remote_audio_buckets_cache")
+        if cached is not None:
+            return cached
+        lock = self.__dict__.get("_cache_lock")
+        if lock is None:
+            with _LAZY_INIT_LOCK:
+                lock = self.__dict__.setdefault("_cache_lock", threading.Lock())
+        with lock:
+            cached = self.__dict__.get("_remote_audio_buckets_cache")
+            if cached is not None:
+                return cached
+            if not self.app_name or not self.project_id or not self.location:
+                self._remote_audio_buckets_cache = (None, None)
+                return self._remote_audio_buckets_cache
+            live_bucket: str | None = None
+            eval_bucket: str | None = None
+            try:
+                apps = Apps(
+                    project_id=self.project_id,
+                    location=self.location,
+                    creds=self.creds,
                 )
-                if audio_config:
-                    bucket = getattr(audio_config, "gcs_bucket", None)
-                    if isinstance(bucket, str) and bucket.startswith("gs://"):
-                        live_bucket = bucket
-                eval_audio_config = getattr(
-                    logging_settings, "evaluation_audio_recording_config", None
-                )
-                if eval_audio_config:
-                    eb = getattr(eval_audio_config, "gcs_bucket", None)
-                    if isinstance(eb, str) and eb.startswith("gs://"):
-                        eval_bucket = eb
-        except Exception as e:
-            logger.debug("Failed to fetch remote app audio bucket: %s", e)
-        self._remote_audio_buckets_cache = (live_bucket, eval_bucket)
-        return self._remote_audio_buckets_cache
+                app = apps.get_app(self.app_name)
+                logging_settings = getattr(app, "logging_settings", None)
+                if logging_settings:
+                    audio_config = getattr(
+                        logging_settings, "audio_recording_config", None
+                    )
+                    if audio_config:
+                        bucket = getattr(audio_config, "gcs_bucket", None)
+                        if isinstance(bucket, str) and bucket.startswith(
+                            "gs://"
+                        ):
+                            live_bucket = bucket
+                    eval_audio_config = getattr(
+                        logging_settings,
+                        "evaluation_audio_recording_config",
+                        None,
+                    )
+                    if eval_audio_config:
+                        eb = getattr(eval_audio_config, "gcs_bucket", None)
+                        if isinstance(eb, str) and eb.startswith("gs://"):
+                            eval_bucket = eb
+            except Exception as e:
+                logger.debug("Failed to fetch remote app audio bucket: %s", e)
+                if _is_permanent_remote_bucket_error(e):
+                    self._remote_audio_buckets_cache = (None, None)
+                return (None, None)
+            self._remote_audio_buckets_cache = (live_bucket, eval_bucket)
+            return self._remote_audio_buckets_cache
 
     def _get_remote_audio_bucket(self) -> str | None:
         """Resolves audio bucket from remote App logging settings if needed."""
@@ -607,7 +743,7 @@ class Traces(Common):
             prefer_eval=prefer_eval
         ):
             if gcs is None:
-                gcs = GCSUtils(creds=self.creds)
+                gcs = self._get_gcs_utils()
             candidate = self._format_audio_uri(bucket, conversation_id)
             try:
                 if gcs.exists(candidate):
@@ -643,7 +779,7 @@ class Traces(Common):
             )
             return None
 
-        gcs = GCSUtils(creds=self.creds)
+        gcs = self._get_gcs_utils()
         dest_dir = dest_dir or self.trace_config.audio.download_dir
         os.makedirs(dest_dir, exist_ok=True)
         ext = os.path.splitext(gcs_uri)[1] or ".wav"
@@ -731,7 +867,7 @@ class Traces(Common):
             prefer_eval=prefer_eval
         ):
             if gcs is None:
-                gcs = GCSUtils(creds=self.creds)
+                gcs = self._get_gcs_utils()
             if hints is None:
                 hints = self._recording_prefix_hints(start_time)
             try:
@@ -741,8 +877,22 @@ class Traces(Common):
                     prefix_hints=hints,
                 )
                 if prefix:
-                    files = gcs.list_with_prefix(bucket, prefix=prefix)
+                    if (
+                        isinstance(gcs, _GCS_UTILS_CLS)
+                        and getattr(type(gcs), "list_with_prefix", None)
+                        is _GCS_UTILS_CLS.list_with_prefix
+                        and "list_with_prefix" not in vars(gcs)
+                    ):
+                        entries = gcs.list_with_prefix_and_sizes(
+                            bucket, prefix=prefix
+                        )
+                        files = filter_nonempty_wav_entries(entries)
+                    else:
+                        files = gcs.list_with_prefix(bucket, prefix=prefix)
                     if files:
+                        self._last_listed_audio_files[conversation_id] = list(
+                            files
+                        )
                         return files
             except Exception as exc:
                 logger.debug("GCS audio listing failed for %s: %s", bucket, exc)
@@ -1315,44 +1465,12 @@ class Traces(Common):
         questions: list[dict[str, Any]] | None = None,
     ) -> dict[str, AudioAnalysis]:
         """Merges built-in analyses, custom files, and config metrics."""
-        registry: dict[str, AudioAnalysis] = dict(ANALYSIS_REGISTRY)
-
-        cfg_questions_file = (
-            questions_path or self.trace_config.audio.questions_file
+        return resolve_audio_analyses(
+            self.trace_config,
+            trace_config_path=self._trace_config_path,
+            questions_path=questions_path,
+            questions=questions,
         )
-        if cfg_questions_file:
-            registry.update(load_audio_questions(cfg_questions_file))
-
-        if questions:
-            for q in questions:
-                analysis = ScorecardAudioAnalysis.from_question(q)
-                registry[str(analysis.name)] = analysis
-
-        for name, override in self.trace_config.gemini.audio_metrics.items():
-            override_dict = override.to_question_dict(name)
-            if name in registry:
-                existing = registry[name]
-                if isinstance(existing, ScorecardAudioAnalysis):
-                    merged_q = {**existing.to_question_dict(), **override_dict}
-                    registry[name] = ScorecardAudioAnalysis.from_question(
-                        merged_q
-                    )
-                else:
-                    merged_q = {
-                        "abbreviation": str(existing.name),
-                        "prompt": existing.prompt,
-                        **override_dict,
-                    }
-                    registry[name] = ScorecardAudioAnalysis(
-                        question=merged_q,
-                        fallback_filter=existing.filter_files,
-                    )
-            else:
-                registry[name] = ScorecardAudioAnalysis.from_question(
-                    override_dict
-                )
-
-        return registry
 
     def analyze_audio(
         self,
@@ -1362,6 +1480,10 @@ class Traces(Common):
         audio_local_path: str | None = None,
         questions_path: str | None = None,
         questions: list[dict[str, Any]] | None = None,
+        *,
+        model_name: str | None = None,
+        audio_files: Sequence[str] | None = None,
+        max_workers: int = 5,
     ) -> dict[str, Any]:
         """Runs configured audio analyses over the conversation recording.
 
@@ -1372,7 +1494,9 @@ class Traces(Common):
         Returns `{analysis_name: {result: PASS|FAIL|SKIP|ERROR, justification,
         files_analyzed}}`.
         """
-        if normalized is not None:
+        if audio_files is not None:
+            files = list(audio_files)
+        elif normalized is not None:
             files = self.list_audio_files(
                 conversation_id,
                 start_time=normalized.get("start_time"),
@@ -1401,18 +1525,25 @@ class Traces(Common):
         else:
             selected = list(registry.values())
 
-        gem = GeminiGenerate(
-            project_id=self.project_id,
-            credentials=self.creds,
-            model_name=self.trace_config.gemini.model,
-        )
+        effective_model = model_name or self.trace_config.gemini.model
+        gem = self._get_gemini_client(effective_model)
         mime_type = self.trace_config.audio.mime_type
+        thinking_level = self.trace_config.gemini.thinking_level
+        if (
+            model_name
+            and "thinking_level"
+            not in self.trace_config.gemini.model_fields_set
+            and effective_model.removeprefix("models/").startswith("gemini-2")
+        ):
+            thinking_level = None
 
-        results: dict[str, Any] = {}
+        per_name: dict[str, dict[str, Any]] = {}
+        runnable: list[tuple[str, AudioAnalysis, list[str]]] = []
         for analysis in selected:
+            name = str(analysis.name)
             analysis_files = analysis.filter_files(files)
             if not analysis_files:
-                results[str(analysis.name)] = {
+                per_name[name] = {
                     "result": "SKIP",
                     "justification": (
                         "No audio files matched this analysis filter."
@@ -1420,20 +1551,63 @@ class Traces(Common):
                     "files_analyzed": [],
                 }
                 continue
+            runnable.append((name, analysis, analysis_files))
+
+        def _run_one(
+            name: str, analysis: AudioAnalysis, analysis_files: list[str]
+        ) -> tuple[str, dict[str, Any]]:
             parts = [
                 genai.types.Part.from_uri(file_uri=f, mime_type=mime_type)
                 for f in analysis_files
             ]
             parts.append(analysis.prompt)
-            response = gem.generate_with_parts(
-                parts=parts,
-                thinking_level=self.trace_config.gemini.thinking_level,
-            )
-            results[str(analysis.name)] = {
-                **_parse_pass_fail(response),
-                "files_analyzed": analysis_files,
-            }
-        return results
+            try:
+                response = gem.generate_with_parts(
+                    parts=parts,
+                    thinking_level=thinking_level,
+                )
+                return name, {
+                    **_parse_pass_fail(response),
+                    "files_analyzed": analysis_files,
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Audio check %s failed: %s", name, exc)
+                return name, {
+                    "result": "ERROR",
+                    "justification": str(exc),
+                    "files_analyzed": [],
+                }
+
+        worker_count = min(max(1, max_workers), len(runnable))
+        shared_pool = self.__dict__.get("_audio_executor")
+        if shared_pool is not None and getattr(shared_pool, "_shutdown", False):
+            shared_pool = None
+        if worker_count <= 1:
+            for name, analysis, analysis_files in runnable:
+                done_name, entry = _run_one(name, analysis, analysis_files)
+                per_name[done_name] = entry
+        elif shared_pool is not None:
+            futures = [
+                shared_pool.submit(_run_one, name, analysis, analysis_files)
+                for name, analysis, analysis_files in runnable
+            ]
+            for fut in as_completed(futures):
+                done_name, entry = fut.result()
+                per_name[done_name] = entry
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [
+                    pool.submit(_run_one, name, analysis, analysis_files)
+                    for name, analysis, analysis_files in runnable
+                ]
+                for fut in as_completed(futures):
+                    done_name, entry = fut.result()
+                    per_name[done_name] = entry
+
+        return {
+            str(analysis.name): per_name[str(analysis.name)]
+            for analysis in selected
+        }
 
     def measure_audio(
         self,
@@ -1442,6 +1616,7 @@ class Traces(Common):
         start_time: datetime.datetime | str | None = None,
         *,
         prefer_eval: bool = False,
+        audio_files: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Numeric voice-consistency metrics over the agent's turn audio.
 
@@ -1459,12 +1634,16 @@ class Traces(Common):
         Returns `{"call": {...}, "turns": [...]}`, or `{"error": ...}`
         when the conversation has no agent turn recordings.
         """
-        files = self.list_audio_files(
-            conversation_id,
-            start_time=start_time,
-            prefer_eval=prefer_eval,
-            infer_context=(start_time is None and not prefer_eval),
-        )
+        require_audio_metrics_deps()
+        if audio_files is not None:
+            files = list(audio_files)
+        else:
+            files = self.list_audio_files(
+                conversation_id,
+                start_time=start_time,
+                prefer_eval=prefer_eval,
+                infer_context=(start_time is None and not prefer_eval),
+            )
         agent_files = [f for f in files if "agent-turn" in os.path.basename(f)]
         if not agent_files:
             return {
@@ -1476,7 +1655,7 @@ class Traces(Common):
             }
         dest = dest_dir or os.path.join(".cxas", "audio", conversation_id)
         os.makedirs(dest, exist_ok=True)
-        gcs = GCSUtils(creds=self.creds)
+        gcs = self._get_gcs_utils()
         local_paths = []
         for uri in agent_files:
             path = os.path.join(dest, os.path.basename(uri))

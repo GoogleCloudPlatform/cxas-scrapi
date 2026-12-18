@@ -17,11 +17,13 @@
 
 import argparse
 import io
+import json
 import os
 import sys
 import time
 import typing
 import zipfile
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -849,7 +851,8 @@ def test_app_push_clean_import_reports_no_warnings(
         "projects/test-project/locations/us/apps/new-id", []
     )
 
-    app_name = cli_app.app_push(args)
+    with mock.patch("cxas_scrapi.cli.app.record_last_push"):
+        app_name = cli_app.app_push(args)
 
     assert app_name == "projects/test-project/locations/us/apps/new-id"
 
@@ -968,6 +971,7 @@ _LINT_RESOURCE_DEFAULTS = dict(
     guardrail=None,
     evaluation=None,
     evaluation_expectations=None,
+    evaluation_datasets=None,
 )
 
 
@@ -1208,6 +1212,71 @@ def test_app_lint_model_only(capsys: typing.Any, tmp_path: typing.Any) -> None:
     # Model-agnostic rules should be excluded
     assert "I008" not in rule_ids
     assert "A001" not in rule_ids
+
+
+def test_app_lint_single_evaluation_datasets_flag(
+    capsys: typing.Any, tmp_path: typing.Any
+) -> None:
+    ds_dir = tmp_path / "evaluationDatasets" / "Core_Dataset"
+    ds_dir.mkdir(parents=True)
+    (ds_dir / "Core_Dataset.json").write_text(
+        '{"displayName": "Core Dataset", "evaluations": ["Eval_One"]}',
+        encoding="utf-8",
+    )
+
+    args = _lint_args(evaluation_datasets=str(ds_dir))
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_lint(args)
+    assert excinfo.value.code == 0
+    assert "Lint PASSED" in capsys.readouterr().out
+
+    (ds_dir / "Core_Dataset.json").write_text(
+        '{"evaluations": ["Eval_One"]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as excinfo_bad:
+        cli_app.app_lint(args)
+    assert excinfo_bad.value.code == 1
+    assert "V008" in capsys.readouterr().out
+
+
+def test_app_lint_single_agent_flag_runs_a019(
+    capsys: typing.Any, tmp_path: typing.Any
+) -> None:
+    agent_dir = tmp_path / "agents" / "voice_sub"
+    agent_dir.mkdir(parents=True)
+    cfg_file = agent_dir / "voice_sub.yaml"
+    cfg_file.write_text(
+        "displayName: voice_sub\n"
+        "modelSettings:\n"
+        "  model: gemini-composite-v2\n",
+        encoding="utf-8",
+    )
+
+    # Directory path reports app-relative path and triggers A019
+    args = _lint_args(agent=str(agent_dir), json_output=True)
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_lint(args)
+    assert excinfo.value.code == 1
+    results = json.loads(capsys.readouterr().out)
+    a019_hits = [r for r in results if r["rule_id"] == "A019"]
+    assert len(a019_hits) == 1
+    assert a019_hits[0]["file"] == "agents/voice_sub/voice_sub.yaml"
+
+    # Direct config file path and cxaslint.yaml severity overrides also work
+    (tmp_path / "cxaslint.yaml").write_text(
+        "rules:\n  A019: warning\n",
+        encoding="utf-8",
+    )
+    file_args = _lint_args(agent=str(cfg_file), json_output=True)
+    with pytest.raises(SystemExit) as excinfo_file:
+        cli_app.app_lint(file_args)
+    assert excinfo_file.value.code == 0
+    file_results = json.loads(capsys.readouterr().out)
+    assert any(
+        r["rule_id"] == "A019" and r["severity"] == "warning"
+        for r in file_results
+    )
 
 
 def test_app_push_zip_timestamp_touch(
@@ -1781,6 +1850,520 @@ def test_app_lint_with_env_file_flag(
     assert any(r["rule_id"] == "A017" for r in results)
 
 
+def test_app_push_lint_aborts_on_errors_before_uploading(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    _make_lint_app(tmp_path)
+    (tmp_path / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Transfer to {@AGENT: nonexistent}.",
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        app_dir=str(tmp_path),
+        to=None,
+        env_file=None,
+        display_name="Broken App",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(args)
+
+    assert excinfo.value.code == 1
+    mock_apps_client.import_as_new_app.assert_not_called()
+    assert "Lint FAILED" in capsys.readouterr().out
+
+
+def _make_nested_lint_workspace(
+    tmp_path: typing.Any,
+    *,
+    cxaslint_body: str | None = None,
+) -> typing.Any:
+    """Create nested app workspace with optional root `cxaslint.yaml`."""
+    nested_app = tmp_path / "cxas_app" / "CymbalSupport"
+    nested_app.mkdir(parents=True)
+    _make_lint_app(nested_app)
+    if cxaslint_body is not None:
+        (tmp_path / "cxaslint.yaml").write_text(cxaslint_body, encoding="utf-8")
+    return nested_app
+
+
+def test_app_push_lint_rejects_workspace_root_without_app_manifest(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    _make_nested_lint_workspace(tmp_path)
+    (tmp_path / "gecx-config.json").write_text(
+        json.dumps({"app_dir": "cxas_app/CymbalSupport"}),
+        encoding="utf-8",
+    )
+
+    args = argparse.Namespace(
+        app_dir=str(tmp_path),
+        to=None,
+        env_file=None,
+        display_name="Workspace Root",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(args)
+
+    assert excinfo.value.code == 1
+    mock_apps_client.import_as_new_app.assert_not_called()
+    assert "No app.json or app.yaml found" in capsys.readouterr().out
+
+
+def test_app_push_lint_inherits_parent_cxaslint_and_proceeds_on_warnings(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    nested_app = _make_nested_lint_workspace(
+        tmp_path,
+        cxaslint_body=(
+            "app_dir: cxas_app/CymbalSupport\n"
+            "rules:\n"
+            "  A001: warning\n"
+            "  V002: off\n"
+        ),
+    )
+    (nested_app / "agents" / "root_agent" / "root_agent.json").write_text(
+        "{bad json", encoding="utf-8"
+    )
+
+    mock_apps_client.import_as_new_app.return_value = _mock_import_lro(
+        "projects/test-project/locations/us/apps/new-id", []
+    )
+    args = argparse.Namespace(
+        app_dir=str(nested_app),
+        to=None,
+        env_file=None,
+        display_name="Cymbal Support",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+
+    with mock.patch(
+        "cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"
+    ):
+        cli_app.app_push(args)
+
+    mock_apps_client.import_as_new_app.assert_called_once()
+    out = capsys.readouterr().out
+    assert "Lint PASSED (no errors)." in out
+
+
+def test_app_lint_nested_app_dir_inherits_parent_cxaslint_and_discovers_nested_evals(
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    nested_app = _make_nested_lint_workspace(
+        tmp_path,
+        cxaslint_body=(
+            "app_dir: cxas_app/CymbalSupport\n"
+            "rules:\n"
+            "  A001: warning\n"
+            "  V002: off\n"
+        ),
+    )
+    (nested_app / "agents" / "root_agent" / "root_agent.json").write_text(
+        "{bad json", encoding="utf-8"
+    )
+    nested_evals = nested_app / "evals"
+    nested_evals.mkdir()
+    (nested_evals / "suite.yaml").write_text(
+        "test_cases:\n"
+        "  - name: happy_path\n"
+        "    user_goal: Ask for support\n"
+        "    expectations:\n"
+        "      tool_calls:\n"
+        "        - end_session\n",
+        encoding="utf-8",
+    )
+
+    args = argparse.Namespace(app_dir=str(nested_app))
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_lint(args)
+
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "Evals:     1" in out
+    assert "Lint PASSED (no errors)." in out
+
+
+def test_app_lint_nested_app_dir_supports_symlinked_root_evals_and_single_registry(
+    tmp_path: typing.Any,
+    tmp_path_factory: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    from cxas_scrapi.utils import linter  # noqa: PLC0415
+
+    nested_app = _make_nested_lint_workspace(
+        tmp_path,
+        cxaslint_body="app_dir: cxas_app/CymbalSupport\n",
+    )
+    external_evals = tmp_path_factory.mktemp("shared_evals")
+    (external_evals / "suite.yaml").write_text(
+        "test_cases:\n"
+        "  - name: happy_path\n"
+        "    user_goal: Ask for support\n"
+        "    expectations:\n"
+        "      tool_calls:\n"
+        "        - end_session\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "evals").symlink_to(external_evals)
+
+    args = argparse.Namespace(app_dir=str(nested_app))
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        mock.patch(
+            "cxas_scrapi.utils.linter.build_registry",
+            wraps=linter.build_registry,
+        ) as mock_build_registry,
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_lint(args)
+
+    assert excinfo.value.code == 0
+    assert mock_build_registry.call_count == 1
+    out = capsys.readouterr().out
+    assert "Evals:     1" in out
+    assert "Lint PASSED (no errors)." in out
+
+
+def test_app_push_lint_forwards_env_file_flag(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    _make_lint_app(tmp_path)
+    (tmp_path / "app.json").write_text(
+        json.dumps(
+            {
+                "name": "test-app",
+                "displayName": "Test App",
+                "rootAgent": "root_agent",
+                "variableDeclarations": [
+                    {
+                        "name": "enable_authentication",
+                        "schema": {"type": "BOOLEAN", "default": "$env_var"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_env = tmp_path / "bad_env.json"
+    bad_env.write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {
+                            "name": "enable_authentication",
+                            "schema": {"default": "not-a-bool"},
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bad_args = argparse.Namespace(
+        app_dir=str(tmp_path),
+        to=None,
+        env_file=str(bad_env),
+        display_name="Env App",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(bad_args)
+
+    assert excinfo.value.code == 1
+    mock_apps_client.import_as_new_app.assert_not_called()
+    assert "A017" in capsys.readouterr().out
+
+    good_env = tmp_path / "good_env.json"
+    good_env.write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {
+                            "name": "enable_authentication",
+                            "schema": {"default": True},
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mock_apps_client.import_as_new_app.return_value = _mock_import_lro(
+        "projects/test-project/locations/us/apps/new-id", []
+    )
+    good_args = argparse.Namespace(
+        app_dir=str(tmp_path),
+        to=None,
+        env_file=str(good_env),
+        display_name="Env App",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+    with mock.patch(
+        "cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"
+    ):
+        cli_app.app_push(good_args)
+
+    mock_apps_client.import_as_new_app.assert_called_once()
+    assert "Lint PASSED (no errors)." in capsys.readouterr().out
+
+
+def test_lint_app_dir_resolves_relative_target_dir(
+    tmp_path: typing.Any,
+    monkeypatch: typing.Any,
+) -> None:
+    nested_app = _make_nested_lint_workspace(
+        tmp_path,
+        cxaslint_body="app_dir: cxas_app/CymbalSupport\n",
+    )
+    monkeypatch.chdir(nested_app)
+
+    with mock.patch(
+        "cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"
+    ):
+        report = cli_app._lint_app_dir(Path("."))
+
+    assert not report.errors
+
+
+def test_app_push_lint_discovers_gecx_config_root_evals(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    nested_app = _make_nested_lint_workspace(tmp_path)
+    (tmp_path / "gecx-config.json").write_text(
+        json.dumps({"app_dir": "cxas_app/CymbalSupport"}),
+        encoding="utf-8",
+    )
+    root_evals = tmp_path / "evals"
+    root_evals.mkdir()
+    (root_evals / "suite.yaml").write_text(
+        "test_cases:\n"
+        "  - name: happy_path\n"
+        "    user_goal: Ask for support\n"
+        "    expectations:\n"
+        "      tool_calls:\n"
+        "        - end_session\n",
+        encoding="utf-8",
+    )
+    mock_apps_client.import_as_new_app.return_value = _mock_import_lro(
+        "projects/test-project/locations/us/apps/new-id", []
+    )
+    args = argparse.Namespace(
+        app_dir=str(nested_app),
+        to=None,
+        env_file=None,
+        display_name="Cymbal Support",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+
+    with mock.patch(
+        "cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"
+    ):
+        cli_app.app_push(args)
+
+    mock_apps_client.import_as_new_app.assert_called_once()
+    out = capsys.readouterr().out
+    assert "Evals:     1" in out
+    assert "Lint PASSED (no errors)." in out
+
+
+def test_app_push_lint_ignores_ancestor_config_targeting_other_app(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    app_a = tmp_path / "cxas_app" / "AppA"
+    app_b = tmp_path / "cxas_app" / "AppB"
+    app_a.mkdir(parents=True)
+    app_b.mkdir(parents=True)
+    _make_lint_app(app_a)
+    _make_lint_app(app_b)
+
+    (tmp_path / "cxaslint.yaml").write_text(
+        "app_dir: cxas_app/AppA\nrules:\n  I008: warning\n",
+        encoding="utf-8",
+    )
+    root_evals = tmp_path / "evals"
+    root_evals.mkdir()
+    (root_evals / "a_suite.yaml").write_text(
+        "test_cases:\n  - name: a_only\n    user_goal: Test A\n",
+        encoding="utf-8",
+    )
+    app_b_evals = app_b / "evals"
+    app_b_evals.mkdir()
+    for name in ("b1", "b2"):
+        (app_b_evals / f"{name}.yaml").write_text(
+            f"test_cases:\n  - name: {name}\n    user_goal: Test B\n",
+            encoding="utf-8",
+        )
+
+    mock_apps_client.import_as_new_app.return_value = _mock_import_lro(
+        "projects/test-project/locations/us/apps/new-id", []
+    )
+    args = argparse.Namespace(
+        app_dir=str(app_b),
+        to=None,
+        env_file=None,
+        display_name="App B",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+    with mock.patch(
+        "cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"
+    ):
+        cli_app.app_push(args)
+
+    out = capsys.readouterr().out
+    assert "Evals:     2" in out
+    assert "Lint PASSED (no errors)." in out
+
+    # Ancestor rule downgrades targeting AppA must not suppress errors in AppB.
+    (app_b / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Transfer to {@AGENT: nonexistent}.", encoding="utf-8"
+    )
+    mock_apps_client.import_as_new_app.reset_mock()
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(args)
+
+    assert excinfo.value.code == 1
+    mock_apps_client.import_as_new_app.assert_not_called()
+    out = capsys.readouterr().out
+    assert "I008" in out
+    assert "Lint FAILED" in out
+
+
+def test_app_push_lint_ignores_root_app_and_multi_app_container_configs(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    # 1. Root app with app_dir: . must not apply to a child app directory.
+    root_ws = tmp_path / "root_app_ws"
+    root_ws.mkdir()
+    _make_lint_app(root_ws)
+    (root_ws / "cxaslint.yaml").write_text(
+        "rules:\n  I008: warning\n",
+        encoding="utf-8",
+    )
+    child_app = root_ws / "AppB"
+    child_app.mkdir()
+    _make_lint_app(child_app)
+    (child_app / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Transfer to {@AGENT: nonexistent}.", encoding="utf-8"
+    )
+    child_args = argparse.Namespace(
+        app_dir=str(child_app),
+        to=None,
+        env_file=None,
+        display_name="Child App",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(child_args)
+
+    assert excinfo.value.code == 1
+    mock_apps_client.import_as_new_app.assert_not_called()
+    out = capsys.readouterr().out
+    assert "I008" in out
+    assert "Lint FAILED" in out
+
+    # 2. Container app_dir (cxas_app) applies only when it holds a sole app.
+    container_ws = tmp_path / "container_ws"
+    app_a = container_ws / "cxas_app" / "AppA"
+    app_a.mkdir(parents=True)
+    _make_lint_app(app_a)
+    (container_ws / "cxaslint.yaml").write_text(
+        "app_dir: cxas_app\nrules:\n  I008: warning\n",
+        encoding="utf-8",
+    )
+    (app_a / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Transfer to {@AGENT: nonexistent}.", encoding="utf-8"
+    )
+    mock_apps_client.import_as_new_app.return_value = _mock_import_lro(
+        "projects/test-project/locations/us/apps/new-id", []
+    )
+    app_a_args = argparse.Namespace(
+        app_dir=str(app_a),
+        to=None,
+        env_file=None,
+        display_name="App A",
+        project_id="test-project",
+        location="us",
+        lint=True,
+    )
+    with mock.patch(
+        "cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"
+    ):
+        cli_app.app_push(app_a_args)
+
+    mock_apps_client.import_as_new_app.assert_called_once()
+    assert "Lint PASSED (no errors)." in capsys.readouterr().out
+
+    # Adding a sibling app turns cxas_app into a multi-app folder.
+    app_b = container_ws / "cxas_app" / "AppB"
+    app_b.mkdir(parents=True)
+    _make_lint_app(app_b)
+    mock_apps_client.import_as_new_app.reset_mock()
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(app_a_args)
+
+    assert excinfo.value.code == 1
+    mock_apps_client.import_as_new_app.assert_not_called()
+    out = capsys.readouterr().out
+    assert "I008" in out
+    assert "Lint FAILED" in out
+
+
 def test_app_push_resolves_tool_and_toolset_env_vars_without_mutating_source(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
@@ -2025,4 +2608,681 @@ def test_app_pull_preserves_tool_and_toolset_env_vars_and_syncs_env_json(
     assert (
         pulled_env["toolsets"]["Orders MCP"]["mcpToolset"]["serverAddress"]
         == exported_mcp
+    )
+
+
+def test_app_push_with_env_overlays_before_env_var_resolution(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "src" / "agent"
+    app_dir.mkdir(parents=True)
+    source_app_json = app_dir / "app.json"
+    source_app_json.write_text(
+        json.dumps(
+            {
+                "displayName": "Base Agent",
+                "rootAgent": "root",
+                "modelSettings": {"model": "gemini-2.5-flash"},
+                "variableDeclarations": [
+                    {
+                        "name": "enable_auth",
+                        "schema": {"type": "BOOLEAN", "default": "$env_var"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    # Sibling envs/dev/environment.json is auto-discovered when env_file is omitted.
+    (dev_dir / "environment.json").write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {"name": "enable_auth", "schema": {"default": True}}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {
+                    "project_id": "dev-proj",
+                    "location": "europe-west2",
+                },
+                "app_id": "dev-app-1",
+                "app_dir": "src/agent",
+                "overrides": {
+                    "app.json": {
+                        "displayName": "Dev Sandbox",
+                        "modelSettings": {"model": "gemini-2.5-pro"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+
+    mock_apps_client.import_app.return_value = _mock_import_lro(
+        "projects/dev-proj/locations/europe-west2/apps/dev-app-1", []
+    )
+
+    args = argparse.Namespace(
+        app_dir=None,
+        to=None,
+        app_name=None,
+        display_name=None,
+        env_file=None,
+        project_id=None,
+        location=None,
+        env="dev",
+        allow_protected=False,
+        dry_run=False,
+    )
+    cli_app.app_push(args)
+
+    out = capsys.readouterr().out
+    assert "Env: dev -> dev-proj/europe-west2/dev-app-1" in out
+
+    zip_bytes = mock_apps_client.import_app.call_args[1]["app_content"]
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        pushed_app = json.loads(zf.read("agent/app.json").decode("utf-8"))
+
+    assert pushed_app["displayName"] == "Dev Sandbox"
+    assert pushed_app["modelSettings"]["model"] == "gemini-2.5-pro"
+    assert pushed_app["variableDeclarations"][0]["schema"]["default"] is True
+
+    # Tracked working tree remains untouched
+    tracked = json.loads(source_app_json.read_text(encoding="utf-8"))
+    assert tracked["displayName"] == "Base Agent"
+    assert tracked["variableDeclarations"][0]["schema"]["default"] == "$env_var"
+
+
+def test_app_push_protected_env_blocked_locally_and_dry_run_allowed(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "Base", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    prod_dir = tmp_path / "envs" / "prod"
+    prod_dir.mkdir(parents=True)
+    (prod_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "protected": True,
+                "locked": True,
+                "gcp": {
+                    "project_id": "prod-proj",
+                    "location": "us",
+                },
+                "app_id": "prod-app",
+                "overrides": {"app.json": {"displayName": "Prod Agent"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+
+    # Dry-run succeeds even on protected env without calling CES
+    dry_args = argparse.Namespace(
+        app_dir=None,
+        to=None,
+        app_name=None,
+        display_name=None,
+        env_file=None,
+        project_id=None,
+        location=None,
+        env="prod",
+        allow_protected=False,
+        dry_run=True,
+    )
+    assert cli_app.app_push(dry_args) is None
+    dry_out = capsys.readouterr().out
+    assert "[DRY RUN]" in dry_out
+    assert "Locked    : true" in dry_out
+    assert "Prod Agent" in dry_out
+    mock_apps_client.import_app.assert_not_called()
+
+    # Mutating push without --allow-protected fails fast
+    push_args = argparse.Namespace(
+        app_dir=None,
+        to=None,
+        app_name=None,
+        display_name=None,
+        env_file=None,
+        project_id=None,
+        location=None,
+        env="prod",
+        allow_protected=False,
+        dry_run=False,
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_args)
+    assert excinfo.value.code == 1
+    assert "protected env" in capsys.readouterr().err
+    mock_apps_client.import_app.assert_not_called()
+
+
+def test_app_push_fails_on_explicit_to_with_cxas_env(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"gcp": {"project_id": "p", "location": "us"}, "app_id": "a"}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CXAS_ENV", "dev")
+
+    args = argparse.Namespace(
+        app_dir=None,
+        to="projects/other/locations/us/apps/other-app",
+        app_name=None,
+        display_name=None,
+        env_file=None,
+        project_id=None,
+        location=None,
+        env=None,
+        allow_protected=False,
+        dry_run=False,
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(args)
+    assert excinfo.value.code == 1
+    assert "CXAS_ENV" in capsys.readouterr().err
+    mock_apps_client.import_app.assert_not_called()
+
+
+def test_app_pull_with_env_preserves_overridden_keys(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "my_app"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Tracked Base",
+                "modelSettings": {
+                    "model": "gemini-2.5-flash",
+                    "temperature": 0.2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {
+                    "project_id": "dev-proj",
+                    "location": "us",
+                },
+                "app_id": "dev-app",
+                "overrides": {
+                    "app.json": {
+                        "displayName": "Sandbox Name",
+                        "modelSettings": {"model": "gemini-2.5-pro"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+
+    # Create zip archive mimicking CES export with sandbox values + temperature edit
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "my_app/app.json",
+            json.dumps(
+                {
+                    "displayName": "Sandbox Name",
+                    "modelSettings": {
+                        "model": "gemini-2.5-pro",
+                        "temperature": 0.7,
+                    },
+                }
+            ),
+        )
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+
+    args = argparse.Namespace(
+        app=None,
+        target_dir=str(tmp_path),
+        overwrite=False,
+        version_id=None,
+        app_dir_name=None,
+        project_id=None,
+        location=None,
+        env="dev",
+        accept_env_overrides=False,
+    )
+    cli_app.app_pull(args)
+
+    pulled = json.loads((app_dir / "app.json").read_text(encoding="utf-8"))
+    assert pulled["displayName"] == "Tracked Base"
+    assert pulled["modelSettings"]["model"] == "gemini-2.5-flash"
+    assert pulled["modelSettings"]["temperature"] == 0.7
+    assert "Preserved tracked base value(s)" in capsys.readouterr().err
+
+    # With --accept-env-overrides, remote values overwrite local base
+    args.accept_env_overrides = True
+    cli_app.app_pull(args)
+    pulled_accepted = json.loads(
+        (app_dir / "app.json").read_text(encoding="utf-8")
+    )
+    assert pulled_accepted["displayName"] == "Sandbox Name"
+    assert pulled_accepted["modelSettings"]["model"] == "gemini-2.5-pro"
+
+
+def test_app_pull_with_env_defaults_to_env_app_dir(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    """`cxas pull --env dev` (no extract dir flag) lands in the env app_dir.
+
+    Regression: pull defaulted to ``.`` and extracted the export into
+    ``./<remote display name>/`` so the tracked app_dir was never seen and
+    overridden base values were not preserved.
+    """
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "src" / "agent"
+    app_dir.mkdir(parents=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Tracked Base", "description": "base"}),
+        encoding="utf-8",
+    )
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {
+                    "project_id": "dev-proj",
+                    "location": "us",
+                },
+                "app_id": "dev-app",
+                "app_dir": "src/agent",
+                "overrides": {"app.json": {"displayName": "Dev Name"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+
+    # The CES export's top-level folder is the remote display name, which
+    # differs from the local app_dir name.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "Dev Name/app.json",
+            json.dumps({"displayName": "Dev Name", "description": "console"}),
+        )
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+
+    args = main_cli_parser().parse_args(["pull", "--env", "dev"])
+    cli_app.app_pull(args)
+
+    pulled = json.loads((app_dir / "app.json").read_text(encoding="utf-8"))
+    assert pulled["displayName"] == "Tracked Base"
+    assert pulled["description"] == "console"
+    assert not (tmp_path / "Dev Name").exists()
+    assert "Preserved tracked base value(s)" in capsys.readouterr().err
+
+
+def test_app_pull_without_env_defaults_to_cwd(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without an env, pull still extracts into the current directory."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("My App/app.json", "{}")
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+
+    args = main_cli_parser().parse_args(
+        ["pull", "projects/p/locations/us/apps/a"]
+    )
+    cli_app.app_pull(args)
+
+    assert (tmp_path / "My App" / "app.json").is_file()
+
+
+def main_cli_parser() -> typing.Any:
+    from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
+
+    return get_parser()
+
+
+def test_cxas_env_conflict_blocks_push_pull_delete_explicit_selectors(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: typing.Any,
+) -> None:
+    """CXAS_ENV conflicts with explicit app selectors on push/pull/delete."""
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    dev_dir = tmp_path / "envs" / "dev"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"gcp": {"project_id": "p", "location": "us"}, "app_id": "a"}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CXAS_ENV", "dev")
+
+    # 1. push with --app-name
+    push_app_name_args = main_cli_parser().parse_args(
+        ["push", "--app-name", "projects/other/locations/us/apps/other"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_app_name_args)
+    assert excinfo.value.code == 1
+    assert "--app-name" in capsys.readouterr().err
+
+    # 2. push with --display-name
+    push_display_args = main_cli_parser().parse_args(
+        ["push", "--display-name", "Other Display"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_display_args)
+    assert excinfo.value.code == 1
+    assert "--display-name" in capsys.readouterr().err
+
+    # 2b. push with --project-id and --location
+    push_proj_args = main_cli_parser().parse_args(
+        ["push", "--project-id", "prod-proj"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_proj_args)
+    assert excinfo.value.code == 1
+    assert "--project-id" in capsys.readouterr().err
+
+    push_loc_args = main_cli_parser().parse_args(
+        ["push", "--location", "europe-west2"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_loc_args)
+    assert excinfo.value.code == 1
+    assert "--location" in capsys.readouterr().err
+
+    # 2c. push with --to only mentions --to once
+    push_to_args = main_cli_parser().parse_args(
+        ["push", "--to", "some-other-app"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_push(push_to_args)
+    assert excinfo.value.code == 1
+    push_to_err = capsys.readouterr().err
+    assert push_to_err.count("--to 'some-other-app'") == 1
+
+    # 3. pull with positional app or --project-id
+    pull_args = main_cli_parser().parse_args(
+        ["pull", "projects/other/locations/us/apps/other"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_pull(pull_args)
+    assert excinfo.value.code == 1
+    assert "CXAS_ENV" in capsys.readouterr().err
+
+    pull_proj_args = main_cli_parser().parse_args(
+        ["pull", "--project-id", "prod-proj"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_pull(pull_proj_args)
+    assert excinfo.value.code == 1
+    assert "--project-id" in capsys.readouterr().err
+
+    # 4. delete with --app-name, --display-name, and --project-id
+    delete_app_args = main_cli_parser().parse_args(
+        ["delete", "--app-name", "projects/other/locations/us/apps/other"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_delete(delete_app_args)
+    assert excinfo.value.code == 1
+    assert "--app-name" in capsys.readouterr().err
+
+    delete_display_args = main_cli_parser().parse_args(
+        ["delete", "--display-name", "Other App"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_delete(delete_display_args)
+    assert excinfo.value.code == 1
+    assert "--display-name" in capsys.readouterr().err
+
+    delete_proj_args = main_cli_parser().parse_args(
+        ["delete", "--project-id", "prod-proj"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_app.app_delete(delete_proj_args)
+    assert excinfo.value.code == 1
+    assert "--project-id" in capsys.readouterr().err
+
+    mock_apps_client.import_app.assert_not_called()
+    mock_apps_client.export_app.assert_not_called()
+    mock_apps_client.delete_app.assert_not_called()
+
+
+def test_partial_env_inherits_gecx_config_for_push_pull_delete(
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial env (app_id only) inherits project_id/location from gecx-config.json."""
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Base", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "gecx-config.json").write_text(
+        json.dumps(
+            {
+                "gcp_project_id": "cfg-proj",
+                "location": "europe-west2",
+                "app_dir": "agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial_dir = tmp_path / "envs" / "partial"
+    partial_dir.mkdir(parents=True)
+    # Only app_id is declared in the env; project_id/location/app_dir come
+    # from gecx-config.json.
+    (partial_dir / "config.yaml").write_text(
+        yaml.safe_dump({"app_id": "partial-app"}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+
+    expected_app = "projects/cfg-proj/locations/europe-west2/apps/partial-app"
+
+    # Push updates existing app (does NOT call import_as_new_app)
+    mock_apps_client.import_app.return_value = _mock_import_lro(
+        expected_app, []
+    )
+    push_args = main_cli_parser().parse_args(["push", "--env", "partial"])
+    cli_app.app_push(push_args)
+    mock_apps_client.import_app.assert_called_once()
+    assert mock_apps_client.import_app.call_args[1]["app_name"] == expected_app
+    mock_apps_client.import_as_new_app.assert_not_called()
+
+    # Pull resolves expected_app and extracts into gecx-config app_dir
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Remote/app.json", json.dumps({"displayName": "Remote"}))
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+    pull_args = main_cli_parser().parse_args(["pull", "--env", "partial"])
+    cli_app.app_pull(pull_args)
+    mock_apps_client.export_app.assert_called_once_with(
+        app_name=expected_app, app_version=None
+    )
+
+    # Delete resolves expected_app
+    delete_args = main_cli_parser().parse_args(["delete", "--env", "partial"])
+    cli_app.app_delete(delete_args)
+    mock_apps_client.delete_app.assert_called_once_with(
+        app_name=expected_app, force=False
+    )
+
+
+@pytest.mark.parametrize(
+    "base_deployed_app_id",
+    [
+        "prod-app-123",
+        "projects/prod-proj/locations/us/apps/prod-app-123",
+    ],
+)
+def test_display_name_only_env_never_mutates_gecx_config_app(
+    base_deployed_app_id: str,
+    mock_apps_client: typing.Any,
+    tmp_path: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """display_name-only env ignores gecx-config deployed_app_id on push/pull/delete."""
+    import json  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    (tmp_path / ".git").mkdir()
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Base", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "gecx-config.json").write_text(
+        json.dumps(
+            {
+                "gcp_project_id": "prod-proj",
+                "location": "us",
+                "deployed_app_id": base_deployed_app_id,
+                "app_dir": "agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_dir = tmp_path / "envs" / ".local"
+    local_dir.mkdir(parents=True)
+    (local_dir / "alice.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "gcp": {"project_id": "dev-proj", "location": "us"},
+                "display_name": "DA - Alice v2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+
+    alice_app = mock.MagicMock()
+    alice_app.name = "projects/dev-proj/locations/us/apps/alice-resolved"
+    alice_app.display_name = "DA - Alice v2"
+    mock_apps_client.get_app_by_display_name.return_value = alice_app
+    mock_apps_client.import_app.return_value = _mock_import_lro(
+        alice_app.name, []
+    )
+
+    # 1. Push resolves "DA - Alice v2" by display name, never prod-app-123
+    push_args = main_cli_parser().parse_args(["push", "--env", "alice"])
+    cli_app.app_push(push_args)
+    mock_apps_client.get_app_by_display_name.assert_called_with("DA - Alice v2")
+    assert (
+        mock_apps_client.import_app.call_args[1]["app_name"] == alice_app.name
+    )
+
+    # 2. Pull resolves "DA - Alice v2" by display name, never prod-app-123
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Remote/app.json", json.dumps({"displayName": "Remote"}))
+    export_resp = mock.MagicMock()
+    export_resp.app_content = buf.getvalue()
+    mock_apps_client.export_app.return_value.result.return_value = export_resp
+    pull_args = main_cli_parser().parse_args(["pull", "--env", "alice"])
+    cli_app.app_pull(pull_args)
+    mock_apps_client.export_app.assert_called_once_with(
+        app_name=alice_app.name, app_version=None
+    )
+
+    # 3. Delete resolves "DA - Alice v2" by display name, never prod-app-123
+    delete_args = main_cli_parser().parse_args(["delete", "--env", "alice"])
+    cli_app.app_delete(delete_args)
+    mock_apps_client.delete_app.assert_called_once_with(
+        app_name=alice_app.name, force=False
     )

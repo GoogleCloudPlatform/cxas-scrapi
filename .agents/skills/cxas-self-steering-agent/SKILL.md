@@ -66,7 +66,10 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
    validate argument formats (digit count, date format) in tool code.
 1. **One root agent, no sub-agents.** A sub-agent handoff reaches the model as
    `transfer_to_agent(agent_name: "...")` plus history lines like `[Other Agent] said: ...`, so the model announces "transfers" the customer never
-   asked about. Keep one agent and swap task instructions inside it.
+   asked about. Keep one agent and swap task instructions inside it (if a
+   guardrail uses `transferAgent`, list only that escalation handler agent in
+   `childAgents` with no domain tool names in its description, while the
+   callback hides `transfer_to_agent`).
 1. **Progressive disclosure.** `instruction.txt` is a series of flat top-level
    blocks, static ones first: `<role>`, `<constraints>`,
    `<anytime_actions>` and `<playbook_list>`. Then come the blocks that depend
@@ -475,7 +478,10 @@ instruction, the visible tool declarations, and `llm_request.contents`.
 
 ## Checklist
 
-- [ ] The root agent has no child agents and no `afterModelCallbacks`.
+- [ ] The root agent has no conversational child agents (only guardrail
+  `transferAgent` handler agents may appear in `childAgents`, with no domain
+  tool names in their descriptions, while the callback hides
+  `transfer_to_agent`) and no `afterModelCallbacks`.
 - [ ] For a new agent, none of the sample's order or return tools or variables
   are left, and `GREETING`, the agent `description` and `<role>` describe it.
 - [ ] `VALID_PLAYBOOKS` and `PLAYBOOK_TASKS` match the instruction exactly,

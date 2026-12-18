@@ -30,9 +30,18 @@ def tr() -> typing.Any:
     # `triage-results.py` imports `from config import load_app_name`. Stub config
     # so module import doesn't require a configured project.
     fake = types.ModuleType("config")
-    fake.load_app_name = lambda: "apps/dummy"
-    fake.load_config = lambda: {}
+    fake.load_app_name = lambda env=None: "apps/dummy"
+    fake.load_config = lambda env=None: {}
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
+    fake.add_env_arg = lambda parser, **kwargs: parser.add_argument(
+        "--env", default=None
+    )
+    fake.clean_env_arg = lambda args: (
+        v.strip()
+        if isinstance((v := getattr(args, "env", None)), str) and v.strip()
+        else None
+    )
+    fake.format_app_name = lambda cfg: cfg.get("deployed_app_id", "apps/dummy")
     sys.modules["config"] = fake
 
     if _SCRIPTS_DIR not in sys.path:
@@ -493,9 +502,18 @@ def gir(tr: typing.Any) -> typing.Any:
     """Load generate-iteration-report.py with config stubbed out."""
     import types
     fake = types.ModuleType("config")
-    fake.load_config = lambda: {}
-    fake.load_app_name = lambda: "apps/dummy"
+    fake.load_config = lambda env=None: {}
+    fake.load_app_name = lambda env=None: "apps/dummy"
     fake.get_project_path = lambda *a: "/tmp/fakeproj/" + "/".join(a)
+    fake.add_env_arg = lambda parser, **kwargs: parser.add_argument(
+        "--env", default=None
+    )
+    fake.clean_env_arg = lambda args: (
+        v.strip()
+        if isinstance((v := getattr(args, "env", None)), str) and v.strip()
+        else None
+    )
+    fake.format_app_name = lambda cfg: cfg.get("deployed_app_id", "apps/dummy")
     sys.modules["config"] = fake
 
     if _SCRIPTS_DIR not in sys.path:

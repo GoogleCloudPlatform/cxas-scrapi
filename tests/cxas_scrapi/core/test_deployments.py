@@ -653,3 +653,252 @@ def test_qa_004_create_deployment_empty_traffic_split_raises_value_error(
         deps.create_deployment(
             "dep_id", "my_dep", app_version="v1", traffic_split={}
         )
+
+
+def test_normalize_google_telephony_config_valid() -> None:
+    assert Deployments._normalize_google_telephony_config() is None
+
+    assert Deployments._normalize_google_telephony_config(
+        phone_number_type="pstn",
+        country_code=1,
+        telephony_region=" us-central1 ",
+    ) == {
+        "phone_number_type": "PSTN",
+        "country_code": 1,
+        "region": "us-central1",
+    }
+
+    assert Deployments._normalize_google_telephony_config(
+        phone_number_type=Deployments.PhoneNumberType.VIRTUAL,
+    ) == {"phone_number_type": "VIRTUAL"}
+
+    assert Deployments._normalize_google_telephony_config(
+        google_telephony_config={
+            "phoneNumberType": "PSTN",
+            "countryCode": 44,
+            "region": "europe-west1",
+        }
+    ) == {
+        "phone_number_type": "PSTN",
+        "country_code": 44,
+        "region": "europe-west1",
+    }
+
+    assert Deployments._normalize_google_telephony_config(
+        google_telephony_config={
+            "phone_number_type": "VIRTUAL",
+            "country_code": 0,
+            "region": "   ",
+        }
+    ) == {
+        "phone_number_type": "VIRTUAL",
+        "country_code": 0,
+    }
+
+
+def test_normalize_google_telephony_config_errors() -> None:
+    with pytest.raises(ValueError, match="not both"):
+        Deployments._normalize_google_telephony_config(
+            google_telephony_config={"phone_number_type": "PSTN"},
+            phone_number_type="PSTN",
+        )
+
+    with pytest.raises(ValueError, match=r"phone_number_type .* is required"):
+        Deployments._normalize_google_telephony_config(country_code=1)
+
+    with pytest.raises(ValueError, match="Invalid phone_number_type"):
+        Deployments._normalize_google_telephony_config(
+            phone_number_type="MOBILE"
+        )
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        Deployments._normalize_google_telephony_config(
+            phone_number_type="PSTN", country_code=-1
+        )
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        Deployments._normalize_google_telephony_config(
+            phone_number_type="PSTN", country_code=True
+        )
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_create_deployment_telephony_requires_gtp_channel(
+    mock_client_cls: typing.Any,
+) -> None:
+    deps = Deployments("projects/p/locations/l/apps/A")
+    with pytest.raises(
+        ValueError,
+        match="only supported when channel_type is GOOGLE_TELEPHONY_PLATFORM",
+    ):
+        deps.create_deployment(
+            "dep_id",
+            "my_dep",
+            "v1",
+            channel_type="API",
+            phone_number_type="PSTN",
+        )
+
+
+@patch("cxas_scrapi.core.deployments.AuthorizedSession")
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_create_deployment_telephony_rest_fallback(
+    mock_client_cls: typing.Any,
+    mock_session_cls: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(
+        types.ChannelProfile, "GoogleTelephonyConfig", raising=False
+    )
+    mock_client = mock_client_cls.return_value
+    mock_session = mock_session_cls.return_value
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "name": "projects/p/locations/us-central1/apps/A/deployments/dep_gtp",
+        "displayName": "GTP Dep",
+        "appVersion": "projects/p/locations/us-central1/apps/A/versions/v1",
+        "channelProfile": {
+            "channelType": "GOOGLE_TELEPHONY_PLATFORM",
+            "googleTelephonyConfig": {
+                "phoneNumberType": "PSTN",
+                "countryCode": 1,
+                "region": "us-central1",
+                "phoneNumber": {
+                    "name": "projects/p/locations/us-central1/phoneNumbers/pn1",
+                    "phoneNumber": "+15551234567",
+                    "conversationProfile": (
+                        "projects/p/locations/us-central1/"
+                        "conversationProfiles/cp1"
+                    ),
+                },
+            },
+        },
+    }
+    mock_session.post.return_value = mock_resp
+
+    deps = Deployments("projects/p/locations/us-central1/apps/A")
+    result = deps.create_deployment(
+        "dep_gtp",
+        "GTP Dep",
+        "v1",
+        channel_type=Deployments.ChannelType.GOOGLE_TELEPHONY_PLATFORM,
+        phone_number_type="PSTN",
+        country_code=1,
+        telephony_region="us-central1",
+    )
+
+    mock_client.create_deployment.assert_not_called()
+    mock_session.post.assert_called_once()
+    call_args, call_kwargs = mock_session.post.call_args
+    assert call_args[0].endswith(
+        "/v1beta/projects/p/locations/us-central1/apps/A/deployments"
+    )
+    assert call_kwargs["params"] == {"deploymentId": "dep_gtp"}
+    assert call_kwargs["headers"]["X-Goog-User-Project"] == "p"
+    sent_gtc = call_kwargs["json"]["channelProfile"]["googleTelephonyConfig"]
+    assert sent_gtc == {
+        "phoneNumberType": "PSTN",
+        "countryCode": 1,
+        "region": "us-central1",
+    }
+    assert result.name == (
+        "projects/p/locations/us-central1/apps/A/deployments/dep_gtp"
+    )
+    assert Deployments.extract_phone_number(result) == {
+        "name": "projects/p/locations/us-central1/phoneNumbers/pn1",
+        "phone_number": "+15551234567",
+        "conversation_profile": (
+            "projects/p/locations/us-central1/conversationProfiles/cp1"
+        ),
+    }
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_create_deployment_telephony_typed_proto_path(
+    mock_client_cls: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakePhoneNumberType:
+        PSTN = 1
+        VIRTUAL = 2
+
+    class _FakeGoogleTelephonyConfig:
+        PhoneNumberType = _FakePhoneNumberType
+
+        def __init__(self, **kwargs: typing.Any) -> None:
+            self.kwargs = kwargs
+
+    mock_cp = MagicMock()
+    monkeypatch.setattr(
+        types.ChannelProfile,
+        "GoogleTelephonyConfig",
+        _FakeGoogleTelephonyConfig,
+        raising=False,
+    )
+    mock_client = mock_client_cls.return_value
+    mock_client.create_deployment.return_value = MagicMock()
+
+    with (
+        patch.object(types, "ChannelProfile", return_value=mock_cp),
+        patch.object(types, "Deployment", return_value=MagicMock()),
+        patch.object(
+            types, "CreateDeploymentRequest", return_value=MagicMock()
+        ),
+    ):
+        monkeypatch.setattr(
+            types.ChannelProfile,
+            "GoogleTelephonyConfig",
+            _FakeGoogleTelephonyConfig,
+            raising=False,
+        )
+        deps = Deployments("projects/p/locations/l/apps/A")
+        deps.create_deployment(
+            "dep_gtp",
+            "GTP Dep",
+            "v1",
+            channel_type="GOOGLE_TELEPHONY_PLATFORM",
+            phone_number_type="VIRTUAL",
+            telephony_region="europe-west1",
+        )
+
+    mock_client.create_deployment.assert_called_once()
+    assert isinstance(
+        mock_cp.google_telephony_config, _FakeGoogleTelephonyConfig
+    )
+    assert mock_cp.google_telephony_config.kwargs == {
+        "phone_number_type": 2,
+        "region": "europe-west1",
+    }
+
+
+def test_extract_phone_number_native_proto() -> None:
+    pn = MagicMock(
+        name="projects/p/locations/l/phoneNumbers/pn1",
+        phone_number="+15550001111",
+        conversation_profile="projects/p/locations/l/conversationProfiles/cp1",
+    )
+    pn.name = "projects/p/locations/l/phoneNumbers/pn1"
+    dep = MagicMock()
+    dep.channel_profile.google_telephony_config.phone_number = pn
+    assert Deployments.extract_phone_number(dep) == {
+        "name": "projects/p/locations/l/phoneNumbers/pn1",
+        "phone_number": "+15550001111",
+        "conversation_profile": (
+            "projects/p/locations/l/conversationProfiles/cp1"
+        ),
+    }
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_update_deployment_rejects_immutable_telephony_fields(
+    mock_client_cls: typing.Any,
+) -> None:
+    deps = Deployments("projects/p/locations/l/apps/A")
+    for field, val in (
+        ("google_telephony_config", {"phone_number_type": "PSTN"}),
+        ("phone_number_type", "PSTN"),
+        ("country_code", 1),
+        ("telephony_region", "us-central1"),
+    ):
+        with pytest.raises(ValueError, match="immutable"):
+            deps.update_deployment("dep_id", **{field: val})

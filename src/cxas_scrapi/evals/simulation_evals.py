@@ -24,11 +24,12 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import typing
 import uuid
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -44,7 +45,11 @@ from cxas_scrapi.core.conversation_history import ConversationHistory
 from cxas_scrapi.core.response_parser import ParsedSessionResponse
 from cxas_scrapi.core.sessions import BidiSessionError, Sessions
 from cxas_scrapi.core.tools import Tools
-from cxas_scrapi.core.traces import Traces, _parse_pass_fail
+from cxas_scrapi.core.traces import (
+    Traces,
+    _parse_pass_fail,
+    resolve_audio_analyses,
+)
 from cxas_scrapi.evals.naturalness import (
     NaturalnessConfig,
     NaturalnessResult,
@@ -53,6 +58,12 @@ from cxas_scrapi.evals.naturalness import (
     parse_naturalness_config,
 )
 from cxas_scrapi.prompts import llm_user_prompts
+from cxas_scrapi.redaction.live import (
+    LiveRedactionCheck,
+    LiveSessionCapture,
+    response_to_turn_messages,
+)
+from cxas_scrapi.redaction.policy import RedactionExpectations
 from cxas_scrapi.utils.eval_utils import (
     Conversation as GoldenConversation,
 )
@@ -69,14 +80,36 @@ from cxas_scrapi.utils.eval_utils import (
 from cxas_scrapi.utils.gemini import GeminiGenerate
 from cxas_scrapi.utils.rate_limiter import RateLimiter
 from cxas_scrapi.utils.tracing import trace_report
-from cxas_scrapi.utils.tracing.audio_analysis import ANALYSIS_REGISTRY
+from cxas_scrapi.utils.tracing.audio_analysis import (
+    AudioAnalysis,
+    is_empty_local_wav,
+    is_empty_wav_bytes,
+)
 from cxas_scrapi.utils.tracing.audio_drift import flag_drift
 from cxas_scrapi.utils.tracing.audio_metrics import (
     measure_call,
     try_render_join_steps,
 )
+from cxas_scrapi.utils.tracing.trace_config import TraceConfig
 
 logger = logging.getLogger(__name__)
+_LAZY_INIT_LOCK = threading.Lock()
+
+
+def _traces_needs_remote_audio_buckets(traces: Any) -> bool:
+    trace_cfg = getattr(traces, "trace_config", None)
+    audio_cfg = getattr(trace_cfg, "audio", None)
+    if getattr(audio_cfg, "bucket_override", None):
+        return False
+    app_cfg = getattr(traces, "app_config", None)
+    return not (
+        app_cfg is not None
+        and callable(getattr(app_cfg, "audio_bucket", None))
+        and callable(getattr(app_cfg, "evaluation_audio_bucket", None))
+        and app_cfg.audio_bucket()
+        and app_cfg.evaluation_audio_bucket()
+    )
+
 
 _FIRST_UTTERANCE = "event: welcome"
 _MAX_TURNS = 30
@@ -86,6 +119,90 @@ _DEFAULT_GEMINI_MODEL = _DEFAULT_SIM_USER_MODEL
 # How often to re-check whether a finished conversation has been published,
 # which is what the naturalness metric reads perceived latency from.
 _LATENCY_POLL_INTERVAL_S = 5.0
+
+
+def _normalize_optional_path(
+    value: str | os.PathLike[str] | None, *, name: str
+) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, os.PathLike)):
+        normalized = os.fspath(value)
+        if isinstance(normalized, str):
+            return normalized.strip() or None
+    raise TypeError(
+        f"{name} must be a str, PathLike[str], or None, not "
+        f"{type(value).__name__}."
+    )
+
+
+def _normalize_audio_analysis_metrics(
+    value: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(
+        value, Sequence
+    ):
+        raise TypeError(
+            "audio_analysis_metrics must be a sequence of metric names "
+            f"or None, not {type(value).__name__}."
+        )
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise TypeError(
+                "audio_analysis_metrics items must be str, not "
+                f"{type(item).__name__}."
+            )
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return tuple(normalized) or None
+
+
+def _load_local_audio_parts(
+    eval_conv: "LLMUserConversation",
+) -> tuple[list[genai.types.Part], list[str]]:
+    local_paths_dict = getattr(eval_conv, "agent_audio_paths", None)
+    if not isinstance(local_paths_dict, Mapping) or not local_paths_dict:
+        return [], []
+
+    audio_parts: list[genai.types.Part] = []
+    analyzed_basenames: list[str] = []
+    for turn_idx in sorted(local_paths_dict.keys()):
+        wav_path = local_paths_dict[turn_idx]
+        if not isinstance(wav_path, str) or not wav_path:
+            continue
+        try:
+            with open(wav_path, "rb") as wf:
+                audio_bytes = wf.read()
+        except OSError as read_exc:
+            logger.warning(
+                "Failed to read local WAV %s: %s", wav_path, read_exc
+            )
+            continue
+        if is_empty_wav_bytes(audio_bytes):
+            logger.debug("Skipping empty local WAV %s.", wav_path)
+            continue
+        audio_parts.append(
+            genai.types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
+        )
+        analyzed_basenames.append(os.path.basename(wav_path))
+    return audio_parts, analyzed_basenames
+
+
+def _normalize_modality(modality: Any, default: str | None = "text") -> str:
+    """Normalizes string or Enum modality values to lowercase strings."""
+    raw = modality.value if isinstance(modality, enum.Enum) else modality
+    if raw is None:
+        return "" if default is None else default
+    normalized = str(raw).strip().lower()
+    if not normalized and default is not None:
+        return default
+    return normalized
 
 
 class Step(pydantic.BaseModel):
@@ -98,6 +215,11 @@ class Step(pydantic.BaseModel):
     static_utterance: str = ""
     # Variable injects are only supported for the first step
     inject_variables: dict[str, Any] = {}
+
+    @pydantic.field_validator("inject_variables", mode="before")
+    @classmethod
+    def _coerce_none_inject_variables(cls, value: Any) -> Any:
+        return {} if value is None else value
 
     def model_dump(self, **kwargs: typing.Any) -> typing.Any:
         kwargs.setdefault("exclude_defaults", True)
@@ -251,13 +373,7 @@ class LLMUserConversation(Conversation):
         for step in test_case["steps"]:
             self.steps_progress.append(
                 StepProgress(
-                    step=Step(
-                        **{
-                            k: v
-                            for k, v in step.items()
-                            if k != "inject_variables"
-                        }
-                    ),
+                    step=Step(**step),
                     status=StepStatus.NOT_STARTED,
                     justification="",
                 )
@@ -283,6 +399,7 @@ class LLMUserConversation(Conversation):
         self.expectation_results: list[ExpectationResult] = []
         # Populated only when the optional Naturalness Metric is configured.
         self.naturalness_result: NaturalnessResult | None = None
+        self.session_ended: bool = False
 
     def _check_conversation_status(self) -> bool:
         """Checks if the conversation should continue."""
@@ -338,7 +455,7 @@ class LLMUserConversation(Conversation):
         if not self.steps_progress:
             return False
         first = self.steps_progress[0].step.static_utterance or ""
-        return first.strip().startswith("event:")
+        return _extract_directive(first, "event") is not None
 
     def _next_user_utterance(self) -> tuple[str, dict[str, Any]]:
         """Generates the next user utterance and variables to inject based
@@ -373,11 +490,15 @@ class LLMUserConversation(Conversation):
                 )
 
                 utterance = active_step_prog.step.static_utterance
-                if utterance.strip().startswith(("event:", "dtmf:")):
+                if (
+                    _extract_directive(utterance, "event") is not None
+                    or _extract_directive(utterance, "dtmf") is not None
+                ):
                     utterance = utterance.strip()
                 session_params = self.test_case.get("session_parameters", {})
-                inject_vars = self.test_case["steps"][active_idx].get(
-                    "inject_variables", {}
+                inject_vars = (
+                    self.test_case["steps"][active_idx].get("inject_variables")
+                    or {}
                 )
                 merged_vars = {**session_params, **inject_vars}
                 return utterance, merged_vars
@@ -426,7 +547,7 @@ class LLMUserConversation(Conversation):
                                 "static_utterance"
                             ]
                         if (
-                            "inject_variables" in orig
+                            orig.get("inject_variables")
                             and not prog.step.inject_variables
                         ):
                             prog.step.inject_variables = orig[
@@ -571,39 +692,157 @@ def cleanup_session_dir(func: typing.Any) -> typing.Any:
     return wrapper
 
 
-def _voice_locale(voice_name: str) -> str:
-    """Extracts the BCP-47 locale prefix from a TTS voice name."""
+_DEFAULT_LOCALE = "en-US"
+_SPANISH_LOCALE = "es-US"
+_REGIONAL_BCP47_LOCALE_RE = re.compile(
+    r"\A([A-Za-z]{2,3})(?:-[A-Za-z]{4})?-([A-Za-z]{2}|[0-9]{3})\Z"
+)
+_BARE_LANG_RE = re.compile(r"\A[a-z]{2,3}\Z")
+
+
+def _normalize_bcp47_locale(raw: Any) -> str | None:
+    """Canonicalizes a regional BCP-47 tag to `<lang>-<REGION>`, else None."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    match = _REGIONAL_BCP47_LOCALE_RE.fullmatch(cleaned)
+    if not match:
+        return None
+    return f"{match.group(1).lower()}-{match.group(2).upper()}"
+
+
+def _parse_voice_spec(voice_spec: str) -> tuple[str, str]:
+    """Splits optional `<locale>:<voice_name>` into `(locale, voice_name)`."""
+    if ":" in voice_spec:
+        locale_part, voice_part = voice_spec.split(":", 1)
+        return locale_part.strip(), voice_part.strip()
+    return "", voice_spec.strip()
+
+
+def _is_gemini_voice(voice_name: str) -> bool:
+    """Returns True for bare multilingual Gemini voice names (e.g. 'Aoede')."""
+    cleaned = voice_name.strip()
+    return bool(cleaned) and "-" not in cleaned
+
+
+def _voice_locale(voice_spec: str) -> str:
+    """Extracts the BCP-47 locale prefix from a TTS voice specification."""
+    explicit_locale, voice_name = _parse_voice_spec(voice_spec)
+    if not voice_name:
+        return ""
+    if explicit_locale:
+        return _normalize_bcp47_locale(explicit_locale) or explicit_locale
+    if _is_gemini_voice(voice_name):
+        return ""
     parts = voice_name.split("-")
+    if len(parts) >= 3:
+        normalized = _normalize_bcp47_locale("-".join(parts[:3]))
+        if normalized:
+            return normalized
     if len(parts) >= 2:
-        return f"{parts[0]}-{parts[1]}"
-    return "en-US"
+        normalized = _normalize_bcp47_locale("-".join(parts[:2]))
+        if normalized:
+            return normalized
+    return ""
 
 
-def _scenario_locale(session_parameters: Mapping[str, Any] | None) -> str:
-    """Determines the target locale from scenario session_parameters."""
-    if not session_parameters:
-        return "en-US"
-    explicit_locale = str(session_parameters.get("locale") or "").strip()
-    if explicit_locale and "-" in explicit_locale:
-        return explicit_locale
-    user_lang = str(session_parameters.get("user_lang") or "").strip().upper()
-    if user_lang in {"S", "ES"} or user_lang.startswith("ES"):
-        return "es-US"
-    return "en-US"
+def _voice_language_prefix(voice_spec: str) -> str:
+    """Returns the primary language subtag of a TTS voice, e.g. 'fr'."""
+    loc = _voice_locale(voice_spec)
+    return loc.split("-", 1)[0].lower() if loc else ""
 
 
-def _is_event_step(step: Any) -> bool:
-    utterance = (
-        step.get("static_utterance") if isinstance(step, Mapping) else None
+def _scenario_locale(
+    session_parameters: Mapping[str, Any] | None,
+    test_case: Mapping[str, Any] | None = None,
+) -> str:
+    """Determines the target BCP-47 locale from scenario params or test case."""
+    params = (
+        session_parameters if isinstance(session_parameters, Mapping) else {}
     )
-    return isinstance(utterance, str) and utterance.strip().startswith("event:")
+    candidates = (
+        params.get("locale"),
+        params.get("language_code"),
+        test_case.get("language_code")
+        if isinstance(test_case, Mapping)
+        else None,
+        params.get("language"),
+    )
+    for raw in candidates:
+        normalized = _normalize_bcp47_locale(raw)
+        if normalized:
+            return normalized
+    user_lang = str(params.get("user_lang") or "").strip().upper()
+    if user_lang in {"S", "ES"} or user_lang.startswith("ES"):
+        return _SPANISH_LOCALE
+    return _DEFAULT_LOCALE
+
+
+def _extract_directive(text: Any, prefix: str) -> str | None:
+    """Returns trimmed payload if text starts with `<prefix>:`."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if stripped.lower().startswith(f"{prefix.lower()}:"):
+        return stripped[len(prefix) + 1 :].strip()
+    return None
+
+
+def _is_opening_or_welcome_event(payload: Any, turn_index: int) -> bool:
+    """True for welcome triggers or any opening `event:` at index 0."""
+    if not isinstance(payload, str):
+        return False
+    stripped = payload.strip()
+    if stripped.lower() == "event":
+        return turn_index == 0
+    event_name = _extract_directive(stripped, "event")
+    if event_name is None:
+        return False
+    return turn_index == 0 or event_name.lower() in ("", "welcome")
+
+
+def _is_user_event_line(line: str, *, allow_bare: bool = False) -> bool:
+    """True if a transcript `User:` line carries an `event:` directive."""
+    stripped = line.strip()
+    if not stripped.startswith("User:"):
+        return False
+    payload = stripped.removeprefix("User:").strip()
+    if allow_bare and payload.lower() == "event":
+        return True
+    return _extract_directive(payload, "event") is not None
+
+
+def _count_caller_turns_from_lines(entries: Sequence[Any]) -> int:
+    user_payloads: list[str] = []
+    for entry in entries:
+        for line in str(entry).splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("User:"):
+                continue
+            payload = stripped.removeprefix("User:").strip()
+            if payload:
+                user_payloads.append(payload)
+    return sum(
+        1
+        for idx, payload in enumerate(user_payloads)
+        if not _is_opening_or_welcome_event(payload, idx)
+    )
 
 
 def expected_caller_turns(tc: Mapping[str, Any]) -> int:
     """Returns the number of expected caller turns/steps in a scenario."""
     steps = tc.get("steps") or []
     if isinstance(steps, list) and steps:
-        return sum(1 for step in steps if not _is_event_step(step))
+        return sum(
+            1
+            for idx, step in enumerate(steps)
+            if not _is_opening_or_welcome_event(
+                step.get("static_utterance")
+                if isinstance(step, Mapping)
+                else None,
+                idx,
+            )
+        )
     turns = tc.get("turns") or tc.get("conversation_Turns") or []
     if isinstance(turns, list) and turns:
         return len(turns)
@@ -611,32 +850,18 @@ def expected_caller_turns(tc: Mapping[str, Any]) -> int:
 
 
 def actual_caller_turns(row: Mapping[str, Any]) -> int:
-    """Counts actual spoken/text caller turns from a simulation result."""
+    """Counts actual caller turns, excluding opening/welcome events."""
     transcript = str(row.get("transcript") or "")
     if transcript.strip():
-        user_lines = [
-            ln
-            for ln in transcript.splitlines()
-            if ln.strip().startswith("User:")
-            and not ln.strip().startswith("User: event")
-            and ln.strip() != "User:"
-        ]
-        return len(user_lines)
+        return _count_caller_turns_from_lines(transcript.splitlines())
     detailed_trace = row.get("detailed_trace")
     if isinstance(detailed_trace, list) and detailed_trace:
-        user_trace = [
-            str(ln)
-            for ln in detailed_trace
-            if str(ln).strip().startswith("User:")
-            and not str(ln).strip().startswith("User: event")
-            and str(ln).strip() != "User:"
-        ]
-        return len(user_trace)
+        return _count_caller_turns_from_lines(detailed_trace)
     turns = row.get("conversation_Turns") or row.get("conversation_turns")
     if isinstance(turns, list):
         return len(turns)
     turn_count = row.get("turns")
-    if isinstance(turn_count, int):
+    if isinstance(turn_count, int) and not isinstance(turn_count, bool):
         return turn_count
     return 0
 
@@ -657,6 +882,9 @@ class SimulationEvals(Apps):
         vertex_location: str = "global",
         naturalness: bool | dict[str, Any] | None = None,
         audio_analysis: bool = False,
+        trace_config_path: str | os.PathLike[str] | None = None,
+        audio_analysis_questions_path: str | os.PathLike[str] | None = None,
+        audio_analysis_metrics: Sequence[str] | None = None,
         sim_user_voices: Sequence[str] | None = None,
         sim_user_tts_model: str | None = None,
         **kwargs: typing.Any,
@@ -668,6 +896,18 @@ class SimulationEvals(Apps):
         # defaults; a dict is merged over the test case's own block.
         self.naturalness = naturalness
         self.audio_analysis = audio_analysis
+        self.trace_config_path: str | None = _normalize_optional_path(
+            trace_config_path, name="trace_config_path"
+        )
+        self.audio_analysis_questions_path: str | None = (
+            _normalize_optional_path(
+                audio_analysis_questions_path,
+                name="audio_analysis_questions_path",
+            )
+        )
+        self.audio_analysis_metrics: tuple[str, ...] | None = (
+            _normalize_audio_analysis_metrics(audio_analysis_metrics)
+        )
         self.sim_user_voices: list[str] = [
             v.strip() for v in (sim_user_voices or []) if v and v.strip()
         ]
@@ -696,47 +936,128 @@ class SimulationEvals(Apps):
             location=self.vertex_location,
             credentials=self.creds,
         )
+        self._client_local = threading.local()
+        self._remote_audio_buckets_lock = threading.Lock()
+        self._remote_audio_buckets_cache: (
+            tuple[str | None, str | None] | None
+        ) = None
+        self._audio_check_executor: ThreadPoolExecutor | None = None
 
     def _voice_config_for(
         self, test_case: Mapping[str, Any]
     ) -> dict[str, Any] | None:
         """Deterministically selects a TTS voice_config for a test case."""
         model = self.sim_user_tts_model
+        raw_session_params = test_case.get("session_parameters")
+        session_params = (
+            raw_session_params
+            if isinstance(raw_session_params, Mapping)
+            else {}
+        )
+        locale = _scenario_locale(session_params, test_case)
+        raw_session_locale = session_params.get("locale")
+        has_conflicting_raw_locale = (
+            raw_session_locale is not None
+            and str(raw_session_locale).lower() != locale.lower()
+        )
+        needs_locale_override = (
+            locale.lower() != _DEFAULT_LOCALE.lower()
+            or has_conflicting_raw_locale
+        )
         raw_existing = test_case.get("voice_config")
         existing = (
             dict(raw_existing) if isinstance(raw_existing, Mapping) else {}
         )
-        if existing.get("voice_name"):
+        existing_voice_name = str(existing.get("voice_name") or "").strip()
+        if existing_voice_name:
             config = dict(existing)
+            if (
+                not str(config.get("language_code") or "").strip()
+                and needs_locale_override
+            ):
+                voice_prefix = _normalize_bcp47_locale(
+                    _voice_locale(existing_voice_name)
+                )
+                config["language_code"] = voice_prefix or locale
+            if model is not None and (
+                model == "" or _is_gemini_voice(existing_voice_name)
+            ):
+                config.setdefault("model_name", model)
+            return config
+
+        existing_lang_raw = str(existing.get("language_code") or "").strip()
+        existing_lang = (
+            _normalize_bcp47_locale(existing_lang_raw) or existing_lang_raw
+        )
+        target_locale = existing_lang or locale
+
+        candidates: list[str] = []
+        has_bare_non_en_lang = False
+        if self.sim_user_voices:
+            if (
+                not existing_lang_raw
+                and target_locale.lower() == _DEFAULT_LOCALE.lower()
+            ):
+                bare_lang = (
+                    str(session_params.get("language") or "").strip().lower()
+                )
+                if _BARE_LANG_RE.fullmatch(bare_lang) and bare_lang != "en":
+                    has_bare_non_en_lang = True
+                    candidates = [
+                        v
+                        for v in self.sim_user_voices
+                        if _voice_language_prefix(v) == bare_lang
+                    ]
+            if not candidates and not has_bare_non_en_lang:
+                candidates = [
+                    v
+                    for v in self.sim_user_voices
+                    if _voice_locale(v).lower() == target_locale.lower()
+                ]
+            if not candidates:
+                candidates = [
+                    v
+                    for v in self.sim_user_voices
+                    if not _voice_locale(v)
+                    and _is_gemini_voice(_parse_voice_spec(v)[1])
+                ]
+
+        if candidates:
+            name = str(test_case.get("name") or "")
+            picked = candidates[
+                zlib.crc32(name.encode("utf-8")) % len(candidates)
+            ]
+            _, voice_name = _parse_voice_spec(picked)
+            resolved_locale = _voice_locale(picked) or target_locale
+            config = {
+                **existing,
+                "voice_name": voice_name,
+                "language_code": existing_lang or resolved_locale,
+            }
+            if model is not None and (
+                model == "" or _is_gemini_voice(voice_name)
+            ):
+                config.setdefault("model_name", model)
+            return config
+
+        if existing:
+            config = dict(existing)
+            if (
+                not str(config.get("language_code") or "").strip()
+                and needs_locale_override
+            ):
+                config["language_code"] = locale
             if model is not None:
                 config.setdefault("model_name", model)
             return config
-        if not self.sim_user_voices:
-            if existing:
-                config = dict(existing)
-                if model is not None:
-                    config.setdefault("model_name", model)
-                return config
-            return None if model is None else {"model_name": model}
-        locale = _scenario_locale(test_case.get("session_parameters"))
-        candidates = [
-            v
-            for v in self.sim_user_voices
-            if _voice_locale(v).lower() == locale.lower()
-        ]
-        if not candidates:
-            candidates = list(self.sim_user_voices)
-        name = str(test_case.get("name") or "")
-        idx = zlib.crc32(name.encode("utf-8")) % len(candidates)
-        voice_name = candidates[idx]
-        config = {
-            "voice_name": voice_name,
-            "language_code": _voice_locale(voice_name),
-            **existing,
-        }
-        if model is not None:
-            config.setdefault("model_name", model)
-        return config
+
+        if needs_locale_override:
+            config = {"language_code": locale}
+            if model is not None:
+                config.setdefault("model_name", model)
+            return config
+
+        return None if model is None else {"model_name": model}
 
     @staticmethod
     def requires_local_execution(
@@ -748,7 +1069,7 @@ class SimulationEvals(Apps):
         Returns:
             (requires_local: bool, reason: str)
         """
-        if test_case.get("modality") == "audio":
+        if _normalize_modality(test_case.get("modality")) == "audio":
             return True, "Audio modality requires local client simulation"
         if test_case.get("audio_expectations"):
             return True, "audio_expectations requires local client simulation"
@@ -756,21 +1077,52 @@ class SimulationEvals(Apps):
             return True, "audio_analysis requires local client simulation"
         if test_case.get("voice_config"):
             return True, "voice_config requires local client simulation"
-        if test_case.get("naturalness_metric") or test_case.get("naturalness"):
+        if parse_naturalness_config(test_case) is not None:
             return True, "naturalness_metric requires local client evaluation"
         if test_case.get("tool_expectations"):
             return True, "tool_expectations requires local client evaluation"
-        if test_case.get("barge_in_after_ms") is not None:
+        if test_case.get("redaction_expectations"):
+            return (
+                True,
+                "redaction_expectations requires local client evaluation",
+            )
+        cfg = test_case.get("config")
+        cfg_dict = cfg if isinstance(cfg, Mapping) else {}
+        bg_noise = test_case.get("background_noise")
+        if bg_noise is None:
+            bg_noise = cfg_dict.get("background_noise")
+        bg_noise_file = test_case.get("background_noise_file")
+        if bg_noise_file is None:
+            bg_noise_file = cfg_dict.get("background_noise_file")
+        if (
+            bg_noise is not False
+            and bg_noise_file is not False
+            and (bg_noise or bg_noise_file)
+        ):
+            return True, "background_noise requires local audio simulation"
+        burst_noise = test_case.get("burst_noise")
+        if burst_noise is None:
+            burst_noise = cfg_dict.get("burst_noise")
+        burst_noise_files = test_case.get("burst_noise_files")
+        if burst_noise_files is None:
+            burst_noise_files = cfg_dict.get("burst_noise_files")
+        if (
+            burst_noise is not False
+            and burst_noise_files is not False
+            and (burst_noise or burst_noise_files)
+        ):
+            return True, "burst_noise requires local audio simulation"
+        barge_in = test_case.get("barge_in_after_ms")
+        if barge_in is not None and barge_in is not False:
             return True, "barge_in_after_ms requires local audio bidi session"
-        for step in test_case.get("steps", []):
-            if (
-                isinstance(step, dict)
-                and step.get("barge_in_after_ms") is not None
-            ):
-                return (
-                    True,
-                    "Step barge_in_after_ms requires local bidi session",
-                )
+        for step in test_case.get("steps") or []:
+            if isinstance(step, dict):
+                step_barge_in = step.get("barge_in_after_ms")
+                if step_barge_in is not None and step_barge_in is not False:
+                    return (
+                        True,
+                        "Step barge_in_after_ms requires local bidi session",
+                    )
         return False, ""
 
     def to_milestone_yaml(
@@ -806,6 +1158,7 @@ class SimulationEvals(Apps):
         runs: int = 1,
         timeout_seconds: int = 600,
         use_tool_fakes: bool | None = None,
+        app_version: str | None = None,
     ) -> list[dict[str, Any]]:
         """Pushes and runs simulations on the CES platform via RunEvaluation,
         returning results formatted as simulation result dictionaries.
@@ -851,6 +1204,8 @@ class SimulationEvals(Apps):
         }
         if use_tool_fakes is not None:
             run_eval_kwargs["use_tool_fakes"] = use_tool_fakes
+        if app_version:
+            run_eval_kwargs["app_version"] = app_version
 
         try:
             run_op = eval_client.run_evaluation(**run_eval_kwargs)
@@ -878,6 +1233,8 @@ class SimulationEvals(Apps):
             }
             if use_tool_fakes is not None:
                 rest_kwargs["use_tool_fakes"] = use_tool_fakes
+            if app_version:
+                rest_kwargs["app_version"] = app_version
             run_op = eval_client.run_evaluation_rest(**rest_kwargs)
 
         meta_run = getattr(
@@ -1173,6 +1530,87 @@ class SimulationEvals(Apps):
                 audio_paths=audio_paths,
             )
 
+    def _get_client_local(self) -> threading.local:
+        local = self.__dict__.get("_client_local")
+        if local is None:
+            with _LAZY_INIT_LOCK:
+                local = self.__dict__.setdefault(
+                    "_client_local", threading.local()
+                )
+        return local
+
+    def _get_rest_history(self) -> ConversationHistory:
+        local = self._get_client_local()
+        cached = getattr(local, "rest_history", None)
+        if (
+            cached is not None
+            and cached[0] is ConversationHistory
+            and cached[1] == self.app_name
+            and cached[2] is self.creds
+        ):
+            return cached[3]
+        history = ConversationHistory(
+            app_name=self.app_name, creds=self.creds, transport="rest"
+        )
+        local.rest_history = (
+            ConversationHistory,
+            self.app_name,
+            self.creds,
+            history,
+        )
+        return history
+
+    def _get_traces(self) -> Traces:
+        local = self._get_client_local()
+        trace_cfg_path = getattr(self, "trace_config_path", None)
+        cached = getattr(local, "traces", None)
+        if (
+            cached is not None
+            and cached[0] is Traces
+            and cached[1] == self.app_name
+            and cached[2] is self.creds
+            and cached[3] == trace_cfg_path
+        ):
+            traces = cached[4]
+        else:
+            traces = Traces(
+                app_name=self.app_name,
+                creds=self.creds,
+                trace_config_path=trace_cfg_path,
+            )
+            local.traces = (
+                Traces,
+                self.app_name,
+                self.creds,
+                trace_cfg_path,
+                traces,
+            )
+        if isinstance(Traces, type) and isinstance(traces, Traces):
+            buckets = self.__dict__.get("_remote_audio_buckets_cache")
+            if buckets is not None:
+                traces._remote_audio_buckets_cache = buckets
+            elif getattr(
+                traces, "_remote_audio_buckets_cache", None
+            ) is None and _traces_needs_remote_audio_buckets(traces):
+                lock = self.__dict__.get("_remote_audio_buckets_lock")
+                if lock is None:
+                    with _LAZY_INIT_LOCK:
+                        lock = self.__dict__.setdefault(
+                            "_remote_audio_buckets_lock", threading.Lock()
+                        )
+                with lock:
+                    buckets = self.__dict__.get("_remote_audio_buckets_cache")
+                    if buckets is not None:
+                        traces._remote_audio_buckets_cache = buckets
+                    else:
+                        traces._get_remote_audio_buckets()
+                        resolved = getattr(
+                            traces, "_remote_audio_buckets_cache", None
+                        )
+                        if resolved is not None:
+                            self._remote_audio_buckets_cache = resolved
+        return traces
+
     def _conversation_latency(
         self, session_id: str, timeout_s: float = 120.0
     ) -> tuple[dict[int, float], Any]:
@@ -1192,9 +1630,7 @@ class SimulationEvals(Apps):
         try:
             # Over REST, because a conversation carrying audio comfortably
             # exceeds gRPC's 4 MB response limit.
-            history = ConversationHistory(
-                app_name=self.app_name, creds=self.creds, transport="rest"
-            )
+            history = self._get_rest_history()
         except Exception as exc:  # noqa: BLE001 - never break a run
             logger.warning(
                 "Naturalness: could not reach conversation history for %s "
@@ -1208,8 +1644,14 @@ class SimulationEvals(Apps):
         normalized = None
 
         while normalized is None:
+            remaining = deadline - time.monotonic()
+            rpc_timeout = (
+                max(5.0, min(remaining, 30.0)) if timeout_s > 0.0 else 15.0
+            )
             try:
-                conversation = history.get_conversation(session_id)
+                conversation = history.get_conversation(
+                    session_id, timeout=rpc_timeout
+                )
                 normalized = trace_report.normalize(conversation)
             except Exception as exc:  # noqa: BLE001 - never break a run
                 if time.monotonic() + _LATENCY_POLL_INTERVAL_S > deadline:
@@ -1264,7 +1706,8 @@ class SimulationEvals(Apps):
 
         if source in ("auto", "gcs") and session_id:
             try:
-                traces = Traces(app_name=self.app_name, creds=self.creds)
+                traces = self._get_traces()
+                eval_conv._session_traces = traces
                 uris = traces.get_agent_audio_uris(
                     session_id, start_time=start_time
                 )
@@ -1285,7 +1728,13 @@ class SimulationEvals(Apps):
                 )
                 return {}
 
-        local = dict(getattr(eval_conv, "agent_audio_paths", None) or {})
+        local = {
+            turn: path
+            for turn, path in (
+                getattr(eval_conv, "agent_audio_paths", None) or {}
+            ).items()
+            if isinstance(path, str) and path and not is_empty_local_wav(path)
+        }
         if not local or not speech_index_by_turn:
             return local
         return {
@@ -1319,7 +1768,7 @@ class SimulationEvals(Apps):
 
         # In audio modality how the agent sounds is the thing being judged,
         # so listen to it by default rather than reading a transcript of it.
-        if modality == "audio" and not config.use_audio:
+        if _normalize_modality(modality) == "audio" and not config.use_audio:
             config = config.model_copy(update={"use_audio": True})
 
         latencies, start_time = self._conversation_latency(
@@ -1352,6 +1801,171 @@ class SimulationEvals(Apps):
             latency_ms_by_turn=latencies,
         )
 
+    def _resolve_local_audio_analyses(
+        self,
+        traces: Traces | None,
+    ) -> list[tuple[str, AudioAnalysis]]:
+        registry: dict[str, AudioAnalysis] | None = None
+        if traces is not None:
+            resolver = getattr(traces, "_resolve_audio_analyses", None)
+            if callable(resolver):
+                candidate = resolver(
+                    questions_path=self.audio_analysis_questions_path
+                )
+                if isinstance(candidate, dict) and candidate:
+                    registry = candidate
+        if registry is None:
+            raw_cfg = (
+                getattr(traces, "trace_config", None)
+                if traces is not None
+                else None
+            )
+            trace_cfg = (
+                raw_cfg if isinstance(raw_cfg, TraceConfig) else TraceConfig()
+            )
+            registry = resolve_audio_analyses(
+                trace_cfg,
+                trace_config_path=self.trace_config_path,
+                questions_path=self.audio_analysis_questions_path,
+            )
+
+        if not self.audio_analysis_metrics:
+            return list(registry.items())
+
+        selected = [
+            (name, registry[name])
+            for name in self.audio_analysis_metrics
+            if name in registry
+        ]
+        unknown = [
+            name for name in self.audio_analysis_metrics if name not in registry
+        ]
+        if unknown:
+            logger.warning(
+                "Skipping unknown audio analyses: %s. Available: %s",
+                unknown,
+                sorted(registry),
+            )
+        return selected
+
+    def _evaluate_local_audio_checks(
+        self,
+        traces: Traces | None,
+        eval_conv: LLMUserConversation,
+        *,
+        metric_names: Collection[str] | None = None,
+        eval_model: str | None = None,
+    ) -> dict[str, Any] | None:
+        selected = self._resolve_local_audio_analyses(traces)
+        if metric_names is not None:
+            selected = [
+                (name, analysis)
+                for name, analysis in selected
+                if name in metric_names
+                and name != "no_long_pauses"
+                and analysis.filter_files(["agent-turn-1.wav"])
+            ]
+        if not selected:
+            return None
+
+        audio_parts, analyzed_basenames = _load_local_audio_parts(eval_conv)
+        if not audio_parts:
+            return None
+
+        extra_generate_kwargs: dict[str, Any] = {}
+        explicit_model = False
+        if self.trace_config_path and traces is not None:
+            trace_cfg = getattr(traces, "trace_config", None)
+            trace_gemini = (
+                trace_cfg.gemini if isinstance(trace_cfg, TraceConfig) else None
+            )
+            if trace_gemini is not None:
+                if (
+                    "model" in trace_gemini.model_fields_set
+                    and trace_gemini.model
+                ):
+                    extra_generate_kwargs["model_name"] = trace_gemini.model
+                    explicit_model = True
+                if "thinking_level" in trace_gemini.model_fields_set:
+                    extra_generate_kwargs["thinking_level"] = (
+                        trace_gemini.thinking_level
+                    )
+        if not explicit_model and eval_model:
+            extra_generate_kwargs["model_name"] = eval_model
+
+        per_name: dict[str, dict[str, Any]] = {}
+        runnable: list[tuple[str, AudioAnalysis]] = []
+        for analysis_name, analysis in selected:
+            if analysis_name == "no_long_pauses" or not analysis.filter_files(
+                ["agent-turn-1.wav"]
+            ):
+                justification = (
+                    "Full session audio not available for pause analysis."
+                    if analysis_name == "no_long_pauses"
+                    else "Required audio files not available locally."
+                )
+                per_name[analysis_name] = {
+                    "result": "SKIP",
+                    "justification": justification,
+                    "files_analyzed": [],
+                }
+                continue
+            runnable.append((analysis_name, analysis))
+
+        def _run_local(
+            analysis_name: str, analysis: AudioAnalysis
+        ) -> tuple[str, dict[str, Any]]:
+            try:
+                parts: list[Any] = [*audio_parts, analysis.prompt]
+                resp = self.genai_client.generate_with_parts(
+                    parts=parts, **extra_generate_kwargs
+                )
+                parsed = _parse_pass_fail(resp)
+                return analysis_name, {
+                    **parsed,
+                    "files_analyzed": list(analyzed_basenames),
+                }
+            except Exception as check_exc:
+                logger.warning(
+                    "Audio check %s failed: %s", analysis_name, check_exc
+                )
+                return analysis_name, {
+                    "result": "ERROR",
+                    "justification": str(check_exc),
+                    "files_analyzed": [],
+                }
+
+        worker_count = min(5, len(runnable))
+        shared_pool = self.__dict__.get("_audio_check_executor")
+        if shared_pool is not None and getattr(shared_pool, "_shutdown", False):
+            shared_pool = None
+        if worker_count <= 1:
+            for analysis_name, analysis in runnable:
+                done_name, entry = _run_local(analysis_name, analysis)
+                per_name[done_name] = entry
+        elif shared_pool is not None:
+            futures = [
+                shared_pool.submit(_run_local, analysis_name, analysis)
+                for analysis_name, analysis in runnable
+            ]
+            for fut in as_completed(futures):
+                done_name, entry = fut.result()
+                per_name[done_name] = entry
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [
+                    pool.submit(_run_local, analysis_name, analysis)
+                    for analysis_name, analysis in runnable
+                ]
+                for fut in as_completed(futures):
+                    done_name, entry = fut.result()
+                    per_name[done_name] = entry
+
+        return {
+            analysis_name: per_name[analysis_name]
+            for analysis_name, _ in selected
+        }
+
     def _evaluate_audio_analysis(
         self,
         eval_conv: LLMUserConversation,
@@ -1371,130 +1985,154 @@ class SimulationEvals(Apps):
         if console_logging:
             print("\nEvaluating Audio Analysis...")
 
+        traces: Traces | None = None
+        cached_files: list[str] | None = None
         # 1. Multimodal Gemini Audio Checks
         try:
-            traces = Traces(app_name=self.app_name, creds=self.creds)
-            res = traces.analyze_audio(session_id)
+            existing_traces = vars(eval_conv).get("_session_traces")
+            if isinstance(Traces, type) and isinstance(existing_traces, Traces):
+                traces = existing_traces
+            else:
+                traces = self._get_traces()
+            cached_map = getattr(traces, "_last_listed_audio_files", None)
+            if isinstance(cached_map, dict):
+                maybe_files = cached_map.get(session_id)
+                if (
+                    isinstance(maybe_files, list)
+                    and maybe_files
+                    and any("agent-turn" in str(f) for f in maybe_files)
+                ):
+                    cached_files = list(maybe_files)
+
+            metrics_list = (
+                list(self.audio_analysis_metrics)
+                if self.audio_analysis_metrics
+                else None
+            )
+            analyze_kwargs: dict[str, Any] = {
+                "metrics": metrics_list,
+                "questions_path": self.audio_analysis_questions_path,
+            }
+            trace_cfg = getattr(traces, "trace_config", None)
+            explicit_trace_model = (
+                bool(self.trace_config_path)
+                and isinstance(trace_cfg, TraceConfig)
+                and "model" in trace_cfg.gemini.model_fields_set
+                and bool(trace_cfg.gemini.model)
+            )
+            if not explicit_trace_model and eval_model:
+                analyze_kwargs["model_name"] = eval_model
+            if cached_files is not None:
+                analyze_kwargs["audio_files"] = cached_files
+
+            shared_pool = self.__dict__.get("_audio_check_executor")
+            bind_pool = (
+                shared_pool is not None
+                and isinstance(Traces, type)
+                and isinstance(traces, Traces)
+            )
+            prev_pool = getattr(traces, "_audio_executor", None)
+            if bind_pool:
+                traces._audio_executor = shared_pool
+            try:
+                res = traces.analyze_audio(session_id, **analyze_kwargs)
+            except Exception as analyze_exc:
+                logger.warning("GCS audio analysis failed: %s", analyze_exc)
+                res = None
+            finally:
+                if bind_pool:
+                    traces._audio_executor = prev_pool
+
+            if cached_files is None and isinstance(cached_map, dict):
+                maybe_files = cached_map.get(session_id)
+                if (
+                    isinstance(maybe_files, list)
+                    and maybe_files
+                    and any("agent-turn" in str(f) for f in maybe_files)
+                ):
+                    cached_files = list(maybe_files)
+
             if isinstance(res, dict) and not res.get("error"):
-                eval_conv.audio_analysis_result = res
-            elif getattr(eval_conv, "agent_audio_paths", None):
-                local_paths_dict = eval_conv.agent_audio_paths
-                sorted_turns = sorted(local_paths_dict.keys())
-                local_wavs = [
-                    local_paths_dict[t]
-                    for t in sorted_turns
-                    if os.path.exists(local_paths_dict[t])
-                ]
-                if local_wavs:
-                    audio_parts = []
-                    for wav_path in local_wavs:
-                        try:
-                            with open(wav_path, "rb") as wf:
-                                audio_bytes = wf.read()
-                            audio_parts.append(
-                                genai.types.Part.from_bytes(
-                                    data=audio_bytes, mime_type="audio/wav"
-                                )
-                            )
-                        except Exception as read_exc:
-                            logger.warning(
-                                "Failed to read local WAV %s: %s",
-                                wav_path,
-                                read_exc,
-                            )
-                    if audio_parts:
-                        checks_result = {}
-                        resolved_registry = getattr(
-                            traces,
-                            "_resolve_audio_analyses",
-                            lambda: ANALYSIS_REGISTRY,
-                        )()
-                        if (
-                            not isinstance(resolved_registry, dict)
-                            or not resolved_registry
-                        ):
-                            resolved_registry = ANALYSIS_REGISTRY
-                        for (
-                            analysis_name,
-                            analysis,
-                        ) in resolved_registry.items():
-                            if (
-                                analysis_name == "no_long_pauses"
-                                or not analysis.filter_files(
-                                    ["agent-turn-1.wav"]
-                                )
-                            ):
-                                checks_result[analysis_name] = {
-                                    "result": "SKIP",
-                                    "justification": (
-                                        "Full session audio not available for "
-                                        "pause analysis."
-                                    ),
-                                    "files_analyzed": [],
-                                }
-                                continue
-                            try:
-                                parts = list(audio_parts)
-                                parts.append(analysis.prompt)
-                                resp = self.genai_client.generate_with_parts(
-                                    parts=parts
-                                )
-                                parsed = _parse_pass_fail(resp)
-                                checks_result[analysis_name] = {
-                                    **parsed,
-                                    "files_analyzed": [
-                                        os.path.basename(p) for p in local_wavs
-                                    ],
-                                }
-                            except Exception as check_exc:
-                                logger.warning(
-                                    "Audio check %s failed: %s",
-                                    analysis_name,
-                                    check_exc,
-                                )
-                                checks_result[analysis_name] = {
-                                    "result": "ERROR",
-                                    "justification": str(check_exc),
-                                    "files_analyzed": [],
-                                }
-                        eval_conv.audio_analysis_result = checks_result
+                skipped_metrics = {
+                    name
+                    for name, entry in res.items()
+                    if isinstance(entry, Mapping)
+                    and entry.get("result") == "SKIP"
+                }
+                checks_result: dict[str, Any] | None = res
+                if skipped_metrics:
+                    local_result = self._evaluate_local_audio_checks(
+                        traces,
+                        eval_conv,
+                        metric_names=skipped_metrics,
+                        eval_model=eval_model,
+                    )
+                    if local_result:
+                        checks_result = {**res, **local_result}
+            else:
+                checks_result = self._evaluate_local_audio_checks(
+                    traces, eval_conv, eval_model=eval_model
+                )
+
+            if checks_result is not None:
+                eval_conv.audio_analysis_result = checks_result
         except Exception as exc:
-            logger.warning(f"Multimodal audio checks failed: {exc}")
+            logger.warning("Multimodal audio checks failed: %s", exc)
 
         # 2. Signal-level acoustic metrics and voice drift
         try:
-            measured = None
-            try:
-                traces = Traces(app_name=self.app_name, creds=self.creds)
-                measured_res = traces.measure_audio(session_id)
-                if isinstance(measured_res, dict) and not measured_res.get(
-                    "error"
-                ):
-                    measured = measured_res
-            except Exception:
-                measured = None
-
-            if not measured and getattr(eval_conv, "agent_audio_paths", None):
-                local_paths_dict = eval_conv.agent_audio_paths
-                sorted_turns = sorted(local_paths_dict.keys())
-                local_wavs = [
-                    local_paths_dict[t]
-                    for t in sorted_turns
-                    if os.path.exists(local_paths_dict[t])
-                ]
-                if local_wavs:
-                    try:
-                        call, turns = measure_call(local_wavs)
-                        call["conversation_id"] = session_id
-                        measured = {"call": call, "turns": turns}
-                    except Exception as meas_exc:
-                        logger.warning(
-                            f"Signal-level measurement failed: {meas_exc}"
+            measured: dict[str, Any] | None = None
+            if traces is not None:
+                try:
+                    if cached_files is not None:
+                        measured_res = traces.measure_audio(
+                            session_id, audio_files=cached_files
                         )
+                    else:
+                        measured_res = traces.measure_audio(session_id)
+                    if isinstance(measured_res, dict) and not measured_res.get(
+                        "error"
+                    ):
+                        measured = measured_res
+                except Exception as meas_exc:
+                    logger.debug(
+                        "GCS signal-level audio metrics failed: %s", meas_exc
+                    )
+
+            if not measured:
+                local_paths_dict = getattr(eval_conv, "agent_audio_paths", None)
+                if isinstance(local_paths_dict, Mapping) and local_paths_dict:
+                    local_turn_wavs = [
+                        (int(turn) + 1, path)
+                        for turn in sorted(local_paths_dict.keys())
+                        if isinstance((path := local_paths_dict[turn]), str)
+                        and path
+                        and os.path.exists(path)
+                        and not is_empty_local_wav(path)
+                    ]
+                    if local_turn_wavs:
+                        turn_by_path = {
+                            path: turn_num for turn_num, path in local_turn_wavs
+                        }
+                        local_wavs = [path for _, path in local_turn_wavs]
+                        try:
+                            call, turns = measure_call(local_wavs)
+                            for turn_item in turns:
+                                if not turn_item.get("turn"):
+                                    turn_num = turn_by_path.get(
+                                        turn_item.get("path", "")
+                                    )
+                                    if turn_num is not None:
+                                        turn_item["turn"] = turn_num
+                            call["conversation_id"] = session_id
+                            measured = {"call": call, "turns": turns}
+                        except Exception as meas_exc:
+                            logger.warning(
+                                "Signal-level measurement failed: %s", meas_exc
+                            )
 
             if (
-                measured
-                and isinstance(measured, dict)
+                isinstance(measured, dict)
                 and "call" in measured
                 and "turns" in measured
             ):
@@ -1506,7 +2144,7 @@ class SimulationEvals(Apps):
                 agent_text_by_turn: dict[int, list[str]] = {}
                 for t in extract_agent_turns(detailed_trace):
                     agent_text_by_turn.setdefault(t.turn_index, []).append(
-                        t.text
+                        t.agent
                     )
 
                 rows = []
@@ -1527,7 +2165,6 @@ class SimulationEvals(Apps):
                             "agent_text": " | ".join(
                                 agent_text_by_turn.get(conv_turn, [])
                             ),
-                            # each part is a separate TTS render: JUMP
                             "joins": try_render_join_steps(
                                 turn_item.get("path"),
                                 agent_text_by_turn.get(conv_turn, []),
@@ -1541,7 +2178,7 @@ class SimulationEvals(Apps):
                     "flagged": flagged,
                 }
         except Exception as exc:
-            logger.warning(f"Audio metrics and drift analysis failed: {exc}")
+            logger.warning("Audio metrics and drift analysis failed: %s", exc)
 
     def _send_request_with_retry(
         self,
@@ -1582,14 +2219,16 @@ class SimulationEvals(Apps):
         response = None
         for attempt in range(self.max_retries):
             try:
-                if user_utterance.startswith("event:"):
+                event_name = _extract_directive(user_utterance, "event")
+                dtmf_digits = _extract_directive(user_utterance, "dtmf")
+                if event_name is not None:
                     response = self.sessions_client.run(
-                        event=user_utterance.removeprefix("event:").strip(),
+                        event=event_name,
                         **run_kwargs,
                     )
-                elif user_utterance.startswith("dtmf:"):
+                elif dtmf_digits is not None:
                     response = self.sessions_client.run(
-                        dtmf=user_utterance.removeprefix("dtmf:").strip(),
+                        dtmf=dtmf_digits,
                         **run_kwargs,
                     )
                 else:
@@ -1609,6 +2248,27 @@ class SimulationEvals(Apps):
                     )
                 time.sleep(self.retry_delay_base**attempt)
         return response
+
+    @staticmethod
+    def _handle_bidi_session_ended(
+        response: Any,
+        eval_conv: LLMUserConversation,
+    ) -> bool:
+        """Handles bidi end-of-session sentinels; returns True to break."""
+        if not (isinstance(response, dict) and response.get("session_ended")):
+            return False
+        if (
+            "connection_error" in response
+            and response["connection_error"] is not None
+        ):
+            err_msg = (
+                "Interactive session WebSocket error: "
+                f"{response['connection_error']}"
+            )
+            raise BidiSessionError(err_msg)
+        if not response.get("connection_closed"):
+            eval_conv.session_ended = True
+        return True
 
     @staticmethod
     def _reconcile_completed_steps(
@@ -1721,6 +2381,7 @@ class SimulationEvals(Apps):
             audio_analysis: Run multimodal audio checks, acoustic metrics,
                 and voice drift analysis. Defaults to instance setting.
         """
+        modality = _normalize_modality(modality, default=None)
         sim_user_model = sim_user_model or _DEFAULT_SIM_USER_MODEL
         eval_model = eval_model or _DEFAULT_EVAL_MODEL
         if session_id is None:
@@ -1753,8 +2414,9 @@ class SimulationEvals(Apps):
             initial_utterance=initial_utterance,
         )
 
-        # Initialize audio paths tracking
+        # Initialize audio paths and session-end tracking
         eval_conv.agent_audio_paths = {}
+        eval_conv.session_ended = False
         current_sim_turn = 0
 
         has_barge_in_step = any(
@@ -1819,6 +2481,11 @@ class SimulationEvals(Apps):
             detailed_trace = []
             detailed_trace.append(f"User: {user_utterance}")
             turn_traces: list[dict[str, Any]] = []
+            # Raw (unredacted) messages per turn, used by redaction checks.
+            turn_messages: list[list[dict[str, Any]]] = []
+            capture_turn_messages = bool(
+                test_case.get("redaction_expectations")
+            )
 
             while user_utterance:
                 barge_in_offset = (
@@ -1848,13 +2515,7 @@ class SimulationEvals(Apps):
                         )
                     )
 
-                    if isinstance(resp_n, dict) and resp_n.get("session_ended"):
-                        if resp_n.get("connection_error"):
-                            err_msg = (
-                                "Interactive session WebSocket error: "
-                                f"{resp_n['connection_error']}"
-                            )
-                            raise BidiSessionError(err_msg)
+                    if self._handle_bidi_session_ended(resp_n, eval_conv):
                         break
 
                     if resp_n and getattr(resp_n, "agent_audio_paths", None):
@@ -1900,15 +2561,7 @@ class SimulationEvals(Apps):
                         f"User: [Barge-In] {barge_in_utterance}"
                     )
 
-                    if isinstance(response, dict) and response.get(
-                        "session_ended"
-                    ):
-                        if response.get("connection_error"):
-                            err_msg = (
-                                "Interactive session WebSocket error: "
-                                f"{response['connection_error']}"
-                            )
-                            raise BidiSessionError(err_msg)
+                    if self._handle_bidi_session_ended(response, eval_conv):
                         break
 
                     user_utterance = barge_in_utterance
@@ -1919,15 +2572,7 @@ class SimulationEvals(Apps):
                         accumulated_variables,
                     )
                     # Check if session ended via WebSocket endSession
-                    if isinstance(response, dict) and response.get(
-                        "session_ended"
-                    ):
-                        if response.get("connection_error"):
-                            err_msg = (
-                                f"Interactive session WebSocket error: "
-                                f"{response['connection_error']}"
-                            )
-                            raise BidiSessionError(err_msg)
+                    if self._handle_bidi_session_ended(response, eval_conv):
                         break
                 else:
                     response = self._send_request_with_retry(
@@ -1947,6 +2592,9 @@ class SimulationEvals(Apps):
                     )
                 if not response:
                     break
+
+                if capture_turn_messages:
+                    turn_messages.append(response_to_turn_messages(response))
 
                 # Extract and save the agent turn audio WAV if present
                 # in response.
@@ -1978,6 +2626,7 @@ class SimulationEvals(Apps):
                     )
 
                 if session_ended:
+                    eval_conv.session_ended = True
                     if agent_text:
                         eval_conv._add_agent_response(agent_text)
                     eval_conv._add_agent_tool_calls(tool_calls)
@@ -1989,12 +2638,6 @@ class SimulationEvals(Apps):
                             "\nSession has been closed by the Agent via "
                             "end_session tool."
                         )
-                    # Mark steps as completed if session ending matches
-                    # criteria (escalation/transfer) or if goal was primed as
-                    # ready for completion.
-                    self._reconcile_completed_steps(
-                        eval_conv, session_ended=True
-                    )
                     break
 
                 # Get the next simulated user utterance based on the agent's
@@ -2010,7 +2653,15 @@ class SimulationEvals(Apps):
 
                 current_sim_turn += 1
 
-            self._reconcile_completed_steps(eval_conv)
+            if interactive_session:
+                interactive_session.close()
+                interactive_session = None
+
+            self._reconcile_completed_steps(
+                eval_conv,
+                session_ended=getattr(eval_conv, "session_ended", False)
+                is True,
+            )
 
             if console_logging:
                 self._print_completion_status(eval_conv)
@@ -2047,6 +2698,7 @@ class SimulationEvals(Apps):
             eval_conv.detailed_trace = detailed_trace
             eval_conv._turn_traces = turn_traces
             eval_conv.turn_traces = turn_traces
+            eval_conv.turn_messages = turn_messages
             if turn_traces and session_id:
                 with contextlib.suppress(Exception):
                     cache_dir = "/tmp/scrapi_traces"
@@ -2123,7 +2775,10 @@ class SimulationEvals(Apps):
             )
             duration_s = round(time.time() - _start, 1)
 
-            self._reconcile_completed_steps(conv)
+            conv_session_ended = getattr(conv, "session_ended", False) is True
+            self._reconcile_completed_steps(
+                conv, session_ended=conv_session_ended
+            )
 
             goals_completed = sum(
                 1
@@ -2163,6 +2818,22 @@ class SimulationEvals(Apps):
                     naturalness_note += f" | FAILED: {reason}"
                 if naturalness_result.passed is not None:
                     passed = passed and naturalness_result.passed
+
+            # Optional redaction check: compare the live (raw) turns with
+            # the persisted, redacted conversation for this session.
+            redaction_summary = self._check_redaction(tc, conv, session_id)
+            redaction_note = ""
+            if redaction_summary is not None:
+                ok = redaction_summary.get("passed", False)
+                passed = passed and ok
+                counts = redaction_summary.get("summary", {})
+                redaction_note = f" | redaction: {'ok' if ok else 'FAILED'}" + (
+                    f" (leaks {counts.get('leak', 0)}, partial "
+                    f"{counts.get('partial_leak', 0)}, over-redacted "
+                    f"{counts.get('over_redaction', 0)})"
+                    if counts
+                    else f" ({redaction_summary.get('error')})"
+                )
 
             raw_turn_traces = getattr(
                 conv,
@@ -2209,6 +2880,9 @@ class SimulationEvals(Apps):
                 ],
             }
 
+            if conv_session_ended:
+                result["session_ended"] = True
+
             # Only present when the metric was configured, so existing
             # consumers of sim_results.json see an unchanged payload.
             if naturalness_result:
@@ -2248,10 +2922,15 @@ class SimulationEvals(Apps):
                 result["burst_noise_snr"] = noise_cfg["burst_noise_snr"]
                 result["burst_noise_level"] = noise_cfg["burst_noise_level"]
 
-            if voice_config and isinstance(result, dict):
-                result.setdefault(
-                    "sim_user_voice", voice_config.get("voice_name", "")
-                )
+            if (
+                voice_config
+                and voice_config.get("voice_name")
+                and isinstance(result, dict)
+            ):
+                result.setdefault("sim_user_voice", voice_config["voice_name"])
+
+            if redaction_summary is not None:
+                result["redaction"] = redaction_summary
 
             failed_checks = []
             if tc.get("tool_expectations") and isinstance(result, dict):
@@ -2267,7 +2946,7 @@ class SimulationEvals(Apps):
                     f"{goals_completed}/{total_goals} | "
                     f"expectations: {result['expectations']} | "
                     f"turns: {conv.current_turn} | {duration_s}s"
-                    f"{naturalness_note}"
+                    f"{naturalness_note}{redaction_note}"
                 )
                 if failed_checks:
                     reasons = "; ".join(
@@ -2293,11 +2972,40 @@ class SimulationEvals(Apps):
                 "expectations": (f"0/{self._declared_expectations_count(tc)}"),
                 "turns": 0,
             }
-            if voice_config:
-                err_result["sim_user_voice"] = voice_config.get(
-                    "voice_name", ""
-                )
+            if voice_config and voice_config.get("voice_name"):
+                err_result["sim_user_voice"] = voice_config["voice_name"]
             return err_result
+
+    def _check_redaction(
+        self, tc: dict[str, Any], conv: Any, session_id: str
+    ) -> dict[str, Any] | None:
+        """Runs the optional ``redaction_expectations`` check for a sim.
+
+        Returns ``None`` when the test case does not opt in, otherwise the
+        redaction report as a dict (or ``{"passed": False, "error": ...}``).
+        """
+        raw = tc.get("redaction_expectations")
+        if not raw:
+            return None
+        try:
+            expectations = RedactionExpectations.parse(raw)
+            if expectations is None:
+                return None
+            policy = expectations.resolve_policy(tc.get("_redaction_base_dir"))
+            capture = LiveSessionCapture(
+                session_id=session_id,
+                turn_messages=list(getattr(conv, "turn_messages", []) or []),
+            )
+            check = LiveRedactionCheck(
+                app_name=self.app_name, policy=policy, creds=self.creds
+            )
+            report = check.check_capture(
+                capture, require=expectations.require, source=tc["name"]
+            )
+            return report.to_dict()
+        except Exception as e:
+            logger.warning("Redaction check failed for %s: %s", tc["name"], e)
+            return {"passed": False, "error": str(e)}
 
     @staticmethod
     def _declared_expectations_count(
@@ -2344,7 +3052,7 @@ class SimulationEvals(Apps):
         return (
             bool(lines)
             and lines[-1].startswith("User:")
-            and not lines[-1].startswith("User: event")
+            and not _is_user_event_line(lines[-1], allow_bare=len(lines) == 1)
         )
 
     @staticmethod
@@ -2387,7 +3095,11 @@ class SimulationEvals(Apps):
             return None
         lines = SimulationEvals._transcript_lines(row)
         sent = [line for line in lines if line.startswith("User:")]
-        spoken = [line for line in sent if not line.startswith("User: event")]
+        spoken = [
+            line
+            for idx, line in enumerate(sent)
+            if not _is_user_event_line(line, allow_bare=idx == 0)
+        ]
         input_types = conv.get("inputTypes") or conv.get("input_types") or []
         if spoken and "INPUT_TYPE_AUDIO" not in input_types:
             return "caller audio never reached CES"
@@ -2452,6 +3164,7 @@ class SimulationEvals(Apps):
         )
         if (
             expected_turns > 0
+            and row.get("session_ended") is not True
             and (has_turn_data or not row.get("passed"))
             and actual_caller_turns(row) == 0
         ):
@@ -2570,6 +3283,7 @@ class SimulationEvals(Apps):
         platform_timeout: int = 600,
         sim_user_voices: Sequence[str] | None = None,
         sim_user_tts_model: str | None = None,
+        app_version: str | None = None,
     ) -> list[dict[str, Any]]:
         """Runs multiple simulations, optionally in parallel.
 
@@ -2591,10 +3305,15 @@ class SimulationEvals(Apps):
             run_on_platform: If True, executes platform-compatible cases via
                 CES Milestone evals.
             platform_timeout: Max seconds to wait for platform evaluation run.
-            sim_user_voices: TTS voice pool for simulated callers.
+            sim_user_voices: TTS voice pool for simulated callers. Accepts
+                regional Cloud TTS voices (e.g. ``en-US-Journey-D``),
+                locale-tagged Gemini voices (e.g. ``fr-CA:Aoede``), or bare
+                multilingual Gemini voices (e.g. ``Aoede``).
             sim_user_tts_model: TTS model for simulated callers. Leave as
                 None for the default; "" uses plain Cloud TTS (no model).
+                Non-empty Gemini TTS models attach only to Gemini voices.
         """
+        modality = _normalize_modality(modality, default=None)
         if expectations_only is not None:
             self.expectations_only = expectations_only
         if sim_user_voices is not None:
@@ -2608,7 +3327,9 @@ class SimulationEvals(Apps):
                 str(tc.get("name") or "")
                 for tc in test_cases
                 if isinstance(tc, Mapping)
-                and str(tc.get("modality") or modality or "text").lower()
+                and _normalize_modality(
+                    tc.get("modality"), default=modality or "text"
+                )
                 == "audio"
                 and not (
                     isinstance(tc.get("voice_config"), Mapping)
@@ -2647,8 +3368,10 @@ class SimulationEvals(Apps):
                 effective_tc = dict(tc) if isinstance(tc, dict) else {}
                 if (
                     modality
-                    and modality.lower() != "text"
-                    and "modality" not in effective_tc
+                    and modality != "text"
+                    and not _normalize_modality(
+                        effective_tc.get("modality"), default=None
+                    )
                 ):
                     effective_tc["modality"] = modality
                 if (
@@ -2687,6 +3410,9 @@ class SimulationEvals(Apps):
                     else:
                         non_fakes_cases.append(ptc)
 
+                platform_extra: dict[str, Any] = {}
+                if app_version is not None:
+                    platform_extra["app_version"] = app_version
                 if fakes_cases:
                     results.extend(
                         self.run_simulations_on_platform(
@@ -2694,6 +3420,7 @@ class SimulationEvals(Apps):
                             runs=runs,
                             timeout_seconds=platform_timeout,
                             use_tool_fakes=True,
+                            **platform_extra,
                         )
                     )
                 if non_fakes_cases:
@@ -2702,6 +3429,7 @@ class SimulationEvals(Apps):
                             non_fakes_cases,
                             runs=runs,
                             timeout_seconds=platform_timeout,
+                            **platform_extra,
                         )
                     )
             if local_cases:
@@ -2716,7 +3444,9 @@ class SimulationEvals(Apps):
                         verbose=verbose,
                         capture_agent_audio=capture_agent_audio,
                         background_noise_file=background_noise_file,
+                        bg_noise_snr=bg_noise_snr,
                         burst_noise_files=burst_noise_files,
+                        burst_noise_snr=burst_noise_snr,
                         use_tool_fakes=use_tool_fakes,
                         expectations_only=expectations_only,
                         skip_playback_wait=skip_playback_wait,
@@ -2743,6 +3473,66 @@ class SimulationEvals(Apps):
         if audio_analysis is not None:
             self.audio_analysis = audio_analysis
         jobs = self._prepare_simulation_jobs(test_cases, runs)
+        owned_audio_executor: ThreadPoolExecutor | None = None
+        if self.__dict__.get("_audio_check_executor") is None and bool(
+            getattr(self, "audio_analysis", False)
+        ):
+            owned_audio_executor = ThreadPoolExecutor(
+                max_workers=max(5, min(100, parallel * 5))
+            )
+            self._audio_check_executor = owned_audio_executor
+        try:
+            return self._run_local_simulation_jobs(
+                test_cases=test_cases,
+                jobs=jobs,
+                runs=runs,
+                parallel=parallel,
+                sim_user_model=sim_user_model,
+                eval_model=eval_model,
+                modality=modality,
+                verbose=verbose,
+                capture_agent_audio=capture_agent_audio,
+                background_noise_file=background_noise_file,
+                bg_noise_snr=bg_noise_snr,
+                burst_noise_files=burst_noise_files,
+                burst_noise_snr=burst_noise_snr,
+                use_tool_fakes=use_tool_fakes,
+                skip_playback_wait=skip_playback_wait,
+                single_bidi_stream=single_bidi_stream,
+                progress_callback=progress_callback,
+                infra_retries=infra_retries,
+                retry_parallel=retry_parallel,
+                retry_cooldown=retry_cooldown,
+            )
+        finally:
+            if owned_audio_executor is not None:
+                self._audio_check_executor = None
+                owned_audio_executor.shutdown(wait=True)
+
+    def _run_local_simulation_jobs(
+        self,
+        *,
+        test_cases: list[dict[str, Any]],
+        jobs: list[tuple[dict[str, Any], int]],
+        runs: int,
+        parallel: int,
+        sim_user_model: str,
+        eval_model: str,
+        modality: str,
+        verbose: bool,
+        capture_agent_audio: bool,
+        background_noise_file: str | None,
+        bg_noise_snr: float | None,
+        burst_noise_files: list[str] | None,
+        burst_noise_snr: float | None,
+        use_tool_fakes: bool,
+        skip_playback_wait: bool,
+        single_bidi_stream: bool,
+        progress_callback: Callable[[int, int], None] | None,
+        infra_retries: int,
+        retry_parallel: int | None,
+        retry_cooldown: float,
+    ) -> list[dict[str, Any]]:
         results = self._aggregate_simulation_results(
             jobs,
             runs,

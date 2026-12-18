@@ -14,7 +14,7 @@ jobs:
     name: Lint & Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
@@ -30,7 +30,7 @@ jobs:
     name: Build Verification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
@@ -48,7 +48,7 @@ jobs:
       matrix:
         python-version: ["3.10", "3.14"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
@@ -60,13 +60,42 @@ jobs:
         run: |
           uv run pytest tests/ -n auto
 
+  packaged-layout-test:
+    name: Packaged & Symlink-Layout Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Set up uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: Run tests in CAS-style symlink farm
+        run: uv run python scripts/run_symlink_farm_tests.py
+      - name: Build wheel and test packaged data assets
+        run: |
+          uv build --wheel
+          wheel_test_dir=$(mktemp -d)
+          cp -r tests "$wheel_test_dir/tests"
+          cd "$wheel_test_dir"
+          uv run --no-project --with "$GITHUB_WORKSPACE"/dist/*.whl --with pytest --with pytest-asyncio --with pytest-xdist \
+            python -c "import cxas_scrapi; assert 'site-packages' in cxas_scrapi.__file__, cxas_scrapi.__file__"
+          uv run --no-project --with "$GITHUB_WORKSPACE"/dist/*.whl --with pytest --with pytest-asyncio --with pytest-xdist \
+            pytest tests/cxas_scrapi/core/test_audio_transformer.py \
+            tests/cxas_scrapi/utils/tracing/test_audio_analysis.py \
+            tests/cxas_scrapi/utils/test_reporting.py \
+            -k "not test_sim_runner_load_sim_templates" \
+            -o asyncio_default_fixture_loop_scope=function -n auto
+
   root-check:
     name: Repo Root Hygiene
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Check for unapproved root-level entries
         run: |
           allowlist=$(grep -vE '^[[:space:]]*(#|$)' .github/root-allowlist.txt | sort -u)
@@ -87,17 +116,18 @@ jobs:
     if: github.event_name == 'pull_request'
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - name: Check for CHANGELOG.md and manifest changes
+        env:
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          if [[ "${{ github.head_ref }}" =~ ^release-please- ]]; then
-            echo "Skipping changelog check for release-please branch: ${{ github.head_ref }}"
+          if [[ "$HEAD_REF" =~ ^release-please- ]]; then
+            echo "Skipping changelog check for release-please branch: $HEAD_REF"
             exit 0
           fi
           if git diff --name-only origin/main...HEAD | grep -qE '^(CHANGELOG\.md|\.release-please-manifest\.json)$'; then
             echo "::error::CHANGELOG.md and .release-please-manifest.json should not be edited manually. Changes to these files are managed automatically by release-please."
             exit 1
           fi
-
