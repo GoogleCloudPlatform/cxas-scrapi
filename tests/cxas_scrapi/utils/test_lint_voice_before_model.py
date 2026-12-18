@@ -266,7 +266,7 @@ def test_is_voice_app_bare_audio_config_on_text_model_is_false(
         ctx,
         disc,
         report,
-        specific_rules={"T019", "A019", "C024"},
+        specific_rules={"T019", "A021", "C024"},
     )
     assert report.results == []
 
