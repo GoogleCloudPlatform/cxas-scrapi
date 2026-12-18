@@ -29,19 +29,23 @@ from urllib.parse import urlparse
 
 import yaml
 
+from cxas_scrapi.utils.agent_graph import AgentGraph
 from cxas_scrapi.utils.app_workspace import (
+    AppWorkspace,
+    extract_resource_ref_candidates,
+    match_local_resources,
+)
+from cxas_scrapi.utils.config_io import (
     CONFIG_EXTENSIONS,
     DEFAULT_ENV_FILENAME,
     FIELD_DISPLAY_NAME,
-    AgentGraph,
-    AppWorkspace,
-    _load_config_dict,
-    extract_resource_ref_candidates,
+    YAML_EXTENSIONS,
+    find_dir_config,
     get_field,
-    is_voice_app,
-    match_local_resources,
+    load_config_dict,
     parse_config_content,
     rel_to_project,
+    resolve_safe_app_file,
 )
 from cxas_scrapi.utils.env_vars import (
     ENV_VAR_PLACEHOLDER,
@@ -55,8 +59,37 @@ from cxas_scrapi.utils.linter import (
     rule,
     safe_ast_parse,
 )
+from cxas_scrapi.utils.voice_detection import is_voice_app
 
 FUNC_DEF_RE = re.compile(r"def\s+(\w+)\s*\(([^)]*)\)")
+_TOOL_TYPE_KEYS: tuple[str, ...] = (
+    "clientFunction",
+    "client_function",
+    "openApiTool",
+    "open_api_tool",
+    "googleSearchTool",
+    "google_search_tool",
+    "connectorTool",
+    "connector_tool",
+    "dataStoreTool",
+    "data_store_tool",
+    "pythonFunction",
+    "python_function",
+    "mcpTool",
+    "mcp_tool",
+    "fileSearchTool",
+    "file_search_tool",
+    "systemTool",
+    "system_tool",
+    "agentTool",
+    "agent_tool",
+    "remoteAgentTool",
+    "remote_agent_tool",
+    "widgetTool",
+    "widget_tool",
+)
+_PYTHON_FUNCTION_KEYS: tuple[str, str] = ("pythonFunction", "python_function")
+_PYTHON_CODE_KEYS: tuple[str, str] = ("pythonCode", "python_code")
 
 
 def _find_tool_function(
@@ -80,11 +113,8 @@ def _find_tool_ast_function(
     content: str, expected_name: str | None = None
 ) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
     """Find the entry tool AST function node, skipping private helpers."""
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(content)
-    except SyntaxError:
+    tree = safe_ast_parse(content)
+    if tree is None:
         return None
     fns = [
         node
@@ -103,25 +133,23 @@ def _find_tool_ast_function(
     return fns[0]
 
 
+def _resolve_tool_config_path(file_path: Path) -> Path | None:
+    """Resolve the tool config (.json/.yaml/.yml) path for a tool file."""
+    if file_path.suffix.lower() in CONFIG_EXTENSIONS:
+        return file_path
+    return find_dir_config(file_path.parent.parent)
+
+
 def _load_tool_config(file_path: Path) -> tuple[dict | None, Path | None]:
-    """Load the tool JSON config from the tool directory.
+    """Load the tool JSON/YAML config from the tool directory.
 
     Tool layout: tools/<name>/python_function/python_code.py
-    JSON config: tools/<name>/<name>.json
+    Tool config: tools/<name>/<name>.{json,yaml,yml}
     """
-    if file_path.suffix == ".json":
-        json_path = file_path
-    else:
-        tool_dir = file_path.parent.parent
-        json_path = tool_dir / f"{tool_dir.name}.json"
-
-    if not json_path.exists():
-        return None, json_path
-    try:
-        data = json.loads(json_path.read_text())
-        return data if isinstance(data, dict) else None, json_path
-    except (json.JSONDecodeError, OSError):
-        return None, json_path
+    cfg_path = _resolve_tool_config_path(file_path)
+    if cfg_path is None:
+        return None, None
+    return load_config_dict(cfg_path), cfg_path
 
 
 @rule("tools")
@@ -418,14 +446,14 @@ def _load_tool_config_any(
     """Load tool JSON/YAML config and return ``(cfg, cfg_path, app_root)``."""
     if file_path.suffix.lower() in CONFIG_EXTENSIONS:
         tool_dir = file_path.parent
-        return _load_config_dict(file_path), file_path, tool_dir.parent.parent
+        return load_config_dict(file_path), file_path, tool_dir.parent.parent
 
     tool_dir = file_path.parent.parent
     app_root = tool_dir.parent.parent
     for ext in CONFIG_EXTENSIONS:
         candidate = tool_dir / f"{tool_dir.name}{ext}"
         if candidate.is_file() and not candidate.is_symlink():
-            return _load_config_dict(candidate), candidate, app_root
+            return load_config_dict(candidate), candidate, app_root
     return None, tool_dir / f"{tool_dir.name}.json", app_root
 
 
@@ -569,7 +597,7 @@ def _tool_referenced_in_guardrails(
         workspace, guardrails_dir, graph, filter_reachable
     )
     return any(
-        (gr_data := _load_config_dict(gr_path)) is not None
+        (gr_data := load_config_dict(gr_path)) is not None
         and _guardrail_invokes_tool(gr_data, candidate_names)
         for gr_path in gr_files
     )
@@ -613,9 +641,7 @@ class ToolDisplayNameUnreferenced(Rule):
         if not tool_config or cfg_path is None or app_root is None:
             return []
 
-        raw_display = tool_config.get("displayName") or tool_config.get(
-            "display_name"
-        )
+        raw_display = get_field(tool_config, FIELD_DISPLAY_NAME)
         if not isinstance(raw_display, str) or not raw_display.strip():
             return []
         display_name = raw_display.strip()
@@ -624,14 +650,17 @@ class ToolDisplayNameUnreferenced(Rule):
         if not agents_dir.exists():
             return []
 
-        candidate_names: set[str] = {display_name, cfg_path.parent.name}
-        raw_name = tool_config.get("name")
-        if isinstance(raw_name, str) and raw_name.strip():
-            clean_name = raw_name.strip()
-            candidate_names.add(clean_name)
-            candidate_names.add(clean_name.rsplit("/", 1)[-1])
-
-        ws = context.workspace_for(app_root)
+        ws = context.get_workspace(cfg_path)
+        tool_key = cfg_path.parent.name
+        matched_res = next(
+            (r for r in ws.local_resources("tools") if r.key == tool_key),
+            None,
+        )
+        candidate_names: set[str] = (
+            set(matched_res.identifiers)
+            if matched_res is not None
+            else {display_name, tool_key}
+        )
         graph = ws.agent_graph
         attaching_agents = [
             agent_name
@@ -788,12 +817,12 @@ class ToolInvalidPythonSyntax(Rule):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
                 compile(content, rel, "exec")
-        except SyntaxError as e:
+        except (SyntaxError, ValueError) as e:
             return [
                 self.make_result(
                     file=rel,
-                    line=e.lineno,
-                    message=(f"Invalid Python syntax: {e.msg}"),
+                    line=getattr(e, "lineno", None),
+                    message=(f"Invalid Python syntax: {getattr(e, 'msg', e)}"),
                     fix=(
                         "Fix the syntax error"
                         " — invalid Python causes"
@@ -898,6 +927,33 @@ class NoneDefaultValue(Rule):
         ]
 
 
+def _resolve_tool_python_path(
+    app_root: Path, cfg_path: Path, py_func_cfg: typing.Any
+) -> Path | None:
+    """Resolve a tool's Python source path safely inside ``app_root``."""
+    code_ref = (
+        get_field(py_func_cfg, _PYTHON_CODE_KEYS)
+        if isinstance(py_func_cfg, dict)
+        else None
+    )
+    if isinstance(code_ref, str) and code_ref.strip():
+        safe = resolve_safe_app_file(app_root, code_ref)
+        if safe is not None:
+            return safe
+    default_rel = f"tools/{cfg_path.parent.name}/python_function/python_code.py"
+    safe_default = resolve_safe_app_file(app_root, default_rel)
+    if safe_default is not None:
+        return safe_default
+    fallback = cfg_path.parent / "python_function" / "python_code.py"
+    if (
+        fallback.is_file()
+        and not fallback.is_symlink()
+        and not fallback.parent.is_symlink()
+    ):
+        return fallback
+    return None
+
+
 @rule("tools")
 class MissingToolDescriptionInJSON(Rule):
     id = "T012"
@@ -915,27 +971,12 @@ class MissingToolDescriptionInJSON(Rule):
         if not tool_config:
             return []
 
-        tool_types = [
-            "clientFunction",
-            "openApiTool",
-            "googleSearchTool",
-            "connectorTool",
-            "dataStoreTool",
-            "pythonFunction",
-            "mcpTool",
-            "fileSearchTool",
-            "systemTool",
-            "agentTool",
-            "remoteAgentTool",
-            "widgetTool",
-        ]
-
         description = tool_config.get("description")
         field_name = "description"
         fix_msg = "Add a 'description' key to the tool's JSON file."
 
         active_tool_type = None
-        for t in tool_types:
+        for t in _TOOL_TYPE_KEYS:
             if tool_config.get(t) is not None:
                 active_tool_type = t
                 break
@@ -946,11 +987,11 @@ class MissingToolDescriptionInJSON(Rule):
                 if isinstance(tool_obj, dict):
                     description = tool_obj.get("description")
                 field_name = f"{active_tool_type}.description"
-                if active_tool_type == "pythonFunction":
+                if active_tool_type in _PYTHON_FUNCTION_KEYS:
                     fix_msg = (
                         "Add a docstring to the Python tool function or a "
-                        "'description' key to the 'pythonFunction' object in "
-                        "the tool's JSON file."
+                        f"'description' key to the '{active_tool_type}' object "
+                        "in the tool's JSON file."
                     )
                 else:
                     fix_msg = (
@@ -960,26 +1001,14 @@ class MissingToolDescriptionInJSON(Rule):
 
         if (
             (not description or not str(description).strip())
-            and active_tool_type == "pythonFunction"
+            and active_tool_type in _PYTHON_FUNCTION_KEYS
             and json_path is not None
         ):
             app_root = json_path.parent.parent.parent
-            py_func_cfg = tool_config.get("pythonFunction")
-            code_ref = (
-                py_func_cfg.get("pythonCode")
-                if isinstance(py_func_cfg, dict)
-                else None
+            py_path = _resolve_tool_python_path(
+                app_root, json_path, tool_config.get(active_tool_type)
             )
-            py_path = (
-                (app_root / code_ref)
-                if isinstance(code_ref, str) and code_ref.strip()
-                else (json_path.parent / "python_function" / "python_code.py")
-            )
-            if not py_path.is_file():
-                py_path = (
-                    json_path.parent / "python_function" / "python_code.py"
-                )
-            if py_path.is_file():
+            if py_path is not None:
                 try:
                     py_text = py_path.read_text(
                         encoding="utf-8", errors="replace"
@@ -1024,46 +1053,56 @@ class ToolConfigInvalid(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        if file_path.suffix == ".json":
-            json_path = file_path
-        else:
-            tool_dir = file_path.parent.parent
-            json_path = tool_dir / f"{tool_dir.name}.json"
-
-        if not json_path.exists():
+        cfg_path = _resolve_tool_config_path(file_path)
+        if cfg_path is None or cfg_path.is_symlink() or not cfg_path.is_file():
             return []
 
-        rel = str(json_path.relative_to(context.project_root))
+        rel = str(cfg_path.relative_to(context.project_root))
+        is_yaml = cfg_path.suffix.lower() in YAML_EXTENSIONS
+        fmt_label = "YAML" if is_yaml else "JSON"
 
         try:
-            data = json.loads(json_path.read_text())
-        except json.JSONDecodeError as e:
-            return [
-                self.make_result(
-                    file=rel,
-                    message=f"Tool JSON configuration has invalid syntax: {e}",
-                )
-            ]
-        except OSError as e:
-            return [
-                self.make_result(
-                    file=rel,
-                    message=f"Failed to read tool JSON configuration: {e}",
-                )
-            ]
-
-        if not isinstance(data, dict):
+            raw = cfg_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
             return [
                 self.make_result(
                     file=rel,
                     message=(
-                        "Tool JSON configuration must be a JSON "
+                        f"Failed to read tool {fmt_label} configuration: {e}"
+                    ),
+                )
+            ]
+
+        try:
+            data = yaml.safe_load(raw) if is_yaml else json.loads(raw)
+        except (ValueError, yaml.YAMLError) as e:
+            return [
+                self.make_result(
+                    file=rel,
+                    message=(
+                        f"Tool {fmt_label} configuration has invalid "
+                        f"syntax: {e}"
+                    ),
+                )
+            ]
+
+        if not isinstance(data, dict):
+            fix_hint = (
+                "Ensure the YAML tool configuration is a key-value mapping"
+                if is_yaml
+                else (
+                    "Ensure the configuration file starts with '{' "
+                    "and ends with '}'"
+                )
+            )
+            return [
+                self.make_result(
+                    file=rel,
+                    message=(
+                        f"Tool {fmt_label} configuration must be a {fmt_label} "
                         f"dictionary/object, got {type(data).__name__}"
                     ),
-                    fix=(
-                        "Ensure the configuration file starts with '{' "
-                        "and ends with '}'"
-                    ),
+                    fix=fix_hint,
                 )
             ]
 
@@ -1097,20 +1136,7 @@ class CompositeToolConversationalPacing(Rule):
         r"(?:^|_)mock(?:$|_)",
     )
 
-    TOOL_TYPES = (
-        "clientFunction",
-        "openApiTool",
-        "googleSearchTool",
-        "connectorTool",
-        "dataStoreTool",
-        "pythonFunction",
-        "mcpTool",
-        "fileSearchTool",
-        "systemTool",
-        "agentTool",
-        "remoteAgentTool",
-        "widgetTool",
-    )
+    TOOL_TYPES = _TOOL_TYPE_KEYS
 
     def _is_terminal(self, tool_name: str) -> bool:
         name_lower = tool_name.lower()
@@ -1127,12 +1153,9 @@ class CompositeToolConversationalPacing(Rule):
                 return m.group(1), line
             return None, 1
 
-        if file_path.suffix == ".json":
-            try:
-                data = json.loads(content)
-            except json.JSONDecodeError:
-                return None, 1
-            if not isinstance(data, dict):
+        if file_path.suffix.lower() in CONFIG_EXTENSIONS:
+            data = parse_config_content(file_path, content)
+            if data is None:
                 return None, 1
 
             desc = data.get("description")
@@ -1153,10 +1176,10 @@ class CompositeToolConversationalPacing(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        # Determine tool name from directory layout (Python or JSON tool)
+        # Determine tool name from directory layout (Python or JSON/YAML tool)
         if file_path.suffix == ".py":
             tool_name = file_path.parent.parent.name
-        elif file_path.suffix == ".json":
+        elif file_path.suffix.lower() in CONFIG_EXTENSIONS:
             tool_name = file_path.parent.name
         else:
             return []
@@ -1612,7 +1635,7 @@ class ToolToolsetEnvVarParity(Rule):
                 )
             ]
 
-        env_data = _load_config_dict(env_path)
+        env_data = load_config_dict(env_path)
         if env_data is None:
             return []
         return self._check_dangling_entries(ws, env_data, env_rel)
@@ -1716,7 +1739,7 @@ class OpenApiSchemaValidity(Rule):
             ]
         try:
             doc = yaml.safe_load(raw)
-        except yaml.YAMLError as e:
+        except (yaml.YAMLError, ValueError) as e:
             return [
                 self.make_result(
                     file=rel,
