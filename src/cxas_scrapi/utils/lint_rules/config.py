@@ -46,7 +46,6 @@ from cxas_scrapi.utils.linter import (
     LintResult,
     Rule,
     Severity,
-    find_agent_config,
     load_structured_config,
     rule,
 )
@@ -1303,7 +1302,7 @@ class AgentCompositeModelPlacement(Rule):
         if not _is_app_only_composite_model(normalized):
             return []
 
-        rel = _rel_or_str(file_path, context.project_root)
+        rel = rel_to_project(file_path, context)
         return [
             self.make_result(
                 file=rel,
