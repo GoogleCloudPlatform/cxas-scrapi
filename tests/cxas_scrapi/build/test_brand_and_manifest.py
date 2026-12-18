@@ -123,7 +123,7 @@ def test_cross_profile_leak_scan_skips_unshipped_notes_but_scans_referenced_sche
 
 @pytest.mark.parametrize(
     ("source", "owner"),
-    [("core", r"core/app\.json"), ("env", r"envs/prod\.yaml")],
+    [("core", r"core/app\.json"), ("env", r"envs/prod/config\.yaml")],
 )
 def test_snake_case_root_agent_rejected_with_camel_case_hint(
     tmp_path: Path, source: str, owner: str

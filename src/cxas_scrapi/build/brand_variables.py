@@ -54,16 +54,21 @@ _SKIP_LEAK_SCAN_FILES = frozenset({BUILD_MANIFEST_FILENAME, BUILD_MARKER_FILE})
 
 
 def compute_brand_variables(
-    profile: ProfileIdentity, channel: str, environment: str
+    profile: ProfileIdentity,
+    channel: str,
+    environment: str,
+    *,
+    include_channel: bool = True,
 ) -> dict[str, Any]:
     """Return deterministic ``profile_*`` app variable defaults for a member."""
     pv = profile.profile_variables
     raw: dict[str, Any] = {
         "profile_id": profile.profile_id,
         "profile_display_name": profile.display_name,
-        "profile_channel": channel,
         "profile_environment": environment,
     }
+    if include_channel:
+        raw["profile_channel"] = channel
     for attr in ("assistant_title", "legal_entity", "tone_guidelines"):
         val = getattr(pv, attr, None)
         if val:

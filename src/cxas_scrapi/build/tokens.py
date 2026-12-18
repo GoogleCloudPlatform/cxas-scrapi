@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 import string
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 
     from cxas_scrapi.build.manifests import (
         ChannelPolicy,
-        EnvManifest,
         Manifests,
         ProfileIdentity,
     )
@@ -103,7 +102,7 @@ def find_dangling_tokens(text: str) -> list[str]:
 def build_token_replacements(
     p: ProfileIdentity,
     pol: ChannelPolicy,
-    env_m: EnvManifest,
+    env_vars: Mapping[str, Any],
     channel: str,
     env: str,
 ) -> tuple[dict[str, str], dict[str, str]]:
@@ -129,7 +128,9 @@ def build_token_replacements(
         "service": _SERVICE_PLACEHOLDER,
     }
     tpls: dict[str, str] = {}
-    for k, v in sorted(env_m.templates.items()):
+    for k, v in sorted(env_vars.items()):
+        if not isinstance(v, str):
+            continue
         rendered = _render_env_template(k, v, tv)
         if _SERVICE_PLACEHOLDER in rendered:
             tpls[k] = rendered

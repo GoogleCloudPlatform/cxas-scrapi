@@ -18,8 +18,10 @@ Layout under ``<manifests_root>/``::
 
     profiles/<profile_id>/identity.yaml        -> ProfileIdentity
     profiles/<profile_id>/channel_policy.yaml  -> ChannelPolicy
-    envs/<environment>.yaml                    -> EnvManifest
     locales/content_blocks.yaml                -> ContentBlockCatalog (optional)
+
+Environment configuration, overrides, models, and ``distributions:`` live in
+``envs/<name>/config.yaml`` (loaded via ``cxas_scrapi.utils.envs.load_env``).
 
 Profile *identity* (who the profile represents — e.g. a brand, subsidiary,
 region, or business unit) and channel *policy* (what a given profile/channel
@@ -33,7 +35,7 @@ import enum
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated, Any, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, TypeVar
 
 import yaml
 from pydantic import (
@@ -49,6 +51,9 @@ from pydantic import (
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.utils.yaml_utils import load_yaml_12
+
+if TYPE_CHECKING:
+    from cxas_scrapi.utils.envs import DistributionConfig, ResolvedEnv
 
 _SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _VAR_KEY_CHARS = frozenset(
@@ -95,21 +100,14 @@ _NonBlankStr = Annotated[str, AfterValidator(_require_non_blank)]
 _ProfileId = Annotated[
     str, AfterValidator(lambda v: _validate_slug(v, 2, 64, "profile_id"))
 ]
-_EnvironmentId = Annotated[
-    str, AfterValidator(lambda v: _validate_slug(v, 1, 32, "environment"))
-]
 
 PROFILES_DIR_NAME: str = "profiles"
-ENVS_DIR_NAME: str = "envs"
 LOCALES_DIR_NAME: str = "locales"
 IDENTITY_FILENAME: str = "identity.yaml"
 CHANNEL_POLICY_FILENAME: str = "channel_policy.yaml"
 CONTENT_BLOCKS_FILENAME: str = "content_blocks.yaml"
 
 FIELD_ENV_APP: str = "app"
-FIELD_ENV_OVERRIDES: str = "overrides"
-FIELD_ENV_TEMPLATES: str = "templates"
-TEMPLATE_KEY_SUFFIX: str = "_template"
 FORBIDDEN_APP_KEYS: frozenset[str] = frozenset(
     {
         "name",
@@ -333,68 +331,6 @@ def validate_app_overlay_mapping(mapping: Any) -> None:
             )
 
 
-class EnvManifest(_StrictModel):
-    """Environment template manifest (``envs/<environment>.yaml``).
-
-    ``templates`` values support ``{profile}``, ``{profile_slug}``, ``{env}``,
-    ``{channel}``, and ``{service}`` placeholders (exposed as ``@@env.<key>@@``
-    or ``@@env.<key>:<service>@@``). ``overrides`` deep-merges into
-    ``environment.json``; ``app`` deep-merges into ``app.{json,yaml,yml}``
-    before profile-derived settings are applied.
-    """
-
-    environment: _EnvironmentId
-    templates: dict[str, str] = Field(default_factory=dict)
-    overrides: dict[str, Any] = Field(default_factory=dict)
-    app: dict[str, Any] | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _validate_raw_app_block(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        if data.get(FIELD_ENV_APP) is not None:
-            validate_app_overlay_mapping(data[FIELD_ENV_APP])
-        if isinstance(data.get(FIELD_ENV_OVERRIDES), Mapping):
-            _validate_json_compatible(
-                data[FIELD_ENV_OVERRIDES],
-                FIELD_ENV_OVERRIDES,
-                FIELD_ENV_OVERRIDES,
-            )
-        return data
-
-    @model_validator(mode="before")
-    @classmethod
-    def _parse_top_level_templates(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-
-        out = dict(data)
-        raw_templates = out.get(FIELD_ENV_TEMPLATES)
-        if raw_templates is not None and not isinstance(raw_templates, dict):
-            return out
-
-        templates = dict(raw_templates or {})
-        for k, v in list(out.items()):
-            if not (isinstance(k, str) and k.endswith(TEMPLATE_KEY_SUFFIX)):
-                continue
-            name = k.removesuffix(TEMPLATE_KEY_SUFFIX)
-            if not name:
-                raise ValueError(
-                    f"Invalid key '{k}': top-level "
-                    f"'<name>{TEMPLATE_KEY_SUFFIX}' keys "
-                    "need a non-empty <name>."
-                )
-            # A root-level ``<name>_template`` intentionally overrides
-            # ``templates.<name>`` (see test_manifests happy-path test).
-            templates[name] = v
-            del out[k]
-
-        if templates:
-            out[FIELD_ENV_TEMPLATES] = templates
-        return out
-
-
 class ContentBlockCatalog(_StrictModel):
     """Verbatim regulated copy keyed ``profile -> country -> lang -> key``."""
 
@@ -425,14 +361,13 @@ def _lookup_known(
 
 
 class Manifests(BaseModel):
-    """All manifests loaded from one ``manifests/`` root."""
+    """All manifests loaded from one ``manifests/`` root or env."""
 
     model_config = ConfigDict(frozen=True)
 
     root: Path
     profiles: dict[str, ProfileIdentity]
     policies: dict[str, ChannelPolicy]
-    envs: dict[str, EnvManifest]
     content_blocks: ContentBlockCatalog | None = None
 
     def profile(self, profile_id: str) -> ProfileIdentity:
@@ -446,9 +381,6 @@ class Manifests(BaseModel):
                 f"Profile '{profile_id}' has no {CHANNEL_POLICY_FILENAME}."
             )
         return self.policies[profile_id]
-
-    def env(self, environment: str) -> EnvManifest:
-        return _lookup_known(self.envs, environment, "environment", "Known")
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -516,17 +448,150 @@ def _load_profile_dir(
     return identity, policy
 
 
-def _load_env_manifests(envs_dir: Path) -> dict[str, EnvManifest]:
-    if not envs_dir.is_dir():
-        return {}
-    envs: dict[str, EnvManifest] = {}
-    for env_path in sorted(envs_dir.glob("*.yaml")):
-        env = _load_model(EnvManifest, env_path)
-        _assert_matching_id(
-            env_path, "environment", env.environment, env_path.stem, "file name"
+def _resolve_manifest_path(project_root: Path, rel_path: str) -> Path:
+    """Resolve one explicit relative manifest path inside ``project_root``."""
+    raw = Path(rel_path)
+    if raw.is_absolute() or rel_path.startswith("~"):
+        raise ManifestError(
+            f"Manifest path '{rel_path}' must be relative to '{project_root}'."
         )
-        envs[env.environment] = env
-    return envs
+    root_res = project_root.resolve()
+    resolved = (root_res / raw).resolve()
+    if not resolved.is_relative_to(root_res):
+        raise ManifestError(
+            f"Manifest path '{rel_path}' escapes project root '{root_res}'."
+        )
+    if not resolved.is_file():
+        raise ManifestError(f"Missing manifest file '{resolved}'.")
+    return resolved
+
+
+def _check_unique_dist_field(existing: Any, brand: str, filename: str) -> None:
+    if existing is not None:
+        raise ManifestError(
+            f"Distribution '{brand}' declares duplicate '{filename}'."
+        )
+
+
+def _validate_dist_deployments(
+    brand: str, dist: DistributionConfig, policy: ChannelPolicy
+) -> None:
+    for dep_key, dep in dist.deployments.items():
+        if dep.channel not in policy.channels:
+            raise ManifestError(
+                f"Distribution '{brand}' deployment '{dep_key}' references "
+                f"channel '{dep.channel}' which is not permitted in "
+                f"{CHANNEL_POLICY_FILENAME} (allowed: "
+                f"{sorted(policy.channels)})."
+            )
+        caps = policy.channels[dep.channel]
+        if dep.modality not in caps.supported_modalities:
+            raise ManifestError(
+                f"Distribution '{brand}' deployment '{dep_key}' declares "
+                f"modality '{dep.modality}' which is not permitted for channel "
+                f"'{dep.channel}' (allowed: {caps.supported_modalities})."
+            )
+
+
+def _load_one_distribution(
+    project_root: Path,
+    brand: str,
+    dist: DistributionConfig,
+    seen_blocks: dict[Path, ContentBlockCatalog],
+) -> tuple[ProfileIdentity, ChannelPolicy]:
+    """Load and validate ``identity.yaml``, ``channel_policy.yaml``, and
+    optional ``content_blocks.yaml`` for one ``distributions.<brand>``."""
+    identity: ProfileIdentity | None = None
+    policy: ChannelPolicy | None = None
+    for rel_str in dist.manifests:
+        mpath = _resolve_manifest_path(project_root, rel_str)
+        if mpath.name == IDENTITY_FILENAME:
+            _check_unique_dist_field(identity, brand, IDENTITY_FILENAME)
+            identity = _load_model(ProfileIdentity, mpath)
+            _assert_matching_id(
+                mpath,
+                "profile_id",
+                identity.profile_id,
+                brand,
+                "distribution name",
+            )
+        elif mpath.name == CHANNEL_POLICY_FILENAME:
+            _check_unique_dist_field(policy, brand, CHANNEL_POLICY_FILENAME)
+            policy = _load_model(ChannelPolicy, mpath)
+            _assert_matching_id(
+                mpath,
+                "profile_id",
+                policy.profile_id,
+                brand,
+                "distribution name",
+            )
+        elif mpath.name == CONTENT_BLOCKS_FILENAME:
+            if mpath not in seen_blocks:
+                seen_blocks[mpath] = _load_model(ContentBlockCatalog, mpath)
+        else:
+            raise ManifestError(
+                f"Distribution '{brand}' references unsupported manifest "
+                f"'{rel_str}' (expected {IDENTITY_FILENAME}, "
+                f"{CHANNEL_POLICY_FILENAME}, or {CONTENT_BLOCKS_FILENAME})."
+            )
+    if identity is None or policy is None:
+        missing = (
+            IDENTITY_FILENAME if identity is None else CHANNEL_POLICY_FILENAME
+        )
+        raise ManifestError(
+            f"Distribution '{brand}' must include '{missing}' in manifests."
+        )
+    _validate_dist_deployments(brand, dist, policy)
+    return identity, policy
+
+
+def _merge_content_blocks(
+    catalogs: list[ContentBlockCatalog],
+) -> ContentBlockCatalog | None:
+    if not catalogs:
+        return None
+    if len(catalogs) == 1:
+        return catalogs[0]
+    merged: dict[str, dict[str, dict[str, dict[str, str]]]] = {}
+    for cat in catalogs:
+        for pid, countries in cat.blocks.items():
+            p_map = merged.setdefault(pid, {})
+            for country, langs in countries.items():
+                c_map = p_map.setdefault(country, {})
+                for lang, entries in langs.items():
+                    c_map.setdefault(lang, {}).update(entries)
+    return ContentBlockCatalog(blocks=merged)
+
+
+def load_manifests_for_env(
+    project_root: str | Path,
+    resolved_env: ResolvedEnv,
+    *,
+    manifests_root: Path | None = None,
+) -> Manifests:
+    """Load and validate manifests for ``resolved_env.distributions``."""
+    proj = Path(project_root)
+    profiles: dict[str, ProfileIdentity] = {}
+    policies: dict[str, ChannelPolicy] = {}
+    seen_blocks: dict[Path, ContentBlockCatalog] = {}
+    for brand, dist in sorted(resolved_env.distributions.items()):
+        identity, policy = _load_one_distribution(
+            proj, brand, dist, seen_blocks
+        )
+        profiles[identity.profile_id] = identity
+        policies[policy.profile_id] = policy
+
+    root = (
+        manifests_root
+        if manifests_root is not None
+        else (proj / "manifests" if (proj / "manifests").is_dir() else proj)
+    )
+    return Manifests(
+        root=root,
+        profiles=profiles,
+        policies=policies,
+        content_blocks=_merge_content_blocks(list(seen_blocks.values())),
+    )
 
 
 def load_manifests(root: str | Path) -> Manifests:
@@ -556,6 +621,5 @@ def load_manifests(root: str | Path) -> Manifests:
         root=root_path,
         profiles=profiles,
         policies=policies,
-        envs=_load_env_manifests(root_path / ENVS_DIR_NAME),
         content_blocks=content_blocks,
     )

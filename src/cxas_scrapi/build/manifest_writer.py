@@ -65,14 +65,40 @@ def write_deployment_manifest(ctx: StagingContext) -> str:
     return slug
 
 
-def write_build_manifest(ctx: StagingContext) -> Path:
+def write_build_manifest(
+    ctx: StagingContext,
+    *,
+    dest_dir: Path | None = None,
+    brand_level: bool = False,
+    deduped: bool | None = None,
+    bundle_sha256: str | None = None,
+    artifact_path: str | None = None,
+    deployments: tuple[str, ...] = (),
+) -> Path:
+    app_id = (
+        ctx.distribution.app_id
+        if ctx.distribution is not None
+        else ctx.resolved_env.app_id
+    )
+    dep_id = (
+        ctx.deployment.deployment_id
+        if not brand_level and ctx.deployment is not None
+        else None
+    )
     manifest = BuildManifest(
         member=MemberSpec(
             profile_id=ctx.profile.profile_id,
-            channel=ctx.channel,
             environment=ctx.environment,
-        )
+            channel=None if brand_level else ctx.channel,
+            app_id=app_id,
+            deployment_id=dep_id,
+        ),
+        deduped=deduped,
+        bundle_sha256=bundle_sha256,
+        artifact_path=artifact_path,
+        deployments=deployments,
     )
-    manifest_path = ctx.staging_dir / BUILD_MANIFEST_FILENAME
+    target_dir = dest_dir if dest_dir is not None else ctx.staging_dir
+    manifest_path = target_dir / BUILD_MANIFEST_FILENAME
     manifest.save_json(manifest_path)
     return manifest_path

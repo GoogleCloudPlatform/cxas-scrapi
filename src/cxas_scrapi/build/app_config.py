@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "KEY_ROOT_AGENT",
+    "apply_default_model_settings",
     "finalize_app_config",
     "merge_app_config",
     "validate_final_app_configs",
@@ -58,10 +59,18 @@ __all__ = [
 
 KEY_ROOT_AGENT = "rootAgent"
 _KEY_ROOT_AGENT_SNAKE = "root_agent"
+_KEY_MODEL_SETTINGS = "modelSettings"
+_KEY_MODEL_SETTINGS_SNAKE = "model_settings"
+_KEY_LLM_POLICY = "llmPolicy"
+_KEY_LLM_POLICY_SNAKE = "llm_policy"
+_KEY_DATA_STORE_TOOL = "dataStoreTool"
+_KEY_DATA_STORE_TOOL_SNAKE = "data_store_tool"
 _KEY_AUDIO_PROCESSING_CONFIG = "audioProcessingConfig"
 _KEY_SYNTHESIZE_SPEECH_CONFIGS = "synthesizeSpeechConfigs"
 _KEY_LANGUAGE_SETTINGS = "languageSettings"
 _AGENTS_DIRNAME = "agents"
+_GUARDRAILS_DIRNAME = "guardrails"
+_TOOLS_DIRNAME = "tools"
 _AGENT_NAME_KEYS = ("displayName", "display_name", "name")
 
 
@@ -253,12 +262,86 @@ def _apply_env_app_overlay(
     return merge_app_config(data, rendered_layer), root_agent_source
 
 
+def _apply_model_settings_default(
+    container: ConfigMap, default_ms: Mapping[str, Any]
+) -> bool:
+    """Merge ``default_ms`` as defaults into ``container['modelSettings']``."""
+    ms_key = (
+        _KEY_MODEL_SETTINGS_SNAKE
+        if _KEY_MODEL_SETTINGS_SNAKE in container
+        and _KEY_MODEL_SETTINGS not in container
+        else _KEY_MODEL_SETTINGS
+    )
+    existing = container.get(ms_key)
+    if existing is not None and not isinstance(existing, Mapping):
+        return False
+    merged = merge_app_config(default_ms, existing or {}, delete_none=False)
+    if merged == existing:
+        return False
+    container[ms_key] = merged
+    return True
+
+
+def apply_default_model_settings(
+    data: ConfigMap, rel_path: Path, ctx: StagingContext
+) -> bool:
+    """Apply ``resolved_env.models['default']`` to agent/guardrail/dataStore."""
+    defaults = ctx.resolved_env.models.get("default")
+    if not isinstance(defaults, Mapping) or not defaults:
+        return False
+    parts = rel_path.parts
+    if len(parts) < 2:
+        return False
+    top = parts[0]
+    if top == _AGENTS_DIRNAME and isinstance(defaults.get("agent"), Mapping):
+        return _apply_model_settings_default(data, defaults["agent"])
+    if top == _GUARDRAILS_DIRNAME and isinstance(
+        defaults.get("guardrail"), Mapping
+    ):
+        llm_policy = data.get(_KEY_LLM_POLICY) or data.get(
+            _KEY_LLM_POLICY_SNAKE
+        )
+        target = llm_policy if isinstance(llm_policy, dict) else data
+        return _apply_model_settings_default(target, defaults["guardrail"])
+    if top == _TOOLS_DIRNAME and isinstance(
+        defaults.get("data_store"), Mapping
+    ):
+        ds_tool = data.get(_KEY_DATA_STORE_TOOL) or data.get(
+            _KEY_DATA_STORE_TOOL_SNAKE
+        )
+        if isinstance(ds_tool, dict):
+            return _apply_model_settings_default(
+                ds_tool, defaults["data_store"]
+            )
+    return False
+
+
+def _apply_deployment_model_settings(
+    data: ConfigMap, ctx: StagingContext
+) -> bool:
+    """Apply ``deployment.model_settings`` override onto ``app`` config."""
+    if ctx.deployment is None or not ctx.deployment.model_settings:
+        return False
+    ms_key = (
+        _KEY_MODEL_SETTINGS_SNAKE
+        if _KEY_MODEL_SETTINGS_SNAKE in data and _KEY_MODEL_SETTINGS not in data
+        else _KEY_MODEL_SETTINGS
+    )
+    existing = data.get(ms_key)
+    base_ms = existing if isinstance(existing, Mapping) else {}
+    merged = merge_app_config(base_ms, ctx.deployment.model_settings)
+    if merged == existing:
+        return False
+    data[ms_key] = merged
+    return True
+
+
 def finalize_app_config(
     data: ConfigMap, rel_name: str, ctx: StagingContext
 ) -> tuple[ConfigMap, bool]:
-    env_app = ctx.env_manifest.app
-    layered = env_app is not None
-    if env_app is not None:
+    env_app = ctx.resolved_env.app_overrides
+    layered = bool(env_app)
+    if layered:
         data, root_agent_source = _apply_env_app_overlay(data, env_app, ctx)
         if root_agent_source is not None:
             ctx.root_agent_sources[rel_name] = root_agent_source
@@ -268,7 +351,15 @@ def finalize_app_config(
         data[KEY_ROOT_AGENT] = entry
     prof_changed = _apply_profile_sections(data, ctx.profile)
     brand_changed = merge_brand_variable_declarations(data, ctx.brand_variables)
-    return data, layered or prof_changed or root_changed or brand_changed
+    dep_ms_changed = _apply_deployment_model_settings(data, ctx)
+    return (
+        data,
+        layered
+        or prof_changed
+        or root_changed
+        or brand_changed
+        or dep_ms_changed,
+    )
 
 
 def _validate_single_app_config(
@@ -295,7 +386,7 @@ def validate_final_app_configs(
     ]
     if not paths:
         names = ", ".join(APP_CONFIG_FILENAMES)
-        if ctx.env_manifest.app is not None:
+        if ctx.resolved_env.app_overrides:
             raise BuildError(
                 f"{ctx.env_source_label}: '{FIELD_ENV_APP}:' overrides "
                 f"configured, but no app config ({names}) found in core "
