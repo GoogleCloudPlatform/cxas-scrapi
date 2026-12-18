@@ -27,7 +27,12 @@ from cxas_scrapi.utils.yaml_utils import load_yaml_12
 if TYPE_CHECKING:
     from pathlib import Path
 
-__all__ = ["read_config_data", "read_json_strict", "read_yaml_text"]
+__all__ = [
+    "read_config_data",
+    "read_json_strict",
+    "read_json_text",
+    "read_yaml_text",
+]
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -43,15 +48,24 @@ def _reject_json_constant(val: str) -> NoReturn:
     raise ValueError(f"Out of range float values are not JSON compliant: {val}")
 
 
-def read_json_strict(path: Path) -> Any:
+def read_json_text(path: Path, text: str) -> Any:
+    """Parse strict JSON ``text`` read from ``path``."""
     try:
         return json.loads(
-            path.read_text("utf-8"),
+            text,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_json_constant,
         )
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise BuildError(f"{path}: invalid JSON: {exc}") from exc
+
+
+def read_json_strict(path: Path) -> Any:
+    try:
+        text = path.read_text("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BuildError(f"{path}: invalid JSON: {exc}") from exc
+    return read_json_text(path, text)
 
 
 def read_yaml_text(path: Path, text: str) -> Any:
@@ -64,7 +78,7 @@ def read_yaml_text(path: Path, text: str) -> Any:
 
 def read_config_data(path: Path) -> Any:
     """Read a JSON or YAML config file with strict parsing."""
-    if path.suffix == ".json":
+    if path.suffix.lower() == ".json":
         return read_json_strict(path)
     try:
         text = path.read_text("utf-8")

@@ -29,7 +29,9 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.build.config_io import read_config_data
+from cxas_scrapi.build.context import ENV_JSON_FILENAME
 from cxas_scrapi.build.manifests import BuildChannel
+from cxas_scrapi.build.resource_identity import DISPLAY_NAME_KEYS
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import (
     TOOL_NAME_CONTAINERS,
@@ -79,8 +81,6 @@ _MANIFEST_REF_CATEGORIES: tuple[str, ...] = (
 _VALID_CHANNEL_DIR_NAMES: frozenset[str] = frozenset(
     ch.value.lower() for ch in BuildChannel
 )
-_ENV_JSON_FILENAME = "environment.json"
-_DISPLAY_NAME_KEYS: tuple[str, ...] = ("displayName", "display_name")
 _OPENAPI_SCHEMA_KEYS: tuple[str, ...] = ("openApiSchema", "open_api_schema")
 _CATEGORY_OPENAPI_SECTIONS: dict[str, tuple[str, ...]] = {
     "tools": ("openApiTool", "open_api_tool"),
@@ -102,7 +102,7 @@ def _get_mapping_field(mapping: dict[str, Any], keys: tuple[str, ...]) -> Any:
 
 
 def _load_env_json_map(root_res: Path) -> dict[str, Any]:
-    env_path = root_res / _ENV_JSON_FILENAME
+    env_path = root_res / ENV_JSON_FILENAME
     if not env_path.is_file():
         return {}
     try:
@@ -115,7 +115,7 @@ def _load_env_json_map(root_res: Path) -> dict[str, Any]:
 def _iter_resource_env_keys(
     category: str, entry: str, data: dict[str, Any]
 ) -> list[str]:
-    raw: list[Any] = [data.get(k) for k in _DISPLAY_NAME_KEYS]
+    raw: list[Any] = [data.get(k) for k in DISPLAY_NAME_KEYS]
     if category == "tools":
         raw.extend(
             sub.get("name")

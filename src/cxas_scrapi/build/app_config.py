@@ -34,15 +34,19 @@ from cxas_scrapi.build.manifests import (
     ProfileIdentity,
     validate_app_overlay_mapping,
 )
+from cxas_scrapi.build.resource_identity import collect_raw_identity_ids
+from cxas_scrapi.build.resource_pruning import (
+    iter_resource_entries,
+    validate_entry_agent,
+)
+from cxas_scrapi.build.template_engine import (
+    AGENTS_DIR,
+    TOOLS_DIR,
+    matches_resource_ref,
+)
 from cxas_scrapi.build.tokens import BuildError
-from cxas_scrapi.core.app_tree import (
-    is_openapi_schema_document,
-    iter_category_manifests,
-)
-from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
-    CONFIG_EXTENSIONS,
-)
+from cxas_scrapi.core.app_tree import is_openapi_schema_document
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -51,14 +55,16 @@ if TYPE_CHECKING:
 
 __all__ = [
     "KEY_ROOT_AGENT",
+    "KEY_ROOT_AGENT_SNAKE",
     "apply_default_model_settings",
+    "default_model_settings_for_path",
     "finalize_app_config",
     "merge_app_config",
     "validate_final_app_configs",
 ]
 
 KEY_ROOT_AGENT = "rootAgent"
-_KEY_ROOT_AGENT_SNAKE = "root_agent"
+KEY_ROOT_AGENT_SNAKE = "root_agent"
 _KEY_MODEL_SETTINGS = "modelSettings"
 _KEY_MODEL_SETTINGS_SNAKE = "model_settings"
 _KEY_LLM_POLICY = "llmPolicy"
@@ -68,10 +74,12 @@ _KEY_DATA_STORE_TOOL_SNAKE = "data_store_tool"
 _KEY_AUDIO_PROCESSING_CONFIG = "audioProcessingConfig"
 _KEY_SYNTHESIZE_SPEECH_CONFIGS = "synthesizeSpeechConfigs"
 _KEY_LANGUAGE_SETTINGS = "languageSettings"
-_AGENTS_DIRNAME = "agents"
 _GUARDRAILS_DIRNAME = "guardrails"
-_TOOLS_DIRNAME = "tools"
-_AGENT_NAME_KEYS = ("displayName", "display_name", "name")
+_MODEL_DEFAULT_KEYS: dict[str, str] = {
+    AGENTS_DIR: "agent",
+    _GUARDRAILS_DIRNAME: "guardrail",
+    TOOLS_DIR: "data_store",
+}
 
 
 def _merge_into(
@@ -120,10 +128,10 @@ def _ensure_dict_section(data: ConfigMap, key: str) -> ConfigMap:
 
 
 def _reject_snake_root_agent(data: Mapping[str, Any], owner_label: str) -> None:
-    if _KEY_ROOT_AGENT_SNAKE in data:
+    if KEY_ROOT_AGENT_SNAKE in data:
         raise BuildError(
             f"{owner_label}: unsupported snake_case key "
-            f"'{_KEY_ROOT_AGENT_SNAKE}'; use camelCase '{KEY_ROOT_AGENT}'."
+            f"'{KEY_ROOT_AGENT_SNAKE}'; use camelCase '{KEY_ROOT_AGENT}'."
         )
 
 
@@ -135,6 +143,26 @@ def _validate_existing_root_agent(
             f"{owner_label}: rootAgent cannot be empty or null for channel "
             f"'{ctx.channel}' when no replacement entry_agent is configured."
         )
+    if ctx.renderer.disabled_agents:
+        validate_entry_agent(
+            current_root,
+            ctx.channel,
+            ctx.renderer.disabled_agents,
+            ctx.surviving_agents,
+            app_resource_name=ctx.renderer.app_resource_name,
+            subject=f"{owner_label}: rootAgent",
+        )
+    elif not matches_resource_ref(
+        current_root,
+        _collect_staged_agent_names(ctx.staging_dir),
+        AGENTS_DIR,
+        app_resource_name=ctx.renderer.app_resource_name,
+    ):
+        raise BuildError(
+            f"{owner_label}: rootAgent '{current_root}' for channel "
+            f"'{ctx.channel}' does not match any staged agent under "
+            f"'{AGENTS_DIR}/'."
+        )
 
 
 def _add_manifest_agent_names(
@@ -144,30 +172,19 @@ def _add_manifest_agent_names(
     if not isinstance(data, Mapping) or is_openapi_schema_document(data):
         return
     names.add(fallback_name)
-    for key in _AGENT_NAME_KEYS:
-        val = data.get(key)
-        if isinstance(val, str) and val.strip():
-            names.add(val)
+    names.update(
+        i for i in collect_raw_identity_ids(data, AGENTS_DIR) if i.strip()
+    )
 
 
-def _collect_staged_agent_names(staging_dir: Path) -> set[str]:
-    best_by_stem: dict[str, tuple[int, Path]] = {}
-    for stem, manifest in iter_category_manifests(staging_dir, _AGENTS_DIRNAME):
-        if stem.startswith("."):
-            continue
-        ext = manifest.suffix.lower()
-        rank = (
-            CONFIG_EXTENSIONS.index(ext)
-            if ext in CONFIG_EXTENSIONS
-            else len(CONFIG_EXTENSIONS)
-        )
-        prev = best_by_stem.get(stem)
-        if prev is None or rank < prev[0]:
-            best_by_stem[stem] = (rank, manifest)
+def _collect_staged_agent_names(staging_dir: Path) -> frozenset[str]:
+    agents_dir = staging_dir / AGENTS_DIR
+    if not agents_dir.is_dir():
+        return frozenset()
     names: set[str] = set()
-    for stem, (_, manifest) in best_by_stem.items():
-        _add_manifest_agent_names(manifest, stem, names)
-    return names
+    for entry_id, cfg in iter_resource_entries(agents_dir, unique_stems=True):
+        _add_manifest_agent_names(cfg, entry_id, names)
+    return frozenset(names)
 
 
 def _validate_final_root_agent(
@@ -176,7 +193,6 @@ def _validate_final_root_agent(
     ctx: StagingContext,
     root_agent_source: tuple[str, bool] | None,
 ) -> None:
-    staged_agents = _collect_staged_agent_names(ctx.staging_dir)
     if ctx.channel_caps.entry_agent:
         policy_path = (
             ctx.manifests.root
@@ -204,18 +220,11 @@ def _validate_final_root_agent(
             _validate_existing_root_agent(
                 data[KEY_ROOT_AGENT], owner_label, ctx
             )
-        elif staged_agents:
+        elif _collect_staged_agent_names(ctx.staging_dir):
             raise BuildError(
                 f"{owner_label}: App config is missing 'rootAgent' for "
                 f"channel '{ctx.channel}'."
             )
-    root_val = data.get(KEY_ROOT_AGENT)
-    if isinstance(root_val, str) and root_val not in staged_agents:
-        raise BuildError(
-            f"{owner_label}: rootAgent '{root_val}' for channel "
-            f"'{ctx.channel}' does not match any staged agent under "
-            "'agents/'."
-        )
 
 
 def _apply_profile_sections(data: ConfigMap, profile: ProfileIdentity) -> bool:
@@ -246,7 +255,7 @@ def _apply_env_app_overlay(
 ) -> tuple[ConfigMap, tuple[str, bool] | None]:
     source_label = ctx.env_source_label
     try:
-        rendered_layer = ctx.render_data(layer)
+        rendered_layer = ctx.renderer.render_data(layer)
     except BuildError as exc:
         raise BuildError(f"{source_label}: {exc}") from exc
     try:
@@ -282,38 +291,39 @@ def _apply_model_settings_default(
     return True
 
 
+def default_model_settings_for_path(
+    rel_path: Path, ctx: StagingContext
+) -> Mapping[str, Any] | None:
+    """Return applicable ``models.default`` mapping for ``rel_path``, if any."""
+    defaults = ctx.resolved_env.models.get("default")
+    if not isinstance(defaults, Mapping) or len(rel_path.parts) < 2:
+        return None
+    key = _MODEL_DEFAULT_KEYS.get(rel_path.parts[0])
+    section = defaults.get(key) if key else None
+    return section if isinstance(section, Mapping) and section else None
+
+
 def apply_default_model_settings(
     data: ConfigMap, rel_path: Path, ctx: StagingContext
 ) -> bool:
     """Apply ``resolved_env.models['default']`` to agent/guardrail/dataStore."""
-    defaults = ctx.resolved_env.models.get("default")
-    if not isinstance(defaults, Mapping) or not defaults:
+    default_ms = default_model_settings_for_path(rel_path, ctx)
+    if default_ms is None:
         return False
-    parts = rel_path.parts
-    if len(parts) < 2:
-        return False
-    top = parts[0]
-    if top == _AGENTS_DIRNAME and isinstance(defaults.get("agent"), Mapping):
-        return _apply_model_settings_default(data, defaults["agent"])
-    if top == _GUARDRAILS_DIRNAME and isinstance(
-        defaults.get("guardrail"), Mapping
-    ):
-        llm_policy = data.get(_KEY_LLM_POLICY) or data.get(
-            _KEY_LLM_POLICY_SNAKE
+    top = rel_path.parts[0]
+    if top == AGENTS_DIR:
+        return _apply_model_settings_default(data, default_ms)
+    if top == _GUARDRAILS_DIRNAME:
+        lp = data.get(_KEY_LLM_POLICY)
+        lp = data.get(_KEY_LLM_POLICY_SNAKE) if lp is None else lp
+        return _apply_model_settings_default(
+            lp if isinstance(lp, dict) else data, default_ms
         )
-        target = llm_policy if isinstance(llm_policy, dict) else data
-        return _apply_model_settings_default(target, defaults["guardrail"])
-    if top == _TOOLS_DIRNAME and isinstance(
-        defaults.get("data_store"), Mapping
-    ):
-        ds_tool = data.get(_KEY_DATA_STORE_TOOL) or data.get(
-            _KEY_DATA_STORE_TOOL_SNAKE
-        )
-        if isinstance(ds_tool, dict):
-            return _apply_model_settings_default(
-                ds_tool, defaults["data_store"]
-            )
-    return False
+    ds = data.get(_KEY_DATA_STORE_TOOL)
+    ds = data.get(_KEY_DATA_STORE_TOOL_SNAKE) if ds is None else ds
+    return isinstance(ds, dict) and _apply_model_settings_default(
+        ds, default_ms
+    )
 
 
 def _apply_deployment_model_settings(
