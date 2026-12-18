@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for post-build integrity lint rules (T020-T021, A019, S018)."""
+"""Unit tests for post-build integrity lint rules (T020-T021, A021, S018)."""
 
 from __future__ import annotations
 
@@ -784,10 +784,10 @@ def test_t021_openapi_schema_valid_and_invalid_cases(tmp_path: Path) -> None:
     assert len(ts_msgs) == 4  # empty paths + 3 invalid server URLs
 
 
-# ── A019: Standard Voice / Language / TTS Parity ────────────────────────
+# ── A021: Standard Voice / Language / TTS Parity ────────────────────────
 
 
-def test_a019_language_settings_and_voice_tts_parity(tmp_path: Path) -> None:
+def test_a021_language_settings_and_voice_tts_parity(tmp_path: Path) -> None:
     # 1. defaultLanguageCode not in supportedLanguageCodes -> ERROR
     # 2. multiple supported languages with enableMultilingualSupport: false -> WARNING
     # 3. voice app missing TTS entry for de-DE (case-insensitive en-us passes) -> WARNING
@@ -809,7 +809,7 @@ def test_a019_language_settings_and_voice_tts_parity(tmp_path: Path) -> None:
             },
         },
     )
-    rep = _run_specific(tmp_path, {"A019"})
+    rep = _run_specific(tmp_path, {"A021"})
     errors = [r for r in rep.results if r.severity == Severity.ERROR]
     warnings = [r for r in rep.results if r.severity == Severity.WARNING]
     assert len(errors) == 1
@@ -908,7 +908,7 @@ def test_sample_support_agent_clean_with_all_rules() -> None:
     discovery = Discovery(template_root / "cxas_app", template_root / "evals")
     ctx = build_context(template_root, cfg, discovery)
     registry = build_registry()
-    assert len(registry.all_rules()) == 120  # noqa: PLR2004
+    assert len(registry.all_rules()) == 123  # noqa: PLR2004
     report = LintReport()
     run_rules(registry, cfg, ctx, discovery, report)
     assert report.errors == []
@@ -935,14 +935,14 @@ def test_self_steering_sample_agent_zero_new_rule_findings() -> None:
         "T019",
         "T020",
         "T021",
-        "A019",
+        "A021",
         "C024",
-        "S014",
         "S015",
         "S016",
         "S017",
         "S018",
         "S019",
+        "S022",
     }
     run_rules(
         build_registry(), cfg, ctx, discovery, report, specific_rules=new_rules
@@ -987,7 +987,7 @@ def test_category_dispatch_and_cxaslint_severity_overrides(
 
     for category, expected_id in [
         ("tools", "T020"),
-        ("config", "A019"),
+        ("config", "A021"),
         ("structure", None),
     ]:
         rep = LintReport()
@@ -1045,7 +1045,7 @@ def test_t021_uppercase_scheme_path_traversal_and_malformed_shapes(
     assert len(res) == 4
 
 
-def test_a019_voice_missing_audio_empty_tts_and_digital_override(
+def test_a021_voice_missing_audio_empty_tts_and_digital_override(
     tmp_path: Path,
 ) -> None:
     # Voice deployment omitting audioProcessingConfig uses platform defaults (0 warnings)
@@ -1188,7 +1188,7 @@ def test_ignore_and_per_file_override_on_t020_and_t021(tmp_path: Path) -> None:
     assert by_id_override == {"T020": Severity.ERROR, "T021": Severity.WARNING}
 
 
-def test_a019_default_language_case_insensitive_bcp47(tmp_path: Path) -> None:
+def test_a021_default_language_case_insensitive_bcp47(tmp_path: Path) -> None:
     """defaultLanguageCode matching in supportedLanguageCodes is case-insensitive."""
     app_json = _write_json(
         tmp_path / "app.json",
@@ -1232,14 +1232,14 @@ def test_cli_list_rules_exit_codes_and_sample_template(tmp_path: Path) -> None:
         "T020",
         "T021",
         "A015",
-        "A019",
+        "A021",
         "C024",
-        "S014",
         "S015",
         "S016",
         "S017",
         "S018",
         "S019",
+        "S022",
     ):
         assert rule_id in listed.stdout
 
@@ -1260,7 +1260,7 @@ def test_cli_list_rules_exit_codes_and_sample_template(tmp_path: Path) -> None:
     )
     (cyc / "agents" / "a" / "instruction.txt").write_text("<role>A</role>\n")
     assert (
-        _run_cli_lint("--app-dir", str(cyc), "--rule", "S014").returncode == 1
+        _run_cli_lint("--app-dir", str(cyc), "--rule", "S022").returncode == 1
     )
 
     # Orphan WARNING-only exits 0

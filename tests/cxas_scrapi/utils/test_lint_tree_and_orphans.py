@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for S014-S017, YAML/displayName S007 hardening, and T008 reachability."""
+"""Unit tests for S015-S017, S022, YAML/displayName S007 hardening, and T008 reachability."""
 
 from __future__ import annotations
 
@@ -168,10 +168,10 @@ def _make_py_tool(
     return py_path
 
 
-# ── S014: agent-tree-cycle ──────────────────────────────────────────────
+# ── S022: agent-tree-cycle ──────────────────────────────────────────────
 
 
-def test_s014_self_loop_flagged_as_error(tmp_path: Path) -> None:
+def test_s022_self_loop_flagged_as_error(tmp_path: Path) -> None:
     app_json = _write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
@@ -179,12 +179,12 @@ def test_s014_self_loop_flagged_as_error(tmp_path: Path) -> None:
 
     results = AgentTreeCycle().check(app_json, "", _ctx(tmp_path))
     assert len(results) == 1
-    assert results[0].rule_id == "S014"
+    assert results[0].rule_id == "S022"
     assert results[0].severity == Severity.ERROR
     assert "root -> root" in results[0].message
 
 
-def test_s014_two_node_and_three_node_cycles_deduped(tmp_path: Path) -> None:
+def test_s022_two_node_and_three_node_cycles_deduped(tmp_path: Path) -> None:
     app_2 = tmp_path / "two_node"
     cfg_2 = _write_json(
         app_2 / "app.json", {"displayName": "app", "rootAgent": "root_agent"}
@@ -209,7 +209,7 @@ def test_s014_two_node_and_three_node_cycles_deduped(tmp_path: Path) -> None:
     assert "root_agent -> step_a -> step_b -> root_agent" in res_3[0].message
 
 
-def test_s014_disconnected_cycle_detected(tmp_path: Path) -> None:
+def test_s022_disconnected_cycle_detected(tmp_path: Path) -> None:
     app_json = _write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
@@ -223,7 +223,7 @@ def test_s014_disconnected_cycle_detected(tmp_path: Path) -> None:
     assert "island_a -> island_b -> island_a" in results[0].message
 
 
-def test_s014_cycle_via_display_name_detected(tmp_path: Path) -> None:
+def test_s022_cycle_via_display_name_detected(tmp_path: Path) -> None:
     app_json = _write_json(
         tmp_path / "app.json",
         {"displayName": "app", "rootAgent": "Main Concierge"},
@@ -246,7 +246,7 @@ def test_s014_cycle_via_display_name_detected(tmp_path: Path) -> None:
     assert "root_agent -> billing_agent -> root_agent" in results[0].message
 
 
-def test_s014_clean_tree_zero_errors(tmp_path: Path) -> None:
+def test_s022_clean_tree_zero_errors(tmp_path: Path) -> None:
     app_json = _write_json(
         tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
     )
@@ -347,7 +347,7 @@ def test_s015_resolves_display_name_and_yaml_app(tmp_path: Path) -> None:
         build_context(yml_app, LintConfig(), disc),
         disc,
         report,
-        specific_rules={"S014", "S015"},
+        specific_rules={"S015", "S022"},
     )
     assert report.results == []
 
@@ -626,7 +626,7 @@ def test_graph_and_rules_ignore_symlinks_hidden_and_corrupt_files(
     assert UnusedGuardrail().check(app_json, "", ctx) == []
 
 
-def test_s014_dense_k6_figure8_snake_case_and_malformed_children(
+def test_s022_dense_k6_figure8_snake_case_and_malformed_children(
     tmp_path: Path,
 ) -> None:
     k6 = {f"n{i}": [f"n{j}" for j in range(6) if j != i] for i in range(6)}
@@ -872,10 +872,10 @@ def test_discovery_prefers_dir_config_over_sidecar_and_skips_symlinks(
     assert all(agent != "sym_agent" for agent, *_ in disc.discover_callbacks())
 
 
-def test_dict_child_agents_resolved_across_s014_to_s018(
+def test_dict_child_agents_resolved_across_s015_to_s018_and_s022(
     tmp_path: Path,
 ) -> None:
-    """childAgents entries written as objects resolve across S014-S018."""
+    """childAgents entries written as objects resolve across S015-S018, S022."""
     app_json = _write_json(
         tmp_path / "app.json",
         {"displayName": "dict_children", "rootAgent": "root"},
@@ -928,13 +928,13 @@ def test_dict_child_agents_resolved_across_s014_to_s018(
     assert UnusedGuardrail().check(app_json, "", ctx) == []
     assert AgentRefSelfOrOrphan().check(app_json, "", ctx) == []
 
-    # Cycle via dict childAgents is caught by S014 (fresh context for mutated disk state)
+    # Cycle via dict childAgents is caught by S022 (fresh context for mutated disk state)
     _write_json(
         tmp_path / "agents" / "returns" / "returns.json",
         {"displayName": "Returns", "childAgents": [{"displayName": "Root"}]},
     )
     cycle_res = AgentTreeCycle().check(app_json, "", _ctx(tmp_path))
-    assert [r.rule_id for r in cycle_res] == ["S014"]
+    assert [r.rule_id for r in cycle_res] == ["S022"]
 
 
 def test_resolve_agent_graph_and_s015_support_snake_case_root_agent(

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Structure validation rules (S002-S019).
+"""Structure validation rules (S002-S019, S022).
 
 Validates app structure and cross-references using the existing
 ``cxas_scrapi.utils.validator.Validator`` for structural checks, plus
@@ -907,7 +907,7 @@ class EvalResourceDirCasing(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         del content
-        app_root = _find_app_root_for_path(file_path, context)
+        app_root = resolve_app_root(file_path, context)
         results: list[LintResult] = []
         for snake_name, camel_name in (
             ("evaluation_expectations", "evaluationExpectations"),
