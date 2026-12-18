@@ -31,8 +31,6 @@ from cxas_scrapi.utils.linter import (
     LintResult,
     Rule,
     Severity,
-    find_agent_config,
-    load_structured_config,
     rule,
     safe_ast_parse,
 )

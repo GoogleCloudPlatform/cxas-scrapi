@@ -127,9 +127,9 @@ def _write_yaml_app(tmp_path: Path, app_filename: str = "app.yaml") -> Path:
 
 
 def test_builtin_rule_count_unchanged() -> None:
-    """YAML parity adds zero new lint rules (registry remains at 120)."""
+    """YAML parity adds zero new lint rules (registry remains at 123)."""
     registry = build_registry()
-    assert len(registry.all_rules()) == 120  # noqa: PLR2004
+    assert len(registry.all_rules()) == 123  # noqa: PLR2004
 
 
 def test_discovery_and_context_yaml_yml_parity(tmp_path: Path) -> None:
@@ -1378,10 +1378,10 @@ def test_t012_and_t014_support_snake_case_yaml_tool_configs(
     assert t014_files == ["tools/oa_snake/oa_snake.yaml"]
 
 
-def test_a019_deduplicates_supported_languages_case_insensitively(
+def test_a021_deduplicates_supported_languages_case_insensitively(
     tmp_path: Path,
 ) -> None:
-    """A019 treats BCP-47 case variants as one language for multilingual."""
+    """A021 treats BCP-47 case variants as one language for multilingual."""
     (tmp_path / "app.yaml").write_text(
         "name: demo\n"
         "displayName: Demo\n"
@@ -1406,5 +1406,5 @@ def test_a019_deduplicates_supported_languages_case_insensitively(
     cfg = LintConfig()
     ctx = build_context(tmp_path, cfg, disc)
     report = LintReport()
-    run_rules(build_registry(), cfg, ctx, disc, report, specific_rules={"A019"})
+    run_rules(build_registry(), cfg, ctx, disc, report, specific_rules={"A021"})
     assert report.results == []

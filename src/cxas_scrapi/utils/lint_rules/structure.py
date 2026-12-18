@@ -56,8 +56,6 @@ from cxas_scrapi.utils.linter import (
     LintResult,
     Rule,
     Severity,
-    find_agent_config,
-    load_structured_config,
     rule,
 )
 
@@ -159,7 +157,7 @@ class AgentToolReferences(Rule):
                     fix=(
                         f"Add '{tool_name}' to"
                         " the tools list in"
-                        f" {agent_cfg.name},"
+                        f" {agent_json.name},"
                         " or remove the"
                         " reference from the"
                         " instruction."

@@ -30,7 +30,6 @@ from lint_test_helpers import (
 )
 
 from cxas_scrapi.utils.config_io import resolve_safe_app_file
-
 from cxas_scrapi.utils.env_vars import (
     collect_tool_and_toolset_env_var_placeholders,
     resolve_tool_and_toolset_env_vars_in_dir,

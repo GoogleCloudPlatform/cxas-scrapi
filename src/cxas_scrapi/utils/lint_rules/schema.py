@@ -35,7 +35,6 @@ from google.protobuf import json_format
 
 from cxas_scrapi.utils.config_io import CONFIG_EXTENSIONS
 from cxas_scrapi.utils.linter import (
-    AGENT_CONFIG_SUFFIXES,
     LintContext,
     LintResult,
     Rule,

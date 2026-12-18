@@ -672,7 +672,9 @@ def test_c024_symlinked_project_root(tmp_path: Path) -> None:
     os.symlink(real_app, link_app)
 
     res = VoiceBeforeModelToolMutation().check(
-        cb_file, cb_file.read_text(encoding="utf-8"), make_lint_context(link_app)
+        cb_file,
+        cb_file.read_text(encoding="utf-8"),
+        make_lint_context(link_app),
     )
     assert res
     assert all(r.rule_id == "C024" for r in res)

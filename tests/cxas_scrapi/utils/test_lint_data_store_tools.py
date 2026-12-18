@@ -681,7 +681,9 @@ def test_t018_empty_connector_config_classified_as_connector(
         },
     )
     res = DataStoreFilterParameterBehavior().check(
-        tool_path, tool_path.read_text(encoding="utf-8"), make_lint_context(tmp_path)
+        tool_path,
+        tool_path.read_text(encoding="utf-8"),
+        make_lint_context(tmp_path),
     )
     assert [r.rule_id for r in res] == ["T018"]
     assert res[0].severity == Severity.WARNING
