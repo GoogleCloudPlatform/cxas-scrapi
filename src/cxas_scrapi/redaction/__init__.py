@@ -31,6 +31,7 @@ from cxas_scrapi.redaction.dlp import DlpClient, ReplayMode
 from cxas_scrapi.redaction.live import (
     LiveRedactionCheck,
     LiveScriptConversation,
+    LiveScriptTurn,
     LiveSessionCapture,
     load_live_script,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "FindingKind",
     "LiveRedactionCheck",
     "LiveScriptConversation",
+    "LiveScriptTurn",
     "LiveSessionCapture",
     "MatchMode",
     "RedactionExpectations",
