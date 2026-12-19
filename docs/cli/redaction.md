@@ -43,16 +43,19 @@ cxas redaction replay \
 | Flag | Description |
 |------|-------------|
 | `--app-name` | App resource name (required). |
-| `--script` | YAML with `conversations: [{name, turns, variables, redaction_expectations}]` (required). |
+| `--script` | YAML with `conversations: [{name, turns, variables, voice_config, run_timeout_s, redaction_expectations}]` (required). |
 | `--name` | Only run these conversation names. |
-| `--modality` | `text` (default) or `audio`. |
+| `--modality` | `text` (default) or `audio` (streams all turns over one persistent Bidi WebSocket). |
 | `--deployment-id` | Run sessions against a deployment. |
 | `--persist-timeout` | Seconds to wait for the conversation to be persisted (default 90). |
+| `--ws-host` | Custom regional WebSocket host override for audio mode (for example `eu-ces.googleapis.com`). |
+| `--run-timeout` | Wall-clock timeout in seconds for a single audio Bidi session (overrides script-level `run_timeout_s`). |
 
 ```bash
 cxas redaction live \
   --app-name projects/my-project/locations/us/apps/my-app \
-  --script redaction_script.yaml --modality audio
+  --script redaction_script.yaml --modality audio \
+  --ws-host ces.googleapis.com --run-timeout 180
 ```
 
 ## Output flags (`replay`, `live`)

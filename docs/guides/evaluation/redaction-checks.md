@@ -217,7 +217,28 @@ cxas redaction live \
     Voice agents often read numbers back digit by digit or in words (`"0 2 1
     0 0 0 ..."`, `"forty-five dollars"`). A text-mode check doesn't show how
     those transcripts are redacted. Run voice agents with
-    `--modality audio`.
+    `--modality audio`, which streams all turns of each conversation over one
+    persistent Bidi WebSocket connection so context-aware DLP rules see the
+    continuous call.
+
+In `--modality audio`, each entry in `turns` can also be a structured mapping
+to exercise telephony flows (plain strings and `{user: ...}` still work):
+
+| Turn field | Description |
+|---|---|
+| `text` / `user` | Utterance synthesized with Cloud TTS (or sent as text in text mode). Mutually exclusive with `audio` / `audio_file`. |
+| `audio_file` | Relative or absolute path to a mono 16-bit 16kHz WAV or raw PCM file. |
+| `dtmf` | Keypad digits (`0-9`, `*`, `#`, `A-D`). |
+| `dtmf_mode` | `oob` (default, `SessionInput.dtmf`), `inband` (synthesized Q.23 PCM), or `both`. |
+| `dtmf_tone_ms`, `dtmf_gap_ms`, `dtmf_alaw` | In-band tone timing (ms) and optional G.711 A-law companding (require `dtmf_mode: inband` or `both`). |
+| `oob_dtmf_delay_s` | Delay (seconds) before emitting concurrent OOB DTMF during an audio turn. |
+| `pause_s` | Inter-turn pause in seconds (streams silence in audio mode; cannot be combined with turn actions). |
+| `hangup` / `hangup_after_ms` | Close the WebSocket mid-turn (immediately or after delay in ms). |
+| `close_after_silence_s` | Stream silence for this duration then close the WebSocket. |
+| `event`, `variables`, `voice_config` | Optional CES event, per-turn session variables (including persistent `locale`), and per-turn TTS `voice_config` overrides. |
+
+Conversations also accept optional `voice_config` and `run_timeout_s` fields
+(overridden by `--run-timeout` on the CLI).
 
 Both commands exit with status `1` when a threshold is exceeded (use
 `--no-fail` to always exit `0`), so they work as CI gates.

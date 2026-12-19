@@ -114,11 +114,20 @@ def redaction_live(args: argparse.Namespace) -> None:
     conversations = load_live_script(args.script)
     if args.name:
         conversations = [c for c in conversations if c.name in args.name]
+    check_kwargs = {
+        "deployment_id": args.deployment_id,
+        "persist_timeout_s": args.persist_timeout,
+    }
+    ws_host = getattr(args, "ws_host", None)
+    if ws_host is not None:
+        check_kwargs["ws_host"] = ws_host
+    run_timeout = getattr(args, "run_timeout", None)
+    if run_timeout is not None:
+        check_kwargs["run_timeout_s"] = run_timeout
     check = LiveRedactionCheck(
         args.app_name,
         policy,
-        deployment_id=args.deployment_id,
-        persist_timeout_s=args.persist_timeout,
+        **check_kwargs,
     )
     report = check.run_script(
         conversations,
@@ -256,7 +265,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p_live.add_argument(
         "--script",
         required=True,
-        help="YAML with `conversations: [{name, turns, variables}]`.",
+        help=(
+            "YAML with `conversations: [{name, turns, variables}]`. Turns "
+            "accept plain strings or structured objects (text, audio_file, "
+            "dtmf, dtmf_mode, pause_s, hangup, hangup_after_ms, "
+            "close_after_silence_s, event, variables, voice_config)."
+        ),
     )
     p_live.add_argument(
         "--name", nargs="*", help="Only run these conversation names."
@@ -268,6 +282,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         type=float,
         default=90.0,
         help="Seconds to wait for the conversation to be persisted.",
+    )
+    p_live.add_argument(
+        "--ws-host",
+        help="Custom regional WebSocket host for audio mode.",
+    )
+    p_live.add_argument(
+        "--run-timeout",
+        type=float,
+        help=(
+            "Maximum wall-clock seconds for a single audio Bidi session "
+            "(overrides per-conversation run_timeout_s in the script)."
+        ),
     )
     _add_output_args(p_live)
     p_live.set_defaults(func=redaction_live)

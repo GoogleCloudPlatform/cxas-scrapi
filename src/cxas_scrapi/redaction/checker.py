@@ -298,8 +298,15 @@ def check_pairs(
     source: str,
     mode: str,
     require: Iterable[str] = (),
+    *,
+    extra_stored: Iterable[Leaf] = (),
 ) -> RedactionReport:
-    """Checks raw/persisted leaf pairs against ``policy``."""
+    """Checks raw/persisted leaf pairs against ``policy``.
+
+    Optional ``extra_stored`` leaves (persisted leaves without a live raw
+    counterpart, such as turns persisted after a mid-turn hangup) are
+    scanned for ``must_redact`` leaks and partial digit leaks.
+    """
     report = RedactionReport(mode=mode, policy=policy, sources=[source])
     surfaces = set(policy.surfaces)
     markers_re = policy.marker_regex
@@ -436,6 +443,97 @@ def check_pairs(
                         **common,
                     )
                 )
+
+    for leaf in extra_stored:
+        if leaf.surface not in surfaces:
+            continue
+        report.leaves_checked += 1
+        stored_text = leaf.text
+        markers = markers_re.findall(stored_text)
+        info_types = _info_types(markers)
+        report.info_type_counts.update(info_types)
+        common = {
+            "source": source,
+            "surface": leaf.surface.value,
+            "turn": leaf.turn,
+            "role": leaf.role,
+            "path": leaf.path or None,
+        }
+        leaked_categories: set[str] = set()
+        for hit in _hits(leaf, policy):
+            c = hit.category
+            if c.action != Action.MUST_REDACT:
+                continue
+            # Key-matched leaves already replaced by a redaction marker or
+            # trimmed to policy-allowed trailing digits are not leaks.
+            is_value_or_pattern = bool(
+                any(
+                    matching.find_value(stored_text, v, c.match)
+                    for v in c.values
+                )
+                or any(re.search(p, stored_text) for p in c.patterns)
+            )
+            if not is_value_or_pattern and (
+                markers
+                or (
+                    c.match == MatchMode.DIGITS
+                    and c.allow_last > 0
+                    and len(matching.only_digits(stored_text)) <= c.allow_last
+                )
+            ):
+                continue
+            exercised.add(c.id)
+            leaked_categories.add(c.id)
+            stats = report.stats[c.id]
+            stats.occurrences += 1
+            stats.leaked += 1
+            excerpt = _excerpt(stored_text, hit.start, hit.end)
+            report.findings.append(
+                Finding(
+                    FindingKind.LEAK,
+                    category=c.id,
+                    message=f"'{c.id}' value persisted unredacted",
+                    raw_excerpt=excerpt,
+                    stored_excerpt=excerpt,
+                    info_types=info_types,
+                    **common,
+                )
+            )
+        # Only scan for partial digit fragments when a redaction marker is
+        # present on the leaf (partial redaction); unmarked benign numbers
+        # must not false-positive against unrelated policy values.
+        if markers:
+            for c in policy.categories:
+                if (
+                    c.action != Action.MUST_REDACT
+                    or c.match != MatchMode.DIGITS
+                    or c.id in leaked_categories
+                ):
+                    continue
+                for val in c.values:
+                    partial = matching.find_partial(
+                        stored_text, val, allow_last=c.allow_last
+                    )
+                    if not partial:
+                        continue
+                    exercised.add(c.id)
+                    stats = report.stats[c.id]
+                    stats.occurrences += 1
+                    stats.partially_leaked += 1
+                    frag = ", ".join(sorted({p.text for p in partial}))
+                    report.findings.append(
+                        Finding(
+                            FindingKind.PARTIAL_LEAK,
+                            category=c.id,
+                            message=(
+                                f"'{c.id}' value partially persisted: {frag}"
+                            ),
+                            raw_excerpt=_short(stored_text),
+                            stored_excerpt=_short(stored_text),
+                            info_types=info_types,
+                            **common,
+                        )
+                    )
 
     for cid in require:
         if cid not in exercised:
