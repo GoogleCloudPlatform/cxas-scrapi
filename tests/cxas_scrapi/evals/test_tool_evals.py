@@ -558,3 +558,23 @@ tests:
     assert [tc.name for tc in executed] == ["high_case"]
     assert len(results["tool"]) == 1
     assert results["tool"][0]["test_name"] == "high_case"
+
+
+def test_mine_tool_data_passes_max_items() -> None:
+    tu = ToolEvals.__new__(ToolEvals)
+    tu.app_name = "projects/p/locations/l/apps/a"
+    tu.creds = None
+    tu.user_agent_extension = None
+
+    with patch(
+        "cxas_scrapi.evals.tool_evals.ConversationHistory"
+    ) as mock_history_cls:
+        mock_history = mock_history_cls.return_value
+        mock_history.list_conversations.return_value = []
+
+        assert tu._mine_tool_data(limit=5) == {}
+        mock_history.list_conversations.assert_called_once_with(max_items=5)
+
+        mock_history.list_conversations.reset_mock()
+        assert tu._mine_tool_data(limit=-2) == {}
+        mock_history.list_conversations.assert_called_once_with(max_items=0)

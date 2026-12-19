@@ -137,7 +137,7 @@ def test_list_filters_by_channel(traces_obj: typing.Any) -> None:
         "c-multi", input_types=["INPUT_TYPE_TEXT", "INPUT_TYPE_AUDIO"]
     )
     traces_obj.history = MagicMock()
-    traces_obj.history.list_conversations.return_value = [
+    traces_obj.history.iter_conversations.return_value = [
         text_conv,
         audio_conv,
         multi_conv,
@@ -157,14 +157,38 @@ def test_list_filters_by_channel(traces_obj: typing.Any) -> None:
 
 
 def test_list_respects_limit(traces_obj: typing.Any) -> None:
+    def lazy_convs() -> typing.Iterator[typing.Any]:
+        yield _conv("a")
+        yield _conv("b")
+        raise AssertionError("Should not consume past limit=2")
+
     traces_obj.history = MagicMock()
-    traces_obj.history.list_conversations.return_value = [
-        _conv("a"),
-        _conv("b"),
-        _conv("c"),
-    ]
+    traces_obj.history.iter_conversations.side_effect = lambda **kwargs: (
+        lazy_convs()
+    )
     rows = traces_obj.list(limit=2)
     assert [r["id"] for r in rows] == ["a", "b"]
+    assert (
+        traces_obj.history.iter_conversations.call_args.kwargs["max_items"] == 2
+    )
+
+
+def test_list_with_channel_filter_stops_lazily(traces_obj: typing.Any) -> None:
+    def lazy_convs() -> typing.Iterator[typing.Any]:
+        yield _conv("t1", input_types=["INPUT_TYPE_TEXT"])
+        yield _conv("a1", input_types=["INPUT_TYPE_AUDIO"])
+        raise AssertionError("Should not consume after matching channel limit")
+
+    traces_obj.history = MagicMock()
+    traces_obj.history.iter_conversations.side_effect = lambda **kwargs: (
+        lazy_convs()
+    )
+    rows = traces_obj.list(channel_filter="AUDIO", limit=1)
+    assert [r["id"] for r in rows] == ["a1"]
+    assert (
+        traces_obj.history.iter_conversations.call_args.kwargs["max_items"]
+        is None
+    )
 
 
 def test_get_normalized(traces_obj: typing.Any) -> None:
@@ -220,25 +244,26 @@ def test_build_search_filter_rejects_empty_and_bad_mode() -> None:
 
 def test_search_passes_filter_and_sources(traces_obj: typing.Any) -> None:
     traces_obj.history = MagicMock()
-    traces_obj.history.list_conversations.return_value = [_conv("c-match")]
+    traces_obj.history.iter_conversations.return_value = [_conv("c-match")]
 
     rows = traces_obj.search(
-        "crashing", sources=["LIVE", "SIMULATOR"], time_filter="7d"
+        "crashing", sources=["LIVE", "SIMULATOR"], time_filter="7d", limit=5
     )
 
     assert [r["id"] for r in rows] == ["c-match"]
-    kwargs = traces_obj.history.list_conversations.call_args.kwargs
+    kwargs = traces_obj.history.iter_conversations.call_args.kwargs
     assert kwargs["extra_filter"] == (
         '(customer_conversation_id="crashing" OR '
         'ces_transcript.search("crashing"))'
     )
     assert kwargs["sources"] == ["LIVE", "SIMULATOR"]
     assert kwargs["time_filter"] == "7d"
+    assert kwargs["max_items"] == 5
 
 
 def test_search_with_snippets(traces_obj: typing.Any) -> None:
     traces_obj.history = MagicMock()
-    traces_obj.history.list_conversations.return_value = [_conv("c1")]
+    traces_obj.history.iter_conversations.return_value = [_conv("c1")]
     traces_obj.get_normalized = MagicMock(
         return_value={
             "entries": [
@@ -917,7 +942,7 @@ def test_aggregate_stats(
         _conv("b", input_types=["INPUT_TYPE_AUDIO"]),
     ]
     traces_obj.history = MagicMock()
-    traces_obj.history.list_conversations.return_value = convs
+    traces_obj.history.iter_conversations.return_value = convs
 
     def fake_get_normalized(cid: typing.Any) -> typing.Any:
         return {
@@ -953,7 +978,7 @@ def test_aggregate_stats_handles_fetch_error(
     traces_obj: typing.Any, monkeypatch: typing.Any
 ) -> None:
     traces_obj.history = MagicMock()
-    traces_obj.history.list_conversations.return_value = [_conv("a")]
+    traces_obj.history.iter_conversations.return_value = [_conv("a")]
     traces_obj.get_normalized = MagicMock(side_effect=RuntimeError("err"))
     stats = traces_obj.aggregate_stats(time_filter="7d")
     assert stats["total"] == 0

@@ -43,7 +43,7 @@ from statistics import median
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
 from google import genai
 from google.cloud import bigquery
@@ -249,9 +249,13 @@ class Traces(Common):
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """Lists conversations as summary dicts ready for rendering."""
-        convs = self.history.list_conversations(
+        max_items = (
+            limit if (limit and limit > 0 and not channel_filter) else None
+        )
+        convs = self.history.iter_conversations(
             time_filter=time_filter,
             source_filter=source_filter,
+            max_items=max_items,
         )
         return self._rows_from_convs(
             convs, channel_filter=channel_filter, limit=limit
@@ -259,7 +263,7 @@ class Traces(Common):
 
     def _rows_from_convs(
         self,
-        convs: list[Any],
+        convs: Iterable[Any],
         channel_filter: str | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
@@ -340,12 +344,16 @@ class Traces(Common):
         search_filter = _build_search_filter(
             query, match=match, id_match=id_match
         )
-        convs = self.history.list_conversations(
+        max_items = (
+            limit if (limit and limit > 0 and not channel_filter) else None
+        )
+        convs = self.history.iter_conversations(
             time_filter=time_filter,
             source_filter=source_filter,
             extra_filter=search_filter,
             sources=sources,
             page_size=page_size,
+            max_items=max_items,
         )
         rows = self._rows_from_convs(
             convs, channel_filter=channel_filter, limit=limit
