@@ -1,0 +1,1619 @@
+version: "1.0"
+project_id: "your-gcp-project-id"
+location: "us"
+
+dashboards:
+  - dashboard_id: "virtual-agent-launch-report"
+    display_name: "Virtual Agent Executive Launch Report"
+    description: "Executive Bento narrative dashboard featuring hero containment, KPI sparklines, interactive quantile toggle, outcome donut, app leaderboard, and dynamic takeaways."
+    root_container:
+      display_name: "Root"
+      widgets:
+        - container:
+            display_name: "Overview"
+            description: "Executive containment, latency, tool accuracy, sentiment, interactive latency toggle, QAI outcomes, app leaderboard, and dynamic takeaways."
+            date_range:
+              relative:
+                quantity: 30
+                unit: "DAY"
+            widgets:
+              # 1. Hero Containment Card (4x4)
+              - chart:
+                  display_name: "Self-Service Containment Overview"
+                  description: "Headline containment rate, daily conversation ramp, outcome mix, and tool reliability."
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 4
+                  height: 4
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Base AS (
+                          SELECT
+                            t.conversation_id,
+                            FORMAT_TIMESTAMP('%Y-%m-%d', t.conversation_start_time) AS full_day,
+                            IF(EXISTS(
+                              SELECT 1 FROM UNNEST(t.custom_labels) AS l
+                              WHERE l.label_key = 'sessionEscalated' AND l.label_value = 'true'
+                            ), 1, 0) AS is_esc
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0
+                            AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                                 OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        ),
+                        Daily AS (
+                          SELECT
+                            full_day,
+                            COUNT(DISTINCT conversation_id) AS day_chats,
+                            COUNT(DISTINCT IF(is_esc = 0, conversation_id, NULL)) AS day_contained,
+                            ROW_NUMBER() OVER (ORDER BY full_day ASC) - 1 AS day_idx,
+                            COUNT(*) OVER() AS total_days
+                          FROM Base
+                          GROUP BY 1
+                        ),
+                        Totals AS (
+                          SELECT
+                            COALESCE(SUM(day_chats), 0) AS total_chats,
+                            COALESCE(SUM(day_contained), 0) AS contained_chats,
+                            COALESCE(ROUND(SAFE_DIVIDE(SUM(day_contained), SUM(day_chats)) * 100, 1), 0) AS containment_pct,
+                            COALESCE(ROUND(SAFE_DIVIDE(SUM(day_chats - day_contained), SUM(day_chats)) * 100, 1), 0) AS escalated_pct,
+                            COALESCE(MAX(day_chats), 0) AS peak_chats,
+                            COALESCE(ARRAY_AGG(full_day ORDER BY day_chats DESC LIMIT 1)[OFFSET(0)], '') AS peak_day,
+                            COALESCE(MIN(full_day), '') AS first_day,
+                            COALESCE(MAX(full_day), '') AS last_day
+                          FROM Daily
+                        ),
+                        QaiMix AS (
+                          SELECT
+                            COUNTIF(CAST(q.answer_value AS STRING) = 'partially resolved') AS partial_cnt
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.qa_scorecard_results) AS sc,
+                            UNNEST(sc.qa_question_scores) AS q
+                          WHERE t.turn_count > 0
+                            AND sc.qa_scorecard_id = 'conversation_outcome_classification'
+                            AND q.qa_question_id = 'conversation_outcome_RC01'
+                            AND q.answer_value IS NOT NULL
+                        ),
+                        Tools AS (
+                          SELECT
+                            COALESCE(ROUND(SAFE_DIVIDE(SUM(tool.successful_invocation_count), NULLIF(SUM(tool.total_invocation_count), 0)) * 100, 2), 100.0) AS tool_reliability_pct
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.conversational_agent_tool_data) AS tool
+                          WHERE t.turn_count > 0
+                        )
+                        SELECT
+                          d.full_day,
+                          d.day_idx,
+                          d.total_days,
+                          d.day_chats,
+                          d.day_contained,
+                          tot.total_chats,
+                          tot.contained_chats,
+                          tot.containment_pct,
+                          ROUND(GREATEST(0, tot.containment_pct - COALESCE(ROUND(SAFE_DIVIDE(q.partial_cnt, tot.total_chats) * 100, 1), 0)), 1) AS resolved_pct,
+                          COALESCE(ROUND(SAFE_DIVIDE(q.partial_cnt, tot.total_chats) * 100, 1), 0) AS partial_pct,
+                          tot.escalated_pct,
+                          tot.peak_chats,
+                          tot.peak_day,
+                          tot.first_day,
+                          tot.last_day,
+                          tl.tool_reliability_pct
+                        FROM Daily d
+                        CROSS JOIN Totals tot
+                        CROSS JOIN QaiMix q
+                        CROSS JOIN Tools tl
+                        ORDER BY d.day_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - {calculate: "format(datum.containment_pct, '.1f') + '%'", as: "pct_str"}
+                          - {calculate: "format(datum.contained_chats, ',') + ' / ' + format(datum.total_chats, ',') + ' Contained'", as: "pill_str"}
+                          - {calculate: "'Tool Reliability: ' + format(datum.tool_reliability_pct, '.2f') + '%'", as: "rel_str"}
+                          - {calculate: "datum.first_day + ' to ' + datum.last_day + ' | Peak: ' + format(datum.peak_chats, ',') + ' (' + datum.peak_day + ')'", as: "axis_mid"}
+                          - {calculate: "datum.total_days > 0 ? (92.0 / datum.total_days) : 8.0", as: "slot_w"}
+                          - {calculate: "4.0 + datum.day_idx * datum.slot_w + datum.slot_w * 0.16", as: "bx0"}
+                          - {calculate: "4.0 + (datum.day_idx + 1) * datum.slot_w - datum.slot_w * 0.16", as: "bx1"}
+                          - {calculate: "29.0 + max(4.5, pow(datum.day_chats / max(1, datum.peak_chats), 0.6) * 28.0)", as: "by1"}
+                          - {calculate: "datum.day_chats == datum.peak_chats ? '#1E3A8A' : '#2563EB'", as: "bar_clr"}
+                          - {calculate: "4.0 + (datum.resolved_pct / 100.0) * 92.0", as: "s1_end"}
+                          - {calculate: "datum.s1_end + (datum.partial_pct / 100.0) * 92.0", as: "s2_end"}
+                          - {calculate: "'Resolved (' + format(datum.resolved_pct, '.1f') + '%)'", as: "l1_txt"}
+                          - {calculate: "'Partial (' + format(datum.partial_pct, '.1f') + '%)'", as: "l2_txt"}
+                          - {calculate: "'Transfer (' + format(datum.escalated_pct, '.1f') + '%)'", as: "l3_txt"}
+                        layer:
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark:
+                              type: "rect"
+                              cornerRadius: 14
+                              stroke: "#DBEAFE"
+                              strokeWidth: 1
+                              color:
+                                gradient: "linear"
+                                x1: 0
+                                y1: 0
+                                x2: 1
+                                y2: 1
+                                stops:
+                                  - {offset: 0, color: "#EFF6FF"}
+                                  - {offset: 0.6, color: "#F8FAFC"}
+                                  - {offset: 1, color: "#FFF7ED"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 1}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 99}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 99}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "rect", cornerRadius: 12, color: "#FFFFFF", stroke: "#E2E8F0", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 3}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 97}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 4}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 97}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11.5, fontWeight: 600, color: "#64748B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 5}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 93}
+                              text: {value: "Overall Virtual Agent Self-Service Containment"}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 36, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 5}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 81}
+                              text: {field: "pct_str", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "rect", cornerRadius: 9, color: "#E7F8F3", stroke: "#A7F3D0", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 28}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 60}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 70}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 79}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700, color: "#065F46"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 44}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 74.5}
+                              text: {field: "pill_str", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "rect", cornerRadius: 9, color: "#EFF6FF", stroke: "#BFDBFE", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 62}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 95}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 70}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 79}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700, color: "#1E40AF"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 78.5}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 74.5}
+                              text: {field: "rel_str", type: "nominal"}
+                          - mark: {type: "rect", cornerRadiusTopLeft: 3, cornerRadiusTopRight: 3, tooltip: true}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bx0"}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bx1"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 29}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "by1"}
+                              color: {field: "bar_clr", type: "nominal", scale: null}
+                              tooltip:
+                                - {field: "full_day", type: "nominal", title: "Date"}
+                                - {field: "day_chats", type: "quantitative", title: "Sessions", format: ","}
+                                - {field: "day_contained", type: "quantitative", title: "Contained", format: ","}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10, fontWeight: 600, color: "#64748B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 50}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 23.5}
+                              text: {field: "axis_mid", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "rect", cornerRadiusTopLeft: 5, cornerRadiusBottomLeft: 5, color: "#2563EB"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 4}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "s1_end"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 13}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 18.5}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "rect", color: "#F59E0B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "s1_end"}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "s2_end"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 13}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 18.5}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "rect", cornerRadiusTopRight: 5, cornerRadiusBottomRight: 5, color: "#E11D48"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "s2_end"}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 96}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 13}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 18.5}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "text", align: "left", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10, fontWeight: 600, color: "#334155"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 5}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 8}
+                              text: {field: "l1_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10, fontWeight: 600, color: "#334155"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 50}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 8}
+                              text: {field: "l2_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == 0"}]
+                            mark: {type: "text", align: "right", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10, fontWeight: 600, color: "#334155"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 95}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 8}
+                              text: {field: "l3_txt", type: "nominal"}
+
+              # 2. KPI Sparkline 1: E2E Turn Latency (2x2)
+              - chart:
+                  display_name: "E2E Turn Latency (p50 / p95)"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 2
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Turns AS (
+                          SELECT
+                            FORMAT_TIMESTAMP('%Y-%m-%d', t.conversation_start_time) AS day_label,
+                            CAST(d.end_to_end_latency_ms AS FLOAT64) AS e2e_ms,
+                            (SELECT AVG(CAST(l.latency_ms AS FLOAT64)) FROM UNNEST(d.llm_data) l WHERE l.latency_ms > 0) AS llm_ms
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.dialogflow_interaction_data) AS d
+                          WHERE t.turn_count > 0 AND d.end_to_end_latency_ms > 0
+                        ),
+                        Daily AS (
+                          SELECT
+                            day_label,
+                            ROUND(APPROX_QUANTILES(e2e_ms, 100)[OFFSET(50)], 0) AS day_p50_ms,
+                            ROW_NUMBER() OVER (ORDER BY day_label ASC) - 1 AS day_idx
+                          FROM Turns
+                          GROUP BY 1
+                        ),
+                        Tot AS (
+                          SELECT
+                            COALESCE(ROUND(APPROX_QUANTILES(e2e_ms, 100)[OFFSET(50)], 0), 0) AS p50_ms,
+                            COALESCE(ROUND(APPROX_QUANTILES(e2e_ms, 100)[OFFSET(95)], 0), 0) AS p95_ms,
+                            COALESCE(ROUND(AVG(llm_ms), 0), 0) AS avg_llm_ms
+                          FROM Turns
+                        )
+                        SELECT d.day_idx, d.day_label, d.day_p50_ms, tot.p50_ms, tot.p95_ms, tot.avg_llm_ms
+                        FROM Daily d
+                        CROSS JOIN Tot tot
+                        ORDER BY d.day_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - joinaggregate:
+                              - {op: "min", field: "day_idx", as: "min_i"}
+                              - {op: "max", field: "day_idx", as: "max_i"}
+                              - {op: "min", field: "day_p50_ms", as: "min_v"}
+                              - {op: "max", field: "day_p50_ms", as: "max_v"}
+                          - {calculate: "format(datum.p50_ms, ',') + ' ms'", as: "main_txt"}
+                          - {calculate: "'p95: ' + format(datum.p95_ms, ',') + ' ms'", as: "pill_txt"}
+                          - {calculate: "'LLM avg ' + format(datum.avg_llm_ms, ',') + ' ms'", as: "sub_txt"}
+                          - {calculate: "56 + ((datum.max_i > datum.min_i) ? ((datum.day_idx - datum.min_i) / (datum.max_i - datum.min_i)) * 41 : 20)", as: "sx"}
+                          - {calculate: "16 + ((datum.day_p50_ms - datum.min_v) / max(0.01, datum.max_v - datum.min_v)) * 34", as: "sy"}
+                        layer:
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "point", filled: true, size: 520, color: "#FEF6E4", opacity: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 91}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 86}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 12, fontWeight: 700, color: "#D97706"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 91}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 86}
+                              text: {value: "ms"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 27, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 88}
+                              text: {field: "main_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "rect", cornerRadius: 9, color: "#FEF6E4", stroke: "#FDE68A", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 50}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 34}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 52}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700, color: "#92400E"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 26}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 43}
+                              text: {field: "pill_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "left", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 500, color: "#64748B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 16}
+                              text: {field: "sub_txt", type: "nominal"}
+                          - mark:
+                              type: "area"
+                              interpolate: "monotone"
+                              opacity: 0.25
+                              color:
+                                gradient: "linear"
+                                x1: 1
+                                y1: 1
+                                x2: 1
+                                y2: 0
+                                stops:
+                                  - {offset: 0, color: "#FEF6E4"}
+                                  - {offset: 1, color: "#D97706"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 10}
+                          - mark: {type: "line", interpolate: "monotone", strokeWidth: 2.4, color: "#D97706"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+                              tooltip:
+                                - {field: "day_label", type: "nominal", title: "Date"}
+                                - {field: "day_p50_ms", type: "quantitative", title: "Daily p50 (ms)"}
+                          - transform: [{filter: "datum.day_idx == datum.max_i"}]
+                            mark: {type: "point", filled: true, size: 45, color: "#D97706"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+
+              # 3. KPI Sparkline 2: Tool Execution Reliability (2x2)
+              - chart:
+                  display_name: "Tool Execution Reliability"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 2
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Daily AS (
+                          SELECT
+                            FORMAT_TIMESTAMP('%Y-%m-%d', t.conversation_start_time) AS day_label,
+                            ROUND(SAFE_DIVIDE(SUM(tool.successful_invocation_count), NULLIF(SUM(tool.total_invocation_count), 0)) * 100, 2) AS day_acc_pct,
+                            ROW_NUMBER() OVER (ORDER BY FORMAT_TIMESTAMP('%Y-%m-%d', t.conversation_start_time) ASC) - 1 AS day_idx
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.conversational_agent_tool_data) AS tool
+                          WHERE t.turn_count > 0 AND tool.total_invocation_count > 0
+                          GROUP BY 1
+                        ),
+                        Tot AS (
+                          SELECT
+                            COALESCE(ROUND(SAFE_DIVIDE(SUM(tool.successful_invocation_count), NULLIF(SUM(tool.total_invocation_count), 0)) * 100, 2), 100.0) AS acc_pct,
+                            COALESCE(SUM(tool.successful_invocation_count), 0) AS ok_calls,
+                            COALESCE(SUM(tool.total_invocation_count), 0) AS total_calls,
+                            COALESCE(ROUND(SAFE_DIVIDE(SUM(tool.cumulative_latency_ms), NULLIF(SUM(tool.latency_count), 0)), 0), 0) AS avg_tool_ms
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.conversational_agent_tool_data) AS tool
+                          WHERE t.turn_count > 0 AND tool.total_invocation_count > 0
+                        )
+                        SELECT d.day_idx, d.day_label, d.day_acc_pct, tot.acc_pct, tot.ok_calls, tot.total_calls, tot.avg_tool_ms
+                        FROM Daily d
+                        CROSS JOIN Tot tot
+                        ORDER BY d.day_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - joinaggregate:
+                              - {op: "min", field: "day_idx", as: "min_i"}
+                              - {op: "max", field: "day_idx", as: "max_i"}
+                              - {op: "min", field: "day_acc_pct", as: "min_v"}
+                              - {op: "max", field: "day_acc_pct", as: "max_v"}
+                          - {calculate: "format(datum.acc_pct, '.2f') + '%'", as: "main_txt"}
+                          - {calculate: "format(datum.ok_calls, ',') + ' / ' + format(datum.total_calls, ',') + ' ok'", as: "pill_txt"}
+                          - {calculate: "'Avg tool latency ' + format(datum.avg_tool_ms, ',') + ' ms'", as: "sub_txt"}
+                          - {calculate: "56 + ((datum.max_i > datum.min_i) ? ((datum.day_idx - datum.min_i) / (datum.max_i - datum.min_i)) * 41 : 20)", as: "sx"}
+                          - {calculate: "16 + ((datum.day_acc_pct - datum.min_v) / max(0.01, datum.max_v - datum.min_v)) * 34", as: "sy"}
+                        layer:
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "point", filled: true, size: 520, color: "#E7F8F3", opacity: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 91}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 86}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 12, fontWeight: 700, color: "#0D9488"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 91}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 86}
+                              text: {value: "OK"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 27, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 88}
+                              text: {field: "main_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "rect", cornerRadius: 9, color: "#E7F8F3", stroke: "#A7F3D0", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 50}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 34}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 52}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700, color: "#065F46"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 26}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 43}
+                              text: {field: "pill_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "left", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 500, color: "#64748B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 16}
+                              text: {field: "sub_txt", type: "nominal"}
+                          - mark:
+                              type: "area"
+                              interpolate: "monotone"
+                              opacity: 0.25
+                              color:
+                                gradient: "linear"
+                                x1: 1
+                                y1: 1
+                                x2: 1
+                                y2: 0
+                                stops:
+                                  - {offset: 0, color: "#E7F8F3"}
+                                  - {offset: 1, color: "#0D9488"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 10}
+                          - mark: {type: "line", interpolate: "monotone", strokeWidth: 2.4, color: "#0D9488"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+                              tooltip:
+                                - {field: "day_label", type: "nominal", title: "Date"}
+                                - {field: "day_acc_pct", type: "quantitative", title: "Success (%)"}
+                          - transform: [{filter: "datum.day_idx == datum.max_i"}]
+                            mark: {type: "point", filled: true, size: 45, color: "#0D9488"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+
+              # 4. KPI Sparkline 3: Customer Sentiment Score (2x2)
+              - chart:
+                  display_name: "Customer Sentiment Score"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 2
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Daily AS (
+                          SELECT
+                            FORMAT_TIMESTAMP('%Y-%m-%d', t.conversation_start_time) AS day_label,
+                            ROUND(AVG(t.client_sentiment_score), 2) AS day_sent,
+                            ROW_NUMBER() OVER (ORDER BY FORMAT_TIMESTAMP('%Y-%m-%d', t.conversation_start_time) ASC) - 1 AS day_idx
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0 AND t.client_sentiment_score IS NOT NULL
+                          GROUP BY 1
+                        ),
+                        Tot AS (
+                          SELECT
+                            COALESCE(ROUND(AVG(t.client_sentiment_score), 2), 0) AS avg_sent,
+                            COALESCE(ROUND(SAFE_DIVIDE(COUNTIF(t.client_sentiment_score >= 0.1), COUNT(1)) * 100, 1), 0) AS pos_pct,
+                            COUNT(1) AS scored_cnt
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0 AND t.client_sentiment_score IS NOT NULL
+                        )
+                        SELECT d.day_idx, d.day_label, d.day_sent, tot.avg_sent, tot.pos_pct, tot.scored_cnt
+                        FROM Daily d
+                        CROSS JOIN Tot tot
+                        ORDER BY d.day_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - joinaggregate:
+                              - {op: "min", field: "day_idx", as: "min_i"}
+                              - {op: "max", field: "day_idx", as: "max_i"}
+                              - {op: "min", field: "day_sent", as: "min_v"}
+                              - {op: "max", field: "day_sent", as: "max_v"}
+                          - {calculate: "(datum.avg_sent >= 0 ? '+' : '') + format(datum.avg_sent, '.2f') + ' / 1.0'", as: "main_txt"}
+                          - {calculate: "format(datum.pos_pct, '.1f') + '% Positive'", as: "pill_txt"}
+                          - {calculate: "format(datum.scored_cnt, ',') + ' sentiment-scored'", as: "sub_txt"}
+                          - {calculate: "56 + ((datum.max_i > datum.min_i) ? ((datum.day_idx - datum.min_i) / (datum.max_i - datum.min_i)) * 41 : 20)", as: "sx"}
+                          - {calculate: "16 + ((datum.day_sent - datum.min_v) / max(0.01, datum.max_v - datum.min_v)) * 34", as: "sy"}
+                        layer:
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "point", filled: true, size: 520, color: "#EFF6FF", opacity: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 91}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 86}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 12, fontWeight: 700, color: "#2563EB"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 91}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 86}
+                              text: {value: "CS"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 27, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 88}
+                              text: {field: "main_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "rect", cornerRadius: 9, color: "#EFF6FF", stroke: "#BFDBFE", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 50}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 34}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 52}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700, color: "#1E40AF"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 26}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 43}
+                              text: {field: "pill_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "left", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 500, color: "#64748B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 16}
+                              text: {field: "sub_txt", type: "nominal"}
+                          - mark:
+                              type: "area"
+                              interpolate: "monotone"
+                              opacity: 0.25
+                              color:
+                                gradient: "linear"
+                                x1: 1
+                                y1: 1
+                                x2: 1
+                                y2: 0
+                                stops:
+                                  - {offset: 0, color: "#EFF6FF"}
+                                  - {offset: 1, color: "#2563EB"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 10}
+                          - mark: {type: "line", interpolate: "monotone", strokeWidth: 2.4, color: "#2563EB"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+                              tooltip:
+                                - {field: "day_label", type: "nominal", title: "Date"}
+                                - {field: "day_sent", type: "quantitative", title: "Sentiment"}
+                          - transform: [{filter: "datum.day_idx == datum.max_i"}]
+                            mark: {type: "point", filled: true, size: 45, color: "#2563EB"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+
+              # 5. KPI Sparkline 4: Escalation & AI Friction (2x2)
+              - chart:
+                  display_name: "Escalation & AI Friction"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 2
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Base AS (
+                          SELECT
+                            t.conversation_id,
+                            FORMAT_TIMESTAMP('%Y-%m-%d', t.conversation_start_time) AS day_label,
+                            IF(EXISTS(
+                              SELECT 1 FROM UNNEST(t.custom_labels) l
+                              WHERE l.label_key = 'sessionEscalated' AND l.label_value = 'true'
+                            ), 1, 0) AS is_esc
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0
+                            AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                                 OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        ),
+                        Daily AS (
+                          SELECT
+                            day_label,
+                            ROUND(SAFE_DIVIDE(SUM(is_esc), COUNT(1)) * 100, 1) AS day_esc_pct,
+                            ROW_NUMBER() OVER (ORDER BY day_label ASC) - 1 AS day_idx
+                          FROM Base
+                          GROUP BY 1
+                        ),
+                        Tot AS (
+                          SELECT
+                            COUNT(1) AS all_total,
+                            SUM(is_esc) AS esc_count,
+                            COALESCE(ROUND(SAFE_DIVIDE(SUM(is_esc), COUNT(1)) * 100, 1), 0) AS esc_pct
+                          FROM Base
+                        )
+                        SELECT d.day_idx, d.day_label, d.day_esc_pct, tot.all_total, tot.esc_count, tot.esc_pct
+                        FROM Daily d
+                        CROSS JOIN Tot tot
+                        ORDER BY d.day_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - joinaggregate:
+                              - {op: "min", field: "day_idx", as: "min_i"}
+                              - {op: "max", field: "day_idx", as: "max_i"}
+                              - {op: "min", field: "day_esc_pct", as: "min_v"}
+                              - {op: "max", field: "day_esc_pct", as: "max_v"}
+                          - {calculate: "format(datum.esc_pct, '.1f') + '%'", as: "main_txt"}
+                          - {calculate: "format(datum.esc_count, ',') + ' escalated'", as: "pill_txt"}
+                          - {calculate: "'Out of ' + format(datum.all_total, ',') + ' sessions'", as: "sub_txt"}
+                          - {calculate: "56 + ((datum.max_i > datum.min_i) ? ((datum.day_idx - datum.min_i) / (datum.max_i - datum.min_i)) * 41 : 20)", as: "sx"}
+                          - {calculate: "16 + ((datum.day_esc_pct - datum.min_v) / max(0.01, datum.max_v - datum.min_v)) * 34", as: "sy"}
+                        layer:
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "point", filled: true, size: 520, color: "#FFF0F3", opacity: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 91}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 86}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 12, fontWeight: 700, color: "#E11D48"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 91}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 86}
+                              text: {value: "ES"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 27, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 88}
+                              text: {field: "main_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "rect", cornerRadius: 9, color: "#FFF0F3", stroke: "#FECDD6", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 50}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 34}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 52}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700, color: "#9F1239"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 26}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 43}
+                              text: {field: "pill_txt", type: "nominal"}
+                          - transform: [{filter: "datum.day_idx == datum.min_i"}]
+                            mark: {type: "text", align: "left", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 500, color: "#64748B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 16}
+                              text: {field: "sub_txt", type: "nominal"}
+                          - mark:
+                              type: "area"
+                              interpolate: "monotone"
+                              opacity: 0.25
+                              color:
+                                gradient: "linear"
+                                x1: 1
+                                y1: 1
+                                x2: 1
+                                y2: 0
+                                stops:
+                                  - {offset: 0, color: "#FFF0F3"}
+                                  - {offset: 1, color: "#E11D48"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 10}
+                          - mark: {type: "line", interpolate: "monotone", strokeWidth: 2.4, color: "#E11D48"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+                              tooltip:
+                                - {field: "day_label", type: "nominal", title: "Date"}
+                                - {field: "day_esc_pct", type: "quantitative", title: "Escalated (%)"}
+                          - transform: [{filter: "datum.day_idx == datum.max_i"}]
+                            mark: {type: "point", filled: true, size: 45, color: "#E11D48"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sx"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "sy"}
+
+              # 6. Interactive Segmented Pill Toggle: Latency by Segment (3x3)
+              - chart:
+                  display_name: "Latency by Segment"
+                  chart_visualization_type: "BAR"
+                  width: 3
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Turns AS (
+                          SELECT
+                            CAST(d.end_to_end_latency_ms AS FLOAT64) AS e2e_ms,
+                            (SELECT AVG(CAST(l.latency_ms AS FLOAT64)) FROM UNNEST(d.llm_data) l WHERE l.latency_ms > 0) AS llm_ms,
+                            (SELECT SUM(CAST(td.overall_latency_ms AS FLOAT64)) FROM UNNEST(d.tool_data) td WHERE td.overall_latency_ms > 0) AS tool_ms
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.dialogflow_interaction_data) AS d
+                          WHERE t.turn_count > 0 AND d.end_to_end_latency_ms > 0
+                        ),
+                        Segs AS (
+                          SELECT 0 AS row_idx, 'End-to-End Turn' AS seg_name, '#2563EB' AS color, e2e_ms AS ms FROM Turns WHERE e2e_ms > 0
+                          UNION ALL
+                          SELECT 1 AS row_idx, 'LLM Inference' AS seg_name, '#0D9488' AS color, llm_ms AS ms FROM Turns WHERE llm_ms > 0
+                          UNION ALL
+                          SELECT 2 AS row_idx, 'Tool Execution' AS seg_name, '#D97706' AS color, tool_ms AS ms FROM Turns WHERE tool_ms > 0
+                        ),
+                        Agg AS (
+                          SELECT
+                            row_idx,
+                            seg_name,
+                            color,
+                            COUNT(1) AS samples,
+                            ROUND(APPROX_QUANTILES(ms, 100)[OFFSET(50)], 0) AS p50_ms,
+                            ROUND(APPROX_QUANTILES(ms, 100)[OFFSET(90)], 0) AS p90_ms,
+                            ROUND(APPROX_QUANTILES(ms, 100)[OFFSET(95)], 0) AS p95_ms
+                          FROM Segs
+                          GROUP BY 1, 2, 3
+                        ),
+                        Meta AS (
+                          SELECT
+                            COALESCE(ROUND(SAFE_DIVIDE(COUNTIF(e2e_ms <= 5000), NULLIF(COUNT(1), 0)) * 100, 1), 0) AS slo_pct
+                          FROM Turns
+                        ),
+                        Aht AS (
+                          SELECT COALESCE(ROUND(AVG(SAFE_DIVIDE(t.duration_nanos, 1e9)), 1), 0) AS aht_sec
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0 AND t.duration_nanos > 0
+                        ),
+                        Modes AS (
+                          SELECT 'p50' AS metric_mode, 64.0 AS qx0, 74.5 AS qx1, 69.25 AS qxc
+                          UNION ALL
+                          SELECT 'p90' AS metric_mode, 76.0 AS qx0, 86.5 AS qx1, 81.25 AS qxc
+                          UNION ALL
+                          SELECT 'p95' AS metric_mode, 88.0 AS qx0, 98.5 AS qx1, 93.25 AS qxc
+                        )
+                        SELECT
+                          m.metric_mode,
+                          m.qx0,
+                          m.qx1,
+                          m.qxc,
+                          a.row_idx,
+                          a.seg_name,
+                          a.color,
+                          a.samples,
+                          CASE m.metric_mode
+                            WHEN 'p50' THEN a.p50_ms
+                            WHEN 'p90' THEN a.p90_ms
+                            ELSE a.p95_ms
+                          END AS latency_ms,
+                          meta.slo_pct,
+                          aht.aht_sec
+                        FROM Agg a
+                        CROSS JOIN Modes m
+                        CROSS JOIN Meta meta
+                        CROSS JOIN Aht aht
+                        ORDER BY m.metric_mode, a.row_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - joinaggregate: [{op: "max", field: "latency_ms", as: "q_max"}]
+                            groupby: ["metric_mode"]
+                          - {calculate: "74 - datum.row_idx * 18.5", as: "ry"}
+                          - {calculate: "datum.ry - 6.5", as: "y0"}
+                          - {calculate: "datum.ry - 2.2", as: "y1"}
+                          - {calculate: "2 + max(2.5, (datum.latency_ms / max(1, datum.q_max)) * 96.0)", as: "bx1"}
+                          - {calculate: "datum.seg_name + ' (' + format(datum.samples, ',') + ')'", as: "lbl_txt"}
+                          - {calculate: "format(datum.latency_ms, ',') + ' ms'", as: "val_txt"}
+                          - {calculate: "format(datum.slo_pct, '.1f') + '% <= 5s SLO  |  AHT ' + format(datum.aht_sec, '.1f') + 's'", as: "footer_txt"}
+                        layer:
+                          - transform: [{filter: "datum.row_idx == 0 && datum.metric_mode == 'p50'"}]
+                            mark: {type: "text", align: "left", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 500, color: "#64748B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 94.5}
+                              text: {value: "Critical path breakdown (click pill)"}
+                          - transform: [{filter: "datum.row_idx == 0"}]
+                            mark: {type: "rect", cornerRadius: 7, stroke: "#CBD5E1", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "qx0"}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "qx1"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 90}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 99}
+                              color:
+                                condition: {param: "q_sel", value: "#1E3A8A"}
+                                value: "#F1F5F9"
+                          - transform: [{filter: "datum.row_idx == 0"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "qxc"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 94.5}
+                              text: {field: "metric_mode", type: "nominal"}
+                              color:
+                                condition: {param: "q_sel", value: "#FFFFFF"}
+                                value: "#475569"
+                          - transform: [{filter: "datum.row_idx == 0"}]
+                            params:
+                              - name: "q_sel"
+                                select: {type: "point", fields: ["metric_mode"], on: "click", toggle: false, clear: false}
+                                value: [{metric_mode: "p50"}]
+                            mark: {type: "rect", cornerRadius: 7, cursor: "pointer", color: "#000000", opacity: 0.001, stroke: null}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "qx0"}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "qx1"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 90}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 99}
+                          - transform: [{filter: {param: "q_sel"}}]
+                            mark: {type: "rect", cornerRadius: 4, color: "#E2E8F0"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 98}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y0"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y1"}
+                          - transform: [{filter: {param: "q_sel"}}]
+                            mark: {type: "rect", cornerRadius: 4, tooltip: true}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bx1"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y0"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y1"}
+                              color: {field: "color", type: "nominal", scale: null}
+                              tooltip:
+                                - {field: "seg_name", type: "nominal", title: "Segment"}
+                                - {field: "metric_mode", type: "nominal", title: "Quantile"}
+                                - {field: "latency_ms", type: "quantitative", title: "Latency (ms)", format: ","}
+                          - transform: [{filter: {param: "q_sel"}}]
+                            mark: {type: "text", align: "left", baseline: "bottom", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "ry"}
+                              text: {field: "lbl_txt", type: "nominal"}
+                          - transform: [{filter: {param: "q_sel"}}]
+                            mark: {type: "text", align: "right", baseline: "bottom", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 98}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "ry"}
+                              text: {field: "val_txt", type: "nominal"}
+                          - transform: [{filter: "datum.row_idx == 0 && datum.metric_mode == 'p50'"}]
+                            mark: {type: "rect", color: "#E2E8F0"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 98}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 9.5}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 10.0}
+                          - transform: [{filter: "datum.row_idx == 0 && datum.metric_mode == 'p50'"}]
+                            mark: {type: "text", align: "left", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 4.5}
+                              text: {field: "footer_txt", type: "nominal"}
+
+              # 7. Center-Labeled Donut with Callout Tiles (2x3)
+              - chart:
+                  display_name: "Session Mix & Outcomes"
+                  chart_visualization_type: "PIE"
+                  width: 2
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Raw AS (
+                          SELECT
+                            CASE
+                              WHEN CAST(q.answer_value AS STRING) IN ('successfully resolved', 'succeeded', 'redirected') THEN 'Resolved'
+                              WHEN CAST(q.answer_value AS STRING) IN ('partially resolved', 'partially_succeeded') THEN 'Partial'
+                              ELSE 'Escalated'
+                            END AS bucket,
+                            CASE
+                              WHEN CAST(q.answer_value AS STRING) IN ('successfully resolved', 'succeeded', 'redirected') THEN 0
+                              WHEN CAST(q.answer_value AS STRING) IN ('partially resolved', 'partially_succeeded') THEN 1
+                              ELSE 2
+                            END AS idx,
+                            CASE
+                              WHEN CAST(q.answer_value AS STRING) IN ('successfully resolved', 'succeeded', 'redirected') THEN '#2563EB'
+                              WHEN CAST(q.answer_value AS STRING) IN ('partially resolved', 'partially_succeeded') THEN '#D97706'
+                              ELSE '#E11D48'
+                            END AS color,
+                            COUNT(DISTINCT t.conversation_id) AS cnt
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.qa_scorecard_results) AS sc,
+                            UNNEST(sc.qa_question_scores) AS q
+                          WHERE t.turn_count > 0
+                            AND sc.qa_scorecard_id = 'conversation_outcome_classification'
+                            AND q.qa_question_id = 'conversation_outcome_RC01'
+                            AND q.answer_value IS NOT NULL
+                          GROUP BY 1, 2, 3
+                        ),
+                        Tot AS (SELECT COALESCE(SUM(cnt), 0) AS total_scored FROM Raw)
+                        SELECT
+                          r.idx,
+                          r.bucket,
+                          r.color,
+                          r.cnt,
+                          COALESCE(ROUND(SAFE_DIVIDE(r.cnt, t.total_scored) * 100, 1), 0) AS pct,
+                          t.total_scored
+                        FROM Raw r
+                        CROSS JOIN Tot t
+                        ORDER BY r.idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - {calculate: "datum.idx * 33.4 + 1.2", as: "bx0"}
+                          - {calculate: "datum.idx * 33.4 + 32.0", as: "bx1"}
+                          - {calculate: "datum.idx * 33.4 + 16.6", as: "bxc"}
+                          - {calculate: "format(datum.pct, '.1f') + '%'", as: "pct_txt"}
+                          - {calculate: "format(datum.cnt, ',') + ' evals'", as: "cnt_txt"}
+                        layer:
+                          - mark:
+                              type: "arc"
+                              innerRadius: 44
+                              outerRadius: 68
+                              cornerRadius: 3
+                              padAngle: 0.03
+                              y: {expr: "height * 0.35"}
+                              tooltip: true
+                            encoding:
+                              theta: {field: "cnt", type: "quantitative", stack: true}
+                              color: {field: "color", type: "nominal", scale: null}
+                              tooltip:
+                                - {field: "bucket", type: "nominal", title: "Outcome Group"}
+                                - {field: "cnt", type: "quantitative", title: "Evaluations", format: ","}
+                                - {field: "pct", type: "quantitative", title: "Share (%)"}
+                          - transform: [{filter: "datum.idx == 0"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 22, fontWeight: 700, color: "#0F172A", y: {expr: "height * 0.35 - 7"}}
+                            encoding:
+                              text: {field: "total_scored", type: "quantitative", format: ","}
+                          - transform: [{filter: "datum.idx == 0"}]
+                            mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10, fontWeight: 600, color: "#64748B", y: {expr: "height * 0.35 + 13"}}
+                            encoding:
+                              text: {value: "QAI Scored"}
+                          - mark: {type: "rect", cornerRadius: 9, color: "#F8FAFC", stroke: "#E2E8F0", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bx0"}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bx1"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 3}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 28}
+                          - mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11.5, fontWeight: 700}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bxc"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 22}
+                              text: {field: "pct_txt", type: "nominal"}
+                              color: {field: "color", type: "nominal", scale: null}
+                          - mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 8.5, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bxc"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 14}
+                              text: {field: "bucket", type: "nominal"}
+                          - mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 9, color: "#64748B"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bxc"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 7.5}
+                              text: {field: "cnt_txt", type: "nominal"}
+
+              # 8. Monogrammed Application Leaderboard (3x3)
+              - chart:
+                  display_name: "Application Performance"
+                  chart_visualization_type: "BAR"
+                  width: 3
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH PerConv AS (
+                          SELECT
+                            t.conversation_id,
+                            COALESCE(
+                              (SELECT COALESCE(adm.agent_display_name, adm.agent_id) FROM UNNEST(t.agent_dimension_metadata) adm LIMIT 1),
+                              'Default Agent'
+                            ) AS app_name,
+                            t.turn_count,
+                            IF(EXISTS(
+                              SELECT 1 FROM UNNEST(t.custom_labels) l
+                              WHERE l.label_key = 'sessionContained' AND l.label_value = 'true'
+                            ), 1, 0) AS is_contained,
+                            (SELECT APPROX_QUANTILES(d.end_to_end_latency_ms, 100)[OFFSET(50)]
+                             FROM UNNEST(t.dialogflow_interaction_data) d WHERE d.end_to_end_latency_ms > 0) AS conv_p50_ms
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0
+                            AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                                 OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        ),
+                        Ranked AS (
+                          SELECT
+                            app_name,
+                            UPPER(SUBSTR(app_name, 1, 2)) AS monogram,
+                            COUNT(DISTINCT conversation_id) AS chats,
+                            ROUND(AVG(turn_count), 1) AS avg_turns,
+                            COALESCE(ROUND(AVG(conv_p50_ms), 0), 0) AS p50_ms,
+                            COALESCE(ROUND(SAFE_DIVIDE(SUM(is_contained), COUNT(1)) * 100, 1), 0) AS containment_pct
+                          FROM PerConv
+                          GROUP BY 1, 2
+                          ORDER BY chats DESC
+                          LIMIT 4
+                        )
+                        SELECT
+                          ROW_NUMBER() OVER (ORDER BY chats DESC) - 1 AS row_idx,
+                          CASE MOD(ROW_NUMBER() OVER (ORDER BY chats DESC) - 1, 4)
+                            WHEN 0 THEN '#2563EB'
+                            WHEN 1 THEN '#0D9488'
+                            WHEN 2 THEN '#D97706'
+                            ELSE '#1E3A8A'
+                          END AS avatar_color,
+                          app_name,
+                          monogram,
+                          chats,
+                          avg_turns,
+                          p50_ms,
+                          containment_pct
+                        FROM Ranked
+                        ORDER BY row_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - {calculate: "89 - datum.row_idx * 22.0", as: "cy"}
+                          - {calculate: "datum.cy - 9.2", as: "ry0"}
+                          - {calculate: "datum.cy + 9.2", as: "ry1"}
+                          - {calculate: "format(datum.chats, ',') + ' chats · ' + format(datum.avg_turns, '.1f') + ' turns · ' + format(datum.p50_ms, ',') + 'ms p50'", as: "sub_txt"}
+                          - {calculate: "format(datum.containment_pct, '.1f') + '%'", as: "pct_txt"}
+                          - {calculate: "datum.containment_pct >= 84 ? '#0D9488' : (datum.containment_pct >= 75 ? '#2563EB' : '#D97706')", as: "pct_clr"}
+                        layer:
+                          - mark: {type: "rect", cornerRadius: 10, color: "#F8FAFC", stroke: "#E2E8F0", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 1}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 99}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "ry0"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "ry1"}
+                              tooltip:
+                                - {field: "app_name", type: "nominal", title: "Application"}
+                                - {field: "chats", type: "quantitative", title: "Sessions", format: ","}
+                                - {field: "containment_pct", type: "quantitative", title: "Contained (%)"}
+                                - {field: "p50_ms", type: "quantitative", title: "Median p50 (ms)", format: ","}
+                          - mark: {type: "point", filled: true, size: 680, opacity: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 8}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "cy"}
+                              color: {field: "avatar_color", type: "nominal", scale: null}
+                          - mark: {type: "text", align: "center", baseline: "middle", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 10.5, fontWeight: 700, color: "#FFFFFF"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 8}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "cy"}
+                              text: {field: "monogram", type: "nominal"}
+                          - mark: {type: "text", align: "left", baseline: "bottom", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11.5, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 15.5}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "cy"}
+                              text: {field: "app_name", type: "nominal"}
+                          - mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 9.8, color: "#64748B", dy: 2}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 15.5}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "cy"}
+                              text: {field: "sub_txt", type: "nominal"}
+                          - mark: {type: "text", align: "right", baseline: "bottom", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 13, fontWeight: 700}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 96.5}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "cy"}
+                              text: {field: "pct_txt", type: "nominal"}
+                              color: {field: "pct_clr", type: "nominal", scale: null}
+                          - mark: {type: "text", align: "right", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 9.5, color: "#64748B", dy: 2}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 96.5}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "cy"}
+                              text: {value: "contained"}
+
+              # 9. Executive Readout Takeaways (8x2)
+              - chart:
+                  display_name: "Executive Readout Takeaways"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 8
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Base AS (
+                          SELECT
+                            t.conversation_id,
+                            t.client_sentiment_score,
+                            IF(EXISTS(
+                              SELECT 1 FROM UNNEST(t.custom_labels) l
+                              WHERE l.label_key = 'sessionContained' AND l.label_value = 'true'
+                            ), 1, 0) AS is_cont
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0
+                            AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                                 OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        ),
+                        Turns AS (
+                          SELECT CAST(d.end_to_end_latency_ms AS FLOAT64) AS ms
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.dialogflow_interaction_data) AS d
+                          WHERE t.turn_count > 0 AND d.end_to_end_latency_ms > 0
+                        ),
+                        Tools AS (
+                          SELECT
+                            COALESCE(SUM(tool.total_invocation_count), 0) AS total_tools,
+                            COALESCE(ROUND(SAFE_DIVIDE(SUM(tool.successful_invocation_count), NULLIF(SUM(tool.total_invocation_count), 0)) * 100, 2), 100.0) AS tool_acc
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.conversational_agent_tool_data) AS tool
+                          WHERE t.turn_count > 0
+                        )
+                        SELECT
+                          COUNT(1) AS total_chats,
+                          COALESCE(ROUND(SAFE_DIVIDE(SUM(is_cont), COUNT(1)) * 100, 1), 0) AS cont_pct,
+                          COALESCE(ROUND(AVG(client_sentiment_score), 2), 0) AS avg_sent,
+                          (SELECT COALESCE(ROUND(APPROX_QUANTILES(ms, 100)[OFFSET(50)], 0), 0) FROM Turns) AS p50_ms,
+                          (SELECT COALESCE(ROUND(APPROX_QUANTILES(ms, 100)[OFFSET(95)], 0), 0) FROM Turns) AS p95_ms,
+                          (SELECT COALESCE(ROUND(SAFE_DIVIDE(COUNTIF(ms <= 5000), NULLIF(COUNT(1), 0)) * 100, 1), 0) FROM Turns) AS slo_5s_pct,
+                          tl.total_tools,
+                          tl.tool_acc
+                        FROM Base
+                        CROSS JOIN Tools tl
+                        GROUP BY tl.total_tools, tl.tool_acc
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - {calculate: "'Self-Service Performance: ' + format(datum.cont_pct, '.1f') + '% Contained'", as: "h1"}
+                          - {calculate: "split('Virtual agent handled ' + format(datum.total_chats, ',') + ' sessions with +' + format(datum.avg_sent, '.2f') + ' sentiment.|Tool execution held ' + format(datum.tool_acc, '.2f') + '% reliability across ' + format(datum.total_tools, ',') + ' calls.|Focus prompt tuning on escalated journeys to unlock next lift.', '|')", as: "b1"}
+                          - {calculate: "'Responsiveness Posture: ' + format(datum.slo_5s_pct, '.1f') + '% <= 5s SLO'", as: "h2"}
+                          - {calculate: "split('Median end-to-end turn latency is ' + format(datum.p50_ms, ',') + ' ms (p95 ' + format(datum.p95_ms, ',') + ' ms).|Majority of interactions meet interactive responsiveness targets.|Optimize high-latency external webhooks to trim p95 tail.', '|')", as: "b2"}
+                          - {calculate: "'Next Optimization Focus: Outcomes & Guardrails'", as: "h3"}
+                          - {calculate: "split('Inspect Quality AI outcome drilldowns on Tab 3 for partial exits.|Verify custom session variable coverage via AutoLabelingRules.|Track multi-leg journeys cleanly using CorrelationConfig join keys.', '|')", as: "b3"}
+                        layer:
+                          - mark: {type: "rect", cornerRadius: 12, color: "#EFFAF6", stroke: "#C7EEE0", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 0.6}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 32.6}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 6}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 95}
+                          - mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 12.5, fontWeight: 700, color: "#065F46"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2.2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 84}
+                              text: {field: "h1", type: "nominal"}
+                          - mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11, lineHeight: 17, color: "#334155"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2.2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 62}
+                              text: {field: "b1", type: "nominal"}
+                          - mark: {type: "rect", cornerRadius: 12, color: "#FFFBEB", stroke: "#FDE68A", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 34.0}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 66.0}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 6}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 95}
+                          - mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 12.5, fontWeight: 700, color: "#92400E"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 35.6}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 84}
+                              text: {field: "h2", type: "nominal"}
+                          - mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11, lineHeight: 17, color: "#334155"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 35.6}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 62}
+                              text: {field: "b2", type: "nominal"}
+                          - mark: {type: "rect", cornerRadius: 12, color: "#FFF2F4", stroke: "#FECDD6", strokeWidth: 1}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 67.4}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 99.4}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 6}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 95}
+                          - mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 12.5, fontWeight: 700, color: "#9F1239"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 69.0}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 84}
+                              text: {field: "h3", type: "nominal"}
+                          - mark: {type: "text", align: "left", baseline: "top", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11, lineHeight: 17, color: "#334155"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 69.0}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 62}
+                              text: {field: "b3", type: "nominal"}
+
+        - container:
+            display_name: "Sub-Agents & Latency SLOs"
+            description: "Sub-agent containment tracks, latency percentile trends, and tool reliability."
+            date_range:
+              relative:
+                quantity: 30
+                unit: "DAY"
+            widgets:
+              - chart:
+                  display_name: "Entry Sub-Agent Containment"
+                  chart_visualization_type: "BAR"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Base AS (
+                          SELECT
+                            t.conversation_id,
+                            COALESCE(
+                              (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'lastTransferSubAgentNames' LIMIT 1),
+                              'root_orchestrator'
+                            ) AS subagent,
+                            t.turn_count,
+                            IF(EXISTS(
+                              SELECT 1 FROM UNNEST(t.custom_labels) l
+                              WHERE l.label_key = 'sessionContained' AND l.label_value = 'true'
+                            ), 1, 0) AS is_cont
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0
+                            AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                                 OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        ),
+                        Agg AS (
+                          SELECT
+                            subagent,
+                            COUNT(DISTINCT conversation_id) AS chats,
+                            ROUND(AVG(turn_count), 1) AS avg_turns,
+                            ROUND(SAFE_DIVIDE(SUM(is_cont), COUNT(1)) * 100, 1) AS cont_pct
+                          FROM Base
+                          GROUP BY 1
+                          ORDER BY chats DESC
+                          LIMIT 5
+                        )
+                        SELECT
+                          ROW_NUMBER() OVER (ORDER BY chats DESC) - 1 AS row_idx,
+                          COUNT(*) OVER() AS total_rows,
+                          IF(cont_pct >= 80, '#0D9488', IF(cont_pct >= 65, '#2563EB', '#D97706')) AS color,
+                          subagent,
+                          chats,
+                          avg_turns,
+                          cont_pct
+                        FROM Agg
+                        ORDER BY row_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - {calculate: "90 - datum.row_idx * (82 / max(1, datum.total_rows))", as: "ry"}
+                          - {calculate: "datum.ry - 5.2", as: "y0"}
+                          - {calculate: "datum.ry - 1.6", as: "y1"}
+                          - {calculate: "2 + max(2.0, (datum.cont_pct / 100.0) * 96.0)", as: "bx1"}
+                          - {calculate: "format(datum.cont_pct, '.1f') + '% contained'", as: "r_txt"}
+                          - {calculate: "datum.subagent + ' (' + format(datum.chats, ',') + ' chats · ' + format(datum.avg_turns, '.1f') + ' turns)'", as: "l_txt"}
+                        layer:
+                          - mark: {type: "rect", cornerRadius: 4, color: "#E2E8F0"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 98}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y0"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y1"}
+                          - mark: {type: "rect", cornerRadius: 4, tooltip: true}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bx1"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y0"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y1"}
+                              color: {field: "color", type: "nominal", scale: null}
+                              tooltip:
+                                - {field: "subagent", type: "nominal", title: "Sub-Agent"}
+                                - {field: "cont_pct", type: "quantitative", title: "Containment (%)"}
+                          - mark: {type: "text", align: "left", baseline: "bottom", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11.5, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "ry"}
+                              text: {field: "l_txt", type: "nominal"}
+                          - mark: {type: "text", align: "right", baseline: "bottom", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11.5, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 98}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "ry"}
+                              text: {field: "r_txt", type: "nominal"}
+
+              - chart:
+                  display_name: "Daily Turn Latency Percentiles (p50 / p90 / p95)"
+                  chart_visualization_type: "LINE"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          FORMAT_DATE('%Y-%m-%d', DATE(t.conversation_start_time)) AS conversation_date,
+                          ROUND(APPROX_QUANTILES(d.end_to_end_latency_ms, 100)[OFFSET(50)], 0) AS p50,
+                          ROUND(APPROX_QUANTILES(d.end_to_end_latency_ms, 100)[OFFSET(90)], 0) AS p90,
+                          ROUND(APPROX_QUANTILES(d.end_to_end_latency_ms, 100)[OFFSET(95)], 0) AS p95
+                        FROM {INSIGHT_DASH_VIEW} AS t,
+                          UNNEST(t.dialogflow_interaction_data) AS d
+                        WHERE t.turn_count > 0 AND d.end_to_end_latency_ms > 0
+                        GROUP BY 1
+                        ORDER BY conversation_date ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        config:
+                          view: {stroke: null}
+                          axis: {grid: true, gridColor: "#E2E8F0", gridDash: [4, 4]}
+                        data: {values: []}
+                        layer:
+                          - transform:
+                              - fold: ["p50", "p90", "p95"]
+                                as: ["percentile", "latency_ms"]
+                            mark: {type: "line", point: true, interpolate: "monotone", strokeWidth: 2.4, tooltip: true}
+                            encoding:
+                              x: {field: "conversation_date", type: "nominal", title: null, axis: {labelAngle: 0}}
+                              y: {field: "latency_ms", type: "quantitative", title: "Latency (ms)"}
+                              color:
+                                field: "percentile"
+                                type: "nominal"
+                                title: null
+                                scale:
+                                  domain: ["p50", "p90", "p95"]
+                                  range: ["#2563EB", "#D97706", "#E11D48"]
+                                legend: {orient: "bottom"}
+                              tooltip:
+                                - {field: "conversation_date", type: "nominal", title: "Date"}
+                                - {field: "percentile", type: "nominal", title: "Quantile"}
+                                - {field: "latency_ms", type: "quantitative", title: "Latency (ms)", format: ","}
+                          - mark: {type: "rule", strokeDash: [5, 4], strokeWidth: 1.6, color: "#0D9488"}
+                            encoding:
+                              y: {datum: 5000, type: "quantitative"}
+
+              - chart:
+                  display_name: "Tool Execution Leaderboard"
+                  chart_visualization_type: "TABLE"
+                  width: 8
+                  height: 4
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          COALESCE(tool.display_name, tool.tool_id, 'unknown') AS tool_name,
+                          SUM(tool.total_invocation_count) AS total_calls,
+                          SUM(tool.successful_invocation_count) AS succeeded_calls,
+                          ROUND(SAFE_DIVIDE(SUM(tool.successful_invocation_count), NULLIF(SUM(tool.total_invocation_count), 0)) * 100, 2) AS success_pct,
+                          ROUND(SAFE_DIVIDE(SUM(tool.cumulative_latency_ms), NULLIF(SUM(tool.latency_count), 0)), 0) AS avg_latency_ms
+                        FROM {INSIGHT_DASH_VIEW} AS t,
+                          UNNEST(t.conversational_agent_tool_data) AS tool
+                        WHERE t.turn_count > 0 AND tool.total_invocation_count > 0
+                        GROUP BY 1
+                        ORDER BY total_calls DESC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          col1: {field: "tool_name", type: "nominal", title: "Tool Name"}
+                          col2: {field: "total_calls", type: "quantitative", title: "Invocations"}
+                          col3: {field: "succeeded_calls", type: "quantitative", title: "Succeeded"}
+                          col4: {field: "success_pct", type: "quantitative", title: "Success (%)"}
+                          col5: {field: "avg_latency_ms", type: "quantitative", title: "Avg Latency (ms)"}
+
+        - container:
+            display_name: "Quality & Cohorts"
+            description: "Quality AI evaluators and custom variable cohort lookup ledger."
+            date_range:
+              relative:
+                quantity: 30
+                unit: "DAY"
+            widgets:
+              - chart:
+                  display_name: "Quality AI Outcome Distribution"
+                  chart_visualization_type: "BAR"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH Counts AS (
+                          SELECT
+                            COALESCE(CAST(q.answer_value AS STRING), 'unclassified') AS outcome,
+                            COUNT(DISTINCT t.conversation_id) AS cnt
+                          FROM {INSIGHT_DASH_VIEW} AS t,
+                            UNNEST(t.qa_scorecard_results) AS sc,
+                            UNNEST(sc.qa_question_scores) AS q
+                          WHERE t.turn_count > 0
+                            AND sc.qa_scorecard_id = 'conversation_outcome_classification'
+                            AND q.qa_question_id = 'conversation_outcome_RC01'
+                            AND q.answer_value IS NOT NULL
+                          GROUP BY 1
+                        ),
+                        Tot AS (SELECT COALESCE(SUM(cnt), 1) AS total_cnt FROM Counts)
+                        SELECT
+                          ROW_NUMBER() OVER (ORDER BY c.cnt DESC) - 1 AS row_idx,
+                          COUNT(*) OVER() AS total_rows,
+                          CASE
+                            WHEN c.outcome IN ('successfully resolved', 'succeeded') THEN '#0D9488'
+                            WHEN c.outcome IN ('partially resolved', 'partially_succeeded') THEN '#D97706'
+                            ELSE '#2563EB'
+                          END AS color,
+                          c.outcome,
+                          c.cnt,
+                          ROUND(SAFE_DIVIDE(c.cnt, t.total_cnt) * 100, 1) AS pct
+                        FROM Counts c
+                        CROSS JOIN Tot t
+                        ORDER BY row_idx ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        padding: 4
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        transform:
+                          - {calculate: "90 - datum.row_idx * (82 / max(1, datum.total_rows))", as: "ry"}
+                          - {calculate: "datum.ry - 5.2", as: "y0"}
+                          - {calculate: "datum.ry - 1.6", as: "y1"}
+                          - {calculate: "2 + max(2.0, (datum.pct / 100.0) * 96.0)", as: "bx1"}
+                          - {calculate: "format(datum.pct, '.1f') + '%'", as: "r_txt"}
+                          - {calculate: "datum.outcome + ' (' + format(datum.cnt, ',') + ')'", as: "l_txt"}
+                        layer:
+                          - mark: {type: "rect", cornerRadius: 4, color: "#E2E8F0"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 98}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y0"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y1"}
+                          - mark: {type: "rect", cornerRadius: 4, tooltip: true}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              x2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "bx1"}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y0"}
+                              y2: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "y1"}
+                              color: {field: "color", type: "nominal", scale: null}
+                              tooltip:
+                                - {field: "outcome", type: "nominal", title: "Outcome"}
+                                - {field: "pct", type: "quantitative", title: "Share (%)"}
+                          - mark: {type: "text", align: "left", baseline: "bottom", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11.5, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 2}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "ry"}
+                              text: {field: "l_txt", type: "nominal"}
+                          - mark: {type: "text", align: "right", baseline: "bottom", font: "Google Sans, Roboto, Arial, sans-serif", fontSize: 11.5, fontWeight: 700, color: "#0F172A"}
+                            encoding:
+                              x: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, datum: 98}
+                              y: {type: "quantitative", scale: {domain: [0, 100]}, axis: null, field: "ry"}
+                              text: {field: "r_txt", type: "nominal"}
+
+              - chart:
+                  display_name: "Customer Tier & Auth Cohort Outcomes"
+                  chart_visualization_type: "BAR"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'customer_tier' LIMIT 1),
+                            'standard'
+                          ) AS customer_tier,
+                          IF(EXISTS(
+                            SELECT 1 FROM UNNEST(t.custom_labels) l
+                            WHERE l.label_key = 'sessionContained' AND l.label_value = 'true'
+                          ), 'Contained', 'Escalated') AS status,
+                          COUNT(DISTINCT t.conversation_id) AS conversations
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        GROUP BY 1, 2
+                        ORDER BY conversations DESC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        config:
+                          view: {stroke: null}
+                          font: "Google Sans, Roboto, Arial, sans-serif"
+                        data: {values: []}
+                        mark: {type: "bar", cornerRadiusTopRight: 5, cornerRadiusBottomRight: 5, tooltip: true}
+                        encoding:
+                          y: {field: "customer_tier", type: "nominal", sort: "-x", title: "Customer Tier"}
+                          x: {field: "conversations", type: "quantitative", title: "Sessions"}
+                          color:
+                            field: "status"
+                            type: "nominal"
+                            scale:
+                              domain: ["Contained", "Escalated"]
+                              range: ["#0D9488", "#E11D48"]
+                          tooltip:
+                            - {field: "customer_tier", type: "nominal", title: "Tier"}
+                            - {field: "status", type: "nominal", title: "Resolution"}
+                            - {field: "conversations", type: "quantitative", title: "Sessions", format: ","}
+
+              - chart:
+                  display_name: "Recent Correlated & Tagged Session Ledger"
+                  chart_visualization_type: "TABLE"
+                  width: 8
+                  height: 4
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          t.conversation_id,
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'correlation_id' LIMIT 1),
+                            '-'
+                          ) AS correlation_id,
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'customer_tier' LIMIT 1),
+                            'standard'
+                          ) AS customer_tier,
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'auth_level' LIMIT 1),
+                            'unverified'
+                          ) AS auth_level,
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'intent_category' LIMIT 1),
+                            'general'
+                          ) AS intent_category,
+                          IF(EXISTS(
+                            SELECT 1 FROM UNNEST(t.custom_labels) l
+                            WHERE l.label_key = 'sessionContained' AND l.label_value = 'true'
+                          ), 'Contained', 'Escalated') AS resolution,
+                          FORMAT_TIMESTAMP('%Y-%m-%d %H:%M', t.conversation_start_time) AS started_utc
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        ORDER BY t.conversation_start_time DESC
+                        LIMIT 50
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          col1: {field: "conversation_id", type: "nominal", title: "Conversation ID"}
+                          col2: {field: "correlation_id", type: "nominal", title: "Correlation ID"}
+                          col3: {field: "customer_tier", type: "nominal", title: "Tier"}
+                          col4: {field: "auth_level", type: "nominal", title: "Auth"}
+                          col5: {field: "intent_category", type: "nominal", title: "Intent"}
+                          col6: {field: "resolution", type: "nominal", title: "Resolution"}
+                          col7: {field: "started_utc", type: "nominal", title: "Started (UTC)"}
