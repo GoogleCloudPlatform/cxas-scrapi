@@ -14,6 +14,7 @@
 
 import base64
 import binascii
+import errno
 import json
 import logging
 import math
@@ -21,7 +22,9 @@ import mimetypes
 import os
 import queue
 import re
+import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -135,7 +138,91 @@ _BIDI_TRACE_RE = re.compile(
 # Maximum timeout per WebSocket turn run
 _BIDI_RUN_TIMEOUT_S = 120
 
+# Brief grace window after a socket send error so run_forever() can decode an
+# in-flight server RFC 6455 close frame (e.g., 1011) before forcing close().
+_SEND_ERROR_CLOSE_GRACE_S = 0.1
+
+# Default delay before emitting out-of-band SessionInput.dtmf concurrently
+# with in-band audio (3 * 100 ms leading silence + 150 ms synthesis pad).
+DEFAULT_OOB_DTMF_DELAY_S = 0.45
+
 _PURE_AUDIO_OUTPUT_KEYS = frozenset({"audio", "turnIndex", "turn_index"})
+
+_WS_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::\d+)?$"
+)
+
+# Client-side turn control keys that are not fields of SessionInput proto.
+_CLIENT_TURN_CONTROL_KEYS = frozenset(
+    {
+        "pause_s",
+        "close_after_silence_s",
+        "hangup_after_ms",
+        "hangup",
+        "concurrent_dtmf",
+        "oob_dtmf_delay_s",
+    }
+)
+
+
+def _normalize_ws_host(ws_host: str) -> str:
+    """Validates and normalizes a WebSocket hostname[:port]."""
+    host = ws_host.strip()
+    for prefix in ("wss://", "https://"):
+        if host.lower().startswith(prefix):
+            host = host[len(prefix) :]
+            break
+    host = host.rstrip("/")
+    if not host or ".." in host or not _WS_HOST_RE.match(host):
+        raise ValueError(
+            f"Invalid WebSocket host {ws_host!r}: expected 'host' or "
+            "'host:port'."
+        )
+    if ":" in host:
+        _, port_str = host.rsplit(":", 1)
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Invalid WebSocket port in {ws_host!r}: {port}")
+    return host
+
+
+def _build_bidi_session_uri(location: str, ws_host: str | None = None) -> str:
+    """Builds the BidiRunSession WebSocket URI for a location and host."""
+    if ws_host is None:
+        return BIDI_SESSION_URI + location
+    host = _normalize_ws_host(ws_host)
+    return (
+        f"wss://{host}/ws/"
+        f"google.cloud.ces.v1.SessionService/BidiRunSession/locations/"
+        f"{location}"
+    )
+
+
+def _validate_positive_finite(name: str, value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{name} must be a positive finite number, got {value}"
+        )
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"{name} must be a positive finite number, got {value}"
+        )
+    return val
+
+
+def _validate_non_negative_finite(name: str, value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{name} must be a non-negative finite number, got {value}"
+        )
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(
+            f"{name} must be a non-negative finite number, got {value}"
+        )
+    return val
 
 
 @dataclass
@@ -512,8 +599,25 @@ class BidiSessionHandler:
         background_noise_file: str | None = None,
         bg_noise_snr: float = 15.0,
         skip_playback_wait: bool = False,
+        run_timeout_s: float | None = None,
+        ws_host: str | None = None,
+        required_audio_sends: int | None = None,
     ) -> None:
-        self.uri = BIDI_SESSION_URI + location
+        if run_timeout_s is not None:
+            run_timeout_s = _validate_positive_finite(
+                "run_timeout_s", run_timeout_s
+            )
+        if required_audio_sends is not None and (
+            isinstance(required_audio_sends, bool)
+            or not isinstance(required_audio_sends, int)
+            or required_audio_sends < 0
+        ):
+            raise ValueError(
+                "required_audio_sends must be a non-negative integer, "
+                f"got {required_audio_sends}"
+            )
+        self.ws_host = ws_host
+        self.uri = _build_bidi_session_uri(location, ws_host)
         self.token = token
         self.config = config
         self.inputs = inputs
@@ -523,6 +627,8 @@ class BidiSessionHandler:
         self.user_agent = user_agent
         self.turn_num = turn_num
         self.capture_agent_audio = capture_agent_audio
+        self.run_timeout_s = run_timeout_s
+        self.required_audio_sends = required_audio_sends
         self.agent_turn_manager = AgentTurnManager(
             skip_playback_wait=skip_playback_wait,
             interactive=self.interactive,
@@ -550,12 +656,26 @@ class BidiSessionHandler:
         # Set once the server ends the session (end_session frame or output):
         # subsequent socket closes/errors are expected teardown, not failures.
         self._server_ended_session = False
+        # Set once the client intentionally closes the socket (hangup,
+        # silence-tail close, or normal end of scripted inputs).
+        self._client_initiated_close = False
+        self._ws_close_event = threading.Event()
+        self._on_close_started = False
+        self._aborted_by_send_error = False
+        self._send_error_notified = False
+        self._error_notified_queue = False
+        self._completed_audio_sends = 0
+        self._stop_oob_event = threading.Event()
+        self._oob_threads: list[threading.Thread] = []
+        self._oob_cancel_events: list[threading.Event] = []
+        self._oob_threads_lock = threading.Lock()
 
         self._defer_turn_flush = False
         self._barge_in_pair_active = False
         self._barge_in_phase: str = "idle"
         self._barge_in_lock = threading.Lock()
         self._ws_send_lock = threading.Lock()
+        self._shutdown_ws_socks: list[Any] = []
         self._turn_n_server_idx: int | None = None
         self.next_turn_outputs: list[Any] = []
         self.next_turn_completed_flag = False
@@ -635,6 +755,238 @@ class BidiSessionHandler:
     def _is_session_aborted(self) -> bool:
         return self._ws_closed or self._connection_error is not None
 
+    def _is_socket_ready_locked(self) -> bool:
+        """Returns True when the session is active and the socket connected."""
+        return bool(
+            not self._is_session_aborted()
+            and not self._server_ended_session
+            and not self._self_terminated_transfer
+            and self.ws_app
+            and self.ws_app.sock
+            and self.ws_app.sock.connected
+        )
+
+    def _is_socket_ready(self) -> bool:
+        with self.lock:
+            return self._is_socket_ready_locked()
+
+    def _signal_oob_stop(self) -> None:
+        """Signals session-level and all active per-turn OOB cancel events."""
+        self._stop_oob_event.set()
+        with self._oob_threads_lock:
+            for ev in self._oob_cancel_events:
+                ev.set()
+
+    def _close_socket(self, *, send_close_frame: bool = True) -> None:
+        """Cancels pending OOB DTMF timers and closes the WebSocket safely.
+
+        For real sockets (including TLS), shuts down the underlying socket
+        without closing its file descriptor from the caller thread so Linux
+        ``epoll`` wakes ``run_forever()`` immediately and lets ``teardown()``
+        fire ``_on_close`` without blocking in ``WebSocket.close()``'s 3s
+        ``recv_frame()`` loop. Descriptors are closed in
+        ``stop_background_tasks()`` once the ``run_forever()`` thread exits.
+        """
+        self._signal_oob_stop()
+        with self._ws_send_lock:
+            ws_app = self.ws_app
+            if ws_app is None:
+                return
+            ws_sock = getattr(ws_app, "sock", None)
+            raw_sock = getattr(ws_sock, "sock", None)
+            if isinstance(raw_sock, socket.socket):
+                ws_app.keep_running = False
+                already_shutting_down = ws_sock in self._shutdown_ws_socks
+                was_connected = bool(getattr(ws_sock, "connected", False))
+                if send_close_frame and was_connected:
+                    with contextlib.suppress(
+                        OSError,
+                        RuntimeError,
+                        AttributeError,
+                        websocket.WebSocketException,
+                    ):
+                        ws_sock.send(
+                            struct.pack("!H", websocket.STATUS_NORMAL),
+                            websocket.ABNF.OPCODE_CLOSE,
+                        )
+                ws_sock.connected = False
+                if not already_shutting_down:
+                    self._shutdown_ws_socks.append(ws_sock)
+                try:
+                    raw_sock.shutdown(socket.SHUT_RDWR)
+                except OSError as err:
+                    if (
+                        err.errno == errno.ENOTCONN
+                        and not was_connected
+                        and not already_shutting_down
+                    ):
+                        with contextlib.suppress(OSError):
+                            raw_sock.close()
+                return
+            with contextlib.suppress(
+                OSError,
+                RuntimeError,
+                AttributeError,
+                websocket.WebSocketException,
+            ):
+                ws_app.close()
+
+    def _abort_after_send_error(
+        self, error: BaseException, *, check_closed: bool
+    ) -> None:
+        """Marks session failed, notifies interactive callers, and closes."""
+        with self.lock:
+            if check_closed and (
+                self._on_close_started or self._ws_close_event.is_set()
+            ):
+                return
+            if self._connection_error is None:
+                self._connection_error = error
+            self._aborted_by_send_error = True
+            self._ws_closed = True
+            expected_teardown = (
+                self._self_terminated_transfer
+                or self._server_ended_session
+                or self._client_initiated_close
+            )
+            notify_queue = (
+                self.response_queue is not None
+                and not expected_teardown
+                and not self._send_error_notified
+                and not self._error_notified_queue
+            )
+            if notify_queue:
+                self._send_error_notified = True
+            close_code = self._close_status_code
+            close_msg = self._close_msg
+        self.agent_turn_manager.mark_turn_completed()
+        if notify_queue and self.response_queue is not None:
+            payload: dict[str, Any] = {
+                "session_ended": True,
+                "connection_error": error,
+            }
+            if close_code is not None:
+                payload["close_status_code"] = close_code
+            if close_msg is not None:
+                payload["close_msg"] = close_msg
+            self.response_queue.put(payload)
+        self._close_socket(send_close_frame=False)
+
+    def _initiate_client_close(self) -> bool:
+        """Initiates a clean client-side socket close if still connected.
+
+        Returns True when this call transitioned the session into an expected
+        client-initiated close, or False if the socket was already closed,
+        errored, or ended by the server.
+        """
+        with self.lock:
+            if not self._is_socket_ready_locked():
+                return False
+            self._client_initiated_close = True
+            self._ws_closed = True
+        self.agent_turn_manager.mark_turn_completed()
+        self._close_socket()
+        return True
+
+    def stop_background_tasks(self) -> None:
+        """Signals and joins OOB DTMF threads and closes shut-down sockets."""
+        self._signal_oob_stop()
+        with self._oob_threads_lock:
+            threads = list(self._oob_threads)
+            self._oob_threads.clear()
+            self._oob_cancel_events.clear()
+        for thread in threads:
+            thread.join(timeout=1.0)
+        with self._ws_send_lock:
+            ws_socks = list(self._shutdown_ws_socks)
+            self._shutdown_ws_socks.clear()
+        for ws_sock in ws_socks:
+            with contextlib.suppress(
+                OSError,
+                RuntimeError,
+                AttributeError,
+                websocket.WebSocketException,
+            ):
+                ws_sock.shutdown()
+
+    def _send_silence_chunks(self, chunks: int) -> None:
+        """Streams up to ``chunks`` 100 ms silence frames while connected."""
+        for _ in range(max(0, chunks)):
+            if not self._is_socket_ready():
+                return
+            self._send_silence(1)
+
+    def _send_oob_dtmf_delayed(
+        self,
+        digits: str,
+        delay_s: float = DEFAULT_OOB_DTMF_DELAY_S,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        """Sends out-of-band SessionInput.dtmf after an interruptible delay."""
+        wait_event = cancel_event or self._stop_oob_event
+        if delay_s > 0.0 and wait_event.wait(timeout=delay_s):
+            return
+        if wait_event.is_set() or self._stop_oob_event.is_set():
+            return
+        msg = types.BidiSessionClientMessage(
+            realtime_input=types.SessionInput(dtmf=digits)
+        )
+        raw = json_format.MessageToJson(
+            msg._pb, preserving_proto_field_name=False, indent=None
+        )
+        try:
+            with self._ws_send_lock:
+                if (
+                    not wait_event.is_set()
+                    and self._is_socket_ready()
+                    and self.ws_app is not None
+                ):
+                    self.ws_app.send(raw)
+        except (OSError, AttributeError, websocket.WebSocketException) as err:
+            logging.debug("OOB DTMF send skipped after socket close: %s", err)
+
+    def _start_oob_dtmf(
+        self,
+        digits: str,
+        delay_s: float = DEFAULT_OOB_DTMF_DELAY_S,
+        cancel_event: threading.Event | None = None,
+    ) -> threading.Thread:
+        """Spawns a background timer thread to emit concurrent OOB DTMF."""
+        turn_cancel = cancel_event or threading.Event()
+        if self._stop_oob_event.is_set():
+            turn_cancel.set()
+        oob_thread = threading.Thread(
+            target=self._send_oob_dtmf_delayed,
+            args=(digits, delay_s, turn_cancel),
+            daemon=True,
+        )
+        with self._oob_threads_lock:
+            self._oob_cancel_events.append(turn_cancel)
+            self._oob_threads.append(oob_thread)
+        oob_thread.start()
+        return oob_thread
+
+    @staticmethod
+    def _parse_close_frame(error: Any) -> tuple[int, str] | None:
+        """Decodes RFC 6455 close code and reason from an ABNF close frame."""
+        if not (
+            isinstance(error, websocket.ABNF)
+            and getattr(error, "opcode", None) == websocket.ABNF.OPCODE_CLOSE
+        ):
+            return None
+        data = error.data
+        if isinstance(data, str):
+            raw = data.encode("utf-8", errors="replace")
+        elif isinstance(data, (bytes, bytearray)):
+            raw = bytes(data)
+        else:
+            raw = b""
+        if len(raw) >= 2:
+            code = int.from_bytes(raw[:2], "big")
+            reason = raw[2:].decode("utf-8", errors="replace")
+            return code, reason
+        return websocket.STATUS_STATUS_NOT_AVAILABLE, ""
+
     def _barge_in_wait_aborted(self) -> bool:
         return (
             self._connection_error is not None
@@ -683,7 +1035,7 @@ class BidiSessionHandler:
     def _send_silence(self, num_chunks: int) -> None:
         chunk_duration_ms = 100
         for _ in range(num_chunks):
-            if self._is_session_aborted():
+            if self._is_session_aborted() or self._server_ended_session:
                 break
             if self.bg_noise_segment is None:
                 query_json = self._get_static_silence_100ms_json()
@@ -698,12 +1050,10 @@ class BidiSessionHandler:
                     indent=None,
                 )
             with self._ws_send_lock:
-                if (
-                    self.ws_app
-                    and self.ws_app.sock
-                    and self.ws_app.sock.connected
-                ):
+                if self._is_socket_ready() and self.ws_app is not None:
                     self.ws_app.send(query_json)
+                else:
+                    break
             time.sleep(CHUNK_DELAY)
 
     def _stream_input_payload(
@@ -712,16 +1062,26 @@ class BidiSessionHandler:
         turn_index: int,
         leading_silence: bool = True,
         trailing_silence: bool = True,
+        on_before_audio: typing.Callable[[], None] | None = None,
     ) -> None:
         if isinstance(input_item, list):
+            fired = False
+
+            def _once() -> None:
+                nonlocal fired
+                if not fired and on_before_audio is not None:
+                    fired = True
+                    on_before_audio()
+
             for i, sub_item in enumerate(input_item):
-                self._stream_input_payload(
-                    sub_item,
-                    turn_index,
-                    leading_silence=leading_silence and (i == 0),
-                    trailing_silence=trailing_silence
+                sub_kwargs: dict[str, Any] = {
+                    "leading_silence": leading_silence and (i == 0),
+                    "trailing_silence": trailing_silence
                     and (i == len(input_item) - 1),
-                )
+                }
+                if on_before_audio is not None and not fired:
+                    sub_kwargs["on_before_audio"] = _once
+                self._stream_input_payload(sub_item, turn_index, **sub_kwargs)
             return
 
         payload = (
@@ -732,6 +1092,8 @@ class BidiSessionHandler:
         audio_bytes = payload.get("audio")
 
         if audio_bytes is not None:
+            if not self._is_socket_ready():
+                return
             variables = payload.get("variables")
             if variables:
                 logging.debug(
@@ -748,12 +1110,13 @@ class BidiSessionHandler:
                     indent=None,
                 )
                 with self._ws_send_lock:
-                    if (
-                        self.ws_app
-                        and self.ws_app.sock
-                        and self.ws_app.sock.connected
-                    ):
+                    if self._is_socket_ready() and self.ws_app is not None:
                         self.ws_app.send(var_json)
+                    else:
+                        return
+
+            if on_before_audio is not None:
+                on_before_audio()
 
             if leading_silence:
                 logging.debug(
@@ -763,7 +1126,7 @@ class BidiSessionHandler:
 
             logging.debug("Sending audio chunks for turn %d...", turn_index)
             for i in range(0, len(audio_bytes), AUDIO_CHUNK_SIZE):
-                if self._is_session_aborted():
+                if not self._is_socket_ready():
                     return
                 chunk = audio_bytes[i : i + AUDIO_CHUNK_SIZE]
 
@@ -799,15 +1162,16 @@ class BidiSessionHandler:
                     indent=None,
                 )
                 with self._ws_send_lock:
-                    if (
-                        self.ws_app
-                        and self.ws_app.sock
-                        and self.ws_app.sock.connected
-                    ):
+                    if self._is_socket_ready() and self.ws_app is not None:
                         self.ws_app.send(query_json)
+                    else:
+                        return
                 time.sleep(CHUNK_DELAY)
 
-            if trailing_silence and not self._is_session_aborted():
+            if audio_bytes or self._is_socket_ready():
+                self._completed_audio_sends += 1
+
+            if trailing_silence and self._is_socket_ready():
                 logging.debug(
                     "Sending trailing silence for turn %d to "
                     "trigger endpointing...",
@@ -832,23 +1196,26 @@ class BidiSessionHandler:
                     indent=None,
                 )
                 with self._ws_send_lock:
-                    if (
-                        self.ws_app
-                        and self.ws_app.sock
-                        and self.ws_app.sock.connected
-                    ):
+                    if self._is_socket_ready() and self.ws_app is not None:
                         self.ws_app.send(query_json)
+                    else:
+                        return
                 if "variables" in input_item and not input_item.get(
                     "will_continue"
                 ):
                     time.sleep(0.5)
+            except (OSError, websocket.WebSocketException):
+                raise
             except Exception as e:
                 logging.debug(
                     "Failed to send generic input %s: %s", input_item, e
                 )
 
     def _send_audio_message(
-        self, audio_payload: dict[str, Any], turn_index: int
+        self,
+        audio_payload: dict[str, Any] | list[dict[str, Any]],
+        turn_index: int,
+        on_before_audio: typing.Callable[[], None] | None = None,
     ) -> None:
         with self.lock:
             self.is_sending_audio = True
@@ -857,17 +1224,29 @@ class BidiSessionHandler:
             self.agent_turn_manager.prepare_for_turn(
                 expected_turn_index=expected_idx
             )
-            self._stream_input_payload(
-                audio_payload,
-                turn_index,
-                leading_silence=True,
-                trailing_silence=True,
-            )
+            if on_before_audio is not None:
+                self._stream_input_payload(
+                    audio_payload,
+                    turn_index,
+                    leading_silence=True,
+                    trailing_silence=True,
+                    on_before_audio=on_before_audio,
+                )
+            else:
+                self._stream_input_payload(
+                    audio_payload,
+                    turn_index,
+                    leading_silence=True,
+                    trailing_silence=True,
+                )
 
             logging.debug("Waiting for agent to finish turn %d...", turn_index)
             while not self.agent_turn_manager.is_agent_done_talking():
-                if self._is_session_aborted():
+                if self._is_session_aborted() or self._server_ended_session:
                     break
+                if self._self_terminated_transfer:
+                    self._stop_oob_event.wait(timeout=max(CHUNK_DELAY, 0.01))
+                    continue
                 self._send_silence(1)
 
             if self._is_session_aborted():
@@ -875,6 +1254,9 @@ class BidiSessionHandler:
 
             if not self.interactive:
                 self._save_and_increment_agent_audio()
+
+            if self._server_ended_session or self._self_terminated_transfer:
+                return
 
             time.sleep(1)  # Small pause between turns
         finally:
@@ -1149,13 +1531,18 @@ class BidiSessionHandler:
                 indent=None,
             )
             logging.debug("Sending config: %s", config_json)
-            self.ws_app.send(config_json)
+            with self._ws_send_lock:
+                self.ws_app.send(config_json)
             with self.lock:
                 self.config_sent = True
 
             if self.inputs is not None:
                 for idx, input_item in enumerate(self.inputs):
-                    if self._is_session_aborted():
+                    if (
+                        self._is_session_aborted()
+                        or self._server_ended_session
+                        or self._self_terminated_transfer
+                    ):
                         break
                     self._send_single_input(input_item, idx)
             elif self.input_queue is not None:
@@ -1169,33 +1556,229 @@ class BidiSessionHandler:
                     idx += 1
             else:
                 logging.debug("No inputs or input_queue provided.")
-                self.ws_app.close()
+                self._initiate_client_close()
                 return
 
             if not self._is_session_aborted():
-                logging.debug("All inputs sent and turns completed.")
-                time.sleep(1)  # arbitrary short wait before disconnecting
-                self.ws_app.close()
+                if self._server_ended_session or self._self_terminated_transfer:
+                    logging.debug(
+                        "Server already ended session; closing socket."
+                    )
+                    self._close_socket()
+                else:
+                    logging.debug("All inputs sent and turns completed.")
+                    time.sleep(1)  # arbitrary short wait before disconnecting
+                    self._initiate_client_close()
 
+        except (OSError, websocket.WebSocketException) as e:
+            logging.debug("Socket error during send_inputs: %s", e)
+            with self.lock:
+                if self._connection_error is None:
+                    self._connection_error = e
+            self._signal_oob_stop()
+            grace_s = _SEND_ERROR_CLOSE_GRACE_S
+            if self.run_timeout_s is not None:
+                grace_s = min(grace_s, self.run_timeout_s / 2.0)
+            if not self._ws_close_event.wait(timeout=grace_s):
+                self._abort_after_send_error(e, check_closed=True)
         except Exception as e:
             logging.debug("Error during send_inputs: %s", e)
-            if self.ws_app:
-                self.ws_app.close()
+            self._abort_after_send_error(e, check_closed=False)
+
+    def _stream_and_close_if_connected(
+        self,
+        audio_payload: dict[str, Any] | list[dict[str, Any]] | None,
+        idx: int,
+        wait_fn: typing.Callable[[], None],
+        *,
+        non_audio_item: dict[str, Any] | None = None,
+        on_before_audio: typing.Callable[[], None] | None = None,
+    ) -> None:
+        """Streams a turn payload, waits, and initiates a clean client close."""
+        with self.lock:
+            self.is_sending_audio = True
+        try:
+            expected_idx = self.max_server_turn_idx + 1
+            self.agent_turn_manager.prepare_for_turn(
+                expected_turn_index=expected_idx
+            )
+            if audio_payload is not None:
+                if on_before_audio is not None:
+                    self._stream_input_payload(
+                        audio_payload,
+                        idx,
+                        leading_silence=True,
+                        trailing_silence=False,
+                        on_before_audio=on_before_audio,
+                    )
+                else:
+                    self._stream_input_payload(
+                        audio_payload,
+                        idx,
+                        leading_silence=True,
+                        trailing_silence=False,
+                    )
+            elif non_audio_item:
+                session_input_pb = types.SessionInput()._pb
+                json_format.ParseDict(
+                    non_audio_item,
+                    session_input_pb,
+                    ignore_unknown_fields=False,
+                )
+                query_message = types.BidiSessionClientMessage(
+                    realtime_input=types.SessionInput(session_input_pb)
+                )
+                query_json = json_format.MessageToJson(
+                    query_message._pb,
+                    preserving_proto_field_name=False,
+                    indent=None,
+                )
+                with self._ws_send_lock:
+                    if self._is_socket_ready() and self.ws_app is not None:
+                        self.ws_app.send(query_json)
+            if not self._is_socket_ready():
+                return
+            wait_fn()
+            if not self._is_socket_ready():
+                if not self.interactive and (
+                    self._server_ended_session or self._self_terminated_transfer
+                ):
+                    self._save_and_increment_agent_audio()
+                return
+            if not self.interactive:
+                self._save_and_increment_agent_audio()
+            self._initiate_client_close()
+        finally:
+            with self.lock:
+                self.is_sending_audio = False
 
     def _send_single_input(self, input_item: dict[str, Any], idx: int) -> None:
         if "barge_in_next" in input_item:
             self._send_barge_in_pair(input_item, idx)
             return
 
-        if "audio" in input_item:
-            self._send_audio_message(input_item["audio"], idx)
+        pause_s = input_item.get("pause_s")
+        if pause_s is not None:
+            pause_sec = _validate_non_negative_finite("pause_s", pause_s)
+            if self._has_input_audio_config():
+                with self.lock:
+                    self.is_sending_audio = True
+                try:
+                    self._send_silence_chunks(round(pause_sec * 10))
+                finally:
+                    with self.lock:
+                        self.is_sending_audio = False
+            elif pause_sec > 0.0:
+                self._stop_oob_event.wait(timeout=pause_sec)
             return
 
-        # Handle non-audio structured inputs (event, text, variables)
+        has_audio = "audio" in input_item and input_item["audio"] is not None
+        audio_payload: dict[str, Any] | list[dict[str, Any]] | None = None
+        if has_audio:
+            raw_audio_val = input_item["audio"]
+            audio_payload = (
+                raw_audio_val
+                if isinstance(raw_audio_val, (dict, list))
+                else {"audio": raw_audio_val}
+            )
+
+        dtmf_oob = str(input_item.get("concurrent_dtmf") or "")
+        turn_oob_cancel: threading.Event | None = None
+        turn_oob_threads: list[threading.Thread] = []
+        on_before_audio: typing.Callable[[], None] | None = None
+        if dtmf_oob and audio_payload is not None:
+            delay_s = _validate_non_negative_finite(
+                "oob_dtmf_delay_s",
+                input_item.get("oob_dtmf_delay_s", DEFAULT_OOB_DTMF_DELAY_S),
+            )
+            turn_oob_cancel = threading.Event()
+
+            def _spawn_turn_oob(
+                digits: str = dtmf_oob,
+                delay: float = delay_s,
+                cancel: threading.Event = turn_oob_cancel,
+            ) -> None:
+                turn_oob_threads.append(
+                    self._start_oob_dtmf(digits, delay, cancel)
+                )
+
+            on_before_audio = _spawn_turn_oob
+
+        non_audio_item = (
+            {
+                k: v
+                for k, v in input_item.items()
+                if k not in _CLIENT_TURN_CONTROL_KEYS and k != "audio"
+            }
+            if audio_payload is None
+            else None
+        )
+
         try:
+            close_after_silence_s = input_item.get("close_after_silence_s")
+            if close_after_silence_s is not None:
+                silence_sec = _validate_non_negative_finite(
+                    "close_after_silence_s", close_after_silence_s
+                )
+                silence_chunks = round(silence_sec * 10)
+
+                def _wait_silence() -> None:
+                    if self._has_input_audio_config():
+                        self._send_silence_chunks(silence_chunks)
+                    elif silence_sec > 0.0:
+                        self._stop_oob_event.wait(timeout=silence_sec)
+
+                self._stream_and_close_if_connected(
+                    audio_payload,
+                    idx,
+                    _wait_silence,
+                    non_audio_item=non_audio_item,
+                    on_before_audio=on_before_audio,
+                )
+                return
+
+            hangup_after_ms = input_item.get("hangup_after_ms")
+            if hangup_after_ms is None and input_item.get("hangup"):
+                hangup_after_ms = 0
+            if hangup_after_ms is not None:
+                hangup_ms = _validate_non_negative_finite(
+                    "hangup_after_ms", hangup_after_ms
+                )
+                hangup_delay_s = hangup_ms / 1000.0
+                self._stream_and_close_if_connected(
+                    audio_payload,
+                    idx,
+                    lambda: (
+                        self._stop_oob_event.wait(timeout=hangup_delay_s)
+                        if hangup_delay_s > 0.0
+                        else None
+                    ),
+                    non_audio_item=non_audio_item,
+                    on_before_audio=on_before_audio,
+                )
+                return
+
+            if audio_payload is not None:
+                self._send_audio_message(
+                    audio_payload, idx, on_before_audio=on_before_audio
+                )
+                return
+        finally:
+            if turn_oob_cancel is not None:
+                turn_oob_cancel.set()
+            for oob_thread in turn_oob_threads:
+                oob_thread.join(timeout=1.0)
+
+        # Handle non-audio structured inputs (event, text, dtmf, variables)
+        try:
+            proto_item = {
+                k: v
+                for k, v in input_item.items()
+                if k not in _CLIENT_TURN_CONTROL_KEYS
+            }
             session_input_pb = types.SessionInput()._pb
             json_format.ParseDict(
-                input_item,
+                proto_item,
                 session_input_pb,
                 ignore_unknown_fields=False,
             )
@@ -1211,8 +1794,12 @@ class BidiSessionHandler:
             )
             # Prepare the turn manager before sending so a fast server
             # turn_completed cannot be wiped by the reset.
-            is_turn_input = any(
-                k in input_item for k in ("text", "event", "dtmf")
+            will_continue = bool(
+                proto_item.get("will_continue")
+                or proto_item.get("willContinue")
+            )
+            is_turn_input = not will_continue and any(
+                k in proto_item for k in ("text", "event", "dtmf")
             )
             if is_turn_input:
                 expected_idx = self.max_server_turn_idx + 1
@@ -1221,12 +1808,10 @@ class BidiSessionHandler:
                 )
             logging.debug("Sending non-audio input: %s", query_json)
             with self._ws_send_lock:
-                if (
-                    self.ws_app
-                    and self.ws_app.sock
-                    and self.ws_app.sock.connected
-                ):
+                if self._is_socket_ready() and self.ws_app is not None:
                     self.ws_app.send(query_json)
+                else:
+                    return
 
             if is_turn_input:
                 logging.debug(
@@ -1234,8 +1819,13 @@ class BidiSessionHandler:
                     idx,
                 )
                 while not self.agent_turn_manager.is_agent_done_talking():
-                    if self._is_session_aborted():
+                    if self._is_session_aborted() or self._server_ended_session:
                         break
+                    if self._self_terminated_transfer:
+                        self._stop_oob_event.wait(
+                            timeout=max(CHUNK_DELAY, 0.01)
+                        )
+                        continue
                     # Keep caller audio flowing so CES records audio replies.
                     if not self.interactive and self._has_input_audio_config():
                         self._send_silence(1)
@@ -1250,15 +1840,18 @@ class BidiSessionHandler:
                 if not self.interactive:
                     self._save_and_increment_agent_audio()
 
+                if self._server_ended_session or self._self_terminated_transfer:
+                    return
+
                 time.sleep(1)
-            elif "variables" in input_item and not input_item.get(
-                "will_continue"
-            ):
+            elif "variables" in proto_item and not will_continue:
                 logging.debug(
                     "Sent variables, pausing to allow state update..."
                 )
                 time.sleep(0.5)
 
+        except (OSError, websocket.WebSocketException):
+            raise
         except Exception as e:
             logging.debug("Failed to send generic input %s: %s", input_item, e)
 
@@ -1317,6 +1910,8 @@ class BidiSessionHandler:
         while True:
             if (
                 self._is_session_aborted()
+                or self._server_ended_session
+                or self._self_terminated_transfer
                 or not self.ws_app
                 or not self.ws_app.sock
                 or not self.ws_app.sock.connected
@@ -1553,8 +2148,12 @@ class BidiSessionHandler:
                         )
                         return
 
-                if self._output_has_end_session(response.session_output):
+                output_has_end_session = self._output_has_end_session(
+                    response.session_output
+                )
+                if output_has_end_session:
                     self._server_ended_session = True
+                    self._signal_oob_stop()
 
                 turn_idx = response.session_output.turn_index
                 self.max_server_turn_idx = max(
@@ -1593,7 +2192,10 @@ class BidiSessionHandler:
                                 self.turn_audio_buffers[next_idx].extend(
                                     response.session_output.audio
                                 )
-                        if response.session_output.turn_completed:
+                        if (
+                            response.session_output.turn_completed
+                            or output_has_end_session
+                        ):
                             self.next_turn_completed_flag = True
 
                         if self._barge_in_phase == "turn_n1":
@@ -1601,12 +2203,17 @@ class BidiSessionHandler:
                                 self.agent_turn_manager.add_audio(
                                     response.session_output.audio
                                 )
-                            if response.session_output.turn_completed:
+                            if (
+                                response.session_output.turn_completed
+                                or output_has_end_session
+                            ):
                                 self.agent_turn_manager.mark_turn_completed()
                     return
 
-                if self.interactive and not (
-                    self.agent_turn_manager.update_turn_index(turn_idx)
+                if (
+                    self.interactive
+                    and not output_has_end_session
+                    and not self.agent_turn_manager.update_turn_index(turn_idx)
                 ):
                     return
 
@@ -1648,8 +2255,7 @@ class BidiSessionHandler:
                 # Mark the transfer now and defer flushing until turn_completed
                 # (or socket close/error if the server closes without one).
                 if (
-                    self.interactive
-                    and not self._self_terminated_transfer
+                    not self._self_terminated_transfer
                     and self._output_ends_session(response.session_output)
                 ):
                     self._self_terminated_transfer = True
@@ -1668,11 +2274,44 @@ class BidiSessionHandler:
                         self._flush_current_turn_to_queue()
                         if self._self_terminated_transfer:
                             self.response_queue.put({"session_ended": True})
+                        elif output_has_end_session:
+                            self.response_queue.put(
+                                {
+                                    "session_ended": True,
+                                    "end_session": (
+                                        response.session_output.end_session
+                                    ),
+                                }
+                            )
                     else:
                         self._save_agent_audio_for_index(
                             self.current_agent_turn_idx
                         )
                         self.current_agent_turn_idx += 1
+                elif output_has_end_session:
+                    self.agent_turn_manager.mark_turn_completed()
+                    if (
+                        self.interactive
+                        and not self._defer_turn_flush
+                        and self.response_queue is not None
+                    ):
+                        if any(
+                            not self._output_has_end_session(out)
+                            or self._output_has_diagnostic_info(out)
+                            for out in self.current_turn_outputs
+                        ):
+                            self._flush_current_turn_to_queue()
+                        else:
+                            self.current_turn_outputs = []
+                            self._current_turn_text_outputs = []
+                        self.response_queue.put(
+                            {
+                                "session_ended": True,
+                                "end_session": (
+                                    response.session_output.end_session
+                                ),
+                            }
+                        )
 
             has_end_session = (
                 response._pb.HasField("end_session")
@@ -1681,6 +2320,7 @@ class BidiSessionHandler:
             )
             if has_end_session:
                 self._server_ended_session = True
+                self._signal_oob_stop()
                 if self._defer_turn_flush:
                     with self._barge_in_lock:
                         target_outputs = (
@@ -1778,6 +2418,11 @@ class BidiSessionHandler:
             )
         return getattr(session_output, "end_session", None) is not None
 
+    @staticmethod
+    def _output_has_diagnostic_info(session_output: typing.Any) -> bool:
+        """True if a session_output carries non-empty diagnostic_info."""
+        return bool(getattr(session_output, "diagnostic_info", None))
+
     def _is_empty_output(
         self,
         session_output: typing.Any,
@@ -1857,17 +2502,37 @@ class BidiSessionHandler:
 
     def _on_error(self, ws: typing.Any, error: typing.Any) -> None:
         logging.debug("WebSocket error: %s", error)
-        # Stash connection-level errors
-        self._connection_error = error
-        self._ws_closed = True
+        parsed_close = self._parse_close_frame(error)
+        if parsed_close is not None:
+            code, reason = parsed_close
+            with self.lock:
+                self._close_status_code = code
+                self._close_msg = reason
+                self._ws_closed = True
+            self._signal_oob_stop()
+            self.agent_turn_manager.mark_turn_completed()
+            return
+
+        # Stash connection-level errors without overwriting an earlier primary
+        # error (for example a timeout followed by a teardown exception).
+        with self.lock:
+            if self._connection_error is None:
+                self._connection_error = error
+            self._ws_closed = True
+            expected_teardown = (
+                self._self_terminated_transfer
+                or self._server_ended_session
+                or self._client_initiated_close
+            )
+            if self.response_queue is not None and not expected_teardown:
+                self._error_notified_queue = True
+        self._signal_oob_stop()
         self.agent_turn_manager.mark_turn_completed()
         if self.response_queue is not None:
-            if self._self_terminated_transfer or self._server_ended_session:
-                # A self-terminating transfer or server end_session already
-                # ended the session; the socket close that follows
-                # (failed_precondition "goodbye") is the expected teardown, not
-                # a connection failure -- flush any remaining turn outputs and
-                # report a clean end.
+            if expected_teardown:
+                # A self-terminating transfer, server end_session, or explicit
+                # client hangup already ended the session; the socket close
+                # that follows is expected teardown, not a connection failure.
                 if not self._defer_turn_flush:
                     if self.interactive and self.current_turn_outputs:
                         self._flush_current_turn_to_queue()
@@ -1891,17 +2556,30 @@ class BidiSessionHandler:
             close_status_code,
             close_msg,
         )
-        # Stash close status to verify clean closure
-        self._close_status_code = close_status_code
-        self._close_msg = close_msg
-        self._ws_closed = True
-        self.agent_turn_manager.mark_turn_completed()
-        if self.response_queue is not None:
-            is_clean_close = (
-                close_status_code in _CLEAN_WS_CLOSE_CODES
-                or self._self_terminated_transfer
+        # Stash close status without wiping a close frame already decoded from
+        # an ABNF close frame in _on_error.
+        with self.lock:
+            if close_status_code is not None or self._close_status_code is None:
+                self._close_status_code = close_status_code
+            if close_msg is not None or self._close_msg is None:
+                self._close_msg = close_msg
+            effective_code = self._close_status_code
+            effective_msg = self._close_msg
+            self._ws_closed = True
+            self._on_close_started = True
+            aborted_by_send = self._aborted_by_send_error
+            skip_queue = self._send_error_notified
+            expected_teardown = (
+                self._self_terminated_transfer
                 or self._server_ended_session
+                or self._client_initiated_close
             )
+        self._signal_oob_stop()
+        self.agent_turn_manager.mark_turn_completed()
+        if self.response_queue is not None and not skip_queue:
+            is_clean_close = (
+                effective_code in _CLEAN_WS_CLOSE_CODES and not aborted_by_send
+            ) or expected_teardown
             if (
                 self.interactive
                 and not self._defer_turn_flush
@@ -1919,13 +2597,28 @@ class BidiSessionHandler:
                     {
                         "session_ended": True,
                         "connection_closed": True,
-                        "close_status_code": close_status_code,
-                        "close_msg": close_msg,
+                        "close_status_code": effective_code,
+                        "close_msg": effective_msg,
                     }
                 )
+        self._ws_close_event.set()
 
     def run(self) -> typing.Any:
         self._build_session_config()
+        self._stop_oob_event.clear()
+        self._ws_close_event.clear()
+        with self.lock:
+            self._client_initiated_close = False
+            self._on_close_started = False
+            self._aborted_by_send_error = False
+            self._send_error_notified = False
+            self._error_notified_queue = False
+            self._completed_audio_sends = 0
+        with self._oob_threads_lock:
+            self._oob_threads.clear()
+            self._oob_cancel_events.clear()
+        with self._ws_send_lock:
+            self._shutdown_ws_socks.clear()
         logging.debug("Connecting to WebSocket: %s", self.uri)
         self.ws_app = websocket.WebSocketApp(
             self.uri,
@@ -1953,29 +2646,46 @@ class BidiSessionHandler:
             logging.debug("BidiSessionHandler started in non-blocking mode.")
             return wst
 
-        logging.debug("Waiting for session to complete...")
-        wst.join(timeout=_BIDI_RUN_TIMEOUT_S)
-        if wst.is_alive():
-            # Force close connection on run timeout
-            logging.warning(
-                "Bidi session exceeded %ss without completing; forcing close.",
-                _BIDI_RUN_TIMEOUT_S,
-            )
-            if self._connection_error is None:
-                self._connection_error = TimeoutError(
-                    f"bidi run timed out after {_BIDI_RUN_TIMEOUT_S}s "
-                    "(no end-of-turn or close)"
+        timeout_s = (
+            _BIDI_RUN_TIMEOUT_S
+            if self.run_timeout_s is None
+            else self.run_timeout_s
+        )
+        timed_out = False
+        try:
+            logging.debug("Waiting for session to complete...")
+            wst.join(timeout=timeout_s)
+            if wst.is_alive():
+                timed_out = True
+                logging.warning(
+                    "Bidi session exceeded %ss without completing; "
+                    "forcing close.",
+                    timeout_s,
                 )
-            self._ws_closed = True
-            self.agent_turn_manager.mark_turn_completed()
-            with contextlib.suppress(Exception):
-                self.ws_app.close()
-            wst.join(timeout=5)
+                with self.lock:
+                    if self._connection_error is None:
+                        self._connection_error = TimeoutError(
+                            f"bidi run timed out after {timeout_s}s "
+                            "(no end-of-turn or close)"
+                        )
+                    self._ws_closed = True
+                self.agent_turn_manager.mark_turn_completed()
+                self._close_socket(send_close_frame=False)
+                wst.join(timeout=5)
+        finally:
+            self.stop_background_tasks()
+
+        expected_close = (
+            self._server_ended_session
+            or self._self_terminated_transfer
+            or self._client_initiated_close
+        )
 
         # Check for abnormal WebSocket closures
         if (
             self._close_status_code is not None
             and self._close_status_code not in _WS_CLEAN_CLOSE_CODES
+            and not expected_close
         ):
             raw = self._close_msg or ""
             kind_match = _BIDI_KIND_RE.search(raw)
@@ -1997,12 +2707,37 @@ class BidiSessionHandler:
                 server_trace_id=trace_id,
             )
 
-        # Handle connection errors without close frames
-        if self._connection_error is not None and not self.outputs:
+        # Handle timeouts and unexpected connection errors without close frames
+        clean_server_close = (
+            not self._aborted_by_send_error
+            and self._close_status_code in _CLEAN_WS_CLOSE_CODES
+            and isinstance(
+                self._connection_error,
+                (OSError, websocket.WebSocketException),
+            )
+        )
+        unexpected_conn_err = (
+            self._connection_error is not None
+            and not expected_close
+            and not clean_server_close
+        )
+        if timed_out or unexpected_conn_err:
             raise BidiSessionError(
                 f"CXAS bidi connection error: {self._connection_error}",
                 close_status_code=None,
                 close_msg=str(self._connection_error),
+            )
+
+        if (
+            self.required_audio_sends is not None
+            and self._completed_audio_sends < self.required_audio_sends
+        ):
+            raise BidiSessionError(
+                "CXAS bidi session ended before streaming required audio "
+                f"(sent={self._completed_audio_sends}, "
+                f"required={self.required_audio_sends})",
+                close_status_code=self._close_status_code,
+                close_msg=self._close_msg or "",
             )
 
         original_response = types.RunSessionResponse(outputs=self.outputs)
@@ -2031,6 +2766,7 @@ class BidiInteractiveSession:
         burst_noise_snr: float = 5.0,
         skip_playback_wait: bool = True,
         voice_config: dict[str, Any] | None = None,
+        ws_host: str | None = None,
     ) -> None:
         self.sessions_client = sessions_client
         self.session_id = session_id
@@ -2045,6 +2781,14 @@ class BidiInteractiveSession:
         self.input_queue = queue.Queue()
         self.response_queue = queue.Queue()
 
+        resolved_ws_host = (
+            ws_host
+            if ws_host is not None
+            else getattr(sessions_client, "ws_host", None)
+        )
+        if not isinstance(resolved_ws_host, str):
+            resolved_ws_host = None
+
         self.handler = BidiSessionHandler(
             location=sessions_client.location,
             token=sessions_client.token,
@@ -2056,6 +2800,7 @@ class BidiInteractiveSession:
             background_noise_file=background_noise_file,
             bg_noise_snr=bg_noise_snr,
             skip_playback_wait=skip_playback_wait,
+            ws_host=resolved_ws_host,
         )
         self.wst = None
 
@@ -2152,6 +2897,8 @@ class BidiInteractiveSession:
                 or getattr(self.handler, "_self_terminated_transfer", False)
                 is True
                 or getattr(self.handler, "_server_ended_session", False) is True
+                or getattr(self.handler, "_client_initiated_close", False)
+                is True
             )
             if (
                 not terminated_cleanly
@@ -2272,15 +3019,15 @@ class BidiInteractiveSession:
 
     def close(self) -> None:
         """Closes the WebSocket connection cleanly."""
-        self.handler._ws_closed = True
+        with self.handler.lock:
+            self.handler._client_initiated_close = True
+            self.handler._ws_closed = True
         self.handler.agent_turn_manager.mark_turn_completed()
         self.input_queue.put(None)  # Sentinel to close sending loop
-        ws_app = self.handler.ws_app
-        if ws_app is not None:
-            with contextlib.suppress(Exception):
-                ws_app.close()
+        self.handler._close_socket()
         if self.wst is not None:
             self.wst.join(timeout=5)
+        self.handler.stop_background_tasks()
 
 
 class Modality(str, Enum):
@@ -2305,6 +3052,7 @@ class Sessions(Common):
         app_name: str,
         deployment_id: str | None = None,
         rate_limiter: RateLimiter | None = None,
+        ws_host: str | None = None,
         **kwargs: typing.Any,
     ) -> None:
         """Initializes the Sessions client."""
@@ -2319,6 +3067,7 @@ class Sessions(Common):
         self.app_name = app_name
         self.deployment_id = deployment_id
         self.rate_limiter = rate_limiter
+        self.ws_host = ws_host
         self._creds_lock = threading.Lock()
 
     def _check_audio_requirements(self) -> None:
@@ -2656,6 +3405,9 @@ class Sessions(Common):
         background_noise_file: str | None = None,
         bg_noise_snr: float = 15.0,
         skip_playback_wait: bool = False,
+        run_timeout_s: float | None = None,
+        ws_host: str | None = None,
+        required_audio_sends: int | None = None,
     ) -> typing.Any:
         if self.rate_limiter:
             self.rate_limiter.wait_and_consume()
@@ -2668,17 +3420,28 @@ class Sessions(Common):
                     f"Failed to refresh credentials before Bidi session: {e}"
                 )
 
+        handler_kwargs: dict[str, Any] = {
+            "user_agent": self.user_agent,
+            "turn_num": turn_num,
+            "capture_agent_audio": capture_agent_audio,
+            "background_noise_file": background_noise_file,
+            "bg_noise_snr": bg_noise_snr,
+            "skip_playback_wait": skip_playback_wait,
+        }
+        if run_timeout_s is not None:
+            handler_kwargs["run_timeout_s"] = run_timeout_s
+        resolved_ws_host = ws_host if ws_host is not None else self.ws_host
+        if resolved_ws_host is not None:
+            handler_kwargs["ws_host"] = resolved_ws_host
+        if required_audio_sends is not None:
+            handler_kwargs["required_audio_sends"] = required_audio_sends
+
         handler = BidiSessionHandler(
             self.location,
             self.token,
             config,
             inputs,
-            user_agent=self.user_agent,
-            turn_num=turn_num,
-            capture_agent_audio=capture_agent_audio,
-            background_noise_file=background_noise_file,
-            bg_noise_snr=bg_noise_snr,
-            skip_playback_wait=skip_playback_wait,
+            **handler_kwargs,
         )
         return handler.run()
 
@@ -2695,6 +3458,7 @@ class Sessions(Common):
         skip_playback_wait: bool = True,
         voice_config: dict[str, Any] | None = None,
         historical_contexts: Any | None = None,
+        ws_host: str | None = None,
     ) -> BidiInteractiveSession:
         """Creates and returns a new BidiInteractiveSession instance."""
         if self.rate_limiter:
@@ -2739,6 +3503,7 @@ class Sessions(Common):
             burst_noise_snr=burst_noise_snr,
             skip_playback_wait=skip_playback_wait,
             voice_config=voice_config,
+            ws_host=ws_host if ws_host is not None else self.ws_host,
         )
 
     def make_text_request(
@@ -2777,6 +3542,9 @@ class Sessions(Common):
         burst_noise_snr: float = 5.0,
         voice_config: dict[str, Any] | None = None,
         skip_playback_wait: bool = False,
+        run_timeout_s: float | None = None,
+        ws_host: str | None = None,
+        required_audio_sends: int | None = None,
     ) -> typing.Any:
         """Sends inputs to a Conversational Agents Session and returns the
         response.
@@ -2986,25 +3754,39 @@ class Sessions(Common):
                     if variables:
                         audio_payload["variables"] = variables
                     inputs.append({"audio": audio_payload})
-                return self.async_bidi_run_session(
-                    config=config,
-                    inputs=inputs,
-                    turn_num=turn_num,
-                    capture_agent_audio=capture_agent_audio,
-                    background_noise_file=background_noise_file,
-                    bg_noise_snr=bg_noise_snr,
-                    skip_playback_wait=skip_playback_wait,
-                )
+                bidi_kwargs: dict[str, Any] = {
+                    "config": config,
+                    "inputs": inputs,
+                    "turn_num": turn_num,
+                    "capture_agent_audio": capture_agent_audio,
+                    "background_noise_file": background_noise_file,
+                    "bg_noise_snr": bg_noise_snr,
+                    "skip_playback_wait": skip_playback_wait,
+                }
+                if run_timeout_s is not None:
+                    bidi_kwargs["run_timeout_s"] = run_timeout_s
+                if ws_host is not None:
+                    bidi_kwargs["ws_host"] = ws_host
+                if required_audio_sends is not None:
+                    bidi_kwargs["required_audio_sends"] = required_audio_sends
+                return self.async_bidi_run_session(**bidi_kwargs)
             elif inputs:
-                return self.async_bidi_run_session(
-                    config=config,
-                    inputs=inputs,
-                    turn_num=turn_num,
-                    capture_agent_audio=capture_agent_audio,
-                    background_noise_file=background_noise_file,
-                    bg_noise_snr=bg_noise_snr,
-                    skip_playback_wait=skip_playback_wait,
-                )
+                bidi_kwargs = {
+                    "config": config,
+                    "inputs": inputs,
+                    "turn_num": turn_num,
+                    "capture_agent_audio": capture_agent_audio,
+                    "background_noise_file": background_noise_file,
+                    "bg_noise_snr": bg_noise_snr,
+                    "skip_playback_wait": skip_playback_wait,
+                }
+                if run_timeout_s is not None:
+                    bidi_kwargs["run_timeout_s"] = run_timeout_s
+                if ws_host is not None:
+                    bidi_kwargs["ws_host"] = ws_host
+                if required_audio_sends is not None:
+                    bidi_kwargs["required_audio_sends"] = required_audio_sends
+                return self.async_bidi_run_session(**bidi_kwargs)
             else:
                 raise ValueError(
                     "Input payloads (text, audio, event, etc.) must be "
