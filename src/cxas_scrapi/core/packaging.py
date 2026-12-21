@@ -83,7 +83,6 @@ VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
         "evaluationDatasets",
         "evaluationExpectations",
         ".github/workflows",
-        "pythonEnvFiles",
     }
 )
 _ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS) | {

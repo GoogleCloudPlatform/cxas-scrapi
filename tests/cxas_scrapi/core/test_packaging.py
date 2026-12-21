@@ -76,7 +76,6 @@ def test_package_app_archive_roots_and_env_file(tmp_path: Path) -> None:
         files={
             "README.md": "excluded",
             "deployments/web.yaml": "channel: WEB\n",
-            "pythonEnvFiles/requirements.txt": "pydantic\n",
             ".github/workflows/ci.yaml": "name: ci\n",
             "tools/t1/__pycache__/mod.cpython-312.pyc": b"pyc",
             "tools/t1/t1.json": "{}",
@@ -89,7 +88,6 @@ def test_package_app_archive_roots_and_env_file(tmp_path: Path) -> None:
     assert names == sorted(names)
     assert {
         "agent/app.json",
-        "agent/pythonEnvFiles/requirements.txt",
         "agent/.github/workflows/ci.yaml",
         "agent/tools/t1/t1.json",
         "agent/environment.json",
