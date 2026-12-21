@@ -31,6 +31,7 @@ _REPO_ROOT_IGNORE_PATHS = (
     # Imports .agents/skills/cxas-loss-analysis/scripts
     "tests/cxas_scrapi/evals/test_fetch_losses.py",
     # Imports .agents/skills/cxas-self-steering-agent
+    "tests/cxas_scrapi/skills/test_hybrid_workflow_scripts.py",
     "tests/cxas_scrapi/skills/test_self_steering_end_session_latch.py",
     "tests/cxas_scrapi/skills/test_self_steering_guardrail_child_agents.py",
     # Imports .agents/skills/cxas-vector-steering/scripts

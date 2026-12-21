@@ -32,7 +32,9 @@ Check memory for project-specific context (app ID, variable handling rules, know
 3. **Variable handling** -- which variables the agent derives automatically vs needs as overrides (check the agent's `before_agent_callback` if unsure)
 
 **CRITICAL: Evaluation Channel Enforcement**
-If the app's `gecx-config.json` specifies `"modality": "audio"`, you MUST NOT run evaluations in text mode. The runner scripts will now throw a fatal error if you attempt to bypass this. When running eval scripts, either omit the `--channel` flag to rely on the default config, or explicitly pass `--channel audio`. Never pass `--channel text` for an audio agent.
+If the app's `gecx-config.json` specifies `"modality": "audio"` (audio-only), you MUST NOT run Foundry runner scripts in text mode. The runner scripts will throw a fatal error if you attempt to bypass this. *(Exception: for a single **dual-channel** app serving both chat and voice via `_session.modality`, run both `uv run cxas evals report --run --modality text` and `--modality audio` separately against the same `simulations.yaml`.)*
+
+When calling `cxas evals report --run` directly, always run `mkdir -p <output_dir>` first (`cxas-scrapi` raises `ValueError` if `--output-dir` does not exist), and pass `--app-dir <project>/evals/callback_tests/` when including `callbacks`.
 
 ## Eval Execution Strategy
 

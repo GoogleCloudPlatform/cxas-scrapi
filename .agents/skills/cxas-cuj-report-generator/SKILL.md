@@ -9,6 +9,36 @@ Use this skill when asked to extract dialogue transcripts or compile interactive
 Critical User Journey (CUJ) reports from a directory of customer requirement
 documents (such as diagrams, BRDs, code etc.).
 
+## Channel Mode & Downstream Handoff
+
+- **Channel mode (`voice` vs. `chat`/`text`):** Check the user request, BRD, or
+  `<project>/gecx-config.json` (`modality`; `"audio"` maps to `--channel voice`).
+  - **`voice` (default):** Apply the voice greeting/sign-off, phonetic spelled-out
+    digits, no-URL, and 300-char breath-span rules below. When compiling with
+    `compile_deliverables.py`, pass explicit `--transcripts_dir`, `--outputs_dir`,
+    `--project_name`, `--report_heading`, and `--title` flags (omitting
+    `--channel` uses `voice` and keeps the strict 3.0/3.0 gate).
+  - **`chat` / `text`:** Override voice-only formatting — use the BRD's verbatim
+    greeting and sign-off if given (do not force *"Thanks for calling"*), keep
+    numbers as digits (e.g., `$62.00`, `4821`), allow URLs if defined in the BRD,
+    and treat voice-only digit, URL, politeness, and 300-char breath-span checks
+    in `compile_deliverables.py` as non-blocking (pass `--channel text` along
+    with explicit `--project_name`, `--report_heading`, and `--title` flags, or
+    call `construct_report.py` directly; structural errors such as missing
+    turns/headers, robotic headers, invalid `tool_call` types, and JSON/HTML/log
+    contamination still block compilation).
+- **Downstream handoff to `cxas-agent-foundry`:** When working inside a CXAS
+  project (`<project>/`), save and keep the raw YAML transcripts under
+  `<project>/cuj_output/transcripts/` and compile both HTML reports
+  (`gecx_cuj_report.html` and `gecx_customer_report.html`) under
+  `<project>/cuj_output/`. The next lifecycle stage (`cxas-agent-foundry`
+  `agents/tdd-writer.md`) requires the **raw YAML transcripts** (HTML renders
+  them for display only and is harder to parse reliably than the structured YAML
+  `tool_call` / `webhook_call` payloads). Use `payload` and `response`
+  keys inside root-level `tool_call` / `webhook_call` objects to match
+  `construct_report.py` (add `webhook_call` only when the source defines
+  webhooks).
+
 ## Core Protocols
 
 To ensure 100% coverage and zero data loss, you MUST follow these core rules:
@@ -114,11 +144,12 @@ Follow this 5-step structured workflow to execute the task:
         after being provided by the user, and insert a `webhook_call` or
         `tool_call` accordingly.
     *   **Agent-First Transcripts**: Every single transcript MUST start with a
-        standard welcome greeting: *"Hello! Thanks for calling [Brand]. How can
-        I help you today?"* (or a generic welcoming if no brand is specified,
-        e.g. *"Hello! Thanks for calling. How can I help you today?"*) with
-        absolutely no exceptions or alternative phrasing, even if raw
-        requirements suggest another name.
+        welcome greeting. On the **voice** channel, use *"Hello! Thanks for
+        calling [Brand]. How can I help you today?"* (or *"Hello! Thanks for
+        calling. How can I help you today?"* if no brand is specified) unless
+        the source specifies an explicit verbatim greeting. On the **chat/text**
+        channel, use the BRD's verbatim greeting if given (never force *"Thanks
+        for calling"*).
     *   **Voice Realism (No Spoken URLs)**: Agents on the voice channel cannot
         speak long URLs. You MUST NEVER write raw URLs (e.g., `https://...`) in
         Agent turns. Instead, the Agent must verbally state they are texting or
@@ -128,11 +159,12 @@ Follow this 5-step structured workflow to execute the task:
         structured 3-turn sign-off sequence:
         1.  Agent: *"Is there anything else I can help you with today?"*
         2.  User: *"No, that's all. Thank you."*
-        3.  Agent: *"Thank you for calling [Brand]! Goodbye."* (or equivalent
-            brand sign-off, e.g., *"Thank you for calling Customer Support!
-            Goodbye."*, or *"Thank you for calling! Goodbye."* if no brand is
-            specified) with absolutely no alternative phrasing allowed. The
-            final Agent turn MUST trigger the `end_session` system tool call. Do
+        3.  Agent: on the **voice** channel, *"Thank you for calling [Brand]!
+            Goodbye."* (or equivalent brand sign-off); on the **chat/text**
+            channel, use a chat-appropriate sign-off (e.g., the BRD's verbatim
+            sign-off). The final Agent turn MUST trigger the `end_session`
+            system tool call (downstream `self-steering` agents route this
+            through `graceful_end_session` / `set_next_agent_actions`). Do
             NOT omit this tool call under any circumstances. It must match this
             CXAS schema: `yaml tool_call: name: end_session payload:
             session_escalated: false reason: "Conversation completed
@@ -149,12 +181,14 @@ Follow this 5-step structured workflow to execute the task:
 By default, this workflow is long-running and requires autonomous execution. You
 MUST follow these guardrails:
 
-1.  **Automatic Watchdog**: Upon starting the task, you MUST automatically
-    schedule a recurring timer (e.g., every 5 minutes using the `schedule` tool)
-    to interrupt and check for stuck subagents or tasks.
-2.  **Initial Confirmation**: In your very first response to the user, you MUST
-    explicitly state that you are applying the Robust Extraction Protocol and
-    that you have set a watchdog timer.
+1.  **Automatic Watchdog (optional / IDE-dependent):** For large, long-running
+    campaigns, if your IDE/client exposes a `schedule` tool, schedule a
+    recurring watchdog timer (e.g., every 5 minutes) to check for stuck
+    subagents. If no scheduler tool is available or the batch is small/single-pass,
+    skip the timer and note that it was skipped.
+2.  **Initial Confirmation**: In your very first response to the user, state
+    that you are applying the Robust Extraction Protocol and whether a watchdog
+    timer was set (or skipped for a small/single-pass batch or missing scheduler).
 3.  **Dynamic Bisecting**: If a batch fails the Verification Gate twice due to
     missing items, automatically bisect the batch and spawn two parallel
     subagents to handle the smaller load.
@@ -184,7 +218,7 @@ All generated transcripts MUST adhere to the
     -   `webhook_call`: Use when the agent triggers an external API.
     -   `system_action`: Use for state transitions or background logic.
 
-## Linguistic & Voice Naturalness Standards
+## Linguistic & Voice Naturalness Standards *(voice channel only — see Channel Mode above for chat/text)*
 
 All generated spoken dialogue turns (Agent voice turns) MUST strictly adhere to
 high-fidelity spoken voice standards. Subagents must ensure:

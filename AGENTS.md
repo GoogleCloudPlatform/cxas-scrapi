@@ -29,17 +29,34 @@ Run the setup script to create a virtual environment and install the `cxas-scrap
 Requires Python 3.10+ and [astral-uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 - Always execute `cxas` commands using `uv run cxas` instead of using .venv/.
+- **App directory convention**: Keep `"app_dir": "cxas_app/"` inside `<project>/gecx-config.json` (Foundry scripts locate `*/app.json` beneath it), and pass `--app-dir <project>/cxas_app/<AppName>` (the inner folder holding `app.json`, and `cxaslint.yaml` when present) to `cxas lint` and `cxas push`.
+
+## Default Architecture & Lifecycle Routing
+
+- **Default architecture (`<40` tasks)**: `self-steering` — one root agent with zero conversational `childAgents`, zero `afterModelCallbacks`, `open_playbook` / `load_task`, dynamic tool hiding, and `set_next_agent_actions` (built with **`cxas-self-steering-agent`**).
+  - If a BRD or RFP requests a multi-subagent tree for `<40` tasks, push back politely (cite phantom `transfer_to_agent` announcements and duplicated auth/state), propose self-steering playbooks/tasks, and record the departure in `tdd.md`. Use `childAgents` only for a guardrail `transferAgent` handler or an explicitly confirmed `multi-agent` / brownfield app.
+  - For **`>=40` tasks** (large catalogs, overlapping sibling domains), route to **`cxas-vector-steering`**.
+  - Persist `"architecture": "self-steering" | "vector-steering" | "multi-agent"` in `<project>/gecx-config.json` so every skill and sub-agent applies the matching rule set. On **new** `<40`-task agents, `architecture` defaults to `self-steering`; on existing brownfield apps with no `architecture` key, treat `open_playbook` + zero conversational `childAgents` as `self-steering` and otherwise `multi-agent`. When `architecture` is `self-steering`, **`cxas-self-steering-agent/SKILL.md`** overrides legacy multi-agent conventions in `cxas-agent-foundry/references/gecx-design-guide.md`.
+- **End-to-end lifecycle handoffs** (each stage reads/writes durable files under `<project>/`):
+  1. **Discover** *(optional, from raw BRDs/diagrams/specs)*: **`cxas-cuj-report-generator`** → `<project>/cuj_output/transcripts/*.yaml` + HTML reports (pass raw YAML, not HTML alone, downstream).
+  2. **Design**: **`cxas-agent-foundry`** (`agents/tdd-writer.md`, draft mode) → `<project>/tdd.md` + open questions → human approval.
+  3. **Build & local gates**: **`cxas-self-steering-agent`** for `self-steering` (default; uses `scaffold_from_sample.py`, `cxas lint`, `check_tool_visibility.py`, `sync_tool_descriptions.py --check`, `run_locally.py`). For `multi-agent`, use Foundry's `agents/scaffolder.md`. For `vector-steering` (`>=40` tasks), scaffold the base multi-agent app with `agents/scaffolder.md` first, then overlay **`cxas-vector-steering`**.
+  4. **Reverse-TDD sync, evals & debug**: **`cxas-agent-foundry`** (`tdd-writer.md` reverse mode → `eval-writer.md` → `cxas evals report --run` / `run-and-report.py` → `references/debug.md`), keeping self-steering invariants intact when `architecture` is `self-steering`.
+  5. **Optional voice / dual-channel add-on**: **`cxas-composite-voice-agent-optimizer`** (using built-in `_session.modality` when sharing one self-steering app across chat and voice).
 
 ## Available Skills
 
 This workspace provides several specialized AI skills to assist with development.
 
-- **`cxas-agent-foundry`**: The primary skill for the end-to-end GECX agent lifecycle. Use this for building agents from PRDs, generating and running evals, debugging failures, and syncing code.
+- **`cxas-agent-foundry`**: The primary lifecycle orchestrator for GECX agents: setup, TDD drafting and reverse-sync, eval generation and execution, failure debugging, and multi-agent scaffolding. For new `<40`-task builds (`architecture: self-steering`, default), it delegates Gate 3 implementation and architecture rules to `cxas-self-steering-agent`.
 - **`cxas-arc`**: Talk to Arc, the AI assistant built into the CX Agent Studio console, via `cxas arc`. Use this to ask Arc about an app, design an agent contract, build an agent from a PRD, attach local app/eval files, answer confirmation cards and clarification options, and run or hillclimb evaluations on a sticky session.
 - **`cxas-autolabel-rules`**: Author, validate, and manage Contact Center AI (CCAI) Insights Autolabeling Rules declaratively via YAML and CEL.
 - **`cxas-composite-voice-agent-optimizer`**: Audits, optimizes, and remediates CXAS agent configurations for Gemini Composite v2: upgrades the model, configures prebuilt (`Aoede` default) or custom cloned voices (`NO_INSTRUCTION`), clears Director's Notes while keeping prebuilt speaking styles concise (`<=25` words / ~12-word speaker profile), migrates inline audio tags to English angle brackets, and enforces `Scope:`-guarded conditional text normalization.
 - **`cxas-configurable-dashboards`**: Author, validate, and manage CCAI Insights Configurable Dashboards declaratively via YAML, Vega-Lite specs, and SQL metrics queries.
-- **`cxas-self-steering-agent`**: Builds and refactors self-steering CXAS conversational agents with one root agent, Jinja progressive disclosure (`open_playbook` and `load_task`, dynamic tool hiding), and deterministic actions (`set_next_agent_actions`).
+- **`cxas-cuj-report-generator`**: Ingests customer requirement documents (BRDs, diagrams, API specs, legacy exports) into structured YAML dialogue transcripts (`<project>/cuj_output/transcripts/`) and interactive HTML CUJ reports (supports both voice and chat/text channels). Feed the raw YAML transcripts into `cxas-agent-foundry` `tdd-writer`.
+- **`cxas-dfcx-migration`**: Migrates Dialogflow CX (DFCX) agents to CXAS.
+- **`cxas-loss-analysis`**: Clusters non-contained CCAI Insights conversations (losses) into failure patterns and regression reports.
+- **`cxas-self-steering-agent`**: Default build skill for new CXAS agents (`<40` tasks). Builds and refactors self-steering CXAS conversational agents with one root agent, Jinja progressive disclosure (`open_playbook` and `load_task`, dynamic tool hiding), and deterministic actions (`set_next_agent_actions`). Pairs with `cxas-agent-foundry` for TDD, evals, and debugging.
 - **`cxas-sim-eval`**: A utility skill for converting CXAS golden evaluations to SCRAPI SimulationEvals test cases.
 - **`cxas-vector-steering`**: Opt-in two-tower hybrid semantic vector intent routing skill for large-catalog (`50–500+` intents) CXAS/CES and Google ADK agents — pairs stateless Cloud Run Functions + Vertex AI Vector Search with `before_model_callback` fast-routing (`--routing-mode auto`), calibrated ambiguity gating, multi-tenant isolation, offline threshold calibration, and strict `update_intent` allowlist validation (complements `cxas-self-steering-agent`, which remains preferred for `<40` tasks with zero external GCP infra).
 

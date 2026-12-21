@@ -108,8 +108,8 @@ For triage category definitions (TEXT_MISMATCH, TOOL_MISSING, etc.), see `refere
 
 | Pattern | What you see | Root cause | Fix type |
 |---------|-------------|------------|---------|
-| Silent tool calls | Text in one model call, tools in another | Multi-model-call turn splitting | `callback_edit`: `after_model_callback` with `text_or_transcript()` + events API |
-| Missing tool calls | Right text, no tools | LLM forgot tool call | `callback_edit`: trigger pattern |
+| Silent tool calls | Text in one model call, tools in another | Multi-model-call turn splitting | `callback_edit`: **`self-steering`:** queue both via `set_next_agent_actions` in `before_model_callback` (NEVER `after_model_callback`). **`multi-agent`:** `after_model_callback` with `text_or_transcript()` + events API |
+| Missing tool calls | Right text, no tools | LLM forgot tool call or tool hidden by `check_tool_visibility` | **`self-steering`:** run `check_tool_visibility.py --state '{...}' --print` first; fix `{@TOOL: name}` branch visibility or use `set_next_agent_actions`. **`multi-agent`:** trigger pattern |
 | Missing tool (variant) | LLM improvises with other tools | Tool not in agent's tool list | `tool_config`: add tool to agent |
 | Empty tool args | Tool called with `{}` | LLM doesn't know required args | `instruction_edit` + `tool_config`: better docstrings, state-based fallback |
 | Unexpected transfer | Extra agent transfer alongside tools | LLM routes + acts simultaneously | `callback_edit`: handle in `before_model_callback` |

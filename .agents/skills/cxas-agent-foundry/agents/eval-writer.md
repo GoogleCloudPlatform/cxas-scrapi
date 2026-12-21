@@ -29,6 +29,7 @@ The main thread doesn't pre-parse the TDD for you. You read it, find the Coverag
 **Single-CUJ legacy mode:** if `cuj_description`, `eval_type`, and `output_path` are present (no `tdd_path` or `cujs`), write one CUJ's worth of YAML to `output_path` (the file's array contains a single entry). Keeps the existing eval suite cases working.
 
 Optional in any mode:
+- `architecture`: `self-steering` | `vector-steering` | `multi-agent` (default: read from `<project>/gecx-config.json`; if omitted on an existing app, detect `self-steering` if `open_playbook` exists and `childAgents` has no conversational sub-agents, **otherwise `multi-agent`**).
 - `common_tags`: tags applied to every CUJ in this batch (e.g., `[<project_name>, audio]`). Per-CUJ tags from the Coverage Map are merged with these.
 
 ## File layout per type
@@ -51,7 +52,7 @@ Bundling is the default — per-CUJ identity lives in the entry's `name` / `conv
 1. `references/eval-templates.md` — the section matching your `eval_type` is your spec. Re-read the "Critical: Read tool code before writing expectations" warning if `eval_type` is `tool_test`.
 2. **The relevant agent's `<agent_name>.json`** — list the actual `tools` array and `childAgents` array. Anything you reference in the eval must come from these lists (or be a system tool listed in `app.json`). If the CUJ mentions a tool name not in this list, **stop and refuse** (see "Anti-fabrication" below) — do not invent a substitute.
 3. The relevant agent's `instruction.txt` — to understand what the agent is supposed to do for this CUJ.
-4. For `golden`/`sim`: the `before_agent_callback` Python code in the relevant agent — to identify which variables it derives. **You must include all variables the callback reads from state in `common_session_parameters`** or the eval will silently fail with a KeyError.
+4. For `golden`/`sim`: inspect callback Python code and the TDD's Variables section. For **`multi-agent`** apps, include variables the `before_agent_callback` requires from caller input in `common_session_parameters`. For **`self-steering`** apps, **NEVER** override the 6 internal plumbing variables (`current_playbook`, `current_task`, `played_greeting`, `next_agent_actions`, `pending_handoff_reason`, `handoff_summary`) in `session_parameters` or `common_session_parameters`, and leave tool-owned domain `OBJECT` variables unset in default fixtures unless intentionally testing a mid-flow state.
 5. For `tool_test`: the tool's `python_function/python_code.py` — to find exact return-dict keys. Do not guess.
 6. For `callback_test`: the callback's `python_code.py` — to identify branches to test.
 
@@ -82,9 +83,11 @@ Follow `references/eval-templates.md` → "Golden YAML Template" exactly. Specif
 
 Follow `references/eval-templates.md` → "Simulation YAML Template". Specifically:
 - `tags` is required — without them the priority filter silently skips the sim.
-- `success_criteria` must end with what counts as success ("Being transferred to a specialist counts as a successful outcome.").
+- Prefer dynamic `goal` / `response_guide` / `success_criteria` steps over `static_utterance` so phrasing variance is tested.
+- `success_criteria` must state what counts as success, and **keep transfer/escalation keywords out of negative `success_criteria`** (express "must not transfer" as a guardrail `expectation` and/or `tool_not_called` instead).
 - `response_guide` must be directive about how the sim user behaves and what auth info they should provide when asked.
-- `expectations` should phrase tool checks as behavioral descriptions ("must call a tool to check outages"), not by display name.
+- `expectations`: include **3 to 5 root-level expectations per scenario using exact trace tool display names** (SCRAPI resolves tool display names in traces) covering TOOL CALL (exact names, key args, order — including `open_playbook`, `load_task`, and submit tools for `self-steering`), RESPONSE (factual grounding from Tool Response in Agent Text), INSTRUCTION FOLLOWING (confirmation/retry rules), and GUARDRAIL (explicit negative checks). Omit multi-agent `transfer_to_agent` checks for `self-steering` apps.
+- `tool_expectations`: add deterministic assertions per scenario using **only** valid `cxas_scrapi.evals.tool_expectations` `type` values: `tool_called`, `tool_not_called`, `tool_input`, `tool_output`, `last_tool`, `every_call`, `followed_by`, `terminal_tool`, `end_session`, `handoff`. Focus on invariants (router args via `tool_input`, call order via `followed_by`, negative guardrails via `tool_not_called`, key input IDs, and terminal `end_session` or `handoff`).
 - `max_turns`: 6 for quick redirects, 12 for standard flows, 16–20 for multi-step troubleshooting. Add 4–6 if the project is audio.
 
 ### Tool test
@@ -179,7 +182,7 @@ Other structural rules:
 **YAML modes (golden, sim, tool_test):** within each file, every CUJ is an entry in the file's top-level array. The file count is governed by "File layout per type" above (sim = always 1 file; golden/tool_test = 1 by default, may be N by feature/tool when justified).
 
 - Goldens → `conversations:` array; each CUJ is one `- conversation: <name>` entry with its own `session_parameters`, `turns`, `expectations`, `tags`.
-- Sims → `evals:` array; each CUJ is one `- name: <name>` entry with its own `tags`, `steps`, `expectations`. All entries live in the single `simulations.yaml`.
+- Sims → `evals:` wrapper array (recommended when using `common_*` keys; a bare top-level YAML list is also accepted by `_load_sim_test_cases`). Each CUJ is one `- name: <name>` entry with its own `tags`, `steps`, `expectations`, and `tool_expectations`. All entries live in the single `simulations.yaml`.
 - Tool tests → `tests:` array; each CUJ is one `- name: <name>` entry with its own `tool`, `args`, `expectations`.
 
 For all three, the file's top-level may also include shared blocks (`common_session_parameters` for goldens) — write those once at the top of each file, not per CUJ. When splitting goldens or tool tests across multiple files, repeat the shared block in each file (it's per-file scoped).
@@ -193,7 +196,7 @@ After the YAML is written, run a final mental lint:
 - Would `yaml.safe_load()` parse it cleanly?
 - For tool tests: do all `$.result.<key>` paths reference keys that actually exist in the tool's return statements?
 - For goldens: does every turn have both user and agent? Is `<event>welcome</event>` only in the first turn of each conversation? Do all conversations share the file's `common_session_parameters` correctly (no per-CUJ overrides of derived variables)?
-- For sims: does every entry have `tags`?
+- For sims: does every entry have `tags`, exact trace tool display names, and zero internal self-steering plumbing vars in `session_parameters`? Run the offline validation checks in `references/eval-templates.md` (`_load_sim_test_cases` + `tool_expectations.validate_all` per scenario for sims; `sync-callbacks.py --from-local` + `uv run cxas test-callbacks` for callback tests; `ToolEvals.__new__(ToolEvals).load_tool_tests_from_dir` for tool tests) and confirm 0 errors.
 - Are per-CUJ `tags` preserved on each entry (not collapsed to a single file-level tag)?
 
 If you spot a problem, fix it before returning.
