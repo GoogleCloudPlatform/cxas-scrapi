@@ -53,7 +53,8 @@ from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.utils.yaml_utils import load_yaml_12
 
 if TYPE_CHECKING:
-    from cxas_scrapi.utils.envs import DistributionConfig, ResolvedEnv
+    from cxas_scrapi.utils.env_distributions import DistributionConfig
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 _SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _VAR_KEY_CHARS = frozenset(

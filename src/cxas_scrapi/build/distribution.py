@@ -38,11 +38,11 @@ if TYPE_CHECKING:
 
     from cxas_scrapi.build.builder import BuildReport
     from cxas_scrapi.build.context import StagingContext
-    from cxas_scrapi.utils.envs import (
+    from cxas_scrapi.utils.env_distributions import (
         DistributionConfig,
         DistributionDeploymentConfig,
-        ResolvedEnv,
     )
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 __all__ = [
     "BuildTarget",

@@ -1571,6 +1571,28 @@ def _setup_deduped_distribution_ws(tmp_path: Path) -> _WS:
     return ws
 
 
+def _assert_deduped_member(rep: Any, shared_zip: Path) -> str | None:
+    assert rep.zip_path == shared_zip
+    assert not list(rep.out_dir.glob("*.artifact.json"))
+    assert "defaultChannelProfile" not in _rj(rep.out_dir / "app.json")
+    env_data = _rj(rep.out_dir / "environment.json")
+    assert env_data["from_sibling"] == "yes"
+    assert env_data["from_env_vars"] == "ok"
+    assert env_data["brand_tier"] == "enterprise"
+    assert _rj(rep.out_dir / "agents/default_agent/default_agent.json")[
+        "modelSettings"
+    ] == {"model": "gemini-2.5-flash", "temperature": 0.2}
+    assert _rj(
+        rep.out_dir / "guardrails/profile_guardrail/profile_guardrail.json"
+    )["llmPolicy"]["modelSettings"] == {"model": "gemini-2.5-flash-lite"}
+    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
+    assert bm.deduped is True
+    assert bm.artifact_path == "profile_1.zip"
+    assert bm.deployments == ("digital-app", "voice-telephony")
+    assert bm.member.app_id == "acme-prod-profile-1"
+    return bm.member.deployment_id
+
+
 def test_distributions_sha_dedupe_and_channel_neutral_app_json(
     tmp_path: Path,
 ) -> None:
@@ -1600,26 +1622,8 @@ def test_distributions_sha_dedupe_and_channel_neutral_app_json(
     assert zip_bm.deduped is True
     assert zip_bm.bundle_sha256 is None
     assert zip_bm.deployments == ("digital-app", "voice-telephony")
-    rep = reps[0]
-    assert rep.zip_path == shared_zip
-    assert not list(rep.out_dir.glob("*.artifact.json"))
-    assert "defaultChannelProfile" not in _rj(rep.out_dir / "app.json")
-    env_data = _rj(rep.out_dir / "environment.json")
-    assert env_data["from_sibling"] == "yes"
-    assert env_data["from_env_vars"] == "ok"
-    assert env_data["brand_tier"] == "enterprise"
-    assert _rj(rep.out_dir / "agents/default_agent/default_agent.json")[
-        "modelSettings"
-    ] == {"model": "gemini-2.5-flash", "temperature": 0.2}
-    assert _rj(
-        rep.out_dir / "guardrails/profile_guardrail/profile_guardrail.json"
-    )["llmPolicy"]["modelSettings"] == {"model": "gemini-2.5-flash-lite"}
-    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
-    assert bm.deduped is True
-    assert bm.artifact_path == "profile_1.zip"
-    assert bm.deployments == ("digital-app", "voice-telephony")
-    assert bm.member.app_id == "acme-prod-profile-1"
-    assert bm.member.deployment_id == "dep-dig"
+    dep_ids = {_assert_deduped_member(rep, shared_zip) for rep in reps}
+    assert dep_ids == {"dep-dig", "dep-voice"}
 
 
 def test_distributions_split_rebuild_prunes_stale_zips(

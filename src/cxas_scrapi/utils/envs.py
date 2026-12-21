@@ -41,7 +41,6 @@ import difflib
 import json
 import logging
 import os
-import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +53,15 @@ from cxas_scrapi.utils.env_distributions import (
     validate_distributions_raw,
     validate_env_vars_mapping,
     validate_models_raw,
+)
+from cxas_scrapi.utils.env_types import (
+    EnvCycleError,
+    EnvError,
+    EnvNotFoundError,
+    GcpConfig,
+    ProtectedEnvError,
+    scan_secret_like_keys,
+    validate_gcp_mapping,
 )
 
 if TYPE_CHECKING:
@@ -89,12 +97,6 @@ ALLOWED_TOP_LEVEL_KEYS = frozenset(
         "overrides",
     }
 )
-ALLOWED_GCP_KEYS = frozenset(
-    {
-        "project_id",
-        "location",
-    }
-)
 ALLOWED_OVERRIDE_FILES = frozenset(
     {
         "app.json",
@@ -117,70 +119,6 @@ REQUIRED_APP_CONFIG_KEYS = frozenset(
         "rootAgent",
     }
 )
-SECRET_KEY_SUBSTRINGS = (
-    "api_key",
-    "api-key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "private_key",
-    "privatekey",
-    "credential",
-    "authorization",
-)
-# Keys that are safe despite containing a secret-like substring.
-_SAFE_KEY_ALLOWLIST = frozenset(
-    {
-        "max_tokens",
-        "max_output_tokens",
-        "maxOutputTokens",
-        "token_limit",
-        "tokenLimit",
-    }
-)
-_SAFE_KEY_SUFFIXES = (
-    "secretversion",
-    "secret_version",
-    "secret-version",
-)
-_ENV_PLACEHOLDER_RE = re.compile(
-    r"^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$"
-)
-
-
-class EnvError(ValueError):
-    """Base error raised when loading or validating a CXAS env."""
-
-
-class EnvNotFoundError(EnvError):
-    """Raised when a requested env name or file cannot be located."""
-
-
-class EnvCycleError(EnvError):
-    """Raised when env ``extends`` inheritance contains a cycle."""
-
-
-class ProtectedEnvError(EnvError):
-    """Raised when a local mutation runs against a ``protected: true`` env."""
-
-
-@dataclass
-class GcpConfig:
-    """Canonical GCP project and location fields declared in an env."""
-
-    project_id: str | None = None
-    location: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize non-None GCP fields to a plain dict."""
-        data: dict[str, Any] = {}
-        if self.project_id is not None:
-            data["project_id"] = self.project_id
-        if self.location is not None:
-            data["location"] = self.location
-        return data
 
 
 @dataclass
@@ -804,54 +742,6 @@ def _write_structured_file(path: Path, data: dict[str, Any]) -> None:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def _is_env_placeholder(value: Any) -> bool:
-    """Return True if ``value`` is a ``$VAR`` / ``${VAR}`` placeholder."""
-    return isinstance(value, str) and bool(
-        _ENV_PLACEHOLDER_RE.match(value.strip())
-    )
-
-
-def _scan_secret_like_keys(
-    data: Any,
-    *,
-    prefix: str,
-    warnings_out: list[str],
-) -> None:
-    """Recursively warn on secret-like keys inside env overrides."""
-    if isinstance(data, dict):
-        for key, value in data.items():
-            key_str = str(key)
-            key_path = f"{prefix}.{key_str}" if prefix else key_str
-            lower = key_str.lower()
-            is_safe_key = (
-                key_str in _SAFE_KEY_ALLOWLIST
-                or lower in _SAFE_KEY_ALLOWLIST
-                or lower.endswith(_SAFE_KEY_SUFFIXES)
-            )
-            if (
-                not is_safe_key
-                and any(tok in lower for tok in SECRET_KEY_SUBSTRINGS)
-                and value is not None
-                and not isinstance(value, (dict, list))
-                and not _is_env_placeholder(value)
-            ):
-                msg = (
-                    f"Potential secret key '{key_path}' found in env "
-                    "overrides. Prefer 'env_file' or Secret Manager instead "
-                    "of committing secrets to env files."
-                )
-                warnings_out.append(msg)
-                logger.warning(msg)
-            _scan_secret_like_keys(
-                value, prefix=key_path, warnings_out=warnings_out
-            )
-    elif isinstance(data, list):
-        for idx, item in enumerate(data):
-            _scan_secret_like_keys(
-                item, prefix=f"{prefix}[{idx}]", warnings_out=warnings_out
-            )
-
-
 def deep_merge(
     base: dict[str, Any],
     overlay: dict[str, Any],
@@ -920,26 +810,6 @@ def deep_merge(
     return result
 
 
-def _validate_gcp_mapping(
-    gcp_raw: Any, path: Path, *, prefix: str = "gcp"
-) -> None:
-    """Validate a ``gcp:`` mapping against ``ALLOWED_GCP_KEYS``."""
-    if not isinstance(gcp_raw, dict):
-        raise EnvError(f"Env '{path}': '{prefix}' must be a mapping.")
-    unknown_gcp = sorted(set(gcp_raw.keys()) - ALLOWED_GCP_KEYS)
-    if unknown_gcp:
-        raise EnvError(
-            f"Env '{path}': unsupported key(s) in '{prefix}': "
-            f"{', '.join(unknown_gcp)}. Allowed: "
-            f"{', '.join(sorted(ALLOWED_GCP_KEYS))}."
-        )
-    for gk, gv in gcp_raw.items():
-        if gv is not None and not isinstance(gv, str):
-            raise EnvError(
-                f"Env '{path}': '{prefix}.{gk}' must be a string or null."
-            )
-
-
 def _validate_raw_env(
     raw: Any, path: Path, warnings_out: list[str]
 ) -> dict[str, Any]:
@@ -994,7 +864,7 @@ def _validate_raw_env(
         )
 
     if "gcp" in raw and raw["gcp"] is not None:
-        _validate_gcp_mapping(raw["gcp"], path)
+        validate_gcp_mapping(raw["gcp"], path)
 
     for str_field in ("app_id", "display_name", "deployment_id"):
         if (
@@ -1026,22 +896,13 @@ def _validate_raw_env(
             path,
             prefix="env_vars",
             warnings_out=warnings_out,
-            scan_secrets=_scan_secret_like_keys,
-            error_cls=EnvError,
         )
 
     if "models" in raw and raw["models"] is not None:
-        validate_models_raw(raw["models"], path, error_cls=EnvError)
+        validate_models_raw(raw["models"], path)
 
     if "distributions" in raw and raw["distributions"] is not None:
-        validate_distributions_raw(
-            raw["distributions"],
-            path,
-            warnings_out,
-            validate_gcp=_validate_gcp_mapping,
-            scan_secrets=_scan_secret_like_keys,
-            error_cls=EnvError,
-        )
+        validate_distributions_raw(raw["distributions"], path, warnings_out)
 
     if "overrides" in raw and raw["overrides"] is not None:
         if not isinstance(raw["overrides"], dict):
@@ -1070,7 +931,7 @@ def _validate_raw_env(
                         "'app_id:', 'deployment_id:', 'app_dir:' instead."
                     )
             if isinstance(file_overlay, dict):
-                _scan_secret_like_keys(
+                scan_secret_like_keys(
                     file_overlay,
                     prefix=f"overrides.{filename}",
                     warnings_out=warnings_out,
@@ -1380,8 +1241,6 @@ def _load_env_with_roots(
         merged,
         namespace=namespace,
         leaf_path=leaf_path,
-        gcp_cls=GcpConfig,
-        error_cls=EnvError,
     )
 
     return ResolvedEnv(

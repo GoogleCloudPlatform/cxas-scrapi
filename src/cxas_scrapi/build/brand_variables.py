@@ -202,19 +202,12 @@ def check_python_brand_var_refs(
             tree = ast.parse(py_path.read_text("utf-8"), filename=str(py_path))
         except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
             continue
-        undeclared = next(
-            (
-                ref
-                for node in ast.walk(tree)
-                if (ref := _extract_brand_ref_from_node(node)) is not None
-                and ref not in declared_vars
-            ),
-            None,
-        )
-        if undeclared is not None:
-            raise BuildError(
-                f"{rel}: references undeclared profile variable '{undeclared}'."
-            )
+        for node in ast.walk(tree):
+            ref = _extract_brand_ref_from_node(node)
+            if ref is not None and ref not in declared_vars:
+                raise BuildError(
+                    f"{rel}: references undeclared profile variable '{ref}'."
+                )
 
 
 def _profile_identity_values(profile: ProfileIdentity) -> set[str]:

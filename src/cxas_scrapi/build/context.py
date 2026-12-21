@@ -30,11 +30,11 @@ if TYPE_CHECKING:
         Manifests,
         ProfileIdentity,
     )
-    from cxas_scrapi.utils.envs import (
+    from cxas_scrapi.utils.env_distributions import (
         DistributionConfig,
         DistributionDeploymentConfig,
-        ResolvedEnv,
     )
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 ConfigMap: TypeAlias = dict[str, Any]
 

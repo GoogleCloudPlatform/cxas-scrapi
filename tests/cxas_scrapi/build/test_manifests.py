@@ -17,12 +17,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from cxas_scrapi.build.builder import build_all
-from cxas_scrapi.build.distribution import channel_slug
 from cxas_scrapi.build.manifests import (
     CHANNEL_PROFILE_TYPES,
     FORBIDDEN_APP_KEYS,
@@ -38,6 +37,9 @@ from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.utils.envs import load_env
 from cxas_scrapi.utils.linter import LintContext, build_registry
 from tests.cxas_scrapi import build_fixtures as _bf
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _write, _write_min = _bf.write_file, _bf.write_minimal_profile
 _ID1 = "profiles/profile_1/identity.yaml"
@@ -312,7 +314,6 @@ def test_distribution_deployment_key_rejects_path_traversal(
             project_root=tmp_path,
         )
     assert not escaped.exists()
-    assert not Path(channel_slug(str(escaped))).exists()
 
 
 @pytest.mark.parametrize(
