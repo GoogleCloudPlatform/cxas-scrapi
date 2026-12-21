@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from pathlib import Path
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("cxas_scrapi.utils.envs")
 
 ALLOWED_GCP_KEYS = frozenset(
     {
@@ -67,18 +67,6 @@ _ENV_PLACEHOLDER_RE = re.compile(
 
 class EnvError(ValueError):
     """Base error raised when loading or validating a CXAS env."""
-
-
-class EnvNotFoundError(EnvError):
-    """Raised when a requested env name or file cannot be located."""
-
-
-class EnvCycleError(EnvError):
-    """Raised when env ``extends`` inheritance contains a cycle."""
-
-
-class ProtectedEnvError(EnvError):
-    """Raised when a local mutation runs against a ``protected: true`` env."""
 
 
 @dataclass

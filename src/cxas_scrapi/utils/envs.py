@@ -55,14 +55,18 @@ from cxas_scrapi.utils.env_distributions import (
     validate_models_raw,
 )
 from cxas_scrapi.utils.env_types import (
-    EnvCycleError,
+    ALLOWED_GCP_KEYS,
+    SECRET_KEY_SUBSTRINGS,
     EnvError,
-    EnvNotFoundError,
     GcpConfig,
-    ProtectedEnvError,
     scan_secret_like_keys,
     validate_gcp_mapping,
 )
+
+__all__ = [
+    "ALLOWED_GCP_KEYS",
+    "SECRET_KEY_SUBSTRINGS",
+]
 
 if TYPE_CHECKING:
     from cxas_scrapi.utils.env_distributions import DistributionConfig
@@ -119,6 +123,18 @@ REQUIRED_APP_CONFIG_KEYS = frozenset(
         "rootAgent",
     }
 )
+
+
+class EnvNotFoundError(EnvError):
+    """Raised when a requested env name or file cannot be located."""
+
+
+class EnvCycleError(EnvError):
+    """Raised when env ``extends`` inheritance contains a cycle."""
+
+
+class ProtectedEnvError(EnvError):
+    """Raised when a local mutation runs against a ``protected: true`` env."""
 
 
 @dataclass
