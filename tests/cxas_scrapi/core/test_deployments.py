@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import typing
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -902,3 +903,194 @@ def test_update_deployment_rejects_immutable_telephony_fields(
     ):
         with pytest.raises(ValueError, match="immutable"):
             deps.update_deployment("dep_id", **{field: val})
+
+
+# model_settings support. Deployment.model_settings first ships in
+# google-cloud-ces 0.7.3. The fixtures below run the same assertions on a
+# library that has the field (real types) and on older libraries (a small
+# fake Deployment with a closed field set, like proto-plus).
+
+_DEPLOYMENT_FIELDS = (
+    "name",
+    "display_name",
+    "app_version",
+    "channel_profile",
+    "experiment_config",
+)
+
+
+def _fake_deployment_cls(fields: tuple[str, ...]) -> typing.Any:
+    class _FakeDeployment:
+        meta = SimpleNamespace(fields=dict.fromkeys(fields))
+
+        def __init__(self, **kwargs: typing.Any) -> None:
+            object.__setattr__(self, "_values", {})
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+        def __setattr__(self, key: str, value: typing.Any) -> None:
+            if key not in self.meta.fields:
+                raise AttributeError(f"Unknown field for Deployment: {key}")
+            self._values[key] = value
+
+        def __getattr__(self, key: str) -> typing.Any:
+            if key in self.meta.fields:
+                return self._values.get(key)
+            raise AttributeError(key)
+
+        def __contains__(self, key: str) -> bool:
+            return key in self._values
+
+    return _FakeDeployment
+
+
+def _install_fake_deployment(
+    monkeypatch: pytest.MonkeyPatch, fields: tuple[str, ...]
+) -> None:
+    monkeypatch.setattr(types, "Deployment", _fake_deployment_cls(fields))
+    monkeypatch.setattr(types, "CreateDeploymentRequest", SimpleNamespace)
+    monkeypatch.setattr(types, "UpdateDeploymentRequest", SimpleNamespace)
+
+
+@pytest.fixture
+def model_settings_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes Deployment.model_settings available on any library version."""
+    if "model_settings" not in types.Deployment.meta.fields:
+        _install_fake_deployment(
+            monkeypatch, (*_DEPLOYMENT_FIELDS, "model_settings")
+        )
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_create_deployment_with_model_settings_dict(
+    mock_client_cls: typing.Any, model_settings_types: None
+) -> None:
+    mock_client = mock_client_cls.return_value
+    deps = Deployments("projects/p/locations/l/apps/A")
+    deps.create_deployment(
+        "dep_id",
+        "my_dep",
+        "-",
+        model_settings={"model": "gemini-2.5-flash", "temperature": 1.0},
+    )
+    req = mock_client.create_deployment.call_args[1]["request"]
+    assert req.deployment.app_version == (
+        "projects/p/locations/l/apps/A/versions/-"
+    )
+    assert req.deployment.model_settings.model == "gemini-2.5-flash"
+    assert req.deployment.model_settings.temperature == 1.0
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_create_deployment_with_model_settings_proto(
+    mock_client_cls: typing.Any, model_settings_types: None
+) -> None:
+    mock_client = mock_client_cls.return_value
+    ms = types.ModelSettings(model="gemini-2.5-pro")
+    deps = Deployments("projects/p/locations/l/apps/A")
+    deps.create_deployment("dep_id", "my_dep", "v1", model_settings=ms)
+    req = mock_client.create_deployment.call_args[1]["request"]
+    assert req.deployment.model_settings == ms
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_create_deployment_without_model_settings_leaves_field_unset(
+    mock_client_cls: typing.Any, model_settings_types: None
+) -> None:
+    mock_client = mock_client_cls.return_value
+    deps = Deployments("projects/p/locations/l/apps/A")
+    deps.create_deployment("dep_id", "my_dep", "v1")
+    req = mock_client.create_deployment.call_args[1]["request"]
+    assert "model_settings" not in req.deployment
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_update_deployment_model_settings_only(
+    mock_client_cls: typing.Any, model_settings_types: None
+) -> None:
+    mock_client = mock_client_cls.return_value
+    deps = Deployments("projects/p/locations/l/apps/A")
+    deps.update_deployment(
+        "dep_id", model_settings={"model": "gemini-2.5-flash"}
+    )
+    req = mock_client.update_deployment.call_args[1]["request"]
+    assert list(req.update_mask.paths) == ["model_settings"]
+    assert req.deployment.model_settings.model == "gemini-2.5-flash"
+    assert req.deployment.name == (
+        "projects/p/locations/l/apps/A/deployments/dep_id"
+    )
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_update_deployment_model_settings_with_app_version(
+    mock_client_cls: typing.Any, model_settings_types: None
+) -> None:
+    mock_client = mock_client_cls.return_value
+    deps = Deployments("projects/p/locations/l/apps/A")
+    deps.update_deployment(
+        "dep_id", app_version="v2", model_settings={"temperature": 0.0}
+    )
+    req = mock_client.update_deployment.call_args[1]["request"]
+    paths = list(req.update_mask.paths)
+    assert paths.count("model_settings") == 1
+    assert "app_version" in paths
+    assert req.deployment.app_version == (
+        "projects/p/locations/l/apps/A/versions/v2"
+    )
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_update_deployment_model_settings_none_is_unset(
+    mock_client_cls: typing.Any, model_settings_types: None
+) -> None:
+    mock_client = mock_client_cls.return_value
+    deps = Deployments("projects/p/locations/l/apps/A")
+    deps.update_deployment("dep_id", display_name="n", model_settings=None)
+    req = mock_client.update_deployment.call_args[1]["request"]
+    assert list(req.update_mask.paths) == ["display_name"]
+    assert "model_settings" not in req.deployment
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_update_deployment_none_only_sends_name_and_empty_mask(
+    mock_client_cls: typing.Any,
+) -> None:
+    mock_client = mock_client_cls.return_value
+    deps = Deployments("projects/p/locations/l/apps/A")
+    deps.update_deployment("dep_id", model_settings=None)
+    mock_client.update_deployment.assert_called_once()
+    req = mock_client.update_deployment.call_args[1]["request"]
+    assert req.deployment == types.Deployment(
+        name="projects/p/locations/l/apps/A/deployments/dep_id"
+    )
+    assert list(req.update_mask.paths) == []
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_update_deployment_empty_dict_sends_present_empty_model_settings(
+    mock_client_cls: typing.Any, model_settings_types: None
+) -> None:
+    mock_client = mock_client_cls.return_value
+    deps = Deployments("projects/p/locations/l/apps/A")
+    deps.update_deployment("dep_id", model_settings={})
+    req = mock_client.update_deployment.call_args[1]["request"]
+    assert list(req.update_mask.paths) == ["model_settings"]
+    assert "model_settings" in req.deployment
+    assert req.deployment.model_settings == types.ModelSettings()
+
+
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_model_settings_unsupported_by_client_library(
+    mock_client_cls: typing.Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_deployment(monkeypatch, _DEPLOYMENT_FIELDS)
+    mock_client = mock_client_cls.return_value
+    deps = Deployments("projects/p/locations/l/apps/A")
+    with pytest.raises(NotImplementedError, match="model_settings"):
+        deps.create_deployment(
+            "dep_id", "my_dep", "v1", model_settings={"model": "m"}
+        )
+    with pytest.raises(NotImplementedError, match="model_settings"):
+        deps.update_deployment("dep_id", model_settings={"model": "m"})
+    mock_client.create_deployment.assert_not_called()
+    mock_client.update_deployment.assert_not_called()
