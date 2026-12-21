@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from pathlib import Path
 
+# Keep the ``envs`` logger name so existing log filters remain stable.
 logger = logging.getLogger("cxas_scrapi.utils.envs")
 
 ALLOWED_GCP_KEYS = frozenset(

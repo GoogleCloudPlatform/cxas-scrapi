@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from cxas_scrapi.utils import env_types
 from cxas_scrapi.utils.env_distributions import (
     build_distribution_configs,
     validate_distributions_raw,
@@ -55,18 +56,11 @@ from cxas_scrapi.utils.env_distributions import (
     validate_models_raw,
 )
 from cxas_scrapi.utils.env_types import (
-    ALLOWED_GCP_KEYS,
-    SECRET_KEY_SUBSTRINGS,
     EnvError,
     GcpConfig,
     scan_secret_like_keys,
     validate_gcp_mapping,
 )
-
-__all__ = [
-    "ALLOWED_GCP_KEYS",
-    "SECRET_KEY_SUBSTRINGS",
-]
 
 if TYPE_CHECKING:
     from cxas_scrapi.utils.env_distributions import DistributionConfig
@@ -101,6 +95,8 @@ ALLOWED_TOP_LEVEL_KEYS = frozenset(
         "overrides",
     }
 )
+ALLOWED_GCP_KEYS = env_types.ALLOWED_GCP_KEYS
+SECRET_KEY_SUBSTRINGS = env_types.SECRET_KEY_SUBSTRINGS
 ALLOWED_OVERRIDE_FILES = frozenset(
     {
         "app.json",
