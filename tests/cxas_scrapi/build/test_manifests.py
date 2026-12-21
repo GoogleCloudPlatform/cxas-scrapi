@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+from pathlib import Path
 
 import pytest
 
+from cxas_scrapi.build.builder import build_all
+from cxas_scrapi.build.distribution import channel_slug
 from cxas_scrapi.build.manifests import (
     CHANNEL_PROFILE_TYPES,
     FORBIDDEN_APP_KEYS,
@@ -33,10 +36,8 @@ from cxas_scrapi.build.manifests import (
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.utils.envs import load_env
+from cxas_scrapi.utils.linter import LintContext, build_registry
 from tests.cxas_scrapi import build_fixtures as _bf
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 _write, _write_min = _bf.write_file, _bf.write_minimal_profile
 _ID1 = "profiles/profile_1/identity.yaml"
@@ -266,3 +267,282 @@ def test_load_manifests_for_env_distributions_happy_and_errors(
     assert resolved_esc is not None
     with pytest.raises(ManifestError, match="escapes project root"):
         load_manifests_for_env(tmp_path, resolved_esc)
+
+
+@pytest.mark.parametrize("kind", ["relative_traversal", "absolute_path"])
+def test_distribution_deployment_key_rejects_path_traversal(
+    tmp_path: Path, kind: str
+) -> None:
+    ws = _bf.make_build_workspace(tmp_path)
+    out_root = tmp_path / "dist" / "prod"
+    escaped = tmp_path / "dist" / "escaped_dir"
+    bad_dep_key = (
+        "../../escaped_dir" if kind == "relative_traversal" else str(escaped)
+    )
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "namespace": "ns",
+            "env_vars": {"api": _bf.API_TEMPLATE},
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-p1",
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        bad_dep_key: {
+                            "deployment_id": "dep-1",
+                            "channel": "DIGITAL_APP",
+                            "modality": "TEXT",
+                        }
+                    },
+                }
+            },
+        },
+    )
+    with pytest.raises(BuildError, match="must start with a letter or digit"):
+        build_all(
+            ws.core,
+            ws.manifests,
+            out_root,
+            "prod",
+            package_zip=True,
+            project_root=tmp_path,
+        )
+    assert not escaped.exists()
+    assert not Path(channel_slug(str(escaped))).exists()
+
+
+@pytest.mark.parametrize(
+    ("first_key", "second_key"),
+    [("web_us", "web-us"), ("digital_app", "digital-app"), ("Web", "web")],
+)
+def test_distribution_deployment_keys_reject_slug_collision(
+    tmp_path: Path, first_key: str, second_key: str
+) -> None:
+    ws = _bf.make_build_workspace(tmp_path)
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "namespace": "ns",
+            "env_vars": {"api": _bf.API_TEMPLATE},
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-p1",
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        first_key: {
+                            "deployment_id": "dep-us-1",
+                            "channel": "DIGITAL_APP",
+                            "modality": "TEXT",
+                        },
+                        second_key: {
+                            "deployment_id": "dep-us-2",
+                            "channel": "DIGITAL_APP",
+                            "modality": "TEXT",
+                        },
+                    },
+                }
+            },
+        },
+    )
+    out_root = tmp_path / "dist" / "prod"
+    with pytest.raises(BuildError, match="map to the same output slug"):
+        build_all(
+            ws.core,
+            ws.manifests,
+            out_root,
+            "prod",
+            package_zip=True,
+            project_root=tmp_path,
+        )
+
+
+def test_models_default_guardrail_and_data_store_empty_and_non_llm_policies(
+    tmp_path: Path,
+) -> None:
+    ws = _bf.make_build_workspace(tmp_path)
+    ws.w(
+        "guardrails/content_filter_gr/content_filter_gr.json",
+        {
+            "displayName": "content_filter_gr",
+            "enabled": True,
+            "contentFilter": {
+                "bannedContents": ["forbidden"],
+                "matchType": "SIMPLE_STRING_MATCH",
+            },
+        },
+    )
+    ws.w(
+        "guardrails/empty_llm_gr/empty_llm_gr.json",
+        {"displayName": "empty_llm_gr", "enabled": True, "llmPolicy": {}},
+    )
+    ws.w(
+        "tools/empty_ds/empty_ds.json",
+        {"displayName": "empty_ds", "dataStoreTool": {"name": "empty_ds"}},
+    )
+    ws.w(
+        "tools/mod_ds/mod_ds.json",
+        {
+            "displayName": "mod_ds",
+            "dataStoreTool": {
+                "name": "mod_ds",
+                "modalityConfigs": [
+                    {
+                        "modalityType": "TEXT",
+                        "rewriterConfig": {},
+                        "summarizationConfig": {
+                            "modelSettings": {"temperature": 0.1}
+                        },
+                    },
+                    {
+                        "modalityType": "AUDIO",
+                        "rewriterConfig": {
+                            "disabled": True,
+                            "modelSettings": {},
+                        },
+                        "summarizationConfig": {"disabled": True},
+                    },
+                ],
+            },
+        },
+    )
+    ws.w(
+        "tools/mod_ds_yaml/mod_ds_yaml.yaml",
+        "displayName: mod_ds_yaml\n"
+        "data_store_tool:\n"
+        "  name: mod_ds_yaml\n"
+        "  modality_configs:\n"
+        "    - modality_type: TEXT\n"
+        "      rewriter_config:\n"
+        "        prompt: Custom rewrite\n"
+        "      summarization_config:\n"
+        "        model_settings:\n"
+        "          model: gemini-2.5-pro\n",
+    )
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "env_vars": {"api": _bf.API_TEMPLATE},
+            "models": {
+                "default": {
+                    "guardrail": {"model": "gemini-2.5-flash-lite"},
+                    "data_store": {
+                        "model": "gemini-2.5-flash",
+                        "temperature": 0.3,
+                    },
+                }
+            },
+        },
+    )
+    out = ws.build(tmp_path / "out_models", ch="DIGITAL_APP").out_dir
+    cf_gr = json.loads(
+        (out / "guardrails/content_filter_gr/content_filter_gr.json").read_text(
+            "utf-8"
+        )
+    )
+    assert "modelSettings" not in cf_gr
+    empty_llm = json.loads(
+        (out / "guardrails/empty_llm_gr/empty_llm_gr.json").read_text("utf-8")
+    )
+    assert "modelSettings" not in empty_llm
+    assert empty_llm["llmPolicy"]["modelSettings"] == {
+        "model": "gemini-2.5-flash-lite"
+    }
+    empty_ds = json.loads(
+        (out / "tools/empty_ds/empty_ds.json").read_text("utf-8")
+    )
+    assert "modelSettings" not in empty_ds["dataStoreTool"]
+    assert "modalityConfigs" not in empty_ds["dataStoreTool"]
+
+    mod_ds = json.loads((out / "tools/mod_ds/mod_ds.json").read_text("utf-8"))
+    ds_tool = mod_ds["dataStoreTool"]
+    assert "modelSettings" not in ds_tool
+    text_cfg, audio_cfg = ds_tool["modalityConfigs"]
+    assert text_cfg["rewriterConfig"]["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "temperature": 0.3,
+    }
+    assert text_cfg["summarizationConfig"]["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "temperature": 0.1,
+    }
+    assert audio_cfg["rewriterConfig"]["modelSettings"] == {}
+    assert "modelSettings" not in audio_cfg["summarizationConfig"]
+
+    yaml_ds = _bf.read_yaml(out / "tools/mod_ds_yaml/mod_ds_yaml.yaml")[
+        "data_store_tool"
+    ]
+    assert "modelSettings" not in yaml_ds
+    assert "model_settings" not in yaml_ds
+    yaml_mc = yaml_ds["modality_configs"][0]
+    assert yaml_mc["rewriter_config"]["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "temperature": 0.3,
+    }
+    assert yaml_mc["summarization_config"]["model_settings"] == {
+        "model": "gemini-2.5-pro",
+        "temperature": 0.3,
+    }
+
+    v003 = build_registry().get("V003")
+    assert v003 is not None
+    lint_ctx = LintContext(
+        project_root=out,
+        app_dir=out,
+        evals_dir=out / "evaluations",
+        app_root=out,
+    )
+    assert v003.check(out / "tools/empty_ds", "", lint_ctx) == []
+    assert v003.check(out / "tools/mod_ds", "", lint_ctx) == []
+    assert v003.check(out / "tools/mod_ds_yaml", "", lint_ctx) == []
+
+
+def test_model_settings_render_tokens(tmp_path: Path) -> None:
+    ws = _bf.make_build_workspace(tmp_path)
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "namespace": "ns",
+            "env_vars": {
+                "api": _bf.API_TEMPLATE,
+                "default_model": "gemini-2.5-flash",
+            },
+            "models": {
+                "default": {
+                    "agent": {"model": "@@env.default_model@@"},
+                }
+            },
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-p1",
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        "web": {
+                            "deployment_id": "dep-1",
+                            "channel": "DIGITAL_APP",
+                            "modality": "TEXT",
+                            "model_settings": {
+                                "model": "@@env.default_model@@"
+                            },
+                        }
+                    },
+                }
+            },
+        },
+    )
+    out = ws.build(tmp_path / "out_tok", ch="DIGITAL_APP").out_dir
+    ag = json.loads(
+        (out / "agents/default_agent/default_agent.json").read_text("utf-8")
+    )
+    ap = json.loads((out / "app.json").read_text("utf-8"))
+    assert ag["modelSettings"]["model"] == "gemini-2.5-flash"
+    assert ap["modelSettings"]["model"] == "gemini-2.5-flash"

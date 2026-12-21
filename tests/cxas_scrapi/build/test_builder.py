@@ -1685,3 +1685,111 @@ def test_distributions_sha_dedupe_and_channel_neutral_app_json(
     )
     with pytest.raises(BuildError, match="modality 'AUDIO'"):
         build_all(ws.core, ws.manifests, tmp_path / "dist_bad_mod", "prod")
+
+
+def test_models_default_skips_non_llm_guardrails_and_non_manifest_agent_files(
+    tmp_path: Path,
+) -> None:
+    """models.default must not inject modelSettings into non-llmPolicy
+    guardrails or non-manifest JSON/YAML files under agents/."""
+    ws = _WS(tmp_path, tmp_path / "core", tmp_path / "manifests")
+    gr = "guardrails/profile_safety_guardrail/profile_safety_guardrail.json"
+    helper = "agents/root_agent/helper_schema.json"
+    top_schema = "agents/schema.json"
+    aux_yaml = "agents/root_agent/settings.yaml"
+    _put(
+        ws,
+        {
+            "app.json": '{"name":"projects/example-prod/locations/us/apps/p1","displayName":"P1","rootAgent":"root_agent","globalInstruction":"global_instruction.txt"}',
+            _GI: "Follow @@profile.display_name@@ policies.\n",
+            "agents/root_agent/root_agent.json": '{"displayName":"root_agent","instruction":"agents/root_agent/instruction.txt","tools":["end_session"]}',
+            "agents/root_agent/instruction.txt": "<role>You are a helpful assistant.</role>\n<persona>Clear and concise.</persona>\n<constraints>Stay on topic. Call {@TOOL: end_session} when done.</constraints>\n",
+            helper: '{"type":"object","properties":{"id":{"type":"string"}}}',
+            top_schema: '{"openapi":"3.0.3","info":{"title":"Internal"},"paths":{}}',
+            aux_yaml: "title: Auxiliary\n",
+            "tools/end_session/end_session.json": '{"displayName":"end_session","systemTool":{"name":"end_session","description":"Ends session."}}',
+            gr: '{"displayName":"profile_safety_guardrail","enabled":true,"contentFilter":{"bannedContents":["forbidden_phrase"],"matchType":"SIMPLE_STRING_MATCH"},"action":{"respondImmediately":{"responses":[{"text":"Cannot help."}]}}}',
+        },
+    )
+    (tmp_path / ".git").mkdir()
+    _put(
+        ws,
+        {
+            _ID1: "profile_id: profile_1\ndisplay_name: Profile One\nsettings:\n  languages: [en]\n",
+            _POL1: "profile_id: profile_1\nsupported_countries: [US]\nchannels:\n  WEB:\n    supported_modalities: [TEXT]\n",
+        },
+        manifest=True,
+    )
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        "models:\n"
+        "  default:\n"
+        "    agent: { model: gemini-2.5-flash, temperature: 0.2 }\n"
+        "    guardrail: { model: gemini-2.5-flash-lite }\n"
+        "overrides:\n"
+        "  app.json:\n"
+        "    guardrails: [profile_safety_guardrail]\n",
+    )
+    out = ws.build(tmp_path / "out_models", ch="WEB").out_dir
+    assert _rj(out / "agents/root_agent/root_agent.json")["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "temperature": 0.2,
+    }
+    assert "modelSettings" not in _rj(out / gr)
+    assert "modelSettings" not in _rj(out / helper)
+    assert "modelSettings" not in _rj(out / top_schema)
+    assert "modelSettings" not in _ry(out / aux_yaml)
+    cfg, disc, rep = LintConfig(), Discovery(out, out / "evals"), LintReport()
+    run_rules(build_registry(), cfg, build_context(out, cfg, disc), disc, rep)
+    assert [r for r in rep.results if r.severity == Severity.ERROR] == []
+
+
+def test_build_all_preserves_unrelated_prefix_matching_user_zips(
+    tmp_path: Path,
+) -> None:
+    """build_all must not delete unrelated user .zip files whose name starts
+    with '<brand>-'."""
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-dig",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    },
+                },
+            }
+        },
+    )
+    out_dist = tmp_path / "dist_user_zip"
+    out_dist.mkdir()
+    unrelated = _write(out_dist / "profile_1-backup.zip", b"precious-backup")
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    assert unrelated.is_file()
+    assert unrelated.read_bytes() == b"precious-backup"
+
+
+def test_sibling_environment_json_allows_literal_braces_in_strings(
+    tmp_path: Path,
+) -> None:
+    """Sibling envs/<name>/environment.json string values with literal '{...}'
+    braces must not fail env_vars template parsing."""
+    ws = _ws(tmp_path)
+    _write(
+        tmp_path / "envs/prod/environment.json",
+        {"user_url_pattern": "https://api.example.com/users/{user_id}"},
+    )
+    out = ws.build(tmp_path / "out_sibling_braces").out_dir
+    env_data = _rj(out / "environment.json")
+    assert (
+        env_data["user_url_pattern"]
+        == "https://api.example.com/users/{user_id}"
+    )

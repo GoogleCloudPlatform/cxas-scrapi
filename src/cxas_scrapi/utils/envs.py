@@ -94,6 +94,8 @@ ALLOWED_DEPLOYMENT_KEYS = frozenset(
     {"deployment_id", "channel", "modality", "model_settings"}
 )
 _REQUIRED_DEPLOYMENT_KEYS = ("deployment_id", "channel", "modality")
+# Distribution brand / deployment keys become output path components.
+_PATH_SAFE_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 NAMESPACE_TOKEN = "${namespace}"
 ALLOWED_OVERRIDE_FILES = frozenset(
     {
@@ -1105,10 +1107,13 @@ def _validate_dist_manifests_and_deployments(
                 f"Env '{path}': '{prefix}.deployments' must be a mapping."
             )
         for ch_key, dep_raw in deps_raw.items():
-            if not isinstance(ch_key, str) or not ch_key.strip():
+            if not isinstance(ch_key, str) or not _PATH_SAFE_KEY_RE.fullmatch(
+                ch_key
+            ):
                 raise EnvError(
-                    f"Env '{path}': '{prefix}.deployments' keys must be "
-                    "non-empty strings."
+                    f"Env '{path}': '{prefix}.deployments' key {ch_key!r} "
+                    "must start with a letter or digit and contain only "
+                    "letters, digits, '-' or '_'."
                 )
             _validate_distribution_deployment_raw(
                 dep_raw, path, f"{prefix}.deployments.{ch_key}"
@@ -1122,9 +1127,10 @@ def _validate_distribution_raw(
     warnings_out: list[str],
 ) -> None:
     """Validate one raw ``distributions.<brand>`` block."""
-    if not isinstance(brand, str) or not brand.strip():
+    if not isinstance(brand, str) or not _PATH_SAFE_KEY_RE.fullmatch(brand):
         raise EnvError(
-            f"Env '{path}': 'distributions' keys must be non-empty strings."
+            f"Env '{path}': 'distributions' key {brand!r} must start with a "
+            "letter or digit and contain only letters, digits, '-' or '_'."
         )
     if dist_raw is None:
         return

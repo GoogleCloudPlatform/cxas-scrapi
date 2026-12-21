@@ -61,10 +61,14 @@ KEY_ROOT_AGENT = "rootAgent"
 _KEY_ROOT_AGENT_SNAKE = "root_agent"
 _KEY_MODEL_SETTINGS = "modelSettings"
 _KEY_MODEL_SETTINGS_SNAKE = "model_settings"
-_KEY_LLM_POLICY = "llmPolicy"
-_KEY_LLM_POLICY_SNAKE = "llm_policy"
-_KEY_DATA_STORE_TOOL = "dataStoreTool"
-_KEY_DATA_STORE_TOOL_SNAKE = "data_store_tool"
+_LLM_POLICY_KEYS = ("llmPolicy", "llm_policy")
+_DATA_STORE_TOOL_KEYS = ("dataStoreTool", "data_store_tool")
+_MODALITY_CONFIGS_KEYS = ("modalityConfigs", "modality_configs")
+_DATA_STORE_SUBCONFIG_KEYS = (
+    ("rewriterConfig", "rewriter_config"),
+    ("summarizationConfig", "summarization_config"),
+)
+_KEY_DISABLED = "disabled"
 _KEY_AUDIO_PROCESSING_CONFIG = "audioProcessingConfig"
 _KEY_SYNTHESIZE_SPEECH_CONFIGS = "synthesizeSpeechConfigs"
 _KEY_LANGUAGE_SETTINGS = "languageSettings"
@@ -282,38 +286,92 @@ def _apply_model_settings_default(
     return True
 
 
+def _is_category_manifest(rel_path: Path) -> bool:
+    """Return True for ``<category>/<name>/<name>.<ext>`` manifests."""
+    parts = rel_path.parts
+    return len(parts) == 3 and rel_path.stem == parts[1]
+
+
+def _get_mapping_field(data: ConfigMap, keys: tuple[str, ...]) -> Any:
+    return next((data[key] for key in keys if key in data), None)
+
+
+def _collect_data_store_model_containers(ds_tool: ConfigMap) -> list[ConfigMap]:
+    """Return enabled rewriter/summarization dicts under ``modalityConfigs``."""
+    mod_configs = _get_mapping_field(ds_tool, _MODALITY_CONFIGS_KEYS)
+    if not isinstance(mod_configs, list):
+        return []
+    containers: list[ConfigMap] = []
+    for mc in mod_configs:
+        if not isinstance(mc, dict):
+            continue
+        for cfg_keys in _DATA_STORE_SUBCONFIG_KEYS:
+            sub_cfg = _get_mapping_field(mc, cfg_keys)
+            if (
+                isinstance(sub_cfg, dict)
+                and sub_cfg.get(_KEY_DISABLED) is not True
+            ):
+                containers.append(sub_cfg)
+    return containers
+
+
+def _model_defaults_targets(
+    data: ConfigMap, top: str, defaults: Mapping[str, Any]
+) -> tuple[list[ConfigMap], Mapping[str, Any]] | None:
+    """Return ``(containers, default_ms)`` for an agent/guardrail/tool."""
+    if top == _AGENTS_DIRNAME:
+        default_ms = defaults.get("agent")
+        containers: list[ConfigMap] = [data]
+    elif top == _GUARDRAILS_DIRNAME:
+        default_ms = defaults.get("guardrail")
+        llm_policy = _get_mapping_field(data, _LLM_POLICY_KEYS)
+        if not isinstance(llm_policy, dict):
+            return None
+        containers = [llm_policy]
+    elif top == _TOOLS_DIRNAME:
+        default_ms = defaults.get("data_store")
+        ds_tool = _get_mapping_field(data, _DATA_STORE_TOOL_KEYS)
+        if not isinstance(ds_tool, dict):
+            return None
+        containers = _collect_data_store_model_containers(ds_tool)
+    else:
+        return None
+    if not isinstance(default_ms, Mapping):
+        return None
+    return containers, default_ms
+
+
 def apply_default_model_settings(
     data: ConfigMap, rel_path: Path, ctx: StagingContext
 ) -> bool:
-    """Apply ``resolved_env.models['default']`` to agent/guardrail/dataStore."""
+    """Apply ``resolved_env.models['default']`` to agent/guardrail/dataStore.
+
+    Only category manifests (``<category>/<name>/<name>.<ext>``) are
+    touched. Guardrails require an ``llmPolicy`` mapping, and data store tools
+    only update enabled ``rewriterConfig`` / ``summarizationConfig`` entries
+    under ``dataStoreTool.modalityConfigs`` (never adding an invalid top-level
+    ``dataStoreTool.modelSettings``). Defaults are token-rendered first.
+    """
     defaults = ctx.resolved_env.models.get("default")
     if not isinstance(defaults, Mapping) or not defaults:
         return False
-    parts = rel_path.parts
-    if len(parts) < 2:
+    if not _is_category_manifest(rel_path):
         return False
-    top = parts[0]
-    if top == _AGENTS_DIRNAME and isinstance(defaults.get("agent"), Mapping):
-        return _apply_model_settings_default(data, defaults["agent"])
-    if top == _GUARDRAILS_DIRNAME and isinstance(
-        defaults.get("guardrail"), Mapping
-    ):
-        llm_policy = data.get(_KEY_LLM_POLICY) or data.get(
-            _KEY_LLM_POLICY_SNAKE
-        )
-        target = llm_policy if isinstance(llm_policy, dict) else data
-        return _apply_model_settings_default(target, defaults["guardrail"])
-    if top == _TOOLS_DIRNAME and isinstance(
-        defaults.get("data_store"), Mapping
-    ):
-        ds_tool = data.get(_KEY_DATA_STORE_TOOL) or data.get(
-            _KEY_DATA_STORE_TOOL_SNAKE
-        )
-        if isinstance(ds_tool, dict):
-            return _apply_model_settings_default(
-                ds_tool, defaults["data_store"]
-            )
-    return False
+    target = _model_defaults_targets(data, rel_path.parts[0], defaults)
+    if target is None:
+        return False
+    containers, default_ms = target
+    try:
+        rendered_ms = ctx.render_data(default_ms)
+    except BuildError as exc:
+        raise BuildError(
+            f"{ctx.env_source_label}: models.default: {exc}"
+        ) from exc
+    changed = False
+    for container in containers:
+        if _apply_model_settings_default(container, rendered_ms):
+            changed = True
+    return changed
 
 
 def _apply_deployment_model_settings(
@@ -322,6 +380,12 @@ def _apply_deployment_model_settings(
     """Apply ``deployment.model_settings`` override onto ``app`` config."""
     if ctx.deployment is None or not ctx.deployment.model_settings:
         return False
+    try:
+        dep_ms = ctx.render_data(ctx.deployment.model_settings)
+    except BuildError as exc:
+        raise BuildError(
+            f"{ctx.env_source_label}: deployment model_settings: {exc}"
+        ) from exc
     ms_key = (
         _KEY_MODEL_SETTINGS_SNAKE
         if _KEY_MODEL_SETTINGS_SNAKE in data and _KEY_MODEL_SETTINGS not in data
@@ -329,7 +393,7 @@ def _apply_deployment_model_settings(
     )
     existing = data.get(ms_key)
     base_ms = existing if isinstance(existing, Mapping) else {}
-    merged = merge_app_config(base_ms, ctx.deployment.model_settings)
+    merged = merge_app_config(base_ms, dep_ms)
     if merged == existing:
         return False
     data[ms_key] = merged

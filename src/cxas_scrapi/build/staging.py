@@ -38,6 +38,7 @@ from cxas_scrapi.core.app_tree import (
     parse_openapi_schema_file_ref,
     resolve_visible_manifest_ref,
 )
+from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, BuildManifest
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
@@ -77,7 +78,9 @@ _MANIFEST_REF_CATEGORIES: tuple[str, ...] = (
     "guardrails",
 )
 _VALID_CHANNEL_DIR_NAMES: frozenset[str] = frozenset(
-    ch.value.lower() for ch in BuildChannel
+    name
+    for ch in BuildChannel
+    for name in (ch.value.lower(), ch.value.lower().replace("_", "-"))
 )
 _ENV_JSON_FILENAME = "environment.json"
 _DISPLAY_NAME_KEYS: tuple[str, ...] = ("displayName", "display_name")
@@ -425,11 +428,29 @@ def _iter_real_subdirs(root: Path) -> list[Path]:
     return subdirs
 
 
-def _is_stale_channel_dir(d: Path, active_targets: set[Path]) -> bool:
-    if d.name not in _VALID_CHANNEL_DIR_NAMES:
+def _is_distribution_member_dir(d: Path) -> bool:
+    """Return True if ``d`` holds a build manifest for a distribution member
+    (``member.deployment_id`` set) of the profile named by its parent dir."""
+    manifest_path = d / BUILD_MANIFEST_FILENAME
+    if not manifest_path.is_file() or manifest_path.is_symlink():
         return False
     try:
-        return d.resolve() not in active_targets and is_build_output(d)
+        member = BuildManifest.load_json(manifest_path).member
+    except (UnicodeDecodeError, ValueError) as exc:
+        logger.warning("Ignoring unreadable '%s': %s", manifest_path, exc)
+        return False
+    return member.deployment_id is not None and member.profile_id == (
+        d.parent.name
+    )
+
+
+def _is_stale_channel_dir(d: Path, active_targets: set[Path]) -> bool:
+    try:
+        if d.resolve() in active_targets or not is_build_output(d):
+            return False
+        return (
+            d.name in _VALID_CHANNEL_DIR_NAMES or _is_distribution_member_dir(d)
+        )
     except OSError as exc:
         logger.warning("Failed to inspect output directory '%s': %s", d, exc)
         return False
@@ -478,10 +499,13 @@ def prune_stale_build_outputs(
 ) -> None:
     """Remove stale ``cxas build`` channel dirs under ``out_root``.
 
-    Only removes ``<profile>/<channel>`` subdirectories whose name matches a
-    known :class:`BuildChannel` directory slug, carries a regular
-    ``.cxas-build-output`` marker, and is no longer in ``active_targets``.
-    Custom directories, unrelated user files, and symlinks are never touched.
+    Only removes ``<profile>/<channel>`` subdirectories that carry a regular
+    ``.cxas-build-output`` marker, are no longer in ``active_targets``, and
+    either match a known :class:`BuildChannel` directory name (``web``,
+    ``voice_telephony`` or hyphenated ``voice-telephony``) or hold a
+    ``.cxas-build-manifest.json`` recording a distribution ``deployment_id``
+    for that profile. Custom directories, unrelated user files, and symlinks
+    are never touched.
     """
     if not out_root.is_dir() or out_root.is_symlink():
         return

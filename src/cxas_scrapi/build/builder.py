@@ -82,8 +82,10 @@ from cxas_scrapi.utils.envs import EnvError, load_env
 from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS, load_yaml_12
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from cxas_scrapi.build.manifests import ChannelCapabilities, ChannelPolicy
-    from cxas_scrapi.utils.envs import DistributionConfig, ResolvedEnv
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 __all__ = [
     "BuildError",
@@ -301,23 +303,22 @@ def _load_build_env(environment: str, *, start_dir: Path) -> ResolvedEnv:
     return resolved
 
 
-def _merge_env_json_layers(
-    resolved_env: ResolvedEnv, dist: DistributionConfig | None
-) -> dict[str, Any]:
+def _read_env_file_layer(resolved_env: ResolvedEnv) -> dict[str, Any]:
+    env_file = resolved_env.env_file
+    if env_file is None or not env_file.is_file():
+        return {}
+    file_data = read_json_strict(env_file)
+    if not isinstance(file_data, dict):
+        raise BuildError(f"{env_file}: expected a JSON object at top level.")
+    return file_data
+
+
+def _merge_env_layers(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Deep-merge env layers in order (later layers win)."""
     merged: dict[str, Any] = {}
-    if resolved_env.env_file is not None and resolved_env.env_file.is_file():
-        file_data = read_json_strict(resolved_env.env_file)
-        if not isinstance(file_data, dict):
-            raise BuildError(
-                f"{resolved_env.env_file}: expected a JSON object at top level."
-            )
-        merged = merge_app_config(merged, file_data, delete_none=False)
-    if resolved_env.env_vars:
-        merged = merge_app_config(
-            merged, resolved_env.env_vars, delete_none=False
-        )
-    if dist is not None and dist.env_vars:
-        merged = merge_app_config(merged, dist.env_vars, delete_none=False)
+    for layer in layers:
+        if layer:
+            merged = merge_app_config(merged, layer, delete_none=False)
     return merged
 
 
@@ -339,12 +340,17 @@ def _prepare_staging_context(
         ignore=stage_ignore(core_dir, manifests.root),
     )
     make_tree_writable(staging_dir)
-    env_vars = _merge_env_json_layers(resolved_env, target.distribution)
+    file_vars = _read_env_file_layer(resolved_env)
+    dist_vars = target.distribution.env_vars if target.distribution else None
+    config_vars = _merge_env_layers(resolved_env.env_vars, dist_vars)
+    env_vars = _merge_env_layers(file_vars, resolved_env.env_vars, dist_vars)
     if env_vars and not (staging_dir / _ENV_JSON_FILE).exists():
         (staging_dir / _ENV_JSON_FILE).write_text("{}\n", "utf-8")
     env_lbl = str(resolved_env.source_path)
+    # Only ``env_vars:`` strings are ``{placeholder}`` templates; sibling
+    # ``environment.json`` values are literal and may contain braces.
     replacements, env_templates = build_token_replacements(
-        p, pol, env_vars, ch, env
+        p, pol, config_vars, ch, env, literal_env_vars=file_vars
     )
     return StagingContext(
         core_dir=core_dir,

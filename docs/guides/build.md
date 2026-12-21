@@ -133,7 +133,9 @@ When `build_all` compiles `distributions:` with `package_zip=True`:
 - If per-channel `entry_agent`, `{@startModality_*}` blocks, `@@build.channel@@`, or `deployment.model_settings` produce **distinct `zip_sha256`s**, `build_all` emits `<out_root>/<brand>-<ch>.zip` for each deployment.
 - Each member's `.cxas-build-manifest.json` records `deduped`, `bundle_sha256`, `artifact_path`, and `deployments`.
 
-Output is staged and swapped atomically so failed builds never leave half-written targets and non-build directories are never overwritten. After swapping all targets, `build_all` prunes stale `<profile>/<channel>` dirs matching a known `BuildChannel` slug with a `.cxas-build-output` marker—as well as stale `<brand>.zip` / `<brand>-<ch>.zip` (and `.artifact.json`) files owned by the current `distributions:`—never touching custom dirs, unrelated user `.zip`/`.artifact.json` files, or symlinks.
+Output is staged and swapped atomically so failed builds never leave half-written targets and non-build directories are never overwritten. After swapping all targets, `build_all` prunes stale `<profile>/<channel>` dirs carrying a `.cxas-build-output` marker whose name matches a known `BuildChannel` dir (`voice_telephony` or hyphenated `voice-telephony`) or whose `.cxas-build-manifest.json` records a distribution `deployment_id` for that profile—as well as stale `<brand>.zip` / `<brand>-<slug>.zip` (and `.artifact.json`) files for the current `distributions:`, where `<slug>` is a current deployment slug or a `BuildChannel` slug—never touching custom dirs, other user `.zip`/`.artifact.json` files (e.g. `<brand>-backup.zip`), or symlinks.
+
+`distributions` brand keys and `deployments` keys become output path components, so they must start with a letter or digit and contain only letters, digits, `-` or `_`. Deployment keys whose slugs collide (e.g. `web_us` and `web-us`) are rejected.
 
 ## Placeholders
 
@@ -149,7 +151,8 @@ greeting = f"Welcome to {brand_name}"
 - **Profile**: `@@profile.{profile_id,display_name,assistant_title,legal_entity,tone_guidelines}@@`, `@@profile.lexicon.<key>@@`, `@@profile.urls.<key>@@`
 - **Global identity block**: `@@profile.identity_block@@` in `global_instruction.txt` (prepended if omitted)
 - **Routing & build metadata**: `@@routing.<key>@@`, `@@build.channel@@`, `@@build.environment@@`
-- **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@` (from `env_vars:` string templates supporting `{profile}`, `{profile_slug}`, `{env}`, `{channel}`, `{service}`)
+- **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@` (from `env_vars:` string templates supporting `{profile}`, `{profile_slug}`, `{env}`, `{channel}`, `{service}`); string values from a sibling `envs/<name>/environment.json` are exposed verbatim as `@@env.<key>@@` (literal `{...}` braces allowed)
+- `models.default.*` and `deployment.model_settings` values are token-rendered too. `models.default.agent` applies to `agents/<name>/<name>.{json,yaml,yml}` manifests, `guardrail` only to guardrail manifests with an `llmPolicy`, and `data_store` only to enabled `rewriterConfig` / `summarizationConfig` entries under `dataStoreTool.modalityConfigs` (since CES `DataStoreTool` has no top-level `modelSettings` field)
 
 ## Output Artifacts
 

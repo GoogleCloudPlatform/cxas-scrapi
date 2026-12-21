@@ -105,8 +105,16 @@ def build_token_replacements(
     env_vars: Mapping[str, Any],
     channel: str,
     env: str,
+    *,
+    literal_env_vars: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Return ``(replacements, env_templates)`` for a build target."""
+    """Return ``(replacements, env_templates)`` for a build target.
+
+    ``env_vars`` string values are parsed as ``{placeholder}`` templates;
+    ``literal_env_vars`` string values (e.g. a sibling ``environment.json``)
+    are exposed verbatim as ``@@env.<key>@@`` unless ``env_vars`` overrides
+    the same key.
+    """
     pv = p.profile_variables
     reps: dict[str, str] = {
         "@@profile.profile_id@@": p.profile_id,
@@ -128,6 +136,9 @@ def build_token_replacements(
         "service": _SERVICE_PLACEHOLDER,
     }
     tpls: dict[str, str] = {}
+    for k, v in sorted((literal_env_vars or {}).items()):
+        if isinstance(v, str) and k not in env_vars:
+            reps[f"@@{_ENV_TOKEN_PREFIX}{k}@@"] = v
     for k, v in sorted(env_vars.items()):
         if not isinstance(v, str):
             continue
