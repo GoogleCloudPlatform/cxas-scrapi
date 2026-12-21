@@ -28,14 +28,14 @@ import pytest
 import yaml
 
 from cxas_scrapi.build import builder as builder_mod
-from cxas_scrapi.build import staging as staging_mod
+from cxas_scrapi.build import output_fs as output_fs_mod
 from cxas_scrapi.build.app_config import merge_app_config
 from cxas_scrapi.build.builder import (
     BuildError,
     build_all,
 )
 from cxas_scrapi.build.manifests import ManifestError
-from cxas_scrapi.build.staging import is_build_output
+from cxas_scrapi.build.output_fs import is_build_output
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     CONTRACT_SCHEMA_VERSION,
@@ -1175,15 +1175,15 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
         _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
     )
     _write(out_root / f"profile_1/web/{m}", "cxas\n")
-    real_rm = staging_mod.shutil.rmtree
+    real_rm = output_fs_mod.shutil.rmtree
 
     def _fail_web(p: Path, *a: Any, **k: Any) -> None:
         if os.fspath(p).endswith("/web"):
             raise PermissionError("locked")
         real_rm(p, *a, **k)
 
-    monkeypatch.setattr(staging_mod.shutil, "rmtree", _fail_web)
-    with caplog.at_level("WARNING", logger=staging_mod.__name__):
+    monkeypatch.setattr(output_fs_mod.shutil, "rmtree", _fail_web)
+    with caplog.at_level("WARNING", logger=output_fs_mod.__name__):
         assert len(build_all(ws.core, ws.manifests, out_root, "prod")) == 1
     assert "Failed to remove stale build output" in caplog.text
 
@@ -1315,7 +1315,7 @@ def test_build_all_logs_warning_when_pruning_unreadable_output_subdir(
         return real_iterdir(self)
 
     monkeypatch.setattr(Path, "iterdir", _fail_locked)
-    with caplog.at_level("WARNING", logger=staging_mod.__name__):
+    with caplog.at_level("WARNING", logger=output_fs_mod.__name__):
         reports = build_all(ws.core, ws.manifests, out_root, "prod")
     assert len(reports) == 3
     assert "locked_user_dir" in caplog.text

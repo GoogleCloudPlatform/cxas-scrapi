@@ -28,7 +28,7 @@ from cxas_scrapi.build.manifests import (
     load_manifests,
     load_manifests_for_env,
 )
-from cxas_scrapi.build.staging import validate_output_target
+from cxas_scrapi.build.output_fs import validate_output_target
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import ARTIFACT_DESCRIPTOR_SUFFIX
 from cxas_scrapi.core.packaging import package_app_archive

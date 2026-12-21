@@ -53,7 +53,7 @@ from cxas_scrapi.build.manifests import (
     load_manifests,
     load_manifests_for_env,
 )
-from cxas_scrapi.build.staging import (
+from cxas_scrapi.build.output_fs import (
     BUILD_MARKER_FILE,
     collect_manifest_referenced_files,
     is_in_archive_roots,

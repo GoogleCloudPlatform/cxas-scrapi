@@ -24,7 +24,7 @@ from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.build.config_io import read_config_data
-from cxas_scrapi.build.staging import BUILD_MARKER_FILE, is_in_archive_roots
+from cxas_scrapi.build.output_fs import BUILD_MARKER_FILE, is_in_archive_roots
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
 from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS

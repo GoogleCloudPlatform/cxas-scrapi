@@ -13,8 +13,8 @@
 # limitations under the License.
 
 
-"""Filesystem staging helpers for ``cxas build``: input/output validation,
-symlink rejection, ignore rules and the atomic staging-dir swap."""
+"""Filesystem helpers for ``cxas build``: input/output validation,
+symlink rejection, ignore rules, and atomic output-dir swap."""
 
 from __future__ import annotations
 
