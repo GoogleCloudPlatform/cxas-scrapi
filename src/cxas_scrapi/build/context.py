@@ -74,16 +74,18 @@ class StagingContext:
 
     def render_data(self, val: Any) -> Any:
         """Render every string (keys and values) inside nested config data."""
-        if isinstance(val, dict):
-            rendered: dict[Any, Any] = {}
-            for k, v in val.items():
-                rk = self.substitute_tokens(k) if isinstance(k, str) else k
-                if rk in rendered:
-                    raise BuildError(
-                        f"Duplicate key '{rk}' after placeholder substitution."
-                    )
-                rendered[rk] = self.render_data(v)
-            return rendered
+        if isinstance(val, str):
+            return self.substitute_tokens(val)
         if isinstance(val, list):
             return [self.render_data(i) for i in val]
-        return self.substitute_tokens(val) if isinstance(val, str) else val
+        if not isinstance(val, dict):
+            return val
+        rendered: dict[Any, Any] = {}
+        for k, v in val.items():
+            rk = self.substitute_tokens(k) if isinstance(k, str) else k
+            if rk in rendered:
+                raise BuildError(
+                    f"Duplicate key '{rk}' after placeholder substitution."
+                )
+            rendered[rk] = self.render_data(v)
+        return rendered

@@ -281,16 +281,18 @@ def _render_single_file(path: Path, ctx: StagingContext) -> None:
     suffix = path.suffix.lower()
     if suffix == ".json":
         _render_json_file(path, ctx)
-    elif suffix in _TEXT_EXTENSIONS:
+        return
+    if suffix in _TEXT_EXTENSIONS:
         _render_text_file(path, ctx)
-    elif suffix in YAML_EXTENSIONS:
+        return
+    if suffix in YAML_EXTENSIONS:
         _render_yaml_file(path, ctx)
-    elif suffix == _PYTHON_EXTENSION or (
+        return
+    if suffix == _PYTHON_EXTENSION or (
         not suffix and _render_extensionless_openapi(path, ctx)
     ):
         return
-    else:
-        _check_unrendered_tokens(path)
+    _check_unrendered_tokens(path)
 
 
 def _load_build_env(environment: str, *, start_dir: Path) -> ResolvedEnv:
@@ -479,6 +481,18 @@ def _validate_targets(
         validate_build_paths(core_dir, manifests.root, tgt.out_dir)
 
 
+def _cleanup_failed_build(
+    swapped: list[tuple[Path, Path | None]],
+    staging_dirs: list[Path],
+    created: list[Path],
+) -> None:
+    rollback_swapped_targets(swapped)
+    for staging_dir in staging_dirs:
+        make_tree_writable(staging_dir)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    remove_empty_dirs(created)
+
+
 def _build_targets(
     core_dir: Path,
     manifests: Manifests,
@@ -499,6 +513,7 @@ def _build_targets(
     staging_dirs: list[Path] = []
     staged_items: list[StagedBuild] = []
     swapped: list[tuple[Path, Path | None]] = []
+    is_dedupe = package_zip and dedupe_out_root is not None
     try:
         for tgt in targets:
             # Stage as a sibling of out_dir so the final swap is a
@@ -513,23 +528,18 @@ def _build_targets(
                     tgt,
                     staging_dir,
                     package_zip=package_zip,
-                    content_only_zip=package_zip
-                    and dedupe_out_root is not None,
+                    content_only_zip=is_dedupe,
                 )
             )
-        if package_zip and dedupe_out_root is not None:
+        if is_dedupe:
             cleanup_staged_distribution_zips(staged_items)
         for item in staged_items:
             backup = swap_staging_dir(item.ctx.staging_dir, item.report.out_dir)
             swapped.append((item.report.out_dir, backup))
-        if package_zip and dedupe_out_root is not None:
+        if is_dedupe and dedupe_out_root is not None:
             publish_distribution_zips(staged_items, dedupe_out_root)
     except BaseException:
-        rollback_swapped_targets(swapped)
-        for staging_dir in staging_dirs:
-            make_tree_writable(staging_dir)
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        remove_empty_dirs(created)
+        _cleanup_failed_build(swapped, staging_dirs, created)
         raise
     for _out_dir, backup in swapped:
         if backup is not None:

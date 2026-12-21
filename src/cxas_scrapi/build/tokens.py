@@ -145,8 +145,8 @@ def build_token_replacements(
         rendered = _render_env_template(k, v, tv)
         if _SERVICE_PLACEHOLDER in rendered:
             tpls[k] = rendered
-        else:
-            reps[f"@@{_ENV_TOKEN_PREFIX}{k}@@"] = rendered
+            continue
+        reps[f"@@{_ENV_TOKEN_PREFIX}{k}@@"] = rendered
     return reps, tpls
 
 

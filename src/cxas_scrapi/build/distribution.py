@@ -241,20 +241,20 @@ def _prune_stale_distribution_zips(
     out_root: Path, owned_slugs: dict[str, set[str]], expected: set[Path]
 ) -> None:
     for entry in sorted(out_root.iterdir()):
-        if not entry.is_file() or entry.is_symlink():
+        if entry.is_symlink() or not entry.is_file():
             continue
-        if (
-            _is_owned_distribution_file(entry.name, owned_slugs)
-            and entry.resolve() not in expected
-        ):
-            try:
-                entry.unlink()
-            except OSError as exc:
-                logger.warning(
-                    "Could not remove stale distribution file '%s': %s",
-                    entry,
-                    exc,
-                )
+        if not _is_owned_distribution_file(entry.name, owned_slugs):
+            continue
+        if entry.resolve() in expected:
+            continue
+        try:
+            entry.unlink()
+        except OSError as exc:
+            logger.warning(
+                "Could not remove stale distribution file '%s': %s",
+                entry,
+                exc,
+            )
 
 
 def _publish_deduped_brand(

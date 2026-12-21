@@ -105,23 +105,20 @@ def merge_brand_variable_declarations(
         else KEY_VAR_DECLS_CAMEL
     )
     raw_decls = data.get(decl_key)
-    if raw_decls is None:
-        existing: list[Any] = []
-    elif isinstance(raw_decls, list):
-        existing = [
-            d
-            for d in raw_decls
-            if not (
-                isinstance(d, Mapping)
-                and isinstance(d.get("name"), str)
-                and d["name"] in brand_vars
-            )
-        ]
-    else:
+    if raw_decls is not None and not isinstance(raw_decls, list):
         raise BuildError(
             f"Expected '{decl_key}' to be a list, got "
             f"{type(raw_decls).__name__}."
         )
+    existing = [
+        d
+        for d in (raw_decls or ())
+        if not (
+            isinstance(d, Mapping)
+            and isinstance(d.get("name"), str)
+            and d["name"] in brand_vars
+        )
+    ]
     injected = [
         {
             "name": key,
@@ -147,11 +144,12 @@ def collect_declared_variable_names(app_paths: list[Path]) -> set[str]:
             raw = data.get(key)
             if not isinstance(raw, list):
                 continue
-            for decl in raw:
-                if isinstance(decl, Mapping) and isinstance(
-                    decl.get("name"), str
-                ):
-                    declared.add(decl["name"])
+            declared.update(
+                decl["name"]
+                for decl in raw
+                if isinstance(decl, Mapping)
+                and isinstance(decl.get("name"), str)
+            )
     return declared
 
 
@@ -162,14 +160,18 @@ def _is_variables_target(node: ast.AST) -> bool:
 
 
 def _extract_brand_ref_from_node(node: ast.AST) -> str | None:
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+    arg: ast.AST | None = None
+    if isinstance(node, ast.Subscript) and _is_variables_target(node.value):
+        arg = node.slice
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
         attr = node.func.attr
-        if attr == "get_variable" or (
-            attr == "get" and _is_variables_target(node.func.value)
-        ):
-            arg: ast.AST | None = node.args[0] if node.args else None
-            if arg is None and attr == "get_variable":
-                arg = next(
+        if attr == "get" and _is_variables_target(node.func.value):
+            arg = node.args[0] if node.args else None
+        elif attr == "get_variable":
+            arg = (
+                node.args[0]
+                if node.args
+                else next(
                     (
                         kw.value
                         for kw in node.keywords
@@ -177,20 +179,13 @@ def _extract_brand_ref_from_node(node: ast.AST) -> str | None:
                     ),
                     None,
                 )
-            if (
-                isinstance(arg, ast.Constant)
-                and isinstance(arg.value, str)
-                and arg.value.startswith(_PROFILE_VAR_PREFIX)
-            ):
-                return arg.value
+            )
     if (
-        isinstance(node, ast.Subscript)
-        and _is_variables_target(node.value)
-        and isinstance(node.slice, ast.Constant)
-        and isinstance(node.slice.value, str)
-        and node.slice.value.startswith(_PROFILE_VAR_PREFIX)
+        isinstance(arg, ast.Constant)
+        and isinstance(arg.value, str)
+        and arg.value.startswith(_PROFILE_VAR_PREFIX)
     ):
-        return node.slice.value
+        return arg.value
     return None
 
 
@@ -204,16 +199,22 @@ def check_python_brand_var_refs(
         if py_path.suffix != ".py":
             continue
         try:
-            source = py_path.read_text("utf-8")
-            tree = ast.parse(source, filename=str(py_path))
+            tree = ast.parse(py_path.read_text("utf-8"), filename=str(py_path))
         except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
             continue
-        for node in ast.walk(tree):
-            ref = _extract_brand_ref_from_node(node)
-            if ref is not None and ref not in declared_vars:
-                raise BuildError(
-                    f"{rel}: references undeclared profile variable '{ref}'."
-                )
+        undeclared = next(
+            (
+                ref
+                for node in ast.walk(tree)
+                if (ref := _extract_brand_ref_from_node(node)) is not None
+                and ref not in declared_vars
+            ),
+            None,
+        )
+        if undeclared is not None:
+            raise BuildError(
+                f"{rel}: references undeclared profile variable '{undeclared}'."
+            )
 
 
 def _profile_identity_values(profile: ProfileIdentity) -> set[str]:
@@ -232,14 +233,17 @@ def _profile_identity_values(profile: ProfileIdentity) -> set[str]:
 def _collect_config_strings(node: Any, out: list[str]) -> None:
     if isinstance(node, str):
         out.append(node)
-    elif isinstance(node, Mapping):
-        for k, v in node.items():
-            if isinstance(k, str):
-                out.append(k)
-            _collect_config_strings(v, out)
-    elif isinstance(node, list):
+        return
+    if isinstance(node, list):
         for item in node:
             _collect_config_strings(item, out)
+        return
+    if not isinstance(node, Mapping):
+        return
+    for k, v in node.items():
+        if isinstance(k, str):
+            out.append(k)
+        _collect_config_strings(v, out)
 
 
 def _collect_foreign_identity_tokens(

@@ -505,7 +505,12 @@ def _load_one_distribution(
     policy: ChannelPolicy | None = None
     for rel_str in dist.manifests:
         mpath = _resolve_manifest_path(project_root, rel_str)
-        if mpath.name == IDENTITY_FILENAME:
+        name = mpath.name
+        if name == CONTENT_BLOCKS_FILENAME:
+            if mpath not in seen_blocks:
+                seen_blocks[mpath] = _load_model(ContentBlockCatalog, mpath)
+            continue
+        if name == IDENTITY_FILENAME:
             _check_unique_dist_field(identity, brand, IDENTITY_FILENAME)
             identity = _load_model(ProfileIdentity, mpath)
             _assert_matching_id(
@@ -515,7 +520,8 @@ def _load_one_distribution(
                 brand,
                 "distribution name",
             )
-        elif mpath.name == CHANNEL_POLICY_FILENAME:
+            continue
+        if name == CHANNEL_POLICY_FILENAME:
             _check_unique_dist_field(policy, brand, CHANNEL_POLICY_FILENAME)
             policy = _load_model(ChannelPolicy, mpath)
             _assert_matching_id(
@@ -525,15 +531,12 @@ def _load_one_distribution(
                 brand,
                 "distribution name",
             )
-        elif mpath.name == CONTENT_BLOCKS_FILENAME:
-            if mpath not in seen_blocks:
-                seen_blocks[mpath] = _load_model(ContentBlockCatalog, mpath)
-        else:
-            raise ManifestError(
-                f"Distribution '{brand}' references unsupported manifest "
-                f"'{rel_str}' (expected {IDENTITY_FILENAME}, "
-                f"{CHANNEL_POLICY_FILENAME}, or {CONTENT_BLOCKS_FILENAME})."
-            )
+            continue
+        raise ManifestError(
+            f"Distribution '{brand}' references unsupported manifest "
+            f"'{rel_str}' (expected {IDENTITY_FILENAME}, "
+            f"{CHANNEL_POLICY_FILENAME}, or {CONTENT_BLOCKS_FILENAME})."
+        )
     if identity is None or policy is None:
         missing = (
             IDENTITY_FILENAME if identity is None else CHANNEL_POLICY_FILENAME

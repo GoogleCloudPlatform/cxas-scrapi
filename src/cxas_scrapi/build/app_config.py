@@ -86,13 +86,14 @@ def _merge_into(
             target.pop(key, None)
             continue
         existing = target.get(key)
-        if isinstance(val, Mapping) and (
+        should_recurse = isinstance(val, Mapping) and (
             delete_none or isinstance(existing, Mapping)
-        ):
-            nested: ConfigMap = existing if isinstance(existing, dict) else {}
-            target[key] = _merge_into(nested, val, delete_none=delete_none)
-        else:
+        )
+        if not should_recurse:
             target[key] = copy.deepcopy(val)
+            continue
+        nested: ConfigMap = existing if isinstance(existing, dict) else {}
+        target[key] = _merge_into(nested, val, delete_none=delete_none)
     return target
 
 
@@ -174,6 +175,37 @@ def _collect_staged_agent_names(staging_dir: Path) -> set[str]:
     return names
 
 
+def _resolve_non_entry_root_owner(
+    data: Mapping[str, Any],
+    core_app_path: Path,
+    ctx: StagingContext,
+    root_agent_source: tuple[str, bool] | None,
+    staged_agents: set[str],
+) -> str:
+    owner_label, was_nulled = (
+        (
+            f"{root_agent_source[0]} (merged into {core_app_path.name})",
+            root_agent_source[1],
+        )
+        if root_agent_source is not None
+        else (str(core_app_path), False)
+    )
+    if was_nulled:
+        raise BuildError(
+            f"{owner_label}: rootAgent cannot be null for channel "
+            f"'{ctx.channel}' when no replacement entry_agent is "
+            "configured."
+        )
+    if KEY_ROOT_AGENT in data:
+        _validate_existing_root_agent(data[KEY_ROOT_AGENT], owner_label, ctx)
+    elif staged_agents:
+        raise BuildError(
+            f"{owner_label}: App config is missing 'rootAgent' for "
+            f"channel '{ctx.channel}'."
+        )
+    return owner_label
+
+
 def _validate_final_root_agent(
     data: Mapping[str, Any],
     core_app_path: Path,
@@ -193,26 +225,9 @@ def _validate_final_root_agent(
             data.get(KEY_ROOT_AGENT), owner_label, ctx
         )
     else:
-        if root_agent_source is not None:
-            layer_source, was_nulled = root_agent_source
-            owner_label = f"{layer_source} (merged into {core_app_path.name})"
-        else:
-            owner_label, was_nulled = str(core_app_path), False
-        if was_nulled:
-            raise BuildError(
-                f"{owner_label}: rootAgent cannot be null for channel "
-                f"'{ctx.channel}' when no replacement entry_agent is "
-                "configured."
-            )
-        if KEY_ROOT_AGENT in data:
-            _validate_existing_root_agent(
-                data[KEY_ROOT_AGENT], owner_label, ctx
-            )
-        elif staged_agents:
-            raise BuildError(
-                f"{owner_label}: App config is missing 'rootAgent' for "
-                f"channel '{ctx.channel}'."
-            )
+        owner_label = _resolve_non_entry_root_owner(
+            data, core_app_path, ctx, root_agent_source, staged_agents
+        )
     root_val = data.get(KEY_ROOT_AGENT)
     if isinstance(root_val, str) and root_val not in staged_agents:
         raise BuildError(
@@ -321,24 +336,19 @@ def _model_defaults_targets(
     """Return ``(containers, default_ms)`` for an agent/guardrail/tool."""
     if top == _AGENTS_DIRNAME:
         default_ms = defaults.get("agent")
-        containers: list[ConfigMap] = [data]
-    elif top == _GUARDRAILS_DIRNAME:
+        return ([data], default_ms) if isinstance(default_ms, Mapping) else None
+    if top == _GUARDRAILS_DIRNAME:
         default_ms = defaults.get("guardrail")
         llm_policy = _get_mapping_field(data, _LLM_POLICY_KEYS)
-        if not isinstance(llm_policy, dict):
-            return None
-        containers = [llm_policy]
-    elif top == _TOOLS_DIRNAME:
+        if isinstance(llm_policy, dict) and isinstance(default_ms, Mapping):
+            return [llm_policy], default_ms
+        return None
+    if top == _TOOLS_DIRNAME:
         default_ms = defaults.get("data_store")
         ds_tool = _get_mapping_field(data, _DATA_STORE_TOOL_KEYS)
-        if not isinstance(ds_tool, dict):
-            return None
-        containers = _collect_data_store_model_containers(ds_tool)
-    else:
-        return None
-    if not isinstance(default_ms, Mapping):
-        return None
-    return containers, default_ms
+        if isinstance(ds_tool, dict) and isinstance(default_ms, Mapping):
+            return _collect_data_store_model_containers(ds_tool), default_ms
+    return None
 
 
 def apply_default_model_settings(

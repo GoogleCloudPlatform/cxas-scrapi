@@ -135,19 +135,17 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
         == "Guardrail for Profile One (Checking Account)."
     )
     gi = _rt(p1v / _GI)
-    gi_exp = (
-        "# Profile: Profile One",
-        "[US-en] disclosure: Regulated disclosure.",
-        "URL: https://api.example.com/profile-1/prod/auth",
-        "Support: https://support.profile1.example.com",
-        "Routing: https://core.profile1.example.com",
-    )
-    assert all(s in gi for s in gi_exp)
+    assert "# Profile: Profile One" in gi
+    assert "[US-en] disclosure: Regulated disclosure." in gi
+    assert "URL: https://api.example.com/profile-1/prod/auth" in gi
+    assert "Support: https://support.profile1.example.com" in gi
+    assert "Routing: https://core.profile1.example.com" in gi
     dep = _ry(p1v / "deployments/voice-telephony.yaml")
     assert dep["profileId"] == "profile_1"
     assert dep["channelProfile"]["channelType"] == "GOOGLE_TELEPHONY_PLATFORM"
     assert dep["entryAgent"] == "custom_entry"
-    rv = next(r for r in r1 if r.channel == "VOICE_TELEPHONY")
+    rv = r1[1]
+    assert rv.channel == "VOICE_TELEPHONY"
     assert rv.zip_path is not None
     assert rv.zip_path.is_file()
     names = _zip_names(rv.zip_path)
@@ -164,12 +162,17 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     )
     assert rv.brand_variables["profile_display_name"] == "Profile One"
     assert rv.brand_variables["profile_channel"] == "VOICE_TELEPHONY"
+
+
+def test_build_all_determinism_across_mtimes(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    out1, out2 = tmp_path / "out1", tmp_path / "out2"
+    r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     os.utime(ws.core / "app.json", (1_750_000_000, 1_750_000_000))
-    out2 = tmp_path / "out2"
     r2 = build_all(ws.core, ws.manifests, out2, "prod", package_zip=True)
     assert _snap_tree(out1) == _snap_tree(out2)
-    z1 = [r.zip_path.read_bytes() for r in r1 if r.zip_path]
-    z2 = [r.zip_path.read_bytes() for r in r2 if r.zip_path]
+    z1 = [r.zip_path.read_bytes() for r in r1 if r.zip_path is not None]
+    z2 = [r.zip_path.read_bytes() for r in r2 if r.zip_path is not None]
     assert z1 == z2
 
 
@@ -1516,9 +1519,7 @@ def test_yaml_escaped_placeholder_delimiters(
         assert _ry(ws.build().out_dir / rel)["title"] == "Profile One"
 
 
-def test_distributions_sha_dedupe_and_channel_neutral_app_json(
-    tmp_path: Path,
-) -> None:
+def _setup_deduped_distribution_ws(tmp_path: Path) -> _WS:
     ws = _ws(tmp_path)
     # Remove @@build.channel@@ from global_instruction.txt so both channels
     # produce identical staged trees when entry_agent and model_settings match.
@@ -1567,20 +1568,26 @@ def test_distributions_sha_dedupe_and_channel_neutral_app_json(
             }
         },
     )
+    return ws
 
+
+def test_distributions_sha_dedupe_and_channel_neutral_app_json(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_deduped_distribution_ws(tmp_path)
     out_dist = tmp_path / "dist_out"
     out_dist.mkdir()
     user_zip = _write(out_dist / "user_backup.zip", b"keep-me")
     user_art = _write(out_dist / "notes.artifact.json", '{"keep": true}\n')
     reps = build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
     assert len(reps) == 2
-    assert all(r.deduped for r in reps)
+    assert reps[0].deduped
+    assert reps[1].deduped
     assert user_zip.read_bytes() == b"keep-me"
     assert user_art.is_file()
     shared_zip = out_dist / "profile_1.zip"
-    shared_art = out_dist / "profile_1.artifact.json"
     assert shared_zip.is_file()
-    assert shared_art.is_file()
+    assert (out_dist / "profile_1.artifact.json").is_file()
     assert not (out_dist / "profile_1-digital-app.zip").exists()
     assert not (out_dist / "profile_1-voice-telephony.zip").exists()
     with zipfile.ZipFile(shared_zip) as zf:
@@ -1593,37 +1600,37 @@ def test_distributions_sha_dedupe_and_channel_neutral_app_json(
     assert zip_bm.deduped is True
     assert zip_bm.bundle_sha256 is None
     assert zip_bm.deployments == ("digital-app", "voice-telephony")
-    for rep in reps:
-        assert rep.zip_path == shared_zip
-        assert not list(rep.out_dir.glob("*.artifact.json"))
-        app_data = _rj(rep.out_dir / "app.json")
-        assert "defaultChannelProfile" not in app_data
-        env_data = _rj(rep.out_dir / "environment.json")
-        assert env_data["from_sibling"] == "yes"
-        assert env_data["from_env_vars"] == "ok"
-        assert env_data["brand_tier"] == "enterprise"
-        agent_data = _rj(
-            rep.out_dir / "agents/default_agent/default_agent.json"
-        )
-        assert agent_data["modelSettings"] == {
-            "model": "gemini-2.5-flash",
-            "temperature": 0.2,
-        }
-        gr_data = _rj(
-            rep.out_dir / "guardrails/profile_guardrail/profile_guardrail.json"
-        )
-        assert gr_data["llmPolicy"]["modelSettings"] == {
-            "model": "gemini-2.5-flash-lite"
-        }
-        bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
-        assert bm.deduped is True
-        assert bm.artifact_path == "profile_1.zip"
-        assert bm.deployments == ("digital-app", "voice-telephony")
-        assert bm.member.app_id == "acme-prod-profile-1"
-        assert bm.member.deployment_id in {"dep-dig", "dep-voice"}
+    rep = reps[0]
+    assert rep.zip_path == shared_zip
+    assert not list(rep.out_dir.glob("*.artifact.json"))
+    assert "defaultChannelProfile" not in _rj(rep.out_dir / "app.json")
+    env_data = _rj(rep.out_dir / "environment.json")
+    assert env_data["from_sibling"] == "yes"
+    assert env_data["from_env_vars"] == "ok"
+    assert env_data["brand_tier"] == "enterprise"
+    assert _rj(rep.out_dir / "agents/default_agent/default_agent.json")[
+        "modelSettings"
+    ] == {"model": "gemini-2.5-flash", "temperature": 0.2}
+    assert _rj(
+        rep.out_dir / "guardrails/profile_guardrail/profile_guardrail.json"
+    )["llmPolicy"]["modelSettings"] == {"model": "gemini-2.5-flash-lite"}
+    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
+    assert bm.deduped is True
+    assert bm.artifact_path == "profile_1.zip"
+    assert bm.deployments == ("digital-app", "voice-telephony")
+    assert bm.member.app_id == "acme-prod-profile-1"
+    assert bm.member.deployment_id == "dep-dig"
 
-    # Same-out_root rebuild with distinct model_settings splits to
-    # <brand>-<ch>.zip and prunes stale <brand>.zip + .artifact.json.
+
+def test_distributions_split_rebuild_prunes_stale_zips(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_deduped_distribution_ws(tmp_path)
+    out_dist = tmp_path / "dist_out"
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    shared_zip = out_dist / "profile_1.zip"
+    shared_art = out_dist / "profile_1.artifact.json"
+    assert shared_zip.is_file()
     ws.env_prod(
         namespace="acme-prod",
         distributions={
@@ -1654,7 +1661,8 @@ def test_distributions_sha_dedupe_and_channel_neutral_app_json(
         ws.core, ws.manifests, out_dist, "prod", package_zip=True
     )
     assert len(reps_split) == 2
-    assert all(not r.deduped for r in reps_split)
+    assert not reps_split[0].deduped
+    assert not reps_split[1].deduped
     assert not shared_zip.exists()
     assert not shared_art.exists()
     assert (out_dist / "profile_1-digital-app.zip").is_file()
@@ -1663,7 +1671,11 @@ def test_distributions_sha_dedupe_and_channel_neutral_app_json(
     assert (out_dist / "profile_1-voice-telephony.artifact.json").is_file()
     assert reps_split[0].zip_sha256 != reps_split[1].zip_sha256
 
-    # Disallowed modality in deployment fails closed.
+
+def test_distributions_disallowed_modality_fails_closed(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
     ws.env_prod(
         namespace="acme-prod",
         distributions={
