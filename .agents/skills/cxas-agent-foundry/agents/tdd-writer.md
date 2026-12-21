@@ -33,6 +33,7 @@ Common artifact kinds the sub-agent knows how to use (the description is free-fo
 | Kind | Examples of `description` | How it's used |
 |---|---|---|
 | Requirements doc | "PRD", "product spec", "design doc", "BRD", "feature requirements" | Primary source in draft mode for Architecture / Tools / Routing / Variables / Callbacks. Quote verbatim. |
+| CUJ YAML transcript | "CUJ transcripts from cxas-cuj-report-generator (`cuj_output/transcripts/`)" | Primary structured source for intents, `parent_cuj` domains, `turns[].tool_call` / `webhook_call` schemas, greeting/sign-off, and Coverage Map rows. Always read the raw YAML, not HTML alone. |
 | Sample conversation | "5 example customer calls", "transcripts of human-agent dialogues", "expected dialogue style" | Informs the Coverage Map (which behaviors to test) and golden specifications (exact expected dialogue). |
 | Mock data / fixture | "customer profiles for testing", "sample order data", "API response examples" | Populates the Test Data section. |
 | Customer profile | "5 user personas with auth status, tier, devices" | Test Data section + informs which routing branches need coverage. |
@@ -40,6 +41,7 @@ Common artifact kinds the sub-agent knows how to use (the description is free-fo
 | Other | "competitor's chatbot screenshots", "support ticket excerpts" | General context; use judgment. |
 
 Optional:
+- `architecture`: `self-steering` | `vector-steering` | `multi-agent`. If omitted: check `<project>/gecx-config.json`; in reverse mode auto-detect `self-steering` if `open_playbook` exists with 0 conversational `childAgents`, **otherwise `multi-agent`**; in draft mode default to `self-steering` for `<40` tasks (`vector-steering` for `>=40`).
 - `evals_dir`: in reverse mode, mark already-covered behaviors in the Coverage Map.
 - `mode`: explicit override (`reverse` | `draft`). Use only if auto-detection picks the wrong mode.
 
@@ -70,8 +72,7 @@ In **reverse-engineer mode**, also read:
 
 In **draft-from-requirements mode**, also read:
 3. Each item in `sources` — the entire artifact. For items with `path`, read the file or fetch the URL (use `WebFetch` for URLs). For items with `content`, use the inline text as-is. Categorize each (requirements doc / sample conversation / mock data / etc., per the table above) so you know how to use it.
-4. `references/gecx-design-guide.md` — patterns and anti-patterns. Your TDD must align with these so the scaffolder produces buildable code.
-5. `assets/project-template/cxas_app/` — skim one template app's structure to understand the scaffold shape; do NOT copy its content.
+4. **If `architecture == "self-steering"` (default for new `<40`-task agents):** read `.agents/skills/cxas-self-steering-agent/SKILL.md` — it is the **authoritative** architecture spec and overrides `references/gecx-design-guide.md` multi-agent decomposition. **If `architecture == "vector-steering"`:** read `.agents/skills/cxas-vector-steering/SKILL.md` and its `references/gecx_agent_integration.md` alongside `references/gecx-design-guide.md` (base multi-agent topology plus the additive vector-routing layer). **Otherwise (`multi-agent`):** read `references/gecx-design-guide.md` and skim `assets/project-template/cxas_app/`.
 
 ## Process
 
@@ -88,7 +89,9 @@ In either mode, if you find yourself about to write a name or behavior you didn'
 
 **Reverse mode:** From `app.json` + agent configs + `childAgents` arrays, write the agent hierarchy. For each agent, describe what it handles based on its instruction (one or two sentences each — don't paste the whole instruction).
 
-**Draft mode:** From the requirements doc's described user journeys (and patterns visible in any sample conversations), propose an agent hierarchy. Justify each agent: which requirement / dialogue pattern it satisfies. Keep it minimal — fewer agents is better. If only one type of conversation is described, propose one agent. Don't invent sub-agents the sources don't motivate.
+**Draft mode (`self-steering`, default for `<40` tasks):** Design **1 single root agent** (use `root_agent` from `gecx-config.json` if present), **0 conversational `childAgents`**, and **0 `afterModelCallbacks`**. If a BRD/RFP proposes sub-agents (e.g., separate Plans/Billing/Tech agents), record that as an intentional departure citing `cxas-self-steering-agent` (avoids phantom `transfer_to_agent` announcements and duplicated auth/state) and surface it in Open Questions only if there is a hard compliance boundary. Include a **Playbook → Task table** mapping business domains (`parent_cuj`) to Playbooks (`VALID_PLAYBOOKS`, `open_playbook`) and **customer-facing capabilities** to Tasks (`PLAYBOOK_TASKS`, `load_task` — typically 5–12 tasks, NOT one per test-case branch or outcome). Model threshold splits, declines, retries, and errors as flat `{{% if %}} / {{% elif %}}` Jinja `<current_step>` branches inside one task; put shared auth in one shared prerequisite block (deferring PIN/OTP to mutating tasks if read-only flows skip it) and cross-cutting escalations/goodbye in `<anytime_actions>` (never a playbook). Guarantee **zero playbook/task/tool name collisions**.
+
+**Draft mode (`multi-agent` / `vector-steering` base):** From the requirements doc's described user journeys (and patterns visible in any sample conversations), propose an agent hierarchy. Justify each agent: which requirement / dialogue pattern it satisfies. Keep it minimal — fewer agents is better. *(For `vector-steering`, also document the domain `childAgents` / `transferRules` base plus the additive vector-routing catalog/tools specified in `cxas-vector-steering/SKILL.md`.)*
 
 **Include modality at the top of Architecture if any source specifies it.** Sources often call out audio/voice/text constraints (e.g., "audio modality only at launch", "voice agent", "uses gemini-3.1-flash-live") that the agent code itself doesn't always reflect. These constraints affect downstream eval design (audio needs +4–6 max_turns, different similarity threshold tuning, etc.), so they MUST surface in the TDD even when only a source mentions them. If a source names a specific model, include it.
 
@@ -98,6 +101,8 @@ In either mode, if you find yourself about to write a name or behavior you didn'
 
 **Draft mode:** From mentioned external systems / data sources / actions ("look up account", "send a confirmation") in any source, propose the tools the agent will need. For each: proposed name (snake_case), type (API connector if a source names an external system, Python function if it's local logic, system if it's a built-in like `end_session`), purpose, and which source/requirement justifies it. Mark fields the sources don't fully specify (e.g., "API endpoint TBD — PRD says 'check inventory' but doesn't name the system"). If sample conversations show a tool being called in a particular way (e.g., agent always confirms before calling a destructive tool), note that as a behavioral constraint.
 
+**Self-steering tools note:** In both modes when `architecture == "self-steering"`, include the 6 required plumbing/router tools (`open_playbook`, `load_task`, `graceful_end_session`, `execute_live_agent_handover`, `set_next_agent_actions`, `end_session`) alongside domain tools. Domain tools use typed parameters (`bool`, `int`/`float`, `Literal[...]`, `Optional[...] = None`) and return structured status/fact dicts only (never `agent_action`, `message`, or coaching prose).
+
 ### Step 3 — Routing Logic
 
 **Reverse mode:** From instruction files, `childAgents` arrays, and any `transferRules`, describe how users get routed: auth status, issue type, flags, transfer rules. Quote the relevant instruction text.
@@ -106,7 +111,9 @@ In either mode, if you find yourself about to write a name or behavior you didn'
 
 ### Step 4 — Variables
 
-**Reverse mode:** From `variableDeclarations` in `app.json`, list every variable with name, description, schema. For each, note where it's set: session parameter (eval-supplied) or derived in `before_agent_callback` (read the callback to confirm). **Mark callback-derived variables as "NEVER override in evals"** — this is critical guidance for whoever writes evals next.
+**Self-steering note (both modes, when `architecture == "self-steering"`):** Group domain state into **one `OBJECT` variable per writing tool** (declaring every `properties` field and full `default`) so no two tools write the same variable in `PARALLEL` mode (except the two canonical plumbing handoffs: `open_playbook` clears `current_task`; lockout sets and `execute_live_agent_handover` clears `pending_handoff_reason`). Keep the 6 routing/plumbing variables separate: `current_playbook` (STRING), `current_task` (STRING), `next_agent_actions` (OBJECT), `played_greeting` (BOOLEAN), `pending_handoff_reason` (STRING), `handoff_summary` (STRING). **Mark all 6 internal plumbing variables as `"NEVER override in eval session_parameters"`** (and leave tool-owned domain `OBJECT` variables unset in default fixtures unless testing a mid-flow state).
+
+**Reverse mode:** From `variableDeclarations` in `app.json`, list every variable with name, description, schema. For each, note its owning writer (session parameter, `before_agent_callback`, `before_model_callback`, or owning Python tool). **Mark callback-derived and internal self-steering plumbing variables as `"NEVER override in eval session_parameters"`** — this is critical guidance for `eval-writer`.
 
 **Draft mode:** From mentioned user attributes / session data in any source ("authenticated user", "account tier", "device type") plus fields visible in customer-profile artifacts, propose the variables. For each: proposed name, schema, source (session parameter from caller vs. derived in `before_agent_callback`). When in doubt about source, default to "session parameter" — over-using callbacks adds complexity. If a source says a value depends on a lookup ("fetch user's tier from CRM"), mark it as callback-derived. Mark callback-derived variables as "NEVER override in evals" so eval-writer respects this later.
 
@@ -115,6 +122,8 @@ In either mode, if you find yourself about to write a name or behavior you didn'
 **Reverse mode:** For each agent, list each callback with type, what it does (read the Python), and which trigger conditions it handles.
 
 **Draft mode:** Propose callbacks ONLY when a source requires data derivation, side effects, or trigger-based behavior. For each: agent, callback type (`before_agent`, `before_model`, `after_model`, `after_agent`), proposed purpose, and which source justifies it. If no source motivates any callbacks, write *"No callbacks proposed; revisit if coverage analysis surfaces a need."* Don't add callbacks for symmetry — every callback is complexity the scaffolder will need to write and maintain.
+
+**Self-steering note (draft mode):** Specify **exactly one `before_model_callback`** running `_handle_next_agent_actions`, `_handle_initial_greeting` (using verbatim `GREETING`), and `_handle_dynamic_tool_hiding`, and **zero `afterModelCallbacks`**. Do not propose `after_model` callbacks for farewell text or `before_agent` callbacks to inject dynamic prompts.
 
 ### Step 6 — Coverage Map
 

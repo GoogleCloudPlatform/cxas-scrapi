@@ -29,13 +29,43 @@ cmd=$(echo "$input" | jq -r '.tool_input.command // .arguments.command // ""')
 
 # Only act if pushing to CXAS
 if echo "$cmd" | grep -qE 'cxas(-eval)? push'; then
-  project_dir=$(resolve_project_dir)
-  lint_app_arg=""
-  if [ -n "$project_dir" ]; then
-    lint_app_arg="--app-dir $project_dir"
+  project_dir=$(resolve_project_dir || true)
+  # Prefer workspace venv cxas so bare PATH binaries don't shadow the project SDK.
+  cxas_bin="cxas"
+  if [ -n "$project_dir" ] && [ -x "${project_dir}/../.venv/bin/cxas" ]; then
+    cxas_bin="${project_dir}/../.venv/bin/cxas"
+  elif command -v uv >/dev/null 2>&1; then
+    cxas_bin="uv run cxas"
   fi
 
-  lint_output=$(cxas lint --json $lint_app_arg 2>/dev/null || echo "[]")
+  # Point --app-dir at the inner directory holding app.json + cxaslint.yaml.
+  lint_app_dir=$(echo "$cmd" | grep -oP '(?<=--app-dir\s)\S+' || echo "")
+  lint_app_arg=""
+  if [ -n "$lint_app_dir" ] && [ -d "$lint_app_dir" ]; then
+    if [ ! -f "${lint_app_dir}/app.json" ]; then
+      inner=$(find "$lint_app_dir" -mindepth 2 -maxdepth 2 -name app.json 2>/dev/null | LC_ALL=C sort | head -n 1 || true)
+      if [ -n "$inner" ]; then
+        lint_app_dir="$(dirname "$inner")"
+      fi
+    fi
+    lint_app_arg="--app-dir $lint_app_dir"
+  elif [ -n "$project_dir" ]; then
+    if [ -f "${project_dir}/cxas_app/app.json" ]; then
+      lint_app_arg="--app-dir ${project_dir}/cxas_app"
+    else
+      inner=$(find "${project_dir}/cxas_app" -mindepth 2 -maxdepth 2 -name app.json 2>/dev/null | LC_ALL=C sort | head -n 1 || true)
+      if [ -n "$inner" ]; then
+        lint_app_arg="--app-dir $(dirname "$inner")"
+      else
+        lint_app_arg="--app-dir $project_dir"
+      fi
+    fi
+  fi
+
+  lint_output=$($cxas_bin lint --json $lint_app_arg 2>/dev/null || true)
+  if [ -z "$lint_output" ]; then
+    lint_output="[]"
+  fi
   error_count=$(echo "$lint_output" | python3 -c "
 import json, sys
 data = json.load(sys.stdin)

@@ -67,6 +67,7 @@ BUILTIN_VARIABLES = frozenset({"current_date", "_session"})
 HIDDEN_TOOLS = ("end_session", "set_next_agent_actions")
 PROSE_RETURN_KEYS = frozenset(
     {
+        "agent_action",
         "message",
         "phrase",
         "script",
@@ -93,7 +94,7 @@ TOOL_REF = re.compile(r"\{@TOOL:\s*\w+\s*\}")
 ROUTER_STATE_KEYS = frozenset({"current_playbook", "current_task"})
 QUOTED = re.compile(r"['\"]([^'\"]+)['\"]")
 # Static blocks where an always-available tool must not be named.
-NO_TOOL_BLOCKS = ("role", "context", "constraints")
+NO_TOOL_BLOCKS = ("role", "context", "constraints", "delivery_style")
 OPEN_PLAYBOOK_CODE = "tools/open_playbook/python_function/python_code.py"
 LOAD_TASK_CODE = "tools/load_task/python_function/python_code.py"
 MAX_LABEL_WIDTH = 48

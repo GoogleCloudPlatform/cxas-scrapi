@@ -33,9 +33,9 @@ Optional:
 | Rule | Why it's a gotcha |
 |------|---|
 | **T009** (`**kwargs` in tool function) | Tools with `**kwargs` are silently dropped during import — no error, the tool disappears. Use explicit named parameters. |
-| **T011** (`None` default on tool parameter) | Same silent-drop behavior — platform requires type-matching defaults (e.g., `str = ""`, `int = 0`). |
-| **I012** (tool listed in agent config but not referenced in instruction) | Judgment call: either add `{@TOOL: tool_name}` to the instruction OR remove the tool from `tools`. Don't pick unilaterally — surface to user via `unresolved`. |
-| **I016** (instruction encodes a state machine in prose) | NOT a mechanical fix — never just delete the flagged lines. The instruction has counters / `STOP` GOTOs / `Loop back to step` / state writes / `agent_action`-verbatim dispatch that the LLM is executing every turn. The fix is to **relocate the control flow into deterministic code**: retry/attempt counters and failure limits → a `before_model`/`after_model` callback (keep retry state in Python, e.g. a `_retries` dict); named-step GOTOs and `IF`-on-`agent_action` dispatch → deterministic callback transitions. This is an architecture change, so surface it to the user via `unresolved` with the target pattern rather than attempting an in-place edit. |
+| **T011** (`None` default on tool parameter) | Legacy apps: use type-matching defaults (`str = ""`, `int = 0`) when `T011` is active. In `self-steering` apps, `Optional[...] = None` is valid and `T011` is intentionally disabled in `<app_dir>/cxaslint.yaml` — do **not** strip `None` defaults or remove `cxaslint.yaml`. |
+| **I012** (tool listed in agent config but not referenced in instruction) | Judgment call: either add `{@TOOL: tool_name}` to the instruction OR remove the tool from `tools`. Don't pick unilaterally — surface to user via `unresolved`. *(In `self-steering` apps, `I012` is disabled in `cxaslint.yaml` because code-only tools like `set_next_agent_actions` are never named in `instruction.txt`; `check_tool_visibility.py` catches real leftovers.)* |
+| **I016** (instruction encodes a state machine in prose) | NOT a mechanical fix — never just delete the flagged lines. Check `<project>/gecx-config.json` `architecture` (or detect `open_playbook` + 0 conversational `childAgents` → `self-steering`, otherwise `multi-agent`). For **`self-steering`** apps, move branching into flat double-brace Jinja `{{% if ... %}} / {{% elif ... %}}` blocks in `<current_step>` and counters into the owning Python tool (NEVER add `after_model` callbacks). For **`multi-agent`** apps, relocate control flow into deterministic code (`before_model`/`after_model` callback). Surface via `unresolved` with the target pattern rather than attempting an in-place edit. |
 | **A006** (`app.json` doesn't list a tool present in `tools/`) | `app.json`'s `tools` array is the canonical inventory; tools on disk not listed are ignored. |
 | **`childAgents` naming** (NOT a lint rule — lint may accept spaces, platform will not) | Strings in `childAgents` must use underscores matching the sub-agent's directory `name`, not spaces matching `displayName`. Spaces cause `cxas push` to silently drop the sub-agents and orphan their tools. See `gecx-design-guide.md` --> Multi-Agent --> Configuring childAgents. |
 
@@ -46,8 +46,10 @@ Optional:
 Run:
 
 ```bash
-cxas lint --app-dir <app_dir> [--agent <agents>] [--tool <tools>]
+uv run cxas lint --app-dir <app_dir> [--agent <agents>] [--tool <tools>]
 ```
+
+Always point `--app-dir` at the **inner** directory containing `app.json` (and `cxaslint.yaml`, when present), e.g. `<project>/cxas_app/<AppName>`, never the parent `<project>/` folder — otherwise `cxaslint.yaml` is ignored. Add `--env-file <app_dir>/environment.json` if any `"$env_var"` placeholder remains. Keep `cxaslint.yaml` intact on `self-steering` apps, and fix every `V105` warning (multi-writer variable race in `PARALLEL` mode) rather than ignoring it blindly.
 
 Parse the output. **Per the Zero Warnings Policy in the workspace mandates file (e.g., `AGENTS.md` / `CLAUDE.md`), you fix `[E]` errors AND `[W]` warnings — both are blocking.** `[I]` info lines are not blocking; log them in the summary but don't fix.
 

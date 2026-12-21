@@ -24,10 +24,10 @@ Every TDD must include these sections. See `assets/project-template/tdd.md` for 
 
 ### Agent Design
 
-1. **Architecture** -- root agent + sub-agents, what each one handles, the agent hierarchy
+1. **Architecture** -- root agent + sub-agents (for `architecture: self-steering`, default `<40` tasks: 1 root agent, 0 conversational `childAgents`, Playbook → Task table with zero tool-name collisions, shared auth prerequisite, `<anytime_actions>`, and record any BRD sub-agent request as an intentional departure)
 2. **Tools** -- every tool with its name, type (Python function / API connector / system), and purpose
 3. **Routing Logic** -- how users get routed (auth status, issue type, flags, transfer rules)
-4. **Variables** -- every session variable, where it comes from (session param vs derived in callback), and whether evals should override it
+4. **Variables** -- every session variable, where it comes from (session param vs derived in callback vs owning tool), and whether evals should override it (for `self-steering`: 1 `OBJECT` per writer tool with full `properties` + `default`, and mark the 6 internal plumbing vars `current_playbook`, `current_task`, `played_greeting`, `next_agent_actions`, `pending_handoff_reason`, `handoff_summary` as `"NEVER override in eval session_parameters"`)
 5. **Callbacks** -- every callback across every agent, what it does, and which agents it's attached to
 
 ### Eval Design

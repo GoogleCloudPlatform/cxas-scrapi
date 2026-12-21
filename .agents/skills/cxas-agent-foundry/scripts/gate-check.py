@@ -234,8 +234,19 @@ def gate1_pull_lint_push(
         _print_gate_footer(r)
         return r
 
+    # Resolve inner app directory containing app.json so cxaslint.yaml is loaded.
+    inner_app_dir = app_dir
+    if not os.path.isfile(os.path.join(app_dir, "app.json")) and os.path.isdir(
+        app_dir
+    ):
+        for entry in sorted(os.listdir(app_dir)):
+            cand = os.path.join(app_dir, entry)
+            if os.path.isfile(os.path.join(cand, "app.json")):
+                inner_app_dir = cand
+                break
+
     # 2. Lint
-    lint_cmd = [cxas_bin, "lint", "--app-dir", app_dir]
+    lint_cmd = [cxas_bin, "lint", "--app-dir", inner_app_dir]
     if (
         resolved_env is not None
         and resolved_env.env_file is not None
@@ -255,7 +266,7 @@ def gate1_pull_lint_push(
             cxas_bin,
             "push",
             "--app-dir",
-            app_dir,
+            inner_app_dir,
             "--to",
             app_name,
             "--project-id",
@@ -266,7 +277,7 @@ def gate1_pull_lint_push(
         if child_env_ref:
             push_cmd = [cxas_bin, "push", "--env", child_env_ref]
             if not has_configured_app_dir:
-                push_cmd.extend(["--app-dir", app_dir])
+                push_cmd.extend(["--app-dir", inner_app_dir])
             if allow_protected:
                 push_cmd.append("--allow-protected")
         if not _run(push_cmd, "push"):

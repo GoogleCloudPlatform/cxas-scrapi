@@ -76,6 +76,20 @@ While writing clear and unambiguous instructions is the most critical component 
 
 When we treat prompts as "vibes" or polite requests and let Gemini figure it out, we will get inconsistent results. When we treat them as software, with explicit well defined algorithms, inputs, outputs, and error handling, we achieve higher reliability and consistency.
 
+## Architecture Mode Precedence (Read First)
+
+This guide originated for legacy **`multi-agent`** (`childAgents`) apps. For new CXAS agents with **`<40` tasks**, the default architecture is **`self-steering`** (set in `<project>/gecx-config.json` as `"architecture": "self-steering"`), governed by `.agents/skills/cxas-self-steering-agent/SKILL.md`. When `architecture` is `self-steering`, the right-hand column below **overrides** the legacy rules in this guide:
+
+| Topic | Legacy `multi-agent` (this guide) | Default `self-steering` (`cxas-self-steering-agent`) |
+|---|---|---|
+| Agent topology | Root router + specialist `childAgents` (`transfer_to_agent`) for 2+ capabilities | **1 root agent**, 0 conversational `childAgents` (only guardrail `transferAgent` handlers, hiding `transfer_to_agent`); playbooks + tasks inside one prompt |
+| `config.hide_tool()` | Avoided ("reduces tool awareness") | **Required** via `_handle_dynamic_tool_hiding` in `before_model_callback` |
+| `after_model_callback` | Recommended for farewell injection / trigger recovery | **Forbidden** (`afterModelCallbacks` must be empty); use `set_next_agent_actions` in `before_model_callback` |
+| Tool return coaching / `agent_action` | Return `agent_action` / embed instructions in tool responses | **Forbidden** (no `agent_action`, `message`, `instructions`, `phrase`, `next_step_guidance`); return facts + status codes only |
+| Instruction XML tags | `<persona>`, `<taskflow>`, `<subtask>`, `<step>`, `<trigger>`, `<action>` | Flat `<role>`, `<constraints>`, `<anytime_actions>`, `<playbook_list>`, `<task_list>`, `<status>`, `<pending_handoff>`, `<playbook_rules>`, `<task>` (`<task_rules>`, `<collected>`, `<current_step>`) |
+| Variable syntax & substitution | Single-brace `{var}`, updated via `before_agent_callback` | Bare double-brace `{{var}}` (substituted in place) + double-brace Jinja `{{% if ... %}}` branching (never `{var}` or `before_model` prompt appends) |
+| `None` defaults (`T011`) | Disallowed (`str = ""`, `int = 0`) unless `T011` is off | `Optional[...] = None` allowed; `T011` disabled in `cxaslint.yaml` |
+
 ## Summary of Best Practices
 
 ### Instructions
@@ -83,6 +97,8 @@ When we treat prompts as "vibes" or polite requests and let Gemini figure it out
 - **Unambiguous Instructions:** Be clear and concise; ambiguity is the enemy of execution.
 
 ### Architecture
+
+*(Legacy `multi-agent` guidance — for the `<40`-task `self-steering` default, see Architecture Mode Precedence above.)*
 - **Start Simple:** Begin with a single-agent architecture for prototypes and linear flows to maintain lower latency and speed; then pivot to a multi-agent architecture once you introduce 2+ capabilities
 - **Modular Design:** Build reusable sub-agents (e.g., an "Authentication" agent) and isolate them to specific use cases to minimize lossy handoffs.
 - **Determinism:** Find opportunities to offload logic from instructions to callbacks and tool calls.
@@ -99,13 +115,17 @@ When we treat prompts as "vibes" or polite requests and let Gemini figure it out
 
 ### Error handling
 - **Early Validation:** Verify mandatory inputs and prerequisites before calling external services.
-- **Actionable Recovery:** Return an agent_action key in failures to provide the model with deterministic recovery steps.
+- **Actionable Recovery *(legacy `multi-agent` only)*:** Return an `agent_action` key in failures to provide the model with deterministic recovery steps. *(In `self-steering`, return structured status codes and facts only — no `agent_action` or coaching prose.)*
 
 ### Advanced patterns
+
+*(Legacy `multi-agent` only.)*
 - **Dynamic Prompting:** Update instructions via callbacks to minimize active context
 - **Progressive Disclosure:** Embed instructions in tool responses to trigger rules only when relevant.
 
 ## Instructions Format
+
+*(Legacy `multi-agent` schema — for `self-steering`, use the flat `<role>` / `<playbook_list>` / `<task>` blocks in `cxas-self-steering-agent/SKILL.md`.)*
 While you can write your instructions in natural language, your agent will perform better if you format instructions using an XML structure, which can help the model better follow instructions. Use the following XML tags:
 
 | Tag | Description |
@@ -264,6 +284,8 @@ Examples for Single Agents: A Password Reset Assistant or an Order Status Checke
 - **Collaboration:** Hard for multiple people to make changes to the same agent
 
 ### Multi-Agent
+
+*(Legacy / explicit exception — default for new `<40`-task agents is `self-steering`.)*
 A multi-agent architecture is the preferred architecture for agents that have multiple (2+ capabilities). This is best in the following circumstances:
 - If the role/persona are meaningfully different between use cases
 - If you have multiple disjoint CUJs that do not need to share context
@@ -327,7 +349,7 @@ Variables serve as the foundational architecture for maintaining agent state, pr
 - **Naming Conventions:** Apply consistent patterns, such as underscore prefixes, to distinguish them from core logic variables.
 - **JSON Schemas:** Capture complex state data within structured schemas rather than managing a fragmented list of individual variables.
 - **State Management:** Guidelines for efficient state control
-- **Variable names:** Important to note that variable values are not substituted in prompts, changes to variable values are provided as part of conversation history. It is important to give semantically descriptive names for the model to understand the importance of variables in the context.
+- **Variable names *(legacy `multi-agent` — single-brace `{var}`)*:** Important to note that single-brace variable values are not substituted in prompts; changes are provided as part of conversation history. *(In `self-steering` / Jinja templates, CES substitutes bare double-brace `{{var}}` in place and evaluates `{{% if ... %}}` blocks.)*
 - **When to use State Variables:** Use state variables to collect/update information, perform routing/state transitions, remember checkpoints
 - **Variable Explosion:** Implement JSON schemas to mitigate the complexity and "context rot" caused by an excessive number of state variables.
 - **Feature Encapsulation:** Consolidate variables related to a specific tool or logical feature into a single, unified JSON state variable.
@@ -471,6 +493,8 @@ The agent might pass goldens with phrase matching, but fail on real conversation
 Encoding state-tracked retry counters, multi-step `IF/ELSE` trees, or turn-counting scripts (`"On the FIRST attempt... On the SECOND attempt..."`) in prose confuses the LLM and triggers `cxas lint` `I016` (`prose-state-machine`). Keep prompts declarative (state the goal and which `{@TOOL: ...}` to call) and move retry counters, attempt limits, and escalation branching into Python tools or `before_model_callback` state.
 
 #### Don't fight the LLM
+
+*(Legacy `multi-agent` only — `self-steering` requires `hide_tool()` in `_handle_dynamic_tool_hiding`.)*
 GUIDE, don't PREVENT:
 - `hide_tool()` reduces tool awareness -> worse instruction-following
 - "Do NOT call this tool" confuses the LLM
@@ -529,6 +553,8 @@ Using source control also enables multiple developers to work on the same app an
 - **Merge:** Push the agents back to the main source repository
 
 ## Advanced Techniques
+
+*(Legacy `multi-agent` only — in `self-steering`, use Jinja `{{% if ... %}}` in `instruction.txt` and never embed instructions in tool responses or mutate `system_instruction` in callbacks.)*
 
 ### Dynamic Prompting
 Leverage variables within instructions and update them programmatically through a `before_agent_callback`. Use for multi-step flows to reduce the agent's active context window. Improves instruction following when you have nested conditions.
