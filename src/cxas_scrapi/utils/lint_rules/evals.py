@@ -165,9 +165,19 @@ class InvalidToolCall(Rule):
 
 @rule("evals")
 class UndeclaredSessionParam(Rule):
+    """Deprecated no-op, superseded by V100.
+
+    V100 (``variable-declared``) checks eval session parameters and
+    variables against ``variableDeclarations``: simulation and golden YAML
+    through ``EvalVariableDeclared``, and CES evaluation JSON through
+    ``EvaluationJsonVariableDeclared``. E004 never reported anything; it
+    stays registered so existing ``cxaslint.yaml`` entries and
+    ``--rule E004`` keep working.
+    """
+
     id = "E004"
     name = "eval-session-param"
-    description = "Session parameters should reference known variables"
+    description = "Deprecated no-op; superseded by V100 (eval variables)"
     default_severity = Severity.WARNING
 
     def check(
