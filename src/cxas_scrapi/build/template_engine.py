@@ -61,7 +61,8 @@ _MENTION_RE = re.compile(r"\{@(AGENT|TOOL):\s*([^}]+?)\s*\}")
 DYNAMIC_COND_KINDS = frozenset({"AgentEnabled", "ToolEnabled"})
 IDENTITY_COND_ERROR_TEMPLATE = (
     "Conditional tag kind '{}' is not allowed inside resource identity fields "
-    "(displayName/name); use Channel or Profile conditionals instead."
+    "(displayName/name) or mapping keys; use Channel or Profile "
+    "conditionals instead."
 )
 
 
@@ -235,19 +236,19 @@ class BuildRenderer:
         stack.pop()
 
     def _process_inline_conditionals(
-        self, line: str, line_no: int, outer_active: bool
+        self, line: str, line_no: int, marks: list[tuple[int, str]]
     ) -> str:
         inline_stack: list[_CondFrame] = []
         parts: list[str] = []
-        pos = 0
+        pos = width = 0
         for match in TAG_RE.finditer(line):
             if match.group(2) == MODALITY_KIND:
                 continue
-            inline_active = outer_active and all(
-                item[2] for item in inline_stack
-            )
-            if inline_active:
+            if all(item[2] for item in inline_stack):
                 parts.append(line[pos : match.start()])
+                width += len(parts[-1])
+                if match[2] in DYNAMIC_COND_KINDS:
+                    marks.append((width, match[2]))
             pos = match.end()
             err = (
                 f"Line {line_no}: Unbalanced or overlapping inline "
@@ -260,13 +261,15 @@ class BuildRenderer:
                 f"Line {line_no}: Unbalanced inline conditional tag(s): "
                 f"{unclosed}"
             )
-        if not outer_active:
-            return ""
         parts.append(line[pos:])
         return "".join(parts)
 
     def _eval_line(
-        self, idx: int, line: str, stack: list[_CondFrame]
+        self,
+        idx: int,
+        line: str,
+        stack: list[_CondFrame],
+        marks: list[tuple[int, str]],
     ) -> str | None:
         outer_active = all(item[2] for item in stack)
         if not has_conditional_markers(line):
@@ -284,19 +287,31 @@ class BuildRenderer:
             raise ConditionalSyntaxError(
                 f"Line {idx}: Malformed conditional tag on line: {stripped!r}."
             )
-        rendered = self._process_inline_conditionals(line, idx, outer_active)
+        rendered = self._process_inline_conditionals(line, idx, marks)
         return rendered if outer_active else None
 
-    def eval_conditional_blocks(self, content: str) -> str:
-        """Evaluate build-time conditional blocks in ``content``."""
+    def eval_conditional_blocks(
+        self,
+        content: str,
+        *,
+        dynamic_offsets: list[tuple[int, str]] | None = None,
+    ) -> str:
+        """Evaluate blocks, optionally tracking inline resource tags."""
         if not has_conditional_markers(content):
             return content
         out_lines: list[str] = []
         stack: list[_CondFrame] = []
+        offset = 0
         for idx, line in enumerate(content.split("\n"), start=1):
-            rendered = self._eval_line(idx, line, stack)
+            marks: list[tuple[int, str]] = []
+            rendered = self._eval_line(idx, line, stack, marks)
             if rendered is not None:
                 out_lines.append(rendered)
+                if dynamic_offsets is not None:
+                    dynamic_offsets.extend(
+                        (offset + col, kind) for col, kind in marks
+                    )
+                    offset += len(rendered) + 1
         if stack:
             unclosed = [f"{{@start{k}_{a}}}" for k, a, _ in stack]
             raise ConditionalSyntaxError(
@@ -308,10 +323,22 @@ class BuildRenderer:
         """Evaluate conditional blocks, then substitute ``@@...@@`` tokens."""
         return self.substitute_tokens(self.eval_conditional_blocks(text))
 
+    def _render_key(self, key: Any) -> Any:
+        if not isinstance(key, str):
+            return key
+        if not has_conditional_markers(key):
+            return self.render_string(key)
+        # AgentEnabled/ToolEnabled are never allowed inside mapping keys.
+        key_renderer = replace(self, allow_resource_conditionals=False)
+        try:
+            return key_renderer.render_string(key)
+        except ConditionalSyntaxError as exc:
+            raise ConditionalSyntaxError(f"Mapping key {key!r}: {exc}") from exc
+
     def _render_mapping(self, mapping: dict[Any, Any]) -> dict[Any, Any]:
         rendered: dict[Any, Any] = {}
         for k, v in mapping.items():
-            rk = self.render_string(k) if isinstance(k, str) else k
+            rk = self._render_key(k)
             if rk in rendered:
                 raise BuildError(
                     f"Duplicate key '{rk}' after placeholder substitution."

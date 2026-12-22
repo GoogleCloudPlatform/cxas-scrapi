@@ -105,11 +105,18 @@ def _snap_tree(root: Path) -> dict[str, bytes]:
     }
 
 
-def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
+@pytest.fixture
+def voice_report(tmp_path: Path) -> Any:
     ws, out1 = _ws(tmp_path), tmp_path / "out1"
     r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     assert len(r1) == 3
-    p1v = out1 / "profile_1/voice_telephony"
+    assert r1[1].out_dir == out1 / "profile_1/voice_telephony"
+    return r1[1]
+
+
+def test_channel_settings(tmp_path: Path, voice_report: Any) -> None:
+    out1 = tmp_path / "out1"
+    p1v = voice_report.out_dir
     assert (p1v / "tools/active_tool").exists()
     aj = _rj(p1v / "app.json")
     assert aj["rootAgent"] == "custom_entry"
@@ -129,6 +136,10 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
         "nested": {"keep": 1, "replace": 2},
     }
     assert _rj(p1v / "environment.json") == env_e
+
+
+def test_rendered_voice_content(voice_report: Any) -> None:
+    p1v = voice_report.out_dir
     gr = _rj(p1v / "guardrails/profile_guardrail/profile_guardrail.json")
     assert (
         gr["llmPolicy"]["prompt"]
@@ -140,17 +151,26 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     assert "URL: https://api.example.com/profile-1/prod/auth" in gi
     assert "Support: https://support.profile1.example.com" in gi
     assert "Routing: https://core.profile1.example.com" in gi
+
+
+def test_voice_deployment(voice_report: Any) -> None:
+    rv = voice_report
+    p1v = rv.out_dir
     dep = _ry(p1v / "deployments/voice-telephony.yaml")
     assert dep["profileId"] == "profile_1"
     assert dep["channelProfile"]["channelType"] == "GOOGLE_TELEPHONY_PLATFORM"
     assert dep["entryAgent"] == "custom_entry"
-    rv = r1[1]
     assert rv.channel == "VOICE_TELEPHONY"
     assert rv.zip_path is not None
     assert rv.zip_path.is_file()
     names = _zip_names(rv.zip_path)
     assert "agent/app.json" in names
     assert "agent/deployments/voice-telephony.yaml" not in names
+
+
+def test_voice_manifest_and_brand_variables(voice_report: Any) -> None:
+    rv = voice_report
+    p1v = rv.out_dir
     assert rv.manifest_path == p1v / BUILD_MANIFEST_FILENAME
     assert rv.manifest_path.is_file()
     bm = BuildManifest.load_json(rv.manifest_path)
@@ -414,9 +434,7 @@ def test_symlinks_and_output_dir_safety_guards(
     ]
 
 
-def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
-    tmp_path: Path,
-) -> None:
+def test_app_yml_voice_package(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     (ws.core / "app.json").unlink()
     yml = 'displayName: "@@profile.display_name@@"\nrootAgent: default_agent\n'
@@ -428,7 +446,9 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     assert staged["rootAgent"] == "custom_entry"
     assert staged["languageSettings"]["supportedLanguageCodes"] == ["en", "es"]
 
-    (ws.core / "app.yml").unlink()
+
+def test_text_only_yaml12_country_no(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     ws.w("app.json", '{"displayName":"Sample App","rootAgent":"default_agent"}')
     no_files = {
         "profiles/profile_no/identity.yaml": "profile_id: profile_no\ndisplay_name: Nordic\nprofile_variables:\n  lexicon:\n    account: Konto\n  urls:\n    support: https://support.nordic.example.com\nsettings:\n  languages: [en, no]\n",
@@ -446,6 +466,9 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     assert dep_no["supportedLanguages"] == ["en", "no"]
     assert "[NO-no] disclosure: Norsk informasjon." in _rt(out_no / _GI)
 
+
+def test_unicode_app_and_binary_asset(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     ws.w(_PY, "def active_tool() -> str:\n    return 'ok'\n")
     tricky = 'Acme "Prime" \\ Bank äöüß€\nLine 2'
     id_uni = {
@@ -1136,17 +1159,21 @@ def test_invalid_json_duplicate_keys_and_non_object_env_fail_fast(
     _fail(ws, match, "out_bad_json")
 
 
-def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ws, out_root, m = (
-        _ws(tmp_path),
-        tmp_path / "dist_stale",
-        ".cxas-build-output",
-    )
+@pytest.fixture
+def stale_ws(tmp_path: Path) -> _WS:
+    ws = _ws(tmp_path)
+    out_root = tmp_path / "dist_stale"
     build_all(ws.core, ws.manifests, out_root, "prod")
+    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
+    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    return ws
+
+
+def test_build_all_preserves_unrelated_files(
+    tmp_path: Path, stale_ws: _WS
+) -> None:
+    out_root = tmp_path / "dist_stale"
+    m = output_fs_mod.BUILD_MARKER_FILE
     user_root = _write(out_root / "user_notes/keep.txt", "keep")
     user_prof = _write(out_root / "profile_1/hand_notes/keep.txt", "keep")
     custom_var = _write(out_root / f"profile_1/custom_variant/{m}", "cxas\n")
@@ -1155,8 +1182,17 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     _write(outside / m, "cxas\n")
     _write(outside / "keep.txt", "keep")
     (sym_ch := out_root / "profile_1/sym_channel").symlink_to(outside)
-    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
-    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    build_all(stale_ws.core, stale_ws.manifests, out_root, "prod")
+    assert all(p.is_file() for p in (custom_var, bk))
+    assert sym_ch.is_symlink()
+    assert all(
+        _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
+    )
+
+
+def test_failed_then_successful_rebuild(tmp_path: Path, stale_ws: _WS) -> None:
+    ws = stale_ws
+    out_root = tmp_path / "dist_stale"
     orig_gi = _rt(ws.core / _GI)
     ws.w(_GI, "@@profile.missing@@\n")
     with pytest.raises(BuildError, match="Unresolved"):
@@ -1171,12 +1207,19 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     assert not (out_root / "profile_1/voice_telephony").exists()
     assert not (out_root / "profile_2").exists()
     assert (out_root / "profile_1/digital_app").is_dir()
-    assert all(p.is_file() for p in (custom_var, bk))
-    assert sym_ch.is_symlink()
-    assert all(
-        _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
+
+
+def test_locked_channel_warning(
+    tmp_path: Path,
+    stale_ws: _WS,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws = stale_ws
+    out_root = tmp_path / "dist_stale"
+    _write(
+        out_root / "profile_1/web" / output_fs_mod.BUILD_MARKER_FILE, "cxas\n"
     )
-    _write(out_root / f"profile_1/web/{m}", "cxas\n")
     real_rm = output_fs_mod.shutil.rmtree
 
     def _fail_web(p: Path, *a: Any, **k: Any) -> None:
@@ -1595,25 +1638,36 @@ def _assert_deduped_member(rep: Any, shared_zip: Path) -> str | None:
     return bm.member.deployment_id
 
 
-def test_distributions_sha_dedupe_and_channel_neutral_app_json(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture
+def deduped_reports(tmp_path: Path) -> list[Any]:
     ws = _setup_deduped_distribution_ws(tmp_path)
     out_dist = tmp_path / "dist_out"
     out_dist.mkdir()
-    user_zip = _write(out_dist / "user_backup.zip", b"keep-me")
-    user_art = _write(out_dist / "notes.artifact.json", '{"keep": true}\n')
-    reps = build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    _write(out_dist / "user_backup.zip", b"keep-me")
+    _write(out_dist / "notes.artifact.json", '{"keep": true}\n')
+    return build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+
+
+def test_distribution_files(tmp_path: Path, deduped_reports: list[Any]) -> None:
+    out_dist = tmp_path / "dist_out"
+    reps = deduped_reports
     assert len(reps) == 2
     assert reps[0].deduped
     assert reps[1].deduped
-    assert user_zip.read_bytes() == b"keep-me"
-    assert user_art.is_file()
+    assert (out_dist / "user_backup.zip").read_bytes() == b"keep-me"
+    assert (out_dist / "notes.artifact.json").is_file()
     shared_zip = out_dist / "profile_1.zip"
     assert shared_zip.is_file()
     assert (out_dist / "profile_1.artifact.json").is_file()
     assert not (out_dist / "profile_1-digital-app.zip").exists()
     assert not (out_dist / "profile_1-voice-telephony.zip").exists()
+
+
+def test_distribution_manifests(
+    tmp_path: Path, deduped_reports: list[Any]
+) -> None:
+    shared_zip = tmp_path / "dist_out/profile_1.zip"
+    reps = deduped_reports
     with zipfile.ZipFile(shared_zip) as zf:
         zip_bm = BuildManifest.from_dict(
             json.loads(zf.read(f"agent/{BUILD_MANIFEST_FILENAME}"))
@@ -1628,14 +1682,12 @@ def test_distributions_sha_dedupe_and_channel_neutral_app_json(
     assert dep_ids == {"dep-dig", "dep-voice"}
 
 
-def test_distributions_split_rebuild_prunes_stale_zips(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture
+def split_reports(tmp_path: Path) -> list[Any]:
     ws = _setup_deduped_distribution_ws(tmp_path)
     out_dist = tmp_path / "dist_out"
     build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
     shared_zip = out_dist / "profile_1.zip"
-    shared_art = out_dist / "profile_1.artifact.json"
     assert shared_zip.is_file()
     ws.env_prod(
         namespace="acme-prod",
@@ -1663,19 +1715,28 @@ def test_distributions_split_rebuild_prunes_stale_zips(
             }
         },
     )
-    reps_split = build_all(
-        ws.core, ws.manifests, out_dist, "prod", package_zip=True
-    )
+    return build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+
+
+def test_rebuilt_distributions_split(split_reports: list[Any]) -> None:
+    reps_split = split_reports
     assert len(reps_split) == 2
     assert not reps_split[0].deduped
     assert not reps_split[1].deduped
+    assert reps_split[0].zip_sha256 != reps_split[1].zip_sha256
+
+
+@pytest.mark.usefixtures("split_reports")
+def test_split_rebuild_replaces_shared_artifacts(tmp_path: Path) -> None:
+    out_dist = tmp_path / "dist_out"
+    shared_zip = out_dist / "profile_1.zip"
+    shared_art = out_dist / "profile_1.artifact.json"
     assert not shared_zip.exists()
     assert not shared_art.exists()
     assert (out_dist / "profile_1-digital-app.zip").is_file()
     assert (out_dist / "profile_1-digital-app.artifact.json").is_file()
     assert (out_dist / "profile_1-voice-telephony.zip").is_file()
     assert (out_dist / "profile_1-voice-telephony.artifact.json").is_file()
-    assert reps_split[0].zip_sha256 != reps_split[1].zip_sha256
 
 
 def test_distributions_disallowed_modality_fails_closed(
