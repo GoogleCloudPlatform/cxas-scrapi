@@ -338,41 +338,90 @@ class HardcodedPhraseList(Rule):
         ]
 
 
+def _check_bare_or_silent_except(
+    rule_obj: Rule,
+    file_path: Path,
+    content: str,
+    context: LintContext,
+) -> list[LintResult]:
+    """Flag bare except: and typed except handlers with only pass/continue."""
+    if file_path.suffix != ".py":
+        return []
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(content)
+    except SyntaxError:
+        return []
+
+    rel = str(file_path.relative_to(context.project_root))
+    handlers = sorted(
+        (n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)),
+        key=lambda n: (n.lineno, n.col_offset),
+    )
+    results: list[LintResult] = []
+    for handler in handlers:
+        if handler.type is None:
+            results.append(
+                rule_obj.make_result(
+                    file=rel,
+                    line=handler.lineno,
+                    message=(
+                        "Bare 'except:' catches BaseException (including "
+                        "SystemExit and KeyboardInterrupt). Platform tool "
+                        "errors bypass try/except."
+                    ),
+                    fix=(
+                        "Catch a specific exception (e.g. ValueError) or "
+                        "'except Exception as e:' and handle, log, or return "
+                        "an error dict."
+                    ),
+                )
+            )
+        elif all(
+            isinstance(stmt, (ast.Pass, ast.Continue)) for stmt in handler.body
+        ):
+            results.append(
+                rule_obj.make_result(
+                    file=rel,
+                    line=handler.lineno,
+                    message=(
+                        "Silent 'except' handler only runs pass/continue and "
+                        "swallows errors."
+                    ),
+                    fix=(
+                        "Handle, log, reraise, or return a structured error "
+                        "dict (e.g. {'success': False, 'error_code': '...'})."
+                    ),
+                )
+            )
+    return results
+
+
 @rule("callbacks")
 class BareExcept(Rule):
     id = "C006"
-    name = "callback-bare-except"
-    description = "Bare except without logging swallows errors silently"
+    name = "bare-or-silent-except"
+    description = "Bare except or silent pass/continue swallows errors"
     default_severity = Severity.WARNING
 
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
-        rel = str(file_path.relative_to(context.project_root))
-        results = []
-        lines = content.split("\n")
-        for i, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if stripped == "except:" or re.match(r"except\s*:", stripped):
-                results.append(
-                    self.make_result(
-                        file=rel,
-                        line=i,
-                        message=(
-                            "Bare 'except:' — catches"
-                            " all errors silently."
-                            " Platform tool errors"
-                            " bypass try/except."
-                        ),
-                        fix=(
-                            "Use 'except Exception"
-                            " as e:' with logging,"
-                            " or catch specific"
-                            " exceptions"
-                        ),
-                    )
-                )
-        return results
+        return _check_bare_or_silent_except(self, file_path, content, context)
+
+
+@rule("tools")
+class ToolBareExcept(Rule):
+    id = "C006"
+    name = "bare-or-silent-except"
+    description = "Bare except or silent pass/continue swallows errors"
+    default_severity = Severity.WARNING
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        return _check_bare_or_silent_except(self, file_path, content, context)
 
 
 _PYTHON_COLLECTION_METHODS: frozenset[str] = frozenset(

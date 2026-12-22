@@ -261,7 +261,7 @@ The callback linter rules (C001-C010) catch many issues before you even write te
 
 - **C001**: Wrong function name for the callback type
 - **C002**: Wrong number of arguments
-- **C006**: Bare `except:` without logging
+- **C006**: Bare `except:` or typed `except` with only `pass`/`continue`
 - **C008**: Missing typing imports that cause `NameError` at runtime
 - **C010**: Invalid Python syntax
 

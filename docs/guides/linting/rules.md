@@ -169,7 +169,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | C003 | `callback-camelcase` | Error | CES requires snake_case function names, not camelCase |
     | C004 | `callback-return-type` | Warning | Model callbacks should return `LlmResponse`, not `dict` |
     | C005 | `callback-hardcoded-phrases` | Warning | Hardcoded phrase lists for intent detection |
-    | C006 | `callback-bare-except` | Warning | Bare `except:` without logging swallows errors silently |
+    | C006 | `bare-or-silent-except` | Warning | Bare `except:` or typed `except` with only `pass`/`continue` swallows errors (callbacks and tools) |
     | C007 | `callback-tool-naming` | Info | Verify `tools.*` call uses correct naming convention |
     | C010 | `callback-python-syntax` | Error | Callback Python file must have valid syntax |
     | C011 | `state-none-assignment` | Warning | Session state keys should not be assigned `None` (callbacks and tools) |
@@ -237,11 +237,11 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     ---
 
-    **C006 — callback-bare-except**
+    **C006 — bare-or-silent-except**
 
-    A bare `except:` catches everything — including platform-internal exceptions that should propagate. Always catch specific exceptions or use `except Exception as e:` with logging.
+    Checks both callbacks and Python tools using AST. Flags every bare `except:` (which catches `BaseException`, including `SystemExit` and `KeyboardInterrupt`) and any typed `except` block whose body only executes `pass` or `continue` (even with comments).
 
-    *Fix:* Replace `except:` with `except Exception as e: logging.error(...)`.
+    *Fix:* Catch a specific exception or `except Exception as e:`, and handle, log, reraise, or return a structured error dict (e.g. `{"success": False, "error_code": "..."}`).
 
     ---
 
