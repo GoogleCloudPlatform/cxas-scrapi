@@ -69,7 +69,7 @@ def _private_imports_in_file(py_path: Path, rel: str) -> list[str]:
 
 def test_no_new_cross_module_private_imports_in_src() -> None:
     assert cxas_scrapi.__file__ is not None
-    src_root = Path(cxas_scrapi.__file__).resolve().parent
+    src_root = Path(cxas_scrapi.__file__).parent
     violations = [
         v
         for py_path in sorted(src_root.rglob("*.py"))

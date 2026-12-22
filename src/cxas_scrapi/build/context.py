@@ -30,11 +30,11 @@ if TYPE_CHECKING:
     )
     from cxas_scrapi.build.resource_identity import IdentitySnapshot
     from cxas_scrapi.build.template_engine import BuildRenderer
-    from cxas_scrapi.utils.envs import (
+    from cxas_scrapi.utils.env_distributions import (
         DistributionConfig,
         DistributionDeploymentConfig,
-        ResolvedEnv,
     )
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 ConfigMap: TypeAlias = dict[str, Any]
 ENV_JSON_FILENAME = "environment.json"

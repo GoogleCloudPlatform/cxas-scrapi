@@ -1951,8 +1951,21 @@ def test_models_default_on_json_and_yaml(tmp_path: Path, ch: str) -> None:
     ws.w(ya, "displayName: ya\n# comment\n")
     ws.w("agents/py/py.yaml", "displayName: py\n")
     ws.w(yg, "llmPolicy:\n  prompt: Static\n")
-    ws.w(yds, "displayName: ds_y\ndataStoreTool:\n  name: ds1\n")
-    ws.w(jds, '{"displayName":"ds_j","dataStoreTool":{"name":"ds2"}}')
+    ws.w(
+        yds,
+        "displayName: ds_y\ndataStoreTool:\n  name: ds1\n"
+        "  modalityConfigs:\n    - rewriterConfig: {}\n",
+    )
+    ws.w(
+        jds,
+        {
+            "displayName": "ds_j",
+            "dataStoreTool": {
+                "name": "ds2",
+                "modalityConfigs": [{"rewriterConfig": {}}],
+            },
+        },
+    )
     ws.w(ypl, y_p)
     _disable(ws, "disabled_agents", "py")
     ea = {"model": "gemini-2.5-flash", "temperature": 0.2}
@@ -1964,8 +1977,13 @@ def test_models_default_on_json_and_yaml(tmp_path: Path, ch: str) -> None:
     assert _ry(out / ya)["modelSettings"] == ea
     assert _rj(out / jg)["llmPolicy"]["modelSettings"] == eg
     assert _ry(out / yg)["llmPolicy"]["modelSettings"] == eg
-    assert _rj(out / jds)["dataStoreTool"]["modelSettings"] == eds
-    assert _ry(out / yds)["dataStoreTool"]["modelSettings"] == eds
+    for manifest in (_rj(out / jds), _ry(out / yds)):
+        store = manifest["dataStoreTool"]
+        assert "modelSettings" not in store
+        assert (
+            store["modalityConfigs"][0]["rewriterConfig"]["modelSettings"]
+            == eds
+        )
     assert (out / ypl).read_text("utf-8") == y_p
     assert (out / "agents/py").exists() is (ch == _DIGITAL)
     assert (out / "agents/pruned_agent_dir").exists() is (ch == _DIGITAL)

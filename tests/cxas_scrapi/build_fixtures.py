@@ -89,21 +89,18 @@ class BuildWorkspace:
                 f"overrides:\n  app.json:\n{indented}\n",
             )
         merged_env_vars: dict[str, Any] = dict(
-            {"api": API_TEMPLATE} if templates is None else templates
+            templates if templates is not None else {"api": API_TEMPLATE}
         )
         if env_vars is not None:
             merged_env_vars.update(env_vars)
-        data: dict[str, Any] = {}
-        if namespace is not None:
-            data["namespace"] = namespace
-        if merged_env_vars:
-            data["env_vars"] = merged_env_vars
-        if models is not None:
-            data["models"] = models
-        if app is not None:
-            data["overrides"] = {"app.json": app}
-        if distributions is not None:
-            data["distributions"] = distributions
+        optional_fields: dict[str, Any] = {
+            "namespace": namespace,
+            "env_vars": merged_env_vars or None,
+            "models": models,
+            "overrides": {"app.json": app} if app is not None else None,
+            "distributions": distributions,
+        }
+        data = {k: v for k, v in optional_fields.items() if v is not None}
         return write_file(cfg_path, data)
 
     def build(

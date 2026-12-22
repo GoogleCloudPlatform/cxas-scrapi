@@ -143,8 +143,11 @@ class BuildRenderer:
         *,
         allow_resource_conditionals: bool = True,
         app_resource_name: str | None = None,
+        literal_env_vars: Mapping[str, Any] | None = None,
     ) -> BuildRenderer:
-        reps, tpls = build_token_replacements(p, pol, env_vars, channel, env)
+        reps, tpls = build_token_replacements(
+            p, pol, env_vars, channel, env, literal_env_vars=literal_env_vars
+        )
         return cls(
             profile_id=p.profile_id,
             channel=channel,

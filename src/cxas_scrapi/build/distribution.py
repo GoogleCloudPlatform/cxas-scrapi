@@ -23,11 +23,12 @@ from typing import TYPE_CHECKING
 
 from cxas_scrapi.build.manifest_writer import write_build_manifest
 from cxas_scrapi.build.manifests import (
+    BuildChannel,
     Manifests,
     load_manifests,
     load_manifests_for_env,
 )
-from cxas_scrapi.build.staging import validate_output_target
+from cxas_scrapi.build.output_fs import validate_output_target
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import ARTIFACT_DESCRIPTOR_SUFFIX
 from cxas_scrapi.core.packaging import package_app_archive
@@ -37,11 +38,11 @@ if TYPE_CHECKING:
 
     from cxas_scrapi.build.builder import BuildReport
     from cxas_scrapi.build.context import StagingContext
-    from cxas_scrapi.utils.envs import (
+    from cxas_scrapi.utils.env_distributions import (
         DistributionConfig,
         DistributionDeploymentConfig,
-        ResolvedEnv,
     )
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 __all__ = [
     "BuildTarget",
@@ -85,6 +86,25 @@ def channel_slug(name: str) -> str:
     return name.lower().replace("_", "-")
 
 
+_BUILD_CHANNEL_SLUGS: frozenset[str] = frozenset(
+    channel_slug(ch.value) for ch in BuildChannel
+)
+
+
+def _sorted_deployment_keys(brand: str, dist: DistributionConfig) -> list[str]:
+    """Return sorted deployment keys, failing on output-slug collisions."""
+    by_slug: dict[str, str] = {}
+    for dep_key in sorted(dist.deployments):
+        slug = channel_slug(dep_key)
+        if slug in by_slug:
+            raise BuildError(
+                f"distributions.{brand}.deployments keys '{by_slug[slug]}' "
+                f"and '{dep_key}' map to the same output slug '{slug}'."
+            )
+        by_slug[slug] = dep_key
+    return sorted(dist.deployments)
+
+
 def compute_sha256(path: Path) -> str:
     """Return hex SHA-256 digest of ``path``."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -119,7 +139,8 @@ def plan_build_targets(
             p_out = validate_output_target(
                 out_root / brand, "profile output directory"
             )
-            for dep_key, dep in sorted(dist.deployments.items()):
+            for dep_key in _sorted_deployment_keys(brand, dist):
+                dep = dist.deployments[dep_key]
                 dep_slug = channel_slug(dep_key)
                 c_out = validate_output_target(
                     p_out / dep_slug, "output directory", require_marker=True
@@ -205,34 +226,35 @@ def _record_expected(dest_zip: Path, expected: set[Path]) -> None:
     expected.add(dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).resolve())
 
 
-def _is_owned_distribution_file(name: str, brands: set[str]) -> bool:
-    for brand in brands:
+def _is_owned_distribution_file(
+    name: str, owned_slugs: dict[str, set[str]]
+) -> bool:
+    for brand, slugs in owned_slugs.items():
+        stems = {brand, *(f"{brand}-{slug}" for slug in slugs)}
         for suffix in (".zip", ARTIFACT_DESCRIPTOR_SUFFIX):
-            if name == f"{brand}{suffix}" or (
-                name.startswith(f"{brand}-") and name.endswith(suffix)
-            ):
+            if name.endswith(suffix) and name.removesuffix(suffix) in stems:
                 return True
     return False
 
 
 def _prune_stale_distribution_zips(
-    out_root: Path, brands: set[str], expected: set[Path]
+    out_root: Path, owned_slugs: dict[str, set[str]], expected: set[Path]
 ) -> None:
     for entry in sorted(out_root.iterdir()):
-        if not entry.is_file() or entry.is_symlink():
+        if entry.is_symlink() or not entry.is_file():
             continue
-        if (
-            _is_owned_distribution_file(entry.name, brands)
-            and entry.resolve() not in expected
-        ):
-            try:
-                entry.unlink()
-            except OSError as exc:
-                logger.warning(
-                    "Could not remove stale distribution file '%s': %s",
-                    entry,
-                    exc,
-                )
+        if not _is_owned_distribution_file(entry.name, owned_slugs):
+            continue
+        if entry.resolve() in expected:
+            continue
+        try:
+            entry.unlink()
+        except OSError as exc:
+            logger.warning(
+                "Could not remove stale distribution file '%s': %s",
+                entry,
+                exc,
+            )
 
 
 def _publish_deduped_brand(
@@ -313,4 +335,10 @@ def publish_distribution_zips(
             _publish_deduped_brand(brand, items, out_root, expected)
         else:
             _publish_split_brand(brand, items, out_root, expected)
-    _prune_stale_distribution_zips(out_root, set(grouped), expected)
+    # Only build-reserved names are pruned: ``<brand>.zip`` and
+    # ``<brand>-<slug>.zip`` for current deployment or BuildChannel slugs.
+    owned_slugs = {
+        brand: _BUILD_CHANNEL_SLUGS | {item.dep_slug for item in items}
+        for brand, items in grouped.items()
+    }
+    _prune_stale_distribution_zips(out_root, owned_slugs, expected)

@@ -54,11 +54,7 @@ from cxas_scrapi.build.manifests import (
     load_manifests,
     load_manifests_for_env,
 )
-from cxas_scrapi.build.resource_pruning import (
-    prune_resource_dir,
-    validate_entry_agent,
-)
-from cxas_scrapi.build.staging import (
+from cxas_scrapi.build.output_fs import (
     BUILD_MARKER_FILE,
     collect_manifest_referenced_files,
     is_in_archive_roots,
@@ -73,6 +69,10 @@ from cxas_scrapi.build.staging import (
     validate_build_paths,
     validate_output_target,
 )
+from cxas_scrapi.build.resource_pruning import (
+    prune_resource_dir,
+    validate_entry_agent,
+)
 from cxas_scrapi.build.template_engine import (
     AGENTS_DIR,
     TOOLS_DIR,
@@ -84,9 +84,11 @@ from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import EnvError, load_env
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from cxas_scrapi.build.manifests import ChannelCapabilities, ChannelPolicy
     from cxas_scrapi.build.resource_identity import IdentitySnapshot
-    from cxas_scrapi.utils.envs import DistributionConfig, ResolvedEnv
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 __all__ = [
     "BuildError",
@@ -142,23 +144,22 @@ def _load_build_env(environment: str, *, start_dir: Path) -> ResolvedEnv:
     return resolved
 
 
-def _merge_env_json_layers(
-    resolved_env: ResolvedEnv, dist: DistributionConfig | None
-) -> dict[str, Any]:
+def _read_env_file_layer(resolved_env: ResolvedEnv) -> dict[str, Any]:
+    env_file = resolved_env.env_file
+    if env_file is None or not env_file.is_file():
+        return {}
+    file_data = read_json_strict(env_file)
+    if not isinstance(file_data, dict):
+        raise BuildError(f"{env_file}: expected a JSON object at top level.")
+    return file_data
+
+
+def _merge_env_layers(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Deep-merge env layers in order (later layers win)."""
     merged: dict[str, Any] = {}
-    if resolved_env.env_file is not None and resolved_env.env_file.is_file():
-        file_data = read_json_strict(resolved_env.env_file)
-        if not isinstance(file_data, dict):
-            raise BuildError(
-                f"{resolved_env.env_file}: expected a JSON object at top level."
-            )
-        merged = merge_app_config(merged, file_data, delete_none=False)
-    if resolved_env.env_vars:
-        merged = merge_app_config(
-            merged, resolved_env.env_vars, delete_none=False
-        )
-    if dist is not None and dist.env_vars:
-        merged = merge_app_config(merged, dist.env_vars, delete_none=False)
+    for layer in layers:
+        if layer:
+            merged = merge_app_config(merged, layer, delete_none=False)
     return merged
 
 
@@ -180,11 +181,20 @@ def _prepare_staging_context(
         ignore=stage_ignore(core_dir, manifests.root),
     )
     make_tree_writable(staging_dir)
-    env_vars = _merge_env_json_layers(resolved_env, target.distribution)
+    file_vars = _read_env_file_layer(resolved_env)
+    dist_vars = target.distribution.env_vars if target.distribution else None
+    config_vars = _merge_env_layers(resolved_env.env_vars, dist_vars)
+    env_vars = _merge_env_layers(file_vars, resolved_env.env_vars, dist_vars)
     if env_vars and not (staging_dir / ENV_JSON_FILENAME).exists():
         (staging_dir / ENV_JSON_FILENAME).write_text("{}\n", "utf-8")
     prelim = BuildRenderer.from_context(
-        p, pol, env_vars, ch, env, allow_resource_conditionals=False
+        p,
+        pol,
+        config_vars,
+        ch,
+        env,
+        literal_env_vars=file_vars,
+        allow_resource_conditionals=False,
     )
     app_name = extract_app_resource_name(staging_dir, prelim)
     if app_name is not None:
@@ -352,6 +362,18 @@ def _commit_staged_targets(
         publish_distribution_zips(staged_items, dedupe_root)
 
 
+def _cleanup_failed_build(
+    swapped: list[tuple[Path, Path | None]],
+    staging_dirs: list[Path],
+    created: list[Path],
+) -> None:
+    rollback_swapped_targets(swapped)
+    for staging_dir in staging_dirs:
+        make_tree_writable(staging_dir)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    remove_empty_dirs(created)
+
+
 def _build_targets(
     core_dir: Path,
     manifests: Manifests,
@@ -392,11 +414,7 @@ def _build_targets(
             )
         _commit_staged_targets(staged_items, swapped, dedupe_root)
     except BaseException:
-        rollback_swapped_targets(swapped)
-        for staging_dir in staging_dirs:
-            make_tree_writable(staging_dir)
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        remove_empty_dirs(created)
+        _cleanup_failed_build(swapped, staging_dirs, created)
         raise
     for _out_dir, backup in swapped:
         if backup is not None:
