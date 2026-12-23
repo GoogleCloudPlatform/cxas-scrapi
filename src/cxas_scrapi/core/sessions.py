@@ -21,7 +21,9 @@ import mimetypes
 import os
 import queue
 import re
+import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -1149,7 +1151,8 @@ class BidiSessionHandler:
                 indent=None,
             )
             logging.debug("Sending config: %s", config_json)
-            self.ws_app.send(config_json)
+            with self._ws_send_lock:
+                self.ws_app.send(config_json)
             with self.lock:
                 self.config_sent = True
 
@@ -1169,18 +1172,17 @@ class BidiSessionHandler:
                     idx += 1
             else:
                 logging.debug("No inputs or input_queue provided.")
-                self.ws_app.close()
+                self._shutdown_socket()
                 return
 
             if not self._is_session_aborted():
                 logging.debug("All inputs sent and turns completed.")
                 time.sleep(1)  # arbitrary short wait before disconnecting
-                self.ws_app.close()
+                self._shutdown_socket()
 
         except Exception as e:
             logging.debug("Error during send_inputs: %s", e)
-            if self.ws_app:
-                self.ws_app.close()
+            self._shutdown_socket(graceful=False)
 
     def _send_single_input(self, input_item: dict[str, Any], idx: int) -> None:
         if "barge_in_next" in input_item:
@@ -1880,6 +1882,41 @@ class BidiSessionHandler:
                     }
                 )
 
+    def _shutdown_socket(self, *, graceful: bool = True) -> None:
+        """Ends ``run_forever()`` promptly when called from another thread.
+
+        ``WebSocketApp.close()`` waits up to 3s for a Close echo and then
+        closes the file descriptor without waking ``run_forever()``'s
+        selector loop, and blocks if another thread holds the send path on
+        a stalled socket. Shutting the socket down wakes ``run_forever()``
+        immediately so its own ``teardown()`` closes the file descriptor.
+        """
+        ws_app = self.ws_app
+        if ws_app is None:
+            return
+        ws = getattr(ws_app, "sock", None)
+        raw = getattr(ws, "sock", None)
+        if not isinstance(raw, socket.socket):
+            with contextlib.suppress(Exception):
+                ws_app.close()
+            return
+        ws_app.keep_running = False
+        # A sender blocked in send() owns the lock; never wait indefinitely.
+        if graceful and self._ws_send_lock.acquire(timeout=1.0):
+            try:
+                with contextlib.suppress(Exception):
+                    raw.settimeout(1.0)
+                    ws.send(
+                        struct.pack("!H", 1000),
+                        websocket.ABNF.OPCODE_CLOSE,
+                    )
+            finally:
+                self._ws_send_lock.release()
+        with contextlib.suppress(OSError):
+            # Call socket.socket.shutdown directly on SSLSocket because
+            # SSLSocket.shutdown() clears _sslobj under the receiver thread.
+            socket.socket.shutdown(raw, socket.SHUT_RDWR)
+
     def _on_close(
         self,
         ws: typing.Any,
@@ -1968,8 +2005,7 @@ class BidiSessionHandler:
                 )
             self._ws_closed = True
             self.agent_turn_manager.mark_turn_completed()
-            with contextlib.suppress(Exception):
-                self.ws_app.close()
+            self._shutdown_socket(graceful=False)
             wst.join(timeout=5)
 
         # Check for abnormal WebSocket closures
@@ -2275,10 +2311,7 @@ class BidiInteractiveSession:
         self.handler._ws_closed = True
         self.handler.agent_turn_manager.mark_turn_completed()
         self.input_queue.put(None)  # Sentinel to close sending loop
-        ws_app = self.handler.ws_app
-        if ws_app is not None:
-            with contextlib.suppress(Exception):
-                ws_app.close()
+        self.handler._shutdown_socket()
         if self.wst is not None:
             self.wst.join(timeout=5)
 
