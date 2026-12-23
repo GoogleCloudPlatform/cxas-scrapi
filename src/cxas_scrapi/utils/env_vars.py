@@ -17,12 +17,21 @@
 import json
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
-ENV_VAR_PLACEHOLDER = "$env_var"
+from cxas_scrapi.utils.yaml_utils import (
+    ENV_VAR_PLACEHOLDER,
+    TOOL_NAME_CONTAINERS,
+    YAML_EXTENSIONS,
+    is_escaping_path_ref,
+    iter_category_manifests,
+    parse_openapi_schema_file_ref,
+    resolve_confined_path,
+)
+
 CONNECTION_NAME_RE = re.compile(
     r"^projects/[^/\s]+/locations/[^/\s]+/connections/[^/\s]+$"
 )
@@ -242,16 +251,24 @@ def _find_app_config_file(app_dir: Path) -> Path | None:
 
 def _load_config_file(path: Path) -> Any:
     text = path.read_text(encoding="utf-8")
-    if path.suffix in (".yaml", ".yml"):
+    if path.suffix.lower() in YAML_EXTENSIONS:
         return yaml.safe_load(text)
     return json.loads(text)
 
 
 def _write_config_file(path: Path, data: dict[str, Any]) -> None:
-    if path.suffix in (".yaml", ".yml"):
-        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    if path.suffix.lower() in YAML_EXTENSIONS:
+        path.write_text(
+            yaml.safe_dump(data, sort_keys=False),
+            encoding="utf-8",
+            newline="\n",
+        )
     else:
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        path.write_text(
+            json.dumps(data, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
 
 
 def _get_variable_declarations_list(
@@ -522,37 +539,6 @@ def preserve_env_var_placeholders_on_pull(
 
 _TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
 
-_TOOL_NAME_CONTAINERS: tuple[str, ...] = (
-    "openApiTool",
-    "open_api_tool",
-    "connectorTool",
-    "connector_tool",
-    "mcpTool",
-    "mcp_tool",
-    "dataStoreTool",
-    "data_store_tool",
-    "fileSearchTool",
-    "file_search_tool",
-    "remoteAgentTool",
-    "remote_agent_tool",
-    "applicationIntegrationTool",
-    "application_integration_tool",
-    "enterpriseAgentTool",
-    "enterprise_agent_tool",
-    "googleSearchTool",
-    "google_search_tool",
-    "pythonFunction",
-    "python_function",
-    "clientFunction",
-    "client_function",
-    "widgetTool",
-    "widget_tool",
-    "agentTool",
-    "agent_tool",
-    "systemTool",
-    "system_tool",
-)
-
 _EXACT_PATH_VALIDATORS: dict[tuple[str, ...], tuple[re.Pattern[str], str]] = {
     ("connector_toolset", "connection"): (
         CONNECTION_NAME_RE,
@@ -715,30 +701,6 @@ def _get_field_validator(
     return None
 
 
-def _iter_category_manifests(
-    app_dir: Path, category: str
-) -> list[tuple[str, Path]]:
-    """Yield ``(entry_stem, manifest_path)`` under ``<app_dir>/<category>``."""
-    cat_dir = app_dir / category
-    if not cat_dir.is_dir():
-        return []
-    manifests: list[tuple[str, Path]] = []
-    for child in sorted(cat_dir.iterdir()):
-        if child.is_dir():
-            for ext in (".json", ".yaml", ".yml"):
-                candidate = child / f"{child.name}{ext}"
-                if candidate.is_file():
-                    manifests.append((child.name, candidate))
-                    break
-        elif (
-            child.is_file()
-            and child.suffix in (".json", ".yaml", ".yml")
-            and child.stem
-        ):
-            manifests.append((child.stem, child))
-    return manifests
-
-
 def _get_resource_candidate_keys(
     category: str, entry: str, data: dict[str, Any]
 ) -> tuple[str, tuple[str, ...]]:
@@ -750,7 +712,7 @@ def _get_resource_candidate_keys(
             keys.append(val.strip())
 
     if category == "tools":
-        for container_key in _TOOL_NAME_CONTAINERS:
+        for container_key in TOOL_NAME_CONTAINERS:
             sub = data.get(container_key)
             if isinstance(sub, dict):
                 sub_name = sub.get("name")
@@ -859,10 +821,55 @@ def _collect_placeholders_from_dict(
                         )
 
 
+def _is_confined_manifest_relative_ref(
+    resolved_root: Path, manifest_dir: Path | None, ref: str
+) -> bool:
+    if manifest_dir is None:
+        return False
+    norm = ref.replace("\\", "/")
+    if ".." not in PurePosixPath(norm).parts or is_escaping_path_ref(ref):
+        return False
+    try:
+        return (manifest_dir / norm).resolve().is_relative_to(resolved_root)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _resolve_openapi_schema_candidate(
+    root: Path,
+    schema_val: str,
+    schema_path: Path | None,
+    manifest_dir: Path | None,
+) -> Path | None:
+    resolved_root = root.resolve()
+    if schema_path is not None:
+        if not schema_path.resolve().is_relative_to(resolved_root):
+            raise ValueError(
+                f"Referenced OpenAPI schema '{schema_path}' escapes "
+                "app directory."
+            )
+        return schema_path
+    cleaned = parse_openapi_schema_file_ref(schema_val)
+    if cleaned is None:
+        return None
+    try:
+        return resolve_confined_path(
+            resolved_root, cleaned, label="openApiSchema"
+        )
+    except ValueError:
+        if _is_confined_manifest_relative_ref(
+            resolved_root, manifest_dir, cleaned
+        ):
+            return None
+        raise
+
+
 def _detect_openapi_schema_placeholder(
     root: Path,
     category: str,
     data: dict[str, Any],
+    schema_path: Path | None = None,
+    manifest_dir: Path | None = None,
 ) -> tuple[tuple[str, str], Path | None, bool] | None:
     """Return ``((oa_key, 'url'), schema_path, is_inline)`` if OpenAPI schema
     contains ``$env_var``.
@@ -877,29 +884,31 @@ def _detect_openapi_schema_placeholder(
         if not isinstance(oa, dict):
             continue
         schema_key = _find_dict_key(oa, "openApiSchema")
-        if schema_key is None:
-            continue
-        schema_val = oa.get(schema_key)
+        schema_val = oa.get(schema_key) if schema_key else None
         if not isinstance(schema_val, str) or not schema_val.strip():
             continue
         if schema_val == ENV_VAR_PLACEHOLDER:
             return None
         if ENV_VAR_PLACEHOLDER in schema_val:
             return (oa_key, "url"), None, True
-        if "\n" not in schema_val:
-            candidate_path = root / schema_val
-            if candidate_path.is_file():
-                try:
-                    raw = candidate_path.read_text(encoding="utf-8")
-                except OSError:
-                    return None
-                if ENV_VAR_PLACEHOLDER in raw:
-                    return (oa_key, "url"), candidate_path, False
+        candidate_path = _resolve_openapi_schema_candidate(
+            root, schema_val, schema_path, manifest_dir
+        )
+        if candidate_path is not None and candidate_path.is_file():
+            try:
+                raw = candidate_path.read_text(encoding="utf-8")
+            except OSError:
+                return None
+            if ENV_VAR_PLACEHOLDER in raw:
+                return (oa_key, "url"), candidate_path, False
     return None
 
 
 def collect_tool_and_toolset_env_var_placeholders(
     app_dir: str | Path,
+    *,
+    manifests: set[Path] | None = None,
+    schema_paths: dict[Path, Path] | None = None,
 ) -> list[ResourceEnvPlaceholder]:
     """Return all non-boolean ``"$env_var"`` placeholders across ``tools/``
     and ``toolsets/`` manifests (including OpenAPI schemas with ``$env_var``).
@@ -910,7 +919,9 @@ def collect_tool_and_toolset_env_var_placeholders(
 
     for category in _TOOL_AND_TOOLSET_CATEGORIES:
         cat_desc = descriptors.get(category)
-        for entry, mpath in _iter_category_manifests(root, category):
+        for entry, mpath in iter_category_manifests(root, category):
+            if manifests is not None and mpath not in manifests:
+                continue
             try:
                 data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):
@@ -938,7 +949,13 @@ def collect_tool_and_toolset_env_var_placeholders(
                     )
                 )
 
-            oa_hit = _detect_openapi_schema_placeholder(root, category, data)
+            oa_hit = _detect_openapi_schema_placeholder(
+                root,
+                category,
+                data,
+                schema_paths.get(mpath) if schema_paths else None,
+                manifest_dir=mpath.parent,
+            )
             if oa_hit is not None:
                 oa_url_path, schema_path, is_inline = oa_hit
                 if oa_url_path not in seen_paths:
@@ -1079,6 +1096,9 @@ def validate_tool_and_toolset_env_vars(
     app_dir: str | Path,
     env_data: Any,
     env_label: str = "environment.json",
+    *,
+    manifests: set[Path] | None = None,
+    schema_paths: dict[Path, Path] | None = None,
 ) -> tuple[
     list[tuple[ResourceEnvPlaceholder, Any]],
     list[str],
@@ -1089,7 +1109,9 @@ def validate_tool_and_toolset_env_vars(
 
     Returns ``(resolutions, resolved_labels, issues)``.
     """
-    placeholders = collect_tool_and_toolset_env_var_placeholders(app_dir)
+    placeholders = collect_tool_and_toolset_env_var_placeholders(
+        app_dir, manifests=manifests, schema_paths=schema_paths
+    )
     if not placeholders:
         return [], [], []
 
@@ -1216,12 +1238,16 @@ def validate_tool_and_toolset_env_vars(
 
 def resolve_tool_and_toolset_env_vars_in_dir(
     app_dir: str | Path,
+    *,
+    manifests: set[Path] | None = None,
 ) -> list[str]:
     """Resolve ``"$env_var"`` placeholders across staged ``tools/`` and
     ``toolsets/`` manifests (and OpenAPI schemas) from ``environment.json``.
     """
     root = Path(app_dir)
-    placeholders = collect_tool_and_toolset_env_var_placeholders(root)
+    placeholders = collect_tool_and_toolset_env_var_placeholders(
+        root, manifests=manifests
+    )
     if not placeholders:
         return []
 
@@ -1247,7 +1273,7 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         raise ValueError(f"Invalid JSON in environment.json: {e}") from e
 
     resolutions, resolved_labels, issues = validate_tool_and_toolset_env_vars(
-        root, env_data
+        root, env_data, manifests=manifests
     )
     if issues:
         raise ValueError("; ".join(i.message for i in issues))
@@ -1257,7 +1283,9 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         if ph.openapi_schema_path is not None:
             raw = ph.openapi_schema_path.read_text(encoding="utf-8")
             ph.openapi_schema_path.write_text(
-                raw.replace(ENV_VAR_PLACEHOLDER, str(val)), encoding="utf-8"
+                raw.replace(ENV_VAR_PLACEHOLDER, str(val)),
+                encoding="utf-8",
+                newline="\n",
             )
         else:
             by_manifest.setdefault(ph.manifest_path, []).append((ph, val))
@@ -1326,7 +1354,7 @@ def preserve_tool_and_toolset_env_vars_on_pull(
             else {}
         )
 
-        for entry, mpath in _iter_category_manifests(root, category):
+        for entry, mpath in iter_category_manifests(root, category):
             try:
                 data = _load_config_file(mpath)
             except (json.JSONDecodeError, yaml.YAMLError, OSError):

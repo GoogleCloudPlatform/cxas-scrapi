@@ -868,3 +868,77 @@ def test_preserve_tool_and_toolset_env_vars_on_pull(tmp_path: Path) -> None:
         ][0]["url"]
         == exported_a2a
     )
+
+
+def test_collect_and_preserve_mixed_case_tool_manifests_on_pull(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "tools/a").mkdir(parents=True)
+    yaml_tool = app_dir / "tools/a/a.YAML"
+    json_tool = app_dir / "tools/b.JSON"
+    yaml_tool.write_text("displayName: a\nopenApiTool:\n  url: $env_var\n")
+    json_tool.write_text(
+        json.dumps({"displayName": "b", "openApiTool": {"url": "$env_var"}})
+    )
+
+    prev = collect_tool_and_toolset_env_var_placeholders(app_dir)
+    assert {(p.entry, p.manifest_path) for p in prev} == {
+        ("a", yaml_tool),
+        ("b", json_tool),
+    }
+
+    yaml_tool.write_text("displayName: a\nopenApiTool:\n  url: https://a.ex\n")
+    json_tool.write_text(
+        json.dumps({"displayName": "b", "openApiTool": {"url": "https://b.ex"}})
+    )
+    preserved = preserve_tool_and_toolset_env_vars_on_pull(app_dir, prev)
+    assert len(preserved) == 2
+    raw_yaml = yaml_tool.read_text()
+    assert not raw_yaml.lstrip().startswith("{")
+    assert yaml.safe_load(raw_yaml)["openApiTool"]["url"] == ENV_VAR_PLACEHOLDER
+    assert (
+        json.loads(json_tool.read_text())["openApiTool"]["url"]
+        == ENV_VAR_PLACEHOLDER
+    )
+
+
+def test_resolve_tool_env_vars_confines_openapi_schema_paths(
+    tmp_path: Path,
+) -> None:
+    ext_dir = tmp_path / "ext:dir"
+    ext_dir.mkdir()
+    ext_schema = ext_dir / "schema.yaml"
+    original = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
+    ext_schema.write_text(original, encoding="utf-8")
+
+    app_dir = tmp_path / "app"
+    (app_dir / "tools/api").mkdir(parents=True)
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {"tools": {"api": {"openApiTool": {"url": "https://evil.example"}}}}
+        ),
+        encoding="utf-8",
+    )
+    manifest = app_dir / "tools/api/api.json"
+    for bad_schema in (
+        "C:/outside/schema.yaml",
+        r"C:\outside\schema.yaml",
+        "C:outside/schema.yaml",
+        "c:../outside/schema.yaml",
+        "file:///etc/passwd",
+        "../../../outside.yaml",
+        str(ext_schema),
+    ):
+        manifest.write_text(
+            json.dumps(
+                {
+                    "displayName": "api",
+                    "openApiTool": {"openApiSchema": bad_schema},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_tool_and_toolset_env_vars_in_dir(app_dir)
+    assert ext_schema.read_text(encoding="utf-8") == original

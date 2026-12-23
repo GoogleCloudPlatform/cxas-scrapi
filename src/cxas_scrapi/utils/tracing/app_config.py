@@ -36,6 +36,11 @@ import yaml
 from google.cloud.ces_v1beta import types as ces_types
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 
+from cxas_scrapi.utils.yaml_utils import (
+    YAML_EXTENSIONS,
+    iter_category_manifests,
+)
+
 logger = logging.getLogger(__name__)
 
 ENV_VAR_PLACEHOLDER = "$env_var"
@@ -618,21 +623,11 @@ def _dict_has_bool_placeholders(
 
 def _iter_component_manifests(cat_dir: str) -> list[tuple[str, str, bool]]:
     """Yields `(entry_name, file_path, is_yaml)` under a category directory."""
-    manifests: list[tuple[str, str, bool]] = []
-    if not os.path.isdir(cat_dir):
-        return manifests
-    for entry in sorted(os.listdir(cat_dir)):
-        entry_path = os.path.join(cat_dir, entry)
-        if os.path.isdir(entry_path):
-            for ext in (".json", ".yaml", ".yml"):
-                fpath = os.path.join(entry_path, f"{entry}{ext}")
-                if os.path.isfile(fpath):
-                    manifests.append((entry, fpath, ext in (".yaml", ".yml")))
-        elif os.path.isfile(entry_path):
-            stem, ext = os.path.splitext(entry)
-            if ext in (".json", ".yaml", ".yml") and stem:
-                manifests.append((stem, entry_path, ext in (".yaml", ".yml")))
-    return manifests
+    cat = Path(cat_dir)
+    return [
+        (entry, str(p), p.suffix.lower() in YAML_EXTENSIONS)
+        for entry, p in iter_category_manifests(cat.parent, cat.name)
+    ]
 
 
 def has_bool_env_var_placeholders(agent_dir: str) -> bool:
@@ -842,7 +837,9 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
                 app_mod |= t_mod
                 env_modified |= e_mod
                 if app_mod:
-                    with open(app_json_path, "w", encoding="utf-8") as f:
+                    with open(
+                        app_json_path, "w", encoding="utf-8", newline="\n"
+                    ) as f:
                         json.dump(app_data, f, indent=2)
                     any_modified = True
         except Exception as e:
@@ -880,7 +877,9 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
                 yaml_mod |= t_mod
                 env_modified |= e_mod
                 if yaml_mod:
-                    with open(app_yaml_path, "w", encoding="utf-8") as f:
+                    with open(
+                        app_yaml_path, "w", encoding="utf-8", newline="\n"
+                    ) as f:
                         yaml.safe_dump(app_yaml_data, f, sort_keys=False)
                     any_modified = True
         except Exception as e:
@@ -916,7 +915,7 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
                 )
                 env_modified |= e_mod
                 if t_mod:
-                    with open(fpath, "w", encoding="utf-8") as f:
+                    with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                         if is_yaml:
                             yaml.safe_dump(comp_data, f, sort_keys=False)
                         else:
@@ -928,7 +927,7 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
     # Write back environment.json only if stringified/int booleans normalized
     if env_modified:
         try:
-            with open(env_path, "w", encoding="utf-8") as f:
+            with open(env_path, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(env_data, f, indent=2)
             any_modified = True
         except Exception as e:
