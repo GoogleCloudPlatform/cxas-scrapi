@@ -24,6 +24,7 @@ audio transcripts and structured tool/variable values.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import pathlib
 import time
 import uuid
@@ -46,6 +47,8 @@ if TYPE_CHECKING:
 
     from cxas_scrapi.redaction.policy import RedactionPolicy
 
+logger = logging.getLogger(__name__)
+
 
 def response_to_outputs(response: Any) -> list[dict[str, Any]]:
     """Converts a session response into a list of output dicts."""
@@ -55,7 +58,9 @@ def response_to_outputs(response: Any) -> list[dict[str, Any]]:
         return list(response.get("outputs") or [])
     from google.protobuf.json_format import MessageToDict  # noqa: PLC0415
 
-    original = getattr(response, "original_response", response)
+    original = getattr(response, "original_response", None)
+    if original is None:
+        original = getattr(response, "_original_response", response)
     pb = getattr(original, "_pb", original)
     try:
         return list(MessageToDict(pb).get("outputs") or [])
@@ -63,8 +68,67 @@ def response_to_outputs(response: Any) -> list[dict[str, Any]]:
         return []
 
 
+def _tool_name(tool_call: Any) -> str:
+    if not isinstance(tool_call, dict):
+        return ""
+    return str(
+        tool_call.get("displayName")
+        or tool_call.get("display_name")
+        or tool_call.get("tool")
+        or tool_call.get("name")
+        or ""
+    )
+
+
+def _is_end_session_tool(tool_call: Any) -> bool:
+    name = _tool_name(tool_call).strip().rstrip("/")
+    return name.rsplit("/", 1)[-1] == "end_session"
+
+
+def _outputs_end_session(outputs: list[dict[str, Any]]) -> bool:
+    """True when a turn's outputs signal that the agent ended the session."""
+    from cxas_scrapi.core.response_parser import (  # noqa: PLC0415
+        payload_ends_session,
+    )
+
+    for out in outputs:
+        if not isinstance(out, dict):
+            continue
+        if (
+            out.get("endSession") is not None
+            or out.get("end_session") is not None
+        ):
+            return True
+        if payload_ends_session(out.get("payload")):
+            return True
+        tc_msg = out.get("toolCalls") or out.get("tool_calls")
+        if isinstance(tc_msg, dict):
+            tc_list = tc_msg.get("toolCalls") or tc_msg.get("tool_calls") or []
+            if any(_is_end_session_tool(tc) for tc in tc_list):
+                return True
+        diag = out.get("diagnosticInfo") or out.get("diagnostic_info")
+        if isinstance(diag, dict):
+            for msg in diag.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                for chunk in msg.get("chunks") or []:
+                    if not isinstance(chunk, dict):
+                        continue
+                    if payload_ends_session(chunk.get("payload")):
+                        return True
+                    tc = (
+                        chunk.get("toolCall")
+                        or chunk.get("tool_call")
+                        or chunk.get("functionCall")
+                        or chunk.get("function_call")
+                    )
+                    if _is_end_session_tool(tc):
+                        return True
+    return False
+
+
 def response_to_turn_messages(response: Any) -> list[dict[str, Any]]:
-    """Returns the raw (unredacted) messages for the response's turn."""
+    """Returns the raw (unredacted) messages for a single-turn response."""
     return session_outputs_to_messages(response_to_outputs(response))
 
 
@@ -241,9 +305,65 @@ class LiveRedactionCheck:
         modality: str = "text",
         session_id: str | None = None,
     ) -> LiveSessionCapture:
-        """Runs scripted user turns and captures the raw turn messages."""
+        """Runs scripted user turns and captures the raw turn messages.
+
+        In ``audio`` modality, all turns run over one persistent
+        ``BidiInteractiveSession`` WebSocket stream instead of reconnecting
+        per turn.
+        """
         session_id = session_id or f"redaction-{uuid.uuid4().hex[:12]}"
         capture = LiveSessionCapture(session_id=session_id)
+        modality_name = (
+            modality.value if hasattr(modality, "value") else str(modality)
+        ).lower()
+        if modality_name == "audio":
+            if not turns:
+                return capture
+            create_kwargs: dict[str, Any] = {
+                "session_id": session_id,
+                "use_tool_fakes": False,
+            }
+            locale = variables.get("locale") if variables else None
+            if isinstance(locale, str) and locale:
+                create_kwargs["voice_config"] = {"language_code": locale}
+            interactive = self.sessions.create_interactive_session(
+                **create_kwargs
+            )
+            try:
+                interactive.start()
+                for idx, text in enumerate(turns):
+                    turn_vars = variables if idx == 0 and variables else None
+                    response = interactive.send_turn(
+                        text=text, variables=turn_vars
+                    )
+                    if response is None:
+                        break
+                    if isinstance(response, dict) and response.get(
+                        "session_ended"
+                    ):
+                        msgs = response_to_turn_messages(response)
+                        if msgs:
+                            capture.turn_messages.append(msgs)
+                        break
+                    outputs = response_to_outputs(response)
+                    msgs = session_outputs_to_messages(outputs)
+                    ended = _outputs_end_session(outputs)
+                    if msgs or not ended:
+                        capture.turn_messages.append(msgs)
+                    if ended:
+                        break
+                if len(capture.turn_messages) < len(turns):
+                    logger.warning(
+                        "Audio session %s ended early after %d of %d scripted "
+                        "turns; remaining turns were skipped.",
+                        session_id,
+                        len(capture.turn_messages),
+                        len(turns),
+                    )
+            finally:
+                interactive.close()
+            return capture
+
         for idx, text in enumerate(turns):
             kwargs: dict[str, Any] = {"modality": modality}
             if idx == 0 and variables:
