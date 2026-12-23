@@ -30,6 +30,7 @@ from cxas_scrapi.build.builder import (
     build_app,
 )
 from cxas_scrapi.build.manifests import ManifestError
+from cxas_scrapi.cli.build_parser import app_build, app_package, register
 from cxas_scrapi.core.contracts import artifact_descriptor_path
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import (
@@ -41,6 +42,14 @@ from cxas_scrapi.utils.envs import (
 
 if TYPE_CHECKING:
     import argparse
+
+__all__ = [
+    "app_build",
+    "app_package",
+    "register",
+    "run_app_build",
+    "run_app_package",
+]
 
 
 def _print_build_report(report: BuildReport) -> None:
@@ -133,7 +142,7 @@ def _validate_build_target_flags(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
-def app_build(args: argparse.Namespace) -> None:
+def run_app_build(args: argparse.Namespace) -> None:
     """Build one target or the full profile/channel matrix and emit reports."""
     _require_non_empty_build_args(args)
     env_ref = _resolve_build_env(args)
@@ -176,7 +185,7 @@ def _resolve_package_paths(
     return raw_app_dir, zip_path, raw_env_file
 
 
-def app_package(args: argparse.Namespace) -> None:
+def run_app_package(args: argparse.Namespace) -> None:
     """Package a CES app directory into a deterministic ZIP archive."""
     try:
         raw_app_dir, zip_path, raw_env_file = _resolve_package_paths(args)
@@ -186,52 +195,3 @@ def app_package(args: argparse.Namespace) -> None:
     except (OSError, ValueError) as exc:
         print(f"Package Error: {exc}", file=sys.stderr)
         sys.exit(1)
-
-
-def register(subparsers: argparse._SubParsersAction) -> None:
-    """Register `build` and `package` subcommands on the root CLI parser."""
-    parser_build = subparsers.add_parser(
-        "build",
-        help="Build profile/channel CES apps from a core app and manifests.",
-    )
-    parser_build.add_argument(
-        "--core-dir", required=True, help="Core app directory."
-    )
-    parser_build.add_argument(
-        "--manifests-dir", required=True, help="Manifests directory."
-    )
-    parser_build.add_argument("--profile", help="Build profile ID.")
-    parser_build.add_argument("--channel", help="Channel name.")
-    parser_build.add_argument(
-        "--env",
-        default=None,
-        help=(
-            "Environment name (envs/<name>/config.yaml or "
-            "envs/.local/<name>.yaml). Falls back to CXAS_ENV env var."
-        ),
-    )
-    parser_build.add_argument(
-        "--out", required=True, help="Output directory or root."
-    )
-    parser_build.add_argument(
-        "--all", action="store_true", help="Build all profile/channel pairs."
-    )
-    parser_build.add_argument(
-        "--zip", action="store_true", help="Package each built app to a ZIP."
-    )
-    parser_build.add_argument(
-        "--json", action="store_true", help="Emit JSON build report(s)."
-    )
-    parser_build.set_defaults(func=app_build)
-
-    parser_package = subparsers.add_parser(
-        "package", help="Package an app directory into a deterministic ZIP."
-    )
-    parser_package.add_argument(
-        "--app-dir", required=True, help="App directory."
-    )
-    parser_package.add_argument("--zip", help="Output ZIP file path.")
-    parser_package.add_argument(
-        "--env-file", help="Custom environment.json file."
-    )
-    parser_package.set_defaults(func=app_package)

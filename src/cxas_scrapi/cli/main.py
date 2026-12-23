@@ -77,7 +77,9 @@ if TYPE_CHECKING:
         apps_get,
         apps_list,
     )
-    from cxas_scrapi.cli.build_cli import register as register_build_subparsers
+    from cxas_scrapi.cli.build_parser import (
+        register as register_build_subparsers,
+    )
     from cxas_scrapi.cli.create_local import handle_local_create
     from cxas_scrapi.cli.llm_lint import llm_lint
     from cxas_scrapi.cli.versions_cli import (
@@ -113,7 +115,7 @@ else:
         "cxas_scrapi.cli.versions_cli", "app_versions_compare"
     )
     register_build_subparsers = LazyCallable(
-        "cxas_scrapi.cli.build_cli", "register"
+        "cxas_scrapi.cli.build_parser", "register"
     )
     init_github_action = LazyCallable(
         "cxas_scrapi.core.github", "init_github_action"

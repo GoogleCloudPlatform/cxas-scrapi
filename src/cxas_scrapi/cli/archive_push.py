@@ -27,7 +27,7 @@ from google.auth.exceptions import GoogleAuthError
 
 from cxas_scrapi.cli.app import (
     atomic_push_lock,
-    decode_cxas_metadata,
+    decode_cxas_keys,
     enforce_push_gates,
     fetch_existing_app_state,
     resolve_push_target,
@@ -155,8 +155,14 @@ def _restore_archive_metadata(
     meta_store: AppMetadataStore | None,
     app_name: str | None,
     desired: _CxasMapping,
+    *,
+    force_sanitize: bool = False,
 ) -> None:
-    if meta_store is None or not app_name or not desired:
+    if (
+        meta_store is None
+        or not app_name
+        or (not desired and not force_sanitize)
+    ):
         return
 
     def _apply(current: _CxasPayload) -> None:
@@ -164,7 +170,7 @@ def _restore_archive_metadata(
         current.update(desired)
 
     try:
-        meta_store.update(_apply, check_lock=True)
+        meta_store.update(_apply, check_lock=not force_sanitize)
     except ARCHIVE_PUSH_ERRORS as exc:
         raise ValueError(
             f"Uploaded archive to {app_name}, "
@@ -352,6 +358,7 @@ def _complete_archive_upload(
     effective_store = _resolve_post_store(
         apps_client, effective_app, target_app_name, meta_store, caller
     )
+    desired_meta: _CxasPayload = {}
     if existing_state.exists:
         staged_meta, _ = preserved_cxas_metadata(
             existing_state.metadata,
@@ -359,9 +366,13 @@ def _complete_archive_upload(
             create_version=prepared.create_version,
             was_natively_locked=existing_state.native_locked,
         )
-        _restore_archive_metadata(
-            effective_store, effective_app, decode_cxas_metadata(staged_meta)
-        )
+        desired_meta = decode_cxas_keys(staged_meta)
+    _restore_archive_metadata(
+        effective_store,
+        effective_app,
+        desired_meta,
+        force_sanitize=prepared.verified.has_cxas_metadata,
+    )
     try:
         if prepared.create_version or prepared.deployment is not None:
             _finalize_archive_push(

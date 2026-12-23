@@ -16,9 +16,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
+import os
+import shutil
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from cxas_scrapi.build.manifest_writer import write_build_manifest
@@ -37,8 +42,6 @@ from cxas_scrapi.core.contracts import (
 from cxas_scrapi.core.packaging import package_app_archive
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from cxas_scrapi.build.builder import BuildReport
     from cxas_scrapi.build.context import StagingContext
     from cxas_scrapi.utils.env_distributions import (
@@ -351,21 +354,58 @@ def _publish_split_brand(
         _record_expected(dest_zip, expected)
 
 
+def _snapshot_distribution_targets(
+    targets: list[Path], backup_dir: Path
+) -> dict[Path, Path | None]:
+    """Copy existing regular target files into ``backup_dir`` before publish."""
+    backups: dict[Path, Path | None] = {}
+    for idx, target in enumerate(targets):
+        if target.is_file() and not target.is_symlink():
+            backup_file = backup_dir / f"{idx}-{target.name}"
+            shutil.copy2(target, backup_file)
+            backups[target] = backup_file
+        else:
+            backups[target] = None
+    return backups
+
+
+def _restore_distribution_targets(
+    backups: dict[Path, Path | None],
+) -> None:
+    """Restore backed-up distribution files and remove newly created ones."""
+    for target, backup_file in backups.items():
+        with contextlib.suppress(OSError):
+            if backup_file is not None:
+                os.replace(backup_file, target)
+            elif target.exists() and not target.is_symlink():
+                target.unlink()
+
+
 def publish_distribution_zips(
     staged_items: list[StagedBuild], out_root: Path
 ) -> None:
     """Package and publish distribution ZIPs after all swaps succeed."""
     expected: set[Path] = set()
     grouped = _group_by_brand(staged_items)
-    for brand, items in grouped.items():
-        if items[0].report.deduped:
-            _publish_deduped_brand(brand, items, out_root, expected)
-        else:
-            _publish_split_brand(brand, items, out_root, expected)
-    # Only build-reserved names are pruned: ``<brand>.zip`` and
-    # ``<brand>-<slug>.zip`` for current deployment or BuildChannel slugs.
-    owned_slugs = {
-        brand: _BUILD_CHANNEL_SLUGS | {item.dep_slug for item in items}
-        for brand, items in grouped.items()
-    }
-    _prune_stale_distribution_zips(out_root, owned_slugs, expected)
+    planned = planned_distribution_paths(staged_items, out_root)
+    with tempfile.TemporaryDirectory(
+        dir=out_root, prefix=".dist-bak-"
+    ) as tmp_dir:
+        backups = _snapshot_distribution_targets(planned, Path(tmp_dir))
+        try:
+            for brand, items in grouped.items():
+                if items[0].report.deduped:
+                    _publish_deduped_brand(brand, items, out_root, expected)
+                else:
+                    _publish_split_brand(brand, items, out_root, expected)
+            # Only build-reserved names are pruned: ``<brand>.zip`` and
+            # ``<brand>-<slug>.zip`` for current deployment or BuildChannel
+            # slugs.
+            owned_slugs = {
+                brand: _BUILD_CHANNEL_SLUGS | {item.dep_slug for item in items}
+                for brand, items in grouped.items()
+            }
+            _prune_stale_distribution_zips(out_root, owned_slugs, expected)
+        except BaseException:
+            _restore_distribution_targets(backups)
+            raise

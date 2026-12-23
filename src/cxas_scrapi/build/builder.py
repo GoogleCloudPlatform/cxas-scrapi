@@ -507,7 +507,10 @@ def build_all(
         package_zip=package_zip,
         dedupe_out_root=dedupe_root,
     )
-    prune_stale_build_outputs(
-        out_root_path, {tgt.out_dir.resolve() for tgt in targets}
-    )
+    active_targets = {tgt.out_dir.resolve() for tgt in targets}
+    if targets:
+        with artifact_lock(*(tgt.out_dir for tgt in targets)):
+            prune_stale_build_outputs(out_root_path, active_targets)
+    else:
+        prune_stale_build_outputs(out_root_path, active_targets)
     return reports

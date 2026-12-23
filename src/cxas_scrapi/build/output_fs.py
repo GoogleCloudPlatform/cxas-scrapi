@@ -402,8 +402,13 @@ def mkdirs_tracked(path: Path, created: list[Path]) -> None:
     """``mkdir -p`` that records each newly created dir (outermost first)."""
     missing = [d for d in (path, *path.parents) if not d.exists()]
     for d in reversed(missing):
-        d.mkdir()
-        created.append(d)
+        try:
+            d.mkdir()
+        except FileExistsError:
+            if not d.is_dir():
+                raise
+        else:
+            created.append(d)
 
 
 def remove_empty_dirs(created: list[Path]) -> None:
@@ -421,6 +426,8 @@ def _iter_real_subdirs(root: Path) -> list[Path]:
         return []
     subdirs: list[Path] = []
     for entry in entries:
+        if entry.name.startswith("."):
+            continue
         try:
             if entry.is_dir() and not entry.is_symlink():
                 subdirs.append(entry)

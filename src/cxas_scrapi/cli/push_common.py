@@ -272,7 +272,7 @@ def guard_push_protected(
     *,
     already_guarded: bool = False,
 ) -> None:
-    """Print env banner and enforce ``protected: true`` before mutating CES."""
+    """Enforce ``protected: true`` before mutating CES."""
     if already_guarded:
         return
     try:

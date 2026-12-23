@@ -1412,7 +1412,7 @@ def atomic_push_lock(
 _safe_existing_app_state = fetch_existing_app_state
 _atomic_push_lock = atomic_push_lock
 # Public re-export of collab metadata decoder for archive push without modifying collab/metadata.py.
-decode_cxas_metadata = _decode_cxas
+decode_cxas_keys = _decode_cxas
 
 
 def enforce_push_gates(

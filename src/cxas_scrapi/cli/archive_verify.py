@@ -51,6 +51,7 @@ __all__ = [
 DEPLOYMENTS_SEGMENT = "/deployments/"
 VERSIONS_SEGMENT = "/versions/"
 _PROJECTS_PREFIX = "projects/"
+_CXAS_METADATA_MARKER = b"cxas."
 _DRAFT_VERSION_SUFFIX = f"{VERSIONS_SEGMENT}-"
 _DRAFT_VERSION_LITERALS: tuple[str, ...] = ("-", "versions/-")
 _CES_APP_SEGMENTS: tuple[str, str, str] = ("projects", "locations", "apps")
@@ -87,6 +88,7 @@ class VerifiedArchive:
     desc_path: Path
     resolved_desc_path: Path
     descriptor: ArtifactDescriptor
+    has_cxas_metadata: bool = False
 
 
 def _read_locked_archive_pair(
@@ -108,8 +110,8 @@ def _read_locked_archive_pair(
 
 def _extract_archive_members(
     infos: list[zipfile.ZipInfo],
-) -> tuple[list[PurePosixPath], list[str]]:
-    members: list[PurePosixPath] = []
+) -> tuple[list[tuple[PurePosixPath, zipfile.ZipInfo]], list[str]]:
+    members: list[tuple[PurePosixPath, zipfile.ZipInfo]] = []
     unsafe: list[str] = []
     for info in infos:
         norm = info.filename.replace("\\", "/")
@@ -121,30 +123,49 @@ def _extract_archive_members(
         ):
             unsafe.append(info.filename)
         elif not (norm.endswith("/") or stat.S_ISDIR(info.external_attr >> 16)):
-            members.append(member)
+            members.append((member, info))
     return members, unsafe
 
 
-def _validate_archive_zip(zip_path: Path, app_content: bytes) -> None:
-    """Verify ``app_content`` is a valid ZIP containing an app config."""
+def _validate_archive_zip(zip_path: Path, app_content: bytes) -> bool:
+    """Verify ``app_content`` is a valid ZIP containing an app config.
+
+    Returns ``True`` when any root ``app.{json,yaml,yml}`` entry's raw bytes
+    contain ``b"cxas."`` so archive push can strip stale ``cxas.*`` metadata.
+    """
     try:
         with zipfile.ZipFile(io.BytesIO(app_content), "r") as zf:
-            infos = zf.infolist()
+            members, unsafe = _extract_archive_members(zf.infolist())
+            all_parts = [member.parts for member, _ in members]
+            min_parts = min(all_parts, default=())
+            max_parts = max(all_parts, default=())
+            root_configs = [
+                info
+                for member, info in members
+                if member.name in APP_CONFIG_FILENAMES
+                and (
+                    min_parts[: len(member.parts) - 1]
+                    == member.parts[:-1]
+                    == max_parts[: len(member.parts) - 1]
+                )
+            ]
+            if not root_configs:
+                names = "/".join(APP_CONFIG_FILENAMES)
+                raise ValueError(
+                    f"Archive '{zip_path}' does not contain an app config "
+                    f"({names})."
+                )
+            if unsafe:
+                raise ValueError(
+                    f"Archive '{zip_path}' contains unsafe path '{unsafe[0]}'."
+                )
+            return any(
+                _CXAS_METADATA_MARKER in zf.read(info) for info in root_configs
+            )
     except zipfile.BadZipFile as exc:
         raise ValueError(
             f"Archive '{zip_path}' is not a valid ZIP file."
         ) from exc
-    members, unsafe = _extract_archive_members(infos)
-    prefixes = {p.parts[:-1] for p in members if p.name in APP_CONFIG_FILENAMES}
-    if not any(all(m.parts[: len(p)] == p for m in members) for p in prefixes):
-        names = "/".join(APP_CONFIG_FILENAMES)
-        raise ValueError(
-            f"Archive '{zip_path}' does not contain an app config ({names})."
-        )
-    if unsafe:
-        raise ValueError(
-            f"Archive '{zip_path}' contains unsafe path '{unsafe[0]}'."
-        )
 
 
 def load_verified_archive(archive: str) -> VerifiedArchive:
@@ -165,13 +186,14 @@ def load_verified_archive(archive: str) -> VerifiedArchive:
             f"Archive SHA-256 mismatch for '{zip_path}': "
             f"expected {descriptor.zip_sha256}, got {actual_sha}"
         )
-    _validate_archive_zip(zip_path, app_content)
+    has_cxas_metadata = _validate_archive_zip(zip_path, app_content)
     return VerifiedArchive(
         app_content=app_content,
         zip_path=zip_path,
         desc_path=desc_path,
         resolved_desc_path=resolved_desc_path,
         descriptor=descriptor,
+        has_cxas_metadata=has_cxas_metadata,
     )
 
 
