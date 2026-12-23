@@ -217,12 +217,19 @@ class LiveRedactionCheck:
         )
         stored = conversation_to_leaves(persisted)
         pairs = align(raw, stored)
+        matched_stored_ids = {
+            id(p.stored) for p in pairs if p.stored is not None
+        }
+        extra_stored = [
+            leaf for leaf in stored if id(leaf) not in matched_stored_ids
+        ]
         report = check_pairs(
             pairs,
             policy,
             source=source or capture.session_id,
             mode="live",
             require=require,
+            extra_stored=extra_stored,
         )
         unmatched = sum(1 for p in pairs if p.stored is None)
         report.metadata.update(
