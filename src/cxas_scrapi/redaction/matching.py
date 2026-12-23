@@ -269,6 +269,36 @@ def find_partial(
     return out
 
 
+def find_text_partial(
+    text: str, needle: str, min_fragment: int | None = None
+) -> list[Match]:
+    """Finds the longest visible fragment of a non-digit value in text.
+
+    Searches for the longest substring of ``needle`` present in ``text``
+    (case-insensitive, matching EXACT semantics) whose length is at
+    least ``min_fragment``. The default threshold is
+    ``max(8, len(needle) // 4)``, so short coincidental overlaps from
+    generic substrings do not fire. Leaf texts are small, so the
+    straightforward longest-first substring search is acceptable.
+    """
+    if not text or not needle:
+        return []
+    if min_fragment is None:
+        min_fragment = max(8, len(needle) // 4)
+    if len(needle) < min_fragment:
+        return []
+    haystack = text.lower()
+    for length in range(len(needle), min_fragment - 1, -1):
+        for i in range(len(needle) - length + 1):
+            fragment = needle[i : i + length].lower()
+            start = haystack.find(fragment)
+            if start >= 0:
+                return [
+                    Match(start, start + length, text[start : start + length])
+                ]
+    return []
+
+
 def find_category(text: str, category: Category) -> list[Match]:
     """Finds any of a category's values or patterns in ``text``."""
     found: list[Match] = []

@@ -364,13 +364,16 @@ def check_pairs(
                         )
                     )
                     continue
-                partial = (
-                    matching.find_partial(
+                # Keyed on the category's mode, not the hit's: pattern
+                # hits are recorded as EXACT regardless of category mode.
+                if c.match == MatchMode.DIGITS:
+                    partial = matching.find_partial(
                         stored_text, hit.needle, allow_last=c.allow_last
                     )
-                    if hit.mode == MatchMode.DIGITS
-                    else []
-                )
+                else:
+                    partial = matching.find_text_partial(
+                        stored_text, hit.needle
+                    )
                 if partial:
                     stats.partially_leaked += 1
                     frag = ", ".join(sorted({p.text for p in partial}))
