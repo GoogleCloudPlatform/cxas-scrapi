@@ -26,6 +26,8 @@ from cxas_scrapi.redaction.live import (
     load_live_script,
     response_to_outputs,
     response_to_turn_messages,
+    response_to_turns_messages,
+    split_outputs_by_turn,
 )
 
 APP = "projects/p/locations/l/apps/a"
@@ -146,3 +148,105 @@ def test_response_helpers() -> None:
     wrapped = MagicMock()
     wrapped.original_response._pb = {"outputs": [{"text": "hi"}]}
     assert response_to_outputs(wrapped) == [{"text": "hi"}]
+
+    # ScrapiRunSessionResponse stores its proto on _original_response.
+    class _PrivateWrapper:
+        def __init__(self, orig: typing.Any) -> None:
+            self._original_response = orig
+
+    private_wrapped = _PrivateWrapper(
+        MagicMock(_pb={"outputs": [{"text": "yo"}]})
+    )
+    assert response_to_outputs(private_wrapped) == [{"text": "yo"}]
+
+
+def test_split_outputs_by_turn_handles_trailing_diag_and_empty_turns() -> None:
+    outputs = [
+        {"turnIndex": 1, "text": "hello"},
+        {"turnIndex": 1, "turnCompleted": True},
+        {
+            "turnIndex": 1,
+            "diagnosticInfo": {"messages": [{"role": "user", "chunks": []}]},
+        },
+        {"turnIndex": 2, "text": "no-diag-turn", "turnCompleted": True},
+        {
+            "turnIndex": 3,
+            "diagnosticInfo": {
+                "messages": [{"role": "agent", "chunks": [{"text": "done"}]}]
+            },
+            "turnCompleted": True,
+        },
+        {"endSession": {}},
+    ]
+
+    groups = split_outputs_by_turn(outputs)
+    assert len(groups) == 4  # 3 turns + trailing control frame
+
+    turns = response_to_turns_messages({"outputs": outputs})
+    assert turns == [
+        [{"role": "user", "chunks": []}],
+        [],
+        [{"role": "agent", "chunks": [{"text": "done"}]}],
+    ]
+
+
+def test_run_conversation_audio_uses_single_sessions_run(
+    policy: typing.Any,
+    raw_turns: list,
+    persisted_conversation: dict[str, typing.Any],
+) -> None:
+    check = _check(policy, persisted_conversation)
+    sessions = MagicMock()
+    sessions.run.return_value = {
+        "outputs": [
+            {
+                "turnIndex": 1,
+                "diagnosticInfo": {"messages": raw_turns[0]},
+                "turnCompleted": True,
+            },
+            {
+                "turnIndex": 2,
+                "diagnosticInfo": {"messages": raw_turns[1]},
+                "turnCompleted": True,
+            },
+        ]
+    }
+    check._sessions = sessions
+
+    capture = check.run_conversation(
+        ["turn one", "turn two"],
+        variables={"locale": "en-US"},
+        modality="audio",
+        session_id="s-audio-1",
+    )
+
+    sessions.run.assert_called_once_with(
+        session_id="s-audio-1",
+        text=["turn one", "turn two"],
+        modality="audio",
+        variables={"locale": "en-US"},
+    )
+    assert capture.turn_messages == raw_turns
+
+    report = check.check_capture(capture, require=["payment_card"])
+    assert report.metadata == {
+        "session_id": "s-audio-1",
+        "turns": 2,
+        "unmatched_leaves": 0,
+    }
+    assert report.count(FindingKind.OVER_REDACTION) == 3
+    assert report.count(FindingKind.NOT_EXERCISED) == 0
+
+
+def test_run_conversation_audio_empty_turns_skips_run(
+    policy: typing.Any,
+) -> None:
+    check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
+    sessions = MagicMock()
+    check._sessions = sessions
+
+    capture = check.run_conversation([], modality="audio", session_id="s-empty")
+
+    assert capture.session_id == "s-empty"
+    assert capture.turn_messages == []
+    sessions.run.assert_not_called()

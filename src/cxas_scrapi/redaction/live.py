@@ -55,7 +55,9 @@ def response_to_outputs(response: Any) -> list[dict[str, Any]]:
         return list(response.get("outputs") or [])
     from google.protobuf.json_format import MessageToDict  # noqa: PLC0415
 
-    original = getattr(response, "original_response", response)
+    original = getattr(response, "original_response", None)
+    if original is None:
+        original = getattr(response, "_original_response", response)
     pb = getattr(original, "_pb", original)
     try:
         return list(MessageToDict(pb).get("outputs") or [])
@@ -63,9 +65,112 @@ def response_to_outputs(response: Any) -> list[dict[str, Any]]:
         return []
 
 
+def split_outputs_by_turn(
+    outputs: list[dict[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """Splits flat multi-turn Bidi session outputs into per-turn groups.
+
+    Groups outputs by positive ``turnIndex`` and ``turnCompleted`` markers so
+    completed turns, trailing frames carrying the same ``turnIndex`` (such as
+    post-completion ``diagnosticInfo`` or audio), and trailing partial turns
+    stay aligned without duplicating or collapsing turns.
+    """
+    turns: list[list[dict[str, Any]]] = []
+    turn_indices: list[int | None] = []
+    current: list[dict[str, Any]] = []
+    current_turn_idx: int | None = None
+    current_has_messages = False
+
+    def _has_messages(out: dict[str, Any]) -> bool:
+        diag = out.get("diagnosticInfo") or out.get("diagnostic_info")
+        return isinstance(diag, dict) and bool(diag.get("messages"))
+
+    def _flush() -> None:
+        nonlocal current, current_turn_idx, current_has_messages
+        if current:
+            turns.append(current)
+            turn_indices.append(current_turn_idx)
+            current = []
+            current_turn_idx = None
+            current_has_messages = False
+
+    for output in outputs or []:
+        if not isinstance(output, dict):
+            continue
+        raw_idx = output.get("turnIndex", output.get("turn_index"))
+        turn_idx = (
+            raw_idx
+            if isinstance(raw_idx, int)
+            and not isinstance(raw_idx, bool)
+            and raw_idx > 0
+            else None
+        )
+        turn_completed = bool(
+            output.get("turnCompleted") or output.get("turn_completed")
+        )
+        if turn_idx is not None:
+            if (
+                turns
+                and turn_indices[-1] == turn_idx
+                and (
+                    not current
+                    or (current_turn_idx is None and not current_has_messages)
+                )
+            ):
+                if current:
+                    turns[-1].extend(current)
+                    current = []
+                turns[-1].append(output)
+                continue
+            if current and (
+                (current_turn_idx is not None and turn_idx != current_turn_idx)
+                or (current_turn_idx is None and current_has_messages)
+            ):
+                _flush()
+            current_turn_idx = turn_idx
+        current.append(output)
+        if _has_messages(output):
+            current_has_messages = True
+        if turn_completed:
+            _flush()
+
+    _flush()
+    return turns
+
+
 def response_to_turn_messages(response: Any) -> list[dict[str, Any]]:
-    """Returns the raw (unredacted) messages for the response's turn."""
+    """Returns the raw (unredacted) messages for a single-turn response."""
     return session_outputs_to_messages(response_to_outputs(response))
+
+
+def _group_is_turn(group: list[dict[str, Any]]) -> bool:
+    """True when an output group is a server turn rather than control noise."""
+    for out in group:
+        raw_idx = out.get("turnIndex", out.get("turn_index"))
+        if (
+            isinstance(raw_idx, int)
+            and not isinstance(raw_idx, bool)
+            and raw_idx > 0
+        ):
+            return True
+        if out.get("turnCompleted") or out.get("turn_completed"):
+            return True
+    return False
+
+
+def response_to_turns_messages(response: Any) -> list[list[dict[str, Any]]]:
+    """Extracts per-turn raw messages from a single-stream session response.
+
+    Preserves empty ``[]`` placeholders for completed or indexed turns lacking
+    ``diagnosticInfo.messages`` so subsequent turns remain 1-to-1 aligned with
+    persisted conversation history.
+    """
+    turns: list[list[dict[str, Any]]] = []
+    for group in split_outputs_by_turn(response_to_outputs(response)):
+        msgs = session_outputs_to_messages(group)
+        if msgs or _group_is_turn(group):
+            turns.append(msgs)
+    return turns
 
 
 class LiveScriptConversation(pydantic.BaseModel):
@@ -241,11 +346,31 @@ class LiveRedactionCheck:
         modality: str = "text",
         session_id: str | None = None,
     ) -> LiveSessionCapture:
-        """Runs scripted user turns and captures the raw turn messages."""
+        """Runs scripted user turns and captures the raw turn messages.
+
+        In ``audio`` modality, all turns are passed to a single
+        ``Sessions.run()`` call so the conversation runs over one persistent
+        Bidi WebSocket stream instead of reconnecting per turn.
+        """
         session_id = session_id or f"redaction-{uuid.uuid4().hex[:12]}"
         capture = LiveSessionCapture(session_id=session_id)
-        for idx, text in enumerate(turns):
+        modality_name = (
+            modality.value if hasattr(modality, "value") else str(modality)
+        ).lower()
+        if modality_name == "audio":
+            if not turns:
+                return capture
             kwargs: dict[str, Any] = {"modality": modality}
+            if variables:
+                kwargs["variables"] = variables
+            response = self.sessions.run(
+                session_id=session_id, text=list(turns), **kwargs
+            )
+            capture.turn_messages = response_to_turns_messages(response)
+            return capture
+
+        for idx, text in enumerate(turns):
+            kwargs = {"modality": modality}
             if idx == 0 and variables:
                 kwargs["variables"] = variables
             response = self.sessions.run(
