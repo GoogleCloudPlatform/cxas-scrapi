@@ -30,7 +30,7 @@ import zipfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 import yaml
@@ -46,6 +46,7 @@ from cxas_scrapi.build import builder
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push, archive_verify, hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
+from cxas_scrapi.cli.push_common import preserved_cxas_metadata
 from cxas_scrapi.collab.drift import DriftEntry, DriftReport
 from cxas_scrapi.collab.metadata import AppMetadataStore
 from cxas_scrapi.collab.workspace import workspace_info_from_app
@@ -233,6 +234,8 @@ def _assert_app_push_rejected_before_api(
     capsys: pytest.CaptureFixture[str],
     args: argparse.Namespace,
     expected_fragment: str = "",
+    *,
+    stream: Literal["out", "err"] = "out",
 ) -> str:
     monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
     monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
@@ -241,10 +244,12 @@ def _assert_app_push_rejected_before_api(
         app_mod.app_push(args)
     assert exc_info.value.code == 1
     captured = capsys.readouterr()
-    combined = captured.out + captured.err
+    output = captured.out if stream == "out" else captured.err
+    if stream == "err":
+        assert captured.out == ""
     if expected_fragment:
-        assert expected_fragment in combined
-    return combined
+        assert expected_fragment in output
+    return output
 
 
 def _stub_resolve_app_args(
@@ -711,23 +716,36 @@ def test_app_push_archive_resolves_bare_app_name_before_deployment_validation(
     assert dep_calls == [(_APP_NAME, "prod-web", _V1, _DEP_FULL)]
 
 
-def _rej(cid: str, expected: str, **opts: Any) -> Any:
-    return pytest.param(expected, opts, id=cid)
+def _rej(
+    cid: str,
+    expected: str,
+    *,
+    stream: Literal["out", "err"] = "out",
+    **opts: Any,
+) -> Any:
+    return pytest.param(expected, stream, opts, id=cid)
 
 
 def _bad_dep(cid: str, dep: str, **opts: Any) -> Any:
     opts = {"to": _DISP, "create_version": True, "deployment": dep, **opts}
-    return pytest.param("Invalid --deployment", opts, id=cid)
+    return pytest.param("Invalid --deployment", "out", opts, id=cid)
 
 
-def _bad_ver(cid: str, expected: str, ver: str, **opts: Any) -> Any:
+def _bad_ver(
+    cid: str,
+    expected: str,
+    ver: str,
+    *,
+    stream: Literal["out", "err"] = "out",
+    **opts: Any,
+) -> Any:
     opts = {
         "to": _APP_NAME,
         "deployment": "prod-web",
         "app_version": ver,
         **opts,
     }
-    return pytest.param(expected, opts, id=cid)
+    return pytest.param(expected, stream, opts, id=cid)
 
 
 _DEP_ARCH = "--deployment requires --archive"
@@ -762,11 +780,24 @@ _PRE_API_REJECTION_CASES: list[Any] = [
     _rej("dep_ws", "non-empty", deployment="   ", desc_ver=_V1),
     _bad_dep("dep_trail", f"{_APP_NAME}/deployments/", **_NO_CV),
     _bad_dep("dep_slash", "/", **_NO_CV),
-    _rej("dep_no_arch", _DEP_ARCH, deployment="prod-web", **_NO_ARCH),
-    _rej("dep_empty_no_arch", _DEP_ARCH, deployment="", **_NO_ARCH),
+    _rej(
+        "dep_no_arch",
+        _DEP_ARCH,
+        stream="err",
+        deployment="prod-web",
+        **_NO_ARCH,
+    ),
+    _rej(
+        "dep_empty_no_arch",
+        _DEP_ARCH,
+        stream="err",
+        deployment="",
+        **_NO_ARCH,
+    ),
     _rej(
         "to_and_disp_app",
         _BOTH_ERR,
+        stream="err",
         to=_APP_NAME,
         app_name="Disp",
         **_BOTH_OPTS,
@@ -774,14 +805,15 @@ _PRE_API_REJECTION_CASES: list[Any] = [
     _rej(
         "disp_to_and_full_app",
         _BOTH_ERR,
+        stream="err",
         to="src",
         app_name=_OTHER_APP_NAME,
         **_BOTH_OPTS,
     ),
-    _rej("empty_to", "non-empty", to=""),
-    _rej("ws_to", "non-empty", to="   "),
-    _rej("empty_app_name", "non-empty", to=None, app_name=""),
-    _rej("ws_app_name", "non-empty", to=None, app_name="   "),
+    _rej("empty_to", "non-empty", stream="err", to=""),
+    _rej("ws_to", "non-empty", stream="err", to="   "),
+    _rej("empty_app_name", "non-empty", stream="err", to=None, app_name=""),
+    _rej("ws_app_name", "non-empty", stream="err", to=None, app_name="   "),
     _bad_dep("non_ces_dep", "foo/deployments/prod-web"),
     _bad_dep("ws_bare_dep", "prod web"),
     _bad_dep("ws_res_dep", f"{_APP_NAME}/deployments/prod web"),
@@ -792,38 +824,63 @@ _PRE_API_REJECTION_CASES: list[Any] = [
     _rej(
         "cross_dep_app", _DIFF_ERR, to=None, app_name=_OTHER_APP_NAME, **_CV_DEP
     ),
-    _rej("patch_arch", _PATCH_ERR, to=_APP_NAME, patch=True),
-    _rej("patch_dep", _PATCH_ERR, deployment="prod-web", **_PATCH_NO_ARCH),
+    _rej("patch_arch", _PATCH_ERR, stream="err", to=_APP_NAME, patch=True),
+    _rej(
+        "patch_dep",
+        _PATCH_ERR,
+        stream="err",
+        deployment="prod-web",
+        **_PATCH_NO_ARCH,
+    ),
     _rej(
         "arch_app_dir",
         "--app-dir cannot be used with --archive",
+        stream="err",
         to=_APP_NAME,
         with_plain_app=True,
     ),
-    _rej("arch_env_file", _ENV_ARCH_ERR, to=_APP_NAME, use_env_file=True),
+    _rej(
+        "arch_env_file",
+        _ENV_ARCH_ERR,
+        stream="err",
+        to=_APP_NAME,
+        use_env_file=True,
+    ),
     _rej(
         "arch_lint",
         "--lint cannot be used with --archive",
+        stream="err",
         to=_APP_NAME,
         lint=True,
     ),
     _rej(
         "arch_dry_run",
         "--dry-run cannot be used with --archive",
+        stream="err",
         to=_APP_NAME,
         dry_run=True,
     ),
     _rej(
         "arch_fail_if_version_exists",
         "--fail-if-version-exists cannot be used with --archive",
+        stream="err",
         to=_APP_NAME,
         fail_if_version_exists=True,
     ),
-    _bad_ver("ver_dep_no_arch", _DEP_ARCH, _V1, use_archive=False),
-    _bad_ver("ver_no_arch", _VER_ARCH, _V1, use_archive=False, deployment=None),
-    _bad_ver("ver_no_dep", _VER_DEP, _V1, deployment=None),
-    _bad_ver("ver_with_cv", _VER_CV, _V1, create_version=True),
-    _bad_ver("ver_with_patch", _PATCH_ERR, _V1, patch=True),
+    _bad_ver(
+        "ver_dep_no_arch", _DEP_ARCH, _V1, stream="err", use_archive=False
+    ),
+    _bad_ver(
+        "ver_no_arch",
+        _VER_ARCH,
+        _V1,
+        stream="err",
+        use_archive=False,
+        deployment=None,
+    ),
+    _bad_ver("ver_no_dep", _VER_DEP, _V1, stream="err", deployment=None),
+    _bad_ver("ver_with_cv", _VER_CV, _V1, stream="err", create_version=True),
+    _bad_ver("ver_with_patch", _PATCH_ERR, _V1, stream="err", patch=True),
     _bad_ver("ver_blank", _NON_EMPTY_VER, ""),
     _bad_ver("ver_ws", _NON_EMPTY_VER, "   "),
     _bad_ver("ver_new_app", _NEW_APP_VER, _V1, to=None),
@@ -837,12 +894,15 @@ _PRE_API_REJECTION_CASES: list[Any] = [
 ]
 
 
-@pytest.mark.parametrize(("expected", "opts"), _PRE_API_REJECTION_CASES)
+@pytest.mark.parametrize(
+    ("expected", "stream", "opts"), _PRE_API_REJECTION_CASES
+)
 def test_app_push_archive_rejects_invalid_args_before_api(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     expected: str,
+    stream: Literal["out", "err"],
     opts: dict[str, Any],
 ) -> None:
     ns_opts = dict(opts)
@@ -857,7 +917,9 @@ def test_app_push_archive_rejects_invalid_args_before_api(
         env_path.write_text('{"app": {}}\n', encoding="utf-8")
         ns_opts["env_file"] = str(env_path)
     args = _archive_ns(zip_path if use_archive else None, **ns_opts)
-    _assert_app_push_rejected_before_api(monkeypatch, capsys, args, expected)
+    _assert_app_push_rejected_before_api(
+        monkeypatch, capsys, args, expected, stream=stream
+    )
 
 
 def test_app_push_archive_rejects_cxas_env_var_conflict_with_explicit_to(
@@ -982,15 +1044,17 @@ def test_app_push_rejects_empty_archive_without_falling_back_to_dir_push(
     deployment: str | None,
 ) -> None:
     app_dir = _make_plain_app(tmp_path)
-    combined = _assert_app_push_rejected_before_api(
+    err = _assert_app_push_rejected_before_api(
         monkeypatch,
         capsys,
         _archive_ns(
             "", app_dir=str(app_dir), to=_APP_NAME, deployment=deployment
         ),
+        "--app-dir cannot be used with --archive",
+        stream="err",
     )
-    assert "Pushing app from" not in combined
-    assert _DEP_ARCH not in combined
+    assert "Pushing app from" not in err
+    assert _DEP_ARCH not in err
 
 
 def test_push_archive_raises_when_import_omits_app_name_for_post_upload_steps(
@@ -2564,54 +2628,58 @@ def test_archive_push_record_last_push_failure_warns_non_fatally_after_version(
 
 
 @pytest.mark.parametrize(
-    "mode",
-    ["new_app_env_locked", "new_app_with_lock", "explicit_404_with_lock"],
+    ("env_cfg", "cli_overrides", "existing_target"),
+    [
+        pytest.param(
+            (
+                "locked_new",
+                {
+                    "locked": True,
+                    "gcp": {"project_id": "test-proj", "location": "us"},
+                },
+            ),
+            {
+                "project_id": None,
+                "location": None,
+                "env": "locked_new",
+                "with_lock": False,
+            },
+            None,
+            id="new_app_env_locked",
+        ),
+        pytest.param(
+            None,
+            {"display_name": "Brand New Locked App", "with_lock": True},
+            None,
+            id="new_app_with_lock",
+        ),
+        pytest.param(
+            None,
+            {"with_lock": True},
+            _APP_NAME,
+            id="explicit_404_with_lock",
+        ),
+    ],
 )
 def test_archive_push_locks_newly_created_apps(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    mode: str,
+    env_cfg: tuple[str, dict[str, Any]] | None,
+    cli_overrides: dict[str, Any],
+    existing_target: str | None,
 ) -> None:
-    if mode == "new_app_env_locked":
-        _write_env_config(
-            tmp_path,
-            "locked_new",
-            {
-                "locked": True,
-                "gcp": {"project_id": "test-proj", "location": "us"},
-            },
-        )
+    if env_cfg is not None:
+        env_name, env_data = env_cfg
+        _write_env_config(tmp_path, env_name, env_data)
         monkeypatch.chdir(tmp_path)
 
     zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
     client = _StatefulCesAppsClient(app_name=_APP_NAME, exists=False)
     monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
 
-    if mode == "new_app_env_locked":
-        args = _archive_ns(
-            zip_path,
-            to=None,
-            app_name=None,
-            project_id=None,
-            location=None,
-            env="locked_new",
-            with_lock=False,
-        )
-    elif mode == "new_app_with_lock":
-        args = _archive_ns(
-            zip_path,
-            to=None,
-            app_name=None,
-            display_name="Brand New Locked App",
-            with_lock=True,
-        )
-    else:
-        args = _archive_ns(
-            zip_path,
-            to=_APP_NAME,
-            app_name=None,
-            with_lock=True,
-        )
+    args = _archive_ns(
+        zip_path, to=existing_target, app_name=None, **cli_overrides
+    )
 
     assert app_mod.app_push(args) == _APP_NAME
     assert client.uploaded_zips == [raw_bytes]
@@ -2694,3 +2762,34 @@ def test_archive_push_flag_validation_error_writes_to_stderr(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "Error: --dry-run cannot be used with --archive" in captured.err
+
+
+@pytest.mark.parametrize(
+    "stale_lock_value",
+    [
+        json.dumps({"by": "bob@example.com", "until": "2020-01-01T00:00:00Z"}),
+        "{malformed-lock-json",
+    ],
+    ids=["expired_lock", "malformed_lock"],
+)
+def test_preserved_cxas_metadata_retains_existing_lock_entry_when_inactive(
+    stale_lock_value: str,
+) -> None:
+    existing_meta = {
+        "user.custom": "ignore-me",
+        "cxas.lock": stale_lock_value,
+        "cxas.team": json.dumps("platform"),
+        "cxas.last_push": json.dumps({"seq": 7}),
+        "cxas.lock_policy": json.dumps("managed"),
+    }
+    staged, stripped = preserved_cxas_metadata(
+        existing_meta,
+        active_lock=None,
+        create_version=True,
+        was_natively_locked=False,
+    )
+    assert stripped is True
+    assert staged == {
+        "cxas.lock": stale_lock_value,
+        "cxas.team": json.dumps("platform"),
+    }

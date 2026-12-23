@@ -27,14 +27,10 @@ from google.auth.exceptions import GoogleAuthError
 
 from cxas_scrapi.cli.app import (
     atomic_push_lock,
+    decode_cxas_metadata,
     enforce_push_gates,
     fetch_existing_app_state,
-    guard_push_protected,
-    lock_new_app,
-    preserved_cxas_metadata,
-    resolve_push_env,
     resolve_push_target,
-    upload_app_bytes,
 )
 from cxas_scrapi.cli.archive_verify import (
     DEPLOYMENTS_SEGMENT,
@@ -44,13 +40,19 @@ from cxas_scrapi.cli.archive_verify import (
     validate_local_deployment_target,
     validate_push_flags,
 )
+from cxas_scrapi.cli.push_common import (
+    guard_push_protected,
+    lock_new_app,
+    preserved_cxas_metadata,
+    resolve_push_env,
+    upload_app_bytes,
+)
 from cxas_scrapi.collab.drift import record_last_push
 from cxas_scrapi.collab.metadata import (
     AppMetadataStore,
     ConcurrentModificationError,
     LockHeldError,
     current_user,
-    decode_cxas_metadata,
 )
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import ArtifactDescriptor
