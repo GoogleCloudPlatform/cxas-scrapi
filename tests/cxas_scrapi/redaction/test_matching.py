@@ -108,3 +108,18 @@ def test_spoken_variants_round_trip_to_same_digits() -> None:
 
 def test_spoken_variants_non_digit_value_passthrough() -> None:
     assert matching.spoken_variants("abc") == ["abc"]
+
+
+def test_digit_runs_filler_gaps_do_not_split() -> None:
+    # Hesitations between digit groups must not fragment the run: with
+    # 5+ fillers the value used to split, so the full number never
+    # registered and redaction went unchecked.
+    text = "four one one one uh um er ah and then wait one one one one."
+    assert [r.digits for r in matching.digit_runs(text)] == ["41111111"]
+    text = "4111 uh, um, er, ah, and then, wait, sorry, uh, um 1111 1111 1111."
+    assert [r.digits for r in matching.digit_runs(text)] == ["4111111111111111"]
+
+
+def test_digit_runs_split_on_real_words() -> None:
+    text = "4111 uh um er ah and then my phone is 555 1234."
+    assert [r.digits for r in matching.digit_runs(text)] == ["4111", "5551234"]
