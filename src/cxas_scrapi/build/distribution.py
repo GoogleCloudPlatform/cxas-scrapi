@@ -446,7 +446,12 @@ def _rollback_distribution_zips(
 ) -> None:
     for dest in reversed(moved_dests):
         if dest.exists() or dest.is_symlink():
-            dest.unlink()
+            try:
+                dest.unlink()
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove partial destination '%s': %s", dest, exc
+                )
     for dest, backup in reversed(backups):
         try:
             os.replace(backup, dest)

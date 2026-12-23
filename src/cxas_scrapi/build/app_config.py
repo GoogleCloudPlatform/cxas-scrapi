@@ -281,16 +281,6 @@ def _apply_env_app_overlay(
     return merge_app_config(data, rendered_layer), root_agent_source
 
 
-def _drop_null_tombstones(
-    target: ConfigMap, overlay: Mapping[str, Any]
-) -> None:
-    for key, val in overlay.items():
-        if val is None:
-            target.pop(key, None)
-        elif isinstance(val, Mapping) and isinstance(target.get(key), dict):
-            _drop_null_tombstones(target[key], val)
-
-
 def _apply_model_settings_default(
     container: ConfigMap, default_ms: Mapping[str, Any]
 ) -> bool:
@@ -308,7 +298,6 @@ def _apply_model_settings_default(
     merged = merge_app_config(
         cleaned_defaults, existing or {}, delete_none=False
     )
-    _drop_null_tombstones(merged, default_ms)
     if merged == existing:
         return False
     container[ms_key] = merged

@@ -1938,6 +1938,10 @@ def test_extends_null_tombstone_deletes_model_settings_and_env_vars(
             "modelSettings": {"model": "gemini-2.5-flash", "temperature": 0.8},
         },
     )
+    ws.w(
+        "agents/other_agent/other_agent.json",
+        {"displayName": "other_agent"},
+    )
     _write(
         tmp_path / "envs/base/config.yaml",
         {
@@ -2000,6 +2004,12 @@ def test_extends_null_tombstone_deletes_model_settings_and_env_vars(
     assert app_data["modelSettings"] == {"model": "gemini-2.5-flash"}
     agent_data = _rj(out / "agents/default_agent/default_agent.json")
     assert agent_data["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "temperature": 0.8,
+        "topP": 0.9,
+    }
+    other_data = _rj(out / "agents/other_agent/other_agent.json")
+    assert other_data["modelSettings"] == {
         "model": "gemini-2.5-flash",
         "topP": 0.9,
     }
@@ -2131,9 +2141,11 @@ def test_build_app_distribution_ambiguous_missing_and_selector(
     assert bm.member.deployment_id == "dep-b"
 
 
-def test_build_writes_lf_newlines_even_from_crlf_inputs(
+def test_build_reserialized_outputs_strip_crlf_passthrough(
     tmp_path: Path,
 ) -> None:
+    """Guard CRLF passthrough in re-serialized outputs; LF comes from
+    ``write_utf8_lf``."""
     ws = _ws(tmp_path)
     (ws.core / "app.json").write_bytes(
         b'{\r\n  "displayName": "@@profile.display_name@@",\r\n  "rootAgent": "default_agent"\r\n}\r\n'
