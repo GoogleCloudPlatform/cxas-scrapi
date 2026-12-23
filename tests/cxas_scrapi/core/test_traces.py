@@ -191,6 +191,31 @@ def test_list_with_channel_filter_stops_lazily(traces_obj: typing.Any) -> None:
     )
 
 
+@pytest.mark.parametrize("limit", [0, -1])
+def test_list_and_search_non_positive_limit_return_empty(
+    traces_obj: typing.Any, limit: int
+) -> None:
+    traces_obj.history = MagicMock()
+    traces_obj.history.iter_conversations.return_value = [_conv("should-skip")]
+
+    assert traces_obj.list(limit=limit) == []
+    assert (
+        traces_obj.history.iter_conversations.call_args.kwargs["max_items"] == 0
+    )
+
+    assert traces_obj.list(channel_filter="AUDIO", limit=limit) == []
+    assert (
+        traces_obj.history.iter_conversations.call_args.kwargs["max_items"] == 0
+    )
+
+    assert traces_obj.search("crash", limit=limit) == []
+    assert (
+        traces_obj.history.iter_conversations.call_args.kwargs["max_items"] == 0
+    )
+
+    assert traces_obj._rows_from_convs([_conv("a")], limit=limit) == []
+
+
 def test_get_normalized(traces_obj: typing.Any) -> None:
     traces_obj.history = MagicMock()
     traces_obj.history.get_conversation.return_value = _conv_dict()

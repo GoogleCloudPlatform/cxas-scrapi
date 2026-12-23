@@ -379,6 +379,9 @@ def test_iter_conversations_source_validation_and_enums(
         with pytest.raises(ValueError, match="LIVE, SIMULATOR, EVAL"):
             conv_client.iter_conversations(source_filter=bad_source)
 
+    with pytest.raises(ValueError, match="LIVE, SIMULATOR, EVAL"):
+        conv_client.iter_conversations(sources=["LIVE"], source_filter="TYPO")
+
 
 @patch("cxas_scrapi.core.conversation_history.AgentServiceClient")
 @patch("cxas_scrapi.utils.latency_parser.LatencyParser.extract_trace_metrics")
@@ -462,10 +465,18 @@ def test_get_and_delete_validation_errors(
         conv_client.get_conversation(123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="must not be empty"):
         conv_client.delete_conversation("   ")
-    with pytest.raises(ValueError, match="Malformed conversation"):
-        conv_client.delete_conversation(
-            "projects/p/locations/l/apps/a/conversations/"
-        )
+    for bad_resource in (
+        "projects/p/locations/l/apps/a/conversations/",
+        "projects/foo",
+        "projects/p/locations/l/apps/a",
+        "projects/",
+        "projects/p/locations/l/apps/a/conversations/c1/extra",
+    ):
+        with pytest.raises(ValueError, match="Malformed conversation"):
+            conv_client.delete_conversation(bad_resource)
+    for bad_bare_id in ("/c1", "c1/", "a/b"):
+        with pytest.raises(ValueError, match="must not contain '/'"):
+            conv_client.delete_conversation(bad_bare_id)
     with pytest.raises(ValueError, match="LIVE, SIMULATOR, EVAL"):
         conv_client.delete_conversation("c1", source="NOPE")
 

@@ -171,6 +171,17 @@ def resolve_audio_analyses(
     return registry
 
 
+def _list_max_items(
+    limit: int | None, channel_filter: str | None
+) -> int | None:
+    """Computes ``max_items`` for ``iter_conversations`` from a row limit."""
+    if limit is None:
+        return None
+    if limit <= 0:
+        return 0
+    return None if channel_filter else limit
+
+
 class Traces(Common):
     """Orchestrates listing, fetching, enriching and analyzing conversations.
 
@@ -249,9 +260,7 @@ class Traces(Common):
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """Lists conversations as summary dicts ready for rendering."""
-        max_items = (
-            limit if (limit and limit > 0 and not channel_filter) else None
-        )
+        max_items = _list_max_items(limit, channel_filter)
         convs = self.history.iter_conversations(
             time_filter=time_filter,
             source_filter=source_filter,
@@ -272,6 +281,8 @@ class Traces(Common):
         Applies the client-side `channel_filter` (over `input_types`) and
         `limit` shared by `list()` and `search()`.
         """
+        if limit is not None and limit <= 0:
+            return []
         rows: list[dict[str, Any]] = []
         for c in convs:
             normalized_channel = trace_report._channel_label(
@@ -293,7 +304,7 @@ class Traces(Common):
                     ),
                 }
             )
-            if limit and len(rows) >= limit:
+            if limit is not None and len(rows) >= limit:
                 break
         return rows
 
@@ -344,9 +355,7 @@ class Traces(Common):
         search_filter = _build_search_filter(
             query, match=match, id_match=id_match
         )
-        max_items = (
-            limit if (limit and limit > 0 and not channel_filter) else None
-        )
+        max_items = _list_max_items(limit, channel_filter)
         convs = self.history.iter_conversations(
             time_filter=time_filter,
             source_filter=source_filter,

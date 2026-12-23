@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime
 import itertools
 import logging
+import re
 import typing
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
@@ -37,6 +38,9 @@ _TIME_FILTER_UNITS: dict[str, str] = {
     "h": "hours",
     "m": "minutes",
 }
+_CONVERSATION_RESOURCE_RE = re.compile(
+    r"^projects/[^/]+/locations/[^/]+/apps/[^/]+/conversations/[^/]+$"
+)
 
 
 def _valid_source_names() -> tuple[str, ...]:
@@ -177,17 +181,24 @@ class ConversationHistory(Common):
         """Normalizes a conversation ID or full resource name."""
         if not isinstance(conversation_id, str):
             raise TypeError("conversation_id must be a string")
-        cid = conversation_id.strip().rstrip("/")
-        if not cid:
+        stripped = conversation_id.strip()
+        if not stripped:
             raise ValueError("conversation_id must not be empty")
-        if cid.startswith("projects/"):
-            if cid.endswith("/conversations"):
+        if stripped.startswith("projects/"):
+            cid = stripped.rstrip("/")
+            if not _CONVERSATION_RESOURCE_RE.match(cid):
                 raise ValueError(
-                    f"Malformed conversation resource name: {cid!r}."
+                    "Malformed conversation resource name: "
+                    f"{conversation_id!r}."
                 )
             return cid
+        if "/" in stripped:
+            raise ValueError(
+                f"Invalid conversation_id {conversation_id!r}: bare "
+                "conversation IDs must not contain '/'."
+            )
         parent = self._require_app_name("resolve bare conversation IDs")
-        return f"{parent}/conversations/{cid}"
+        return f"{parent}/conversations/{stripped}"
 
     @staticmethod
     def _resolve_source(
@@ -308,6 +319,13 @@ class ConversationHistory(Common):
         if page_size is not None:
             request_kwargs["page_size"] = page_size
 
+        resolved_source = (
+            self._resolve_source(source_filter)
+            if source_filter is not None and source_filter != ""
+            else None
+        )
+
+        source_enums: list[types.Conversation.Source] = []
         if sources is not None:
             if isinstance(sources, (str, bytes, bytearray, Mapping)):
                 raise TypeError(
@@ -316,12 +334,11 @@ class ConversationHistory(Common):
                     "for a single source."
                 )
             source_enums = [self._resolve_source(s) for s in sources]
-            if source_enums:
-                request_kwargs["sources"] = source_enums
-            elif source_filter is not None and source_filter != "":
-                request_kwargs["source"] = self._resolve_source(source_filter)
-        elif source_filter is not None and source_filter != "":
-            request_kwargs["source"] = self._resolve_source(source_filter)
+
+        if source_enums:
+            request_kwargs["sources"] = source_enums
+        elif resolved_source is not None:
+            request_kwargs["source"] = resolved_source
 
         return types.ListConversationsRequest(**request_kwargs)
 
@@ -357,6 +374,14 @@ class ConversationHistory(Common):
 
         Returns:
             A lazy iterator of ``types.Conversation`` objects.
+
+        Raises:
+            ValueError: If ``app_name`` is not configured, ``max_items`` is
+                negative or not an integer, ``time_filter`` is unrecognized or
+                out of range, or ``source_filter`` / any entry in ``sources``
+                is invalid.
+            TypeError: If ``sources`` is a ``str``, ``bytes``, ``bytearray``,
+                or ``Mapping`` instead of an iterable of conversation sources.
         """
         parent = self._require_app_name("list conversations")
         validated_max = self._validate_max_items(max_items)
@@ -407,6 +432,14 @@ class ConversationHistory(Common):
 
         Returns:
             List of ``types.Conversation`` objects.
+
+        Raises:
+            ValueError: If ``app_name`` is not configured, ``max_items`` is
+                negative or not an integer, ``time_filter`` is unrecognized or
+                out of range, or ``source_filter`` / any entry in ``sources``
+                is invalid.
+            TypeError: If ``sources`` is a ``str``, ``bytes``, ``bytearray``,
+                or ``Mapping`` instead of an iterable of conversation sources.
         """
         return list(
             self.iter_conversations(
@@ -489,6 +522,12 @@ class ConversationHistory(Common):
 
         Returns:
             The matching ``types.Conversation`` message.
+
+        Raises:
+            ValueError: If ``conversation_id`` is empty or malformed,
+                ``app_name`` is not configured when resolving a bare ID, or
+                ``source`` is invalid.
+            TypeError: If ``conversation_id`` is not a string.
         """
         name = self._normalize_conversation_name(conversation_id)
         request_kwargs: dict[str, Any] = {"name": name}
@@ -518,6 +557,12 @@ class ConversationHistory(Common):
                 defaults to ``LIVE``; pass ``source`` explicitly to delete
                 ``SIMULATOR``, ``EVAL``, or ``AGENT_TOOL`` conversations.
             timeout: Optional RPC timeout in seconds.
+
+        Raises:
+            ValueError: If ``conversation_id`` is empty or malformed,
+                ``app_name`` is not configured when resolving a bare ID, or
+                ``source`` is invalid.
+            TypeError: If ``conversation_id`` is not a string.
         """
         name = self._normalize_conversation_name(conversation_id)
         request_kwargs: dict[str, Any] = {"name": name}
