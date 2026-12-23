@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 from google.api_core import exceptions as gexc
+from google.auth.exceptions import GoogleAuthError
 
 from cxas_scrapi.collab.drift import (
     DriftDetectedError,
@@ -171,7 +172,14 @@ def _resolve_app_args(
 
 
 def _handle_import_result(result: Any, success_verb: str) -> str | None:
-    """Wait for an import LRO and exit non-zero on validation warnings."""
+    """Helper to wait for import LRO and report the outcome.
+
+    The server excludes any resource that fails validation from the imported
+    app and records the reason in ``ImportAppResponse.warnings``. Those
+    messages are the only indication that part of the import did not land, so
+    they are reported on stderr and treated as a failure rather than being
+    discarded behind a success message.
+    """
     if hasattr(result, "result"):
         print("Waiting for import to complete...")
         app = result.result()
@@ -189,11 +197,16 @@ def _handle_import_result(result: Any, success_verb: str) -> str | None:
         )
         for warning in warnings:
             print(f"  - {warning}", file=sys.stderr)
-        print("Fix the reported resources and push again.", file=sys.stderr)
+        print(
+            "Fix the reported resources and push again.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    suffix = f": {app_name}" if app_name else "."
-    print(f"Successfully {success_verb}{suffix}")
+    if app_name:
+        print(f"Successfully {success_verb}: {app_name}")
+    else:
+        print(f"Successfully {success_verb}.")
     return app_name
 
 
@@ -210,22 +223,19 @@ def upload_app_bytes(
     """Upload packaged ZIP bytes to CES and wait for the import LRO."""
     print("Uploading to CES...")
     if target_app_name:
-        conflict_strategy = _OVERWRITE_CONFLICT_STRATEGY if overwrite else None
-        import_kwargs: dict[str, Any] = {
-            "app_name": target_app_name,
-            "app_content": app_content,
-            "conflict_strategy": conflict_strategy,
-        }
-        if ignore_app_lock:
-            import_kwargs["ignore_app_lock"] = True
-        result = apps_client.import_app(**import_kwargs)
+        strategy = _OVERWRITE_CONFLICT_STRATEGY if overwrite else None
+        extra = {"ignore_app_lock": True} if ignore_app_lock else {}
+        res = apps_client.import_app(
+            app_name=target_app_name,
+            app_content=app_content,
+            conflict_strategy=strategy,
+            **extra,
+        )
     else:
-        result = apps_client.import_as_new_app(
+        res = apps_client.import_as_new_app(
             display_name=display_name, app_content=app_content
         )
-    return _handle_import_result(
-        result, "pushed to" if identifier else "pushed"
-    )
+    return _handle_import_result(res, "pushed to" if identifier else "pushed")
 
 
 def _resolve_existing_dir(cwd: str | None) -> str:
@@ -911,102 +921,89 @@ class PushEnvContext:
 
 def _load_push_runtime(
     args: argparse.Namespace,
-    include_local_paths: bool,
-    is_ephemeral: bool,
-    already_guarded: bool,
+    include_local: bool,
+    ephemeral: bool,
+    guarded: bool,
 ) -> ResolvedRuntimeConfig | None:
     if not _has_env_configured(args):
         return None
-    cli_overrides: dict[str, Any] = {
+    ov: dict[str, Any] = {
         "project_id": getattr(args, "project_id", None),
         "location": getattr(args, "location", None),
         "app_name": getattr(args, "app_name", None),
         "display_name": getattr(args, "display_name", None),
     }
     start_dir: str | None = None
-    if include_local_paths:
+    if include_local:
         app_dir = getattr(args, "app_dir", None)
         start_dir = app_dir if app_dir and Path(app_dir).is_dir() else None
-        cli_overrides["app_dir"] = app_dir
-        cli_overrides["env_file"] = getattr(args, "env_file", None)
+        ov["app_dir"], ov["env_file"] = app_dir, getattr(args, "env_file", None)
     try:
-        runtime = resolve_runtime_config(
-            getattr(args, "env", None),
-            start_dir=start_dir,
-            cli_overrides=cli_overrides,
+        rt = resolve_runtime_config(
+            getattr(args, "env", None), start_dir=start_dir, cli_overrides=ov
         )
-        if not (already_guarded or is_ephemeral):
+        if not (guarded or ephemeral):
             guard_env_var_conflict(
-                runtime.env,
+                rt.env,
                 explicit_selectors={
                     "--to": getattr(args, "to", None),
-                    "--app-name": cli_overrides["app_name"],
-                    "--display-name": cli_overrides["display_name"],
-                    "--project-id": cli_overrides["project_id"],
-                    "--location": cli_overrides["location"],
+                    "--app-name": ov["app_name"],
+                    "--display-name": ov["display_name"],
+                    "--project-id": ov["project_id"],
+                    "--location": ov["location"],
                 },
             )
     except EnvError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-    if runtime.env is not None and not already_guarded:
-        print_env_warnings(runtime.warnings)
-    return runtime
+    if rt.env is not None and not guarded:
+        print_env_warnings(rt.warnings)
+    return rt
 
 
 def _apply_runtime_target(
-    runtime: ResolvedRuntimeConfig | None,
-    args: argparse.Namespace,
-    is_ephemeral: bool,
+    rt: ResolvedRuntimeConfig | None, args: argparse.Namespace, ephemeral: bool
 ) -> tuple[str | None, str | None, str | None]:
-    to_app = getattr(args, "to", None)
-    app_name_arg = getattr(args, "app_name", None)
-    display_name_arg = getattr(args, "display_name", None)
-    if runtime is None or is_ephemeral:
-        return to_app, app_name_arg, display_name_arg
-    if not (to_app or app_name_arg):
-        app_name_arg = runtime.app_name
-        if not app_name_arg and not display_name_arg:
-            to_app = runtime.display_name
-    return to_app, app_name_arg, display_name_arg or runtime.display_name
+    to = getattr(args, "to", None)
+    app_n = getattr(args, "app_name", None)
+    disp = getattr(args, "display_name", None)
+    if rt is None or ephemeral:
+        return to, app_n, disp
+    if not (to or app_n):
+        app_n = rt.app_name
+        if not app_n and not disp:
+            to = rt.display_name
+    return to, app_n, disp or rt.display_name
 
 
 def resolve_push_env(
     args: argparse.Namespace, *, include_local_paths: bool = True
 ) -> PushEnvContext:
     """Resolve ``--env`` / ``CXAS_ENV`` target and optional local paths."""
-    is_ephemeral = bool(getattr(args, "_ci_test_ephemeral", False))
-    already_guarded = bool(getattr(args, "_env_already_guarded", False))
-    runtime = _load_push_runtime(
-        args, include_local_paths, is_ephemeral, already_guarded
-    )
+    ephemeral = bool(getattr(args, "_ci_test_ephemeral", False))
+    guarded = bool(getattr(args, "_env_already_guarded", False))
+    rt = _load_push_runtime(args, include_local_paths, ephemeral, guarded)
     app_dir, env_file = "", None
     if include_local_paths:
-        app_dir = (
-            getattr(args, "app_dir", None)
-            or getattr(runtime, "app_dir", None)
-            or "."
-        )
-        env_file = getattr(args, "env_file", None) or getattr(
-            runtime, "env_file", None
-        )
+        d = getattr(args, "app_dir", None) or getattr(rt, "app_dir", None)
+        app_dir = d or "."
+        ef = getattr(args, "env_file", None)
+        env_file = ef or getattr(rt, "env_file", None)
     for attr in ("project_id", "location"):
-        val = getattr(runtime, attr, None)
+        val = getattr(rt, attr, None)
         if val and not getattr(args, attr, None):
             setattr(args, attr, val)
-    to_app, app_name_arg, display_name_arg = _apply_runtime_target(
-        runtime, args, is_ephemeral
-    )
+    to, app_n, disp = _apply_runtime_target(rt, args, ephemeral)
     return PushEnvContext(
-        getattr(runtime, "env", None),
-        to_app,
-        app_name_arg,
-        display_name_arg,
-        to_app or app_name_arg,
+        getattr(rt, "env", None),
+        to,
+        app_n,
+        disp,
+        to or app_n,
         app_dir,
         env_file,
-        is_ephemeral,
-        already_guarded,
+        ephemeral,
+        guarded,
     )
 
 
@@ -1037,7 +1034,8 @@ def app_push(args: argparse.Namespace) -> str | None:
 
     push_env = resolve_push_env(args, include_local_paths=True)
     env, app_dir, env_file = push_env.env, push_env.app_dir, push_env.env_file
-    identifier = push_env.identifier
+    identifier, disp = push_env.identifier, push_env.display_name_arg
+    guarded = push_env.already_guarded
 
     if getattr(args, "patch", False):
         from cxas_scrapi.cli.hot_patch_cli import (  # noqa: PLC0415
@@ -1072,9 +1070,7 @@ def app_push(args: argparse.Namespace) -> str | None:
 
         # --patch mutates CES too: apply the same protected, lock and
         # console-diff gates as a full push before hot-patching.
-        guard_push_protected(
-            env, args, already_guarded=push_env.already_guarded
-        )
+        guard_push_protected(env, args, already_guarded=guarded)
         scoped_client, patch_app_name = resolve_patch_target(args)
         parts = patch_app_name.split("/")
         gate_apps = Apps(project_id=parts[1], location=parts[3])
@@ -1165,10 +1161,7 @@ def app_push(args: argparse.Namespace) -> str | None:
         print(f"  App Dir   : {app_dir}")
         print(f"  Project   : {getattr(args, 'project_id', None) or '(unset)'}")
         print(f"  Location  : {getattr(args, 'location', None) or '(unset)'}")
-        print(
-            f"  App       : "
-            f"{identifier or push_env.display_name_arg or 'Pushed Agent'}"
-        )
+        print(f"  App       : {identifier or disp or 'Pushed Agent'}")
         print(f"  Env File  : {env_file or '(none)'}")
         if env is not None:
             try:
@@ -1188,7 +1181,7 @@ def app_push(args: argparse.Namespace) -> str | None:
                 print(gecx_diff, end="")
         return None
 
-    guard_push_protected(env, args, already_guarded=push_env.already_guarded)
+    guard_push_protected(env, args, already_guarded=guarded)
 
     if getattr(args, "lint", False):
         lint_report = _lint_app_dir(
@@ -1203,7 +1196,7 @@ def app_push(args: argparse.Namespace) -> str | None:
     print(f"Pushing app from {app_dir}...")
 
     apps_client, app_name, display_name = resolve_push_target(
-        identifier, push_env.display_name_arg, args
+        identifier, disp, args
     )
 
     return _app_push(
@@ -1605,8 +1598,56 @@ def atomic_push_lock(
                 meta_store._relock_best_effort()
 
 
+# Backward-compatibility aliases for existing test callers (test_lock_and_release.py).
 _safe_existing_app_state = fetch_existing_app_state
 _atomic_push_lock = atomic_push_lock
+
+
+def preserved_cxas_metadata(
+    existing_meta: Mapping[str, str],
+    *,
+    active_lock: dict[str, Any] | None,
+    create_version: bool,
+    was_natively_locked: bool,
+) -> tuple[dict[str, str], bool]:
+    """Compute server-side ``cxas.*`` metadata keys to preserve across import."""
+    staged = {
+        k: v for k, v in existing_meta.items() if k.startswith(METADATA_PREFIX)
+    }
+    stripped = bool(
+        create_version
+        and staged.pop(f"{METADATA_PREFIX}{LAST_PUSH_KEY}", None) is not None
+    )
+    if create_version or not was_natively_locked or active_lock is not None:
+        staged.pop(f"{METADATA_PREFIX}{LOCK_POLICY_KEY}", None)
+    lk = f"{METADATA_PREFIX}{LOCK_KEY}"
+    if active_lock is not None:
+        staged[lk] = json.dumps(
+            active_lock, separators=(",", ":"), sort_keys=True
+        )
+    else:
+        staged.pop(lk, None)
+    return staged, stripped
+
+
+def lock_new_app(apps_client: Apps, app_name: str, caller: str) -> None:
+    """Apply a managed native lock to a newly created CES app."""
+    store = AppMetadataStore(app_name, apps=apps_client, user=caller)
+    try:
+        store.update(
+            lambda d: d.update({LOCK_POLICY_KEY: "managed"}),
+            native_lock=True,
+            check_lock=False,
+        )
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        gexc.GoogleAPIError,
+        GoogleAuthError,
+    ) as err:
+        logger.warning("Could not lock newly created app %s: %s", app_name, err)
+        store._relock_best_effort()
 
 
 def enforce_push_gates(
@@ -1726,9 +1767,7 @@ def enforce_push_gates(
             print(f"Warning: {drift_report.format_summary()}", file=sys.stderr)
 
 
-# Legacy `cxas push` stays decoupled from `core/packaging.py` while
-# `CXAS_EXPERIMENTAL_PROFILES` is experimental (verbatim dotfile/`__pycache__`
-# copy, zero experimental import blast-radius); consolidate at GA.
+# Legacy push stays decoupled from core/packaging.py while profiles are experimental.
 def _app_push(
     app_dir: str,
     apps_client: Apps = None,
@@ -1925,28 +1964,12 @@ def _app_push(
             active_lock=active_lock,
             caller=caller,
         ) as (ignore_app_lock, active_push_lock, clear_ephemeral_lock):
-            # Preserve server-side cxas.* metadata keys (including any lock
-            # acquired for this --with-lock window) and strip stale local
-            # cxas.* keys so import_app never wipes or pollutes collab state.
-            # When --create-version is enabled, omit volatile cxas.last_push
-            # and cxas.lock_policy from the imported snapshot so consecutive
-            # unchanged pushes present identical App.metadata to
-            # CreateAppVersion (record_last_push and the resting policy lock
-            # are rewritten right after create_version finishes).
-            staged_meta = dict(existing_meta)
-            stripped_last_push = False
-            if create_version:
-                stripped_last_push = (
-                    staged_meta.pop(f"{METADATA_PREFIX}{LAST_PUSH_KEY}", None)
-                    is not None
-                )
-                staged_meta.pop(f"{METADATA_PREFIX}{LOCK_POLICY_KEY}", None)
-            if not is_natively_locked or active_push_lock is not None:
-                staged_meta.pop(f"{METADATA_PREFIX}{LOCK_POLICY_KEY}", None)
-            if active_push_lock is not None:
-                staged_meta[f"{METADATA_PREFIX}{LOCK_KEY}"] = json.dumps(
-                    active_push_lock, separators=(",", ":"), sort_keys=True
-                )
+            staged_meta, stripped_last_push = preserved_cxas_metadata(
+                existing_meta,
+                active_lock=active_push_lock,
+                create_version=create_version,
+                was_natively_locked=is_natively_locked,
+            )
             _inject_preserved_cxas_metadata(inner_dir, staged_meta)
 
             # ZIP does not support timestamps before 1980.
@@ -2066,28 +2089,9 @@ def _app_push(
                     not target_app_name
                     and want_locked
                     and app_name
-                    and apps_client is not None
+                    and apps_client
                 ):
-                    new_lock_store = AppMetadataStore(
-                        app_name, apps=apps_client, user=caller
-                    )
-
-                    def _set_new_policy_lock(d: dict[str, Any]) -> None:
-                        d[LOCK_POLICY_KEY] = "managed"
-
-                    try:
-                        new_lock_store.update(
-                            _set_new_policy_lock,
-                            native_lock=True,
-                            check_lock=False,
-                        )
-                    except Exception as lock_err:  # noqa: BLE001
-                        logger.warning(
-                            "Could not lock newly created app %s: %s",
-                            app_name,
-                            lock_err,
-                        )
-                        new_lock_store._relock_best_effort()
+                    lock_new_app(apps_client, app_name, caller)
 
         return app_name
 

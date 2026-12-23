@@ -47,6 +47,7 @@ from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push, archive_verify, hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.collab.drift import DriftEntry, DriftReport
+from cxas_scrapi.collab.metadata import AppMetadataStore
 from cxas_scrapi.collab.workspace import workspace_info_from_app
 from cxas_scrapi.core import packaging as packaging_mod
 from cxas_scrapi.core.artifact_lock import artifact_lock
@@ -239,10 +240,11 @@ def _assert_app_push_rejected_before_api(
     with pytest.raises(SystemExit) as exc_info:
         app_mod.app_push(args)
     assert exc_info.value.code == 1
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
     if expected_fragment:
-        assert expected_fragment in out
-    return out
+        assert expected_fragment in combined
+    return combined
 
 
 def _stub_resolve_app_args(
@@ -1951,7 +1953,30 @@ class _StatefulCesAppsClient:
             result=lambda: SimpleNamespace(name=app_name, warnings=[])
         )
 
-    def make_versions_cls(self) -> type[Any]:
+    def import_as_new_app(
+        self,
+        *,
+        display_name: str | None = None,
+        app_content: bytes = b"",
+    ) -> Any:
+        self.uploaded_zips.append(app_content)
+        self.import_calls.append({"display_name": display_name})
+        self.events.append("import_as_new_app")
+        if self.import_error is not None:
+            raise self.import_error
+        if display_name:
+            self.display_name = display_name
+        self.metadata = dict(self.imported_user_meta)
+        self.exists = True
+        self.imported = True
+        self.etag += "i"
+        return SimpleNamespace(
+            result=lambda: SimpleNamespace(name=self.app_name, warnings=[])
+        )
+
+    def make_versions_cls(
+        self, *, returned_display_name: str | None = None
+    ) -> type[Any]:
         outer = self
 
         class _StatefulVersions:
@@ -1968,7 +1993,7 @@ class _StatefulCesAppsClient:
                 outer.version_snapshots.append(dict(outer.metadata))
                 return SimpleNamespace(
                     name=f"{self.app_name}/versions/v1",
-                    display_name=display_name,
+                    display_name=returned_display_name or display_name,
                 )
 
         return _StatefulVersions
@@ -2536,3 +2561,136 @@ def test_archive_push_record_last_push_failure_warns_non_fatally_after_version(
     assert client.events.index("create_version") < client.events.index(
         "record_last_push_fail"
     )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["new_app_env_locked", "new_app_with_lock", "explicit_404_with_lock"],
+)
+def test_archive_push_locks_newly_created_apps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    if mode == "new_app_env_locked":
+        _write_env_config(
+            tmp_path,
+            "locked_new",
+            {
+                "locked": True,
+                "gcp": {"project_id": "test-proj", "location": "us"},
+            },
+        )
+        monkeypatch.chdir(tmp_path)
+
+    zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(app_name=_APP_NAME, exists=False)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    if mode == "new_app_env_locked":
+        args = _archive_ns(
+            zip_path,
+            to=None,
+            app_name=None,
+            project_id=None,
+            location=None,
+            env="locked_new",
+            with_lock=False,
+        )
+    elif mode == "new_app_with_lock":
+        args = _archive_ns(
+            zip_path,
+            to=None,
+            app_name=None,
+            display_name="Brand New Locked App",
+            with_lock=True,
+        )
+    else:
+        args = _archive_ns(
+            zip_path,
+            to=_APP_NAME,
+            app_name=None,
+            with_lock=True,
+        )
+
+    assert app_mod.app_push(args) == _APP_NAME
+    assert client.uploaded_zips == [raw_bytes]
+    assert client.exists is True
+    assert client.locked is True
+    assert json.loads(client.metadata["cxas.lock_policy"]) == "managed"
+    assert "cxas.lock" not in client.metadata
+
+
+def test_archive_push_new_app_lock_failure_invokes_relock_best_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(app_name=_APP_NAME, exists=False)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    relock_calls: list[str] = []
+
+    def _fail_update(self: AppMetadataStore, *_a: Any, **_kw: Any) -> Any:
+        raise GoogleAPIError("transient metadata lock failure")
+
+    def _record_relock(self: AppMetadataStore, *_a: Any, **_kw: Any) -> None:
+        relock_calls.append(self.app_name)
+
+    monkeypatch.setattr(AppMetadataStore, "update", _fail_update)
+    monkeypatch.setattr(AppMetadataStore, "_relock_best_effort", _record_relock)
+
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        app_name=None,
+        display_name="New App",
+        with_lock=True,
+    )
+    assert app_mod.app_push(args) == _APP_NAME
+    assert relock_calls == [_APP_NAME]
+
+
+def test_archive_push_create_version_warns_on_ces_deduplication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(app_name=_APP_NAME)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+    monkeypatch.setattr(
+        archive_push,
+        "Versions",
+        client.make_versions_cls(returned_display_name="prior-v1"),
+    )
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        create_version=True,
+        version_name="release-new",
+        on_console_diff="overwrite",
+    )
+    assert app_mod.app_push(args) == _APP_NAME
+    captured = capsys.readouterr()
+    assert "CES deduplicated version creation" in captured.err
+    assert "prior-v1" in captured.err
+    assert "release-new" in captured.err
+    assert (
+        f"Created app version: {_V1} with display name prior-v1" in captured.out
+    )
+
+
+def test_archive_push_flag_validation_error_writes_to_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(_archive_ns(zip_path, to=_APP_NAME, dry_run=True))
+    assert exc_info.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Error: --dry-run cannot be used with --archive" in captured.err

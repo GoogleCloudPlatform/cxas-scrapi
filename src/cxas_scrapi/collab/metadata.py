@@ -122,6 +122,9 @@ def _decode_cxas(metadata: typing.Mapping[str, str]) -> dict[str, Any]:
     }
 
 
+decode_cxas_metadata = _decode_cxas
+
+
 def preserve_cxas_keys(
     old: typing.Mapping[str, str] | None, new: typing.Mapping[str, str] | None
 ) -> dict[str, str]:

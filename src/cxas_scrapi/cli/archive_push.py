@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import sys
 import time
 from dataclasses import replace
@@ -31,6 +30,8 @@ from cxas_scrapi.cli.app import (
     enforce_push_gates,
     fetch_existing_app_state,
     guard_push_protected,
+    lock_new_app,
+    preserved_cxas_metadata,
     resolve_push_env,
     resolve_push_target,
     upload_app_bytes,
@@ -45,14 +46,11 @@ from cxas_scrapi.cli.archive_verify import (
 )
 from cxas_scrapi.collab.drift import record_last_push
 from cxas_scrapi.collab.metadata import (
-    LAST_PUSH_KEY,
-    LOCK_KEY,
-    LOCK_POLICY_KEY,
-    METADATA_PREFIX,
     AppMetadataStore,
     ConcurrentModificationError,
     LockHeldError,
     current_user,
+    decode_cxas_metadata,
 )
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import ArtifactDescriptor
@@ -81,6 +79,7 @@ __all__ = [
     "validate_push_flags",
 ]
 
+_DEFAULT_ON_CONSOLE_DIFF = "warn"
 ARCHIVE_PUSH_ERRORS = (
     OSError,
     ValueError,
@@ -108,9 +107,22 @@ def _create_pushed_version(
         display_name=version_display_name, description=version_description
     )
     version_name = version.name
+    actual_display = getattr(version, "display_name", None)
+    if (
+        isinstance(actual_display, str)
+        and actual_display
+        and actual_display != version_display_name
+    ):
+        print(
+            "Warning: CES deduplicated version creation because the draft is "
+            f"unchanged since existing version '{actual_display}' "
+            f"({version_name}); requested version name "
+            f"'{version_display_name}' was not applied.",
+            file=sys.stderr,
+        )
     print(
         f"Created app version: {version_name} "
-        f"with display name {version_display_name}"
+        f"with display name {actual_display or version_display_name}"
     )
     if args is not None:
         args.created_version_name = version_name
@@ -135,38 +147,6 @@ def _pin_deployment_version(
     )
     print(f"Pinned deployment {pinned_name} to {concrete_version}")
     return concrete_version
-
-
-def _decode_cxas_value(raw: str) -> Any:
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
-
-
-def _desired_restored_cxas(
-    existing_meta: Mapping[str, str],
-    *,
-    active_lock: _CxasMapping | None,
-    create_version: bool,
-    was_natively_locked: bool,
-) -> _CxasPayload:
-    prefix_len = len(METADATA_PREFIX)
-    desired: _CxasPayload = {
-        k[prefix_len:]: _decode_cxas_value(v)
-        for k, v in existing_meta.items()
-        if k.startswith(METADATA_PREFIX)
-    }
-    if create_version:
-        desired.pop(LAST_PUSH_KEY, None)
-        desired.pop(LOCK_POLICY_KEY, None)
-    if not was_natively_locked or active_lock is not None:
-        desired.pop(LOCK_POLICY_KEY, None)
-    if active_lock is not None:
-        desired[LOCK_KEY] = dict(active_lock)
-    else:
-        desired.pop(LOCK_KEY, None)
-    return desired
 
 
 def _restore_archive_metadata(
@@ -207,24 +187,6 @@ def _record_archive_baseline(
                 f"Warning: Could not record cxas.last_push baseline: {exc}",
                 file=sys.stderr,
             )
-
-
-def _lock_new_archive_app(
-    meta_store: AppMetadataStore | None, app_name: str
-) -> None:
-    if meta_store is None:
-        return
-
-    def _set_policy(current: _CxasPayload) -> None:
-        current[LOCK_POLICY_KEY] = "managed"
-
-    try:
-        meta_store.update(_set_policy, native_lock=True, check_lock=False)
-    except ARCHIVE_PUSH_ERRORS as exc:
-        print(
-            f"Warning: Could not lock newly created app {app_name}: {exc}",
-            file=sys.stderr,
-        )
 
 
 def _run_post_upload_steps(
@@ -379,7 +341,7 @@ def _complete_archive_upload(
     target_app_name: str | None,
     meta_store: AppMetadataStore | None,
     existing_state: ExistingAppState,
-    active_push_lock: _CxasMapping | None,
+    active_push_lock: _CxasPayload | None,
     clear_ephemeral_lock: Callable[[], None],
     caller: str,
     want_locked: bool,
@@ -389,13 +351,15 @@ def _complete_archive_upload(
         apps_client, effective_app, target_app_name, meta_store, caller
     )
     if existing_state.exists:
-        desired = _desired_restored_cxas(
+        staged_meta, _ = preserved_cxas_metadata(
             existing_state.metadata,
             active_lock=active_push_lock,
             create_version=prepared.create_version,
             was_natively_locked=existing_state.native_locked,
         )
-        _restore_archive_metadata(effective_store, effective_app, desired)
+        _restore_archive_metadata(
+            effective_store, effective_app, decode_cxas_metadata(staged_meta)
+        )
     try:
         if prepared.create_version or prepared.deployment is not None:
             _finalize_archive_push(
@@ -411,7 +375,7 @@ def _complete_archive_upload(
             _record_archive_baseline(effective_store, effective_app, caller)
     finally:
         if want_locked and app_name and not target_app_name:
-            _lock_new_archive_app(effective_store, app_name)
+            lock_new_app(apps_client, app_name, caller)
 
 
 def push_archive(
@@ -436,7 +400,9 @@ def push_archive(
     env_locked = bool(getattr(env, "locked", False)) and not is_ephemeral
     want_locked = bool(getattr(args, "with_lock", False)) or env_locked
     with_lock = want_locked and bool(target_app_name)
-    on_console_diff = getattr(args, "on_console_diff", None) or "warn"
+    on_console_diff = (
+        getattr(args, "on_console_diff", None) or _DEFAULT_ON_CONSOLE_DIFF
+    )
     caller = current_user()
     existing_state = fetch_existing_app_state(apps_client, target_app_name)
     meta_store = (
@@ -493,7 +459,7 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
     try:
         validate_push_flags(args)
     except ValueError as e:
-        print(f"Error: {e}")
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     push_env = resolve_push_env(args, include_local_paths=False)

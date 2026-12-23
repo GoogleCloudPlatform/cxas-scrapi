@@ -49,13 +49,16 @@ def _print_build_report(report: BuildReport) -> None:
         print(f"  Warning: {warning}")
 
 
-def _run_all_builds(args: argparse.Namespace, env_ref: str) -> None:
+def _run_all_builds(
+    args: argparse.Namespace, env_ref: str, project_root: Path
+) -> None:
     reports = build_all(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
         out_root=args.out,
         environment=env_ref,
         package_zip=args.zip,
+        project_root=project_root,
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports]))
@@ -64,7 +67,9 @@ def _run_all_builds(args: argparse.Namespace, env_ref: str) -> None:
         _print_build_report(report)
 
 
-def _run_single_build(args: argparse.Namespace, env_ref: str) -> None:
+def _run_single_build(
+    args: argparse.Namespace, env_ref: str, project_root: Path
+) -> None:
     report = build_app(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
@@ -73,6 +78,7 @@ def _run_single_build(args: argparse.Namespace, env_ref: str) -> None:
         environment=env_ref,
         out_dir=args.out,
         package_zip=args.zip,
+        project_root=project_root,
     )
     if args.json:
         print(report.model_dump_json())
@@ -110,16 +116,6 @@ def _resolve_build_env(args: argparse.Namespace) -> str:
     return env_ref
 
 
-def _build_env_start_dir(manifests_dir: str) -> Path:
-    """Return the workspace start dir next to ``manifests_dir``."""
-    raw = Path(manifests_dir)
-    return (
-        Path(os.path.abspath(raw)).parent
-        if raw.is_symlink()
-        else raw.resolve().parent
-    )
-
-
 def _validate_build_target_flags(args: argparse.Namespace) -> None:
     """Validate mutual exclusion between ``--all`` and ``--profile``/``--channel``."""
     if args.all and (args.profile is not None or args.channel is not None):
@@ -143,16 +139,15 @@ def app_build(args: argparse.Namespace) -> None:
     env_ref = _resolve_build_env(args)
     _validate_build_target_flags(args)
     try:
-        runtime = resolve_runtime_config(
-            env_ref, start_dir=_build_env_start_dir(args.manifests_dir)
-        )
+        start_dir = Path(args.manifests_dir).resolve().parent
+        runtime = resolve_runtime_config(env_ref, start_dir=start_dir)
         print_env_warnings(runtime.warnings)
         if not args.json and runtime.env is not None:
             print(runtime.env.format_banner())
         if args.all:
-            _run_all_builds(args, env_ref)
+            _run_all_builds(args, env_ref, start_dir)
         else:
-            _run_single_build(args, env_ref)
+            _run_single_build(args, env_ref, start_dir)
     except (BuildError, EnvError, ManifestError, OSError, shutil.Error) as exc:
         print(f"Build Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -212,8 +207,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         help=(
             "Environment name (envs/<name>/config.yaml or "
-            "envs/.local/<name>.yaml) or file path. Falls back to CXAS_ENV "
-            "env var."
+            "envs/.local/<name>.yaml). Falls back to CXAS_ENV env var."
         ),
     )
     parser_build.add_argument(
