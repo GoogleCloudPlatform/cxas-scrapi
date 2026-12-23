@@ -552,6 +552,10 @@ class BidiSessionHandler:
         # Set once the server ends the session (end_session frame or output):
         # subsequent socket closes/errors are expected teardown, not failures.
         self._server_ended_session = False
+        # Set once this handler initiates socket shutdown so teardown errors
+        # reported via _on_error do not overwrite an earlier error or fail a
+        # clean close.
+        self._client_initiated_shutdown = False
 
         self._defer_turn_flush = False
         self._barge_in_pair_active = False
@@ -1182,6 +1186,14 @@ class BidiSessionHandler:
 
         except Exception as e:
             logging.debug("Error during send_inputs: %s", e)
+            if not self._is_session_aborted():
+                self._connection_error = e
+                if self.response_queue is not None and not (
+                    self._self_terminated_transfer or self._server_ended_session
+                ):
+                    self.response_queue.put(
+                        {"session_ended": True, "connection_error": e}
+                    )
             self._shutdown_socket(graceful=False)
 
     def _send_single_input(self, input_item: dict[str, Any], idx: int) -> None:
@@ -1859,8 +1871,13 @@ class BidiSessionHandler:
 
     def _on_error(self, ws: typing.Any, error: typing.Any) -> None:
         logging.debug("WebSocket error: %s", error)
-        # Stash connection-level errors
-        self._connection_error = error
+        if self._client_initiated_shutdown:
+            self._ws_closed = True
+            self.agent_turn_manager.mark_turn_completed()
+            return
+        # Keep the first connection-level error rather than overwriting it.
+        if self._connection_error is None:
+            self._connection_error = error
         self._ws_closed = True
         self.agent_turn_manager.mark_turn_completed()
         if self.response_queue is not None:
@@ -1887,10 +1904,12 @@ class BidiSessionHandler:
 
         ``WebSocketApp.close()`` waits up to 3s for a Close echo and then
         closes the file descriptor without waking ``run_forever()``'s
-        selector loop, and blocks if another thread holds the send path on
-        a stalled socket. Shutting the socket down wakes ``run_forever()``
-        immediately so its own ``teardown()`` closes the file descriptor.
+        selector loop, and blocks if another thread holds the send path or
+        ``ws.lock`` on a stalled socket. Shutting the socket down wakes
+        ``run_forever()`` immediately so its own ``teardown()`` closes the
+        file descriptor.
         """
+        self._client_initiated_shutdown = True
         ws_app = self.ws_app
         if ws_app is None:
             return
@@ -1900,22 +1919,51 @@ class BidiSessionHandler:
             with contextlib.suppress(Exception):
                 ws_app.close()
             return
-        ws_app.keep_running = False
-        # A sender blocked in send() owns the lock; never wait indefinitely.
-        if graceful and self._ws_send_lock.acquire(timeout=1.0):
-            try:
+        ws_lock = getattr(ws, "lock", None)
+        got_send_lock = False
+        got_ws_lock = False
+        try:
+            if graceful:
+                deadline = time.monotonic() + 1.0
+                # A sender blocked in send() owns _ws_send_lock, and a
+                # receiver stuck replying to PING/Close owns ws.lock; bound
+                # both waits so teardown always reaches SHUT_RDWR.
+                got_send_lock = self._ws_send_lock.acquire(timeout=1.0)
+                if got_send_lock:
+                    if ws_lock is not None and hasattr(ws_lock, "acquire"):
+                        remaining = max(0.0, deadline - time.monotonic())
+                        got_ws_lock = ws_lock.acquire(timeout=remaining)
+                    else:
+                        got_ws_lock = True
+            ws_app.keep_running = False
+            if (
+                graceful
+                and got_send_lock
+                and got_ws_lock
+                and getattr(ws, "connected", False)
+            ):
                 with contextlib.suppress(Exception):
-                    raw.settimeout(1.0)
-                    ws.send(
+                    close_frame = websocket.ABNF.create_frame(
                         struct.pack("!H", 1000),
                         websocket.ABNF.OPCODE_CLOSE,
                     )
-            finally:
+                    if getattr(ws, "get_mask_key", None):
+                        close_frame.get_mask_key = ws.get_mask_key
+                    raw.settimeout(1.0)
+                    raw.sendall(close_frame.format())
+            with contextlib.suppress(OSError):
+                # Call socket.socket.shutdown directly on SSLSocket because
+                # SSLSocket.shutdown() clears _sslobj under the receiver thread.
+                socket.socket.shutdown(raw, socket.SHUT_RDWR)
+        finally:
+            if (
+                got_ws_lock
+                and ws_lock is not None
+                and hasattr(ws_lock, "release")
+            ):
+                ws_lock.release()
+            if got_send_lock:
                 self._ws_send_lock.release()
-        with contextlib.suppress(OSError):
-            # Call socket.socket.shutdown directly on SSLSocket because
-            # SSLSocket.shutdown() clears _sslobj under the receiver thread.
-            socket.socket.shutdown(raw, socket.SHUT_RDWR)
 
     def _on_close(
         self,

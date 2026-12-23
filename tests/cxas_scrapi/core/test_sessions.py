@@ -30,6 +30,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import websocket
 from google.cloud.ces_v1beta import types
 from google.protobuf import json_format
 
@@ -3101,13 +3102,24 @@ def test_bidi_interactive_close_prompt_without_close_echo() -> None:
         srv_thread.join(timeout=2.0)
 
 
+@pytest.mark.parametrize("use_tls", [False, True])
 def test_bidi_run_timeout_unblocks_stalled_sender(
-    monkeypatch: pytest.MonkeyPatch,
+    use_tls: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    server_ctx, client_ctx = (
+        _make_loopback_tls_contexts(tmp_path) if use_tls else (None, None)
+    )
     uri, _opcodes, stop_event, srv_thread = _start_ws_loopback_server(
-        stall_reads=True
+        server_ssl_ctx=server_ctx,
+        stall_reads=True,
     )
     try:
+        if client_ctx is not None:
+            monkeypatch.setattr(
+                BidiSessionHandler,
+                "_get_ws_ssl_context",
+                classmethod(lambda cls: client_ctx),
+            )
         monkeypatch.setattr(
             "cxas_scrapi.core.sessions._BIDI_RUN_TIMEOUT_S", 0.5
         )
@@ -3128,3 +3140,154 @@ def test_bidi_run_timeout_unblocks_stalled_sender(
     finally:
         stop_event.set()
         srv_thread.join(timeout=2.0)
+
+
+def test_bidi_interactive_close_unblocks_when_ws_lock_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(BidiSessionHandler, "_silence_loop", lambda self: None)
+    uri, _opcodes, stop_event, srv_thread = _start_ws_loopback_server(
+        stall_reads=True
+    )
+    try:
+        session = _make_interactive_session()
+        session.handler.uri = uri
+        session.start()
+        deadline = time.monotonic() + 3.0
+        while not session.handler.config_sent and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert session.handler.config_sent is True
+        ws = session.handler.ws_app.sock
+        raw_sock = ws.sock
+
+        # Simulate the receiver thread holding ws.lock while blocked on a full
+        # send buffer (e.g. replying to a server PING or Close frame), while
+        # _ws_send_lock stays free so _shutdown_socket hits the ws.lock wait.
+        lock_held = threading.Event()
+
+        def _hold_ws_lock_on_stalled_send() -> None:
+            with ws.lock:
+                lock_held.set()
+                with contextlib.suppress(OSError):
+                    raw_sock.sendall(b"\x00" * (16 * 1024 * 1024))
+
+        holder = threading.Thread(
+            target=_hold_ws_lock_on_stalled_send, daemon=True
+        )
+        holder.start()
+        assert lock_held.wait(timeout=2.0)
+        assert not session.handler._ws_send_lock.locked()
+
+        caller_tid = threading.get_ident()
+        caller_created_frame = False
+        orig_create_frame = websocket.ABNF.create_frame
+
+        def _track_create_frame(
+            *args: typing.Any, **kwargs: typing.Any
+        ) -> typing.Any:
+            nonlocal caller_created_frame
+            if threading.get_ident() == caller_tid:
+                caller_created_frame = True
+            return orig_create_frame(*args, **kwargs)
+
+        with patch(
+            "websocket.ABNF.create_frame", side_effect=_track_create_frame
+        ):
+            t0 = time.monotonic()
+            session.close()
+            elapsed = time.monotonic() - t0
+        holder.join(timeout=2.0)
+
+        assert elapsed < 3.0
+        assert session.wst is not None
+        assert not session.wst.is_alive()
+        assert not holder.is_alive()
+        assert raw_sock.fileno() == -1
+        assert caller_created_frame is False
+    finally:
+        stop_event.set()
+        srv_thread.join(timeout=2.0)
+
+
+def test_bidi_send_inputs_error_records_connection_error() -> None:
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake-token",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+    err = BrokenPipeError("peer reset during config send")
+    handler.ws_app = MagicMock()
+    handler.ws_app.send.side_effect = err
+    handler.ws_app.sock = None
+
+    handler._send_inputs()
+
+    assert handler._connection_error is err
+    assert handler._client_initiated_shutdown is True
+    queued = resp_q.get_nowait()
+    assert queued == {"session_ended": True, "connection_error": err}
+
+
+def test_bidi_on_error_preserves_first_error_and_ignores_client_shutdown() -> (
+    None
+):
+    resp_q: queue.Queue[typing.Any] = queue.Queue()
+    handler = BidiSessionHandler(
+        location="us",
+        token="fake-token",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=resp_q,
+    )
+
+    first = TimeoutError("bidi run timed out")
+    handler._on_error(None, first)
+    handler._on_error(None, OSError("socket reset"))
+    assert handler._connection_error is first
+
+    # Client-initiated shutdown returns early from _on_error without setting
+    # _connection_error or queuing a connection_error on a clean close.
+    clean_q: queue.Queue[typing.Any] = queue.Queue()
+    clean_handler = BidiSessionHandler(
+        location="us",
+        token="fake-token",
+        config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        input_queue=queue.Queue(),
+        response_queue=clean_q,
+    )
+    clean_handler._client_initiated_shutdown = True
+    clean_handler._on_error(None, OSError("shutdown mid-frame"))
+    assert clean_handler._connection_error is None
+    assert clean_handler._ws_closed is True
+    assert clean_q.empty()
+
+
+def test_bidi_shutdown_socket_skips_close_frame_when_not_connected() -> None:
+    s1, s2 = socket.socketpair()
+    try:
+        handler = BidiSessionHandler(
+            location="us",
+            token="fake-token",
+            config={"session": "projects/p/locations/us/apps/a/sessions/s1"},
+        )
+        ws = MagicMock()
+        ws.connected = False
+        ws.sock = s1
+        ws.lock = threading.Lock()
+        ws_app = MagicMock()
+        ws_app.sock = ws
+        ws_app.keep_running = True
+        handler.ws_app = ws_app
+
+        handler._shutdown_socket(graceful=True)
+
+        assert handler._client_initiated_shutdown is True
+        assert ws_app.keep_running is False
+        s2.settimeout(0.2)
+        assert s2.recv(16) == b""
+    finally:
+        s1.close()
+        s2.close()
