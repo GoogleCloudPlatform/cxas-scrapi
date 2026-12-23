@@ -29,6 +29,7 @@ import pytest
 from cxas_scrapi.cli.build_cli import app_build, app_package
 from cxas_scrapi.cli.main import get_parser, main
 from cxas_scrapi.core import artifact_lock as artifact_lock_mod
+from cxas_scrapi.utils.envs import ENV_ALLOW_PROTECTED_VAR, ENV_NAME_VAR
 from cxas_scrapi.utils.feature_flags import (
     ENV_EXPERIMENTAL_PROFILES,
     is_profiles_enabled,
@@ -65,7 +66,7 @@ def _build_argv(
     manifests: Path | str,
     out: Path | str,
     *extra: str,
-    env: str = "prod",
+    env: str | None = "prod",
     profile: str | None = None,
     channel: str | None = None,
     prog: bool = True,
@@ -75,11 +76,11 @@ def _build_argv(
         str(core),
         "--manifests-dir",
         str(manifests),
-        "--env",
-        env,
         "--out",
         str(out),
     ]
+    if env is not None:
+        argv += ["--env", env]
     if profile is not None:
         argv += ["--profile", profile]
     if channel is not None:
@@ -626,3 +627,185 @@ def test_cli_build_all_distributions_emits_deduped_zip_json(
     shared_zip = out_root / "profile_1.zip"
     assert shared_zip.is_file()
     assert all(Path(r["zip_path"]) == shared_zip for r in reports)
+
+
+def test_cli_build_requires_env_or_cxas_env(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    monkeypatch.delenv(ENV_NAME_VAR, raising=False)
+    core, manifests = _setup_cli_workspace(tmp_path)
+    out_dir = tmp_path / "missing_env_out"
+
+    argv = _build_argv(core, manifests, out_dir, "--all", env=None, prog=False)
+    assert _run_main_exit(monkeypatch, argv) == 1
+    err = capsys.readouterr().err
+    assert "--env" in err
+    assert ENV_NAME_VAR in err
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "whitespace"])
+def test_cli_build_rejects_blank_env_even_when_cxas_env_set(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    blank: str,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    monkeypatch.setenv(ENV_NAME_VAR, "prod")
+    core, manifests = _setup_cli_workspace(tmp_path)
+    out_dir = tmp_path / "blank_env_out"
+
+    argv = _build_argv(core, manifests, out_dir, "--all", env=blank, prog=False)
+    assert _run_main_exit(monkeypatch, argv) == 1
+    err = capsys.readouterr().err
+    assert "--env" in err
+    assert "non-empty" in err
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_cli_build_falls_back_to_cxas_env_from_another_cwd(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    as_json: bool,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    monkeypatch.setenv(ENV_NAME_VAR, "prod")
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    core, manifests = _setup_cli_workspace(ws_dir)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    out_dir = ws_dir / "cxas_env_out"
+    extra = ("--json",) if as_json else ()
+    argv = _build_argv(
+        core,
+        manifests,
+        out_dir,
+        *extra,
+        env=None,
+        profile="profile_1",
+        channel="WEB",
+    )
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    captured = capsys.readouterr()
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["environment"] == "prod"
+        assert "Env:" not in captured.out
+    else:
+        assert "Env: prod ->" in captured.out
+        assert "Built profile_1 WEB" in captured.out
+    assert (out_dir / "app.json").is_file()
+
+
+def test_cli_build_allows_protected_env_locally_without_override(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    monkeypatch.delenv(ENV_NAME_VAR, raising=False)
+    monkeypatch.delenv(ENV_ALLOW_PROTECTED_VAR, raising=False)
+    core, manifests = _setup_cli_workspace(tmp_path)
+    write_file(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "protected": True,
+            "gcp": {"project_id": "prod-proj", "location": "us"},
+            "app_id": "prod-app",
+            "env_vars": {},
+        },
+    )
+
+    out_dir = tmp_path / "protected_out"
+    argv = _build_argv(
+        core,
+        manifests,
+        out_dir,
+        env="prod",
+        profile="profile_1",
+        channel="WEB",
+    )
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    out = capsys.readouterr().out
+    assert "Env: prod -> prod-proj/us/prod-app" in out
+    assert "Built profile_1 WEB" in out
+    assert (out_dir / "app.json").is_file()
+
+
+def test_cli_build_env_warnings_go_to_stderr_keeping_json_stdout_clean(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    monkeypatch.delenv(ENV_NAME_VAR, raising=False)
+    core, manifests = _setup_cli_workspace(tmp_path)
+    write_file(
+        tmp_path / "envs/prod/config.yaml",
+        {"env_vars": {"api_token": "not-a-real-secret"}},
+    )
+
+    out_dir = tmp_path / "warn_json_out"
+    argv = _build_argv(
+        core,
+        manifests,
+        out_dir,
+        "--json",
+        env="prod",
+        profile="profile_1",
+        channel="WEB",
+    )
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["profile_id"] == "profile_1"
+    assert "Warning:" in captured.err
+    assert "api_token" in captured.err
+
+
+def test_cli_build_explicit_env_overrides_cxas_env(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    monkeypatch.setenv(ENV_NAME_VAR, "prod")
+    core, manifests = _setup_cli_workspace(tmp_path)
+    write_file(
+        tmp_path / "envs/dev/config.yaml",
+        {"env_vars": {"tier": "dev-tier"}},
+    )
+    write_file(
+        core / "global_instruction.txt",
+        "Env=@@build.environment@@ tier=@@env.tier@@\n",
+    )
+
+    out_dir = tmp_path / "override_env_out"
+    argv = _build_argv(
+        core,
+        manifests,
+        out_dir,
+        "--json",
+        env="dev",
+        profile="profile_1",
+        channel="WEB",
+    )
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["environment"] == "dev"
+    assert "Env=dev tier=dev-tier" in (
+        out_dir / "global_instruction.txt"
+    ).read_text(encoding="utf-8")

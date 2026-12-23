@@ -17,35 +17,59 @@
 from __future__ import annotations
 
 import hashlib
-import os
+import json
 import sys
 import time
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
 from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import GoogleAuthError
 
-from cxas_scrapi.cli.app import resolve_push_target, upload_app_bytes
+from cxas_scrapi.cli.app import (
+    atomic_push_lock,
+    enforce_push_gates,
+    fetch_existing_app_state,
+    guard_push_protected,
+    resolve_push_env,
+    resolve_push_target,
+    upload_app_bytes,
+)
 from cxas_scrapi.cli.archive_verify import (
     DEPLOYMENTS_SEGMENT,
+    PreparedArchivePush,
     check_target_ownership,
-    load_verified_archive,
-    normalize_deployment_arg,
-    validate_pinnable_app_version,
+    prepare_archive_push,
+    validate_local_deployment_target,
+    validate_push_flags,
+)
+from cxas_scrapi.collab.drift import record_last_push
+from cxas_scrapi.collab.metadata import (
+    LAST_PUSH_KEY,
+    LOCK_KEY,
+    LOCK_POLICY_KEY,
+    METADATA_PREFIX,
+    AppMetadataStore,
+    ConcurrentModificationError,
+    LockHeldError,
+    current_user,
 )
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import ArtifactDescriptor
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.core.versions import Versions
-from cxas_scrapi.utils.envs import ENV_NAME_VAR
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
-    from cxas_scrapi.cli.archive_verify import VerifiedArchive
+    from cxas_scrapi.cli.app import ExistingAppState
     from cxas_scrapi.core.apps import Apps
+    from cxas_scrapi.utils.envs import ResolvedEnv
+
+    _CxasPayload = dict[str, Any]
+    _CxasMapping = Mapping[str, Any]
 
 __all__ = [
     "ARCHIVE_PUSH_ERRORS",
@@ -57,183 +81,14 @@ __all__ = [
     "validate_push_flags",
 ]
 
-_PROJECTS_PREFIX = "projects/"
-ARCHIVE_PUSH_ERRORS = (OSError, ValueError, GoogleAPIError, GoogleAuthError)
-_DEFAULT_ON_CONSOLE_DIFF = "warn"
-_UNSUPPORTED_ARCHIVE_VALUE_FLAGS: tuple[tuple[str, str, str], ...] = (
-    (
-        "app_dir",
-        "--app-dir",
-        "pass the app directory to 'cxas package' instead",
-    ),
-    (
-        "env_file",
-        "--env-file",
-        "pass --env-file to 'cxas package' instead so the packaged archive "
-        "stays verifiable",
-    ),
-    (
-        "env",
-        "--env",
-        "bake environment configuration during 'cxas build' or "
-        "'cxas package' instead so the packaged archive stays verifiable",
-    ),
+ARCHIVE_PUSH_ERRORS = (
+    OSError,
+    ValueError,
+    GoogleAPIError,
+    GoogleAuthError,
+    LockHeldError,
+    ConcurrentModificationError,
 )
-_UNSUPPORTED_ARCHIVE_BOOL_FLAGS: tuple[tuple[str, str, str], ...] = (
-    (
-        "lint",
-        "--lint",
-        "; run 'cxas lint' on the app directory before 'cxas package'.",
-    ),
-    ("dry_run", "--dry-run", "."),
-    ("allow_protected", "--allow-protected", "."),
-    ("with_lock", "--with-lock", "."),
-    ("fail_if_version_exists", "--fail-if-version-exists", "."),
-)
-
-
-@dataclass(frozen=True)
-class PreparedArchivePush:
-    """Verified archive bytes and descriptor ready for CES upload."""
-
-    verified: VerifiedArchive
-    deployment: str | None
-    create_version: bool
-    app_version: str | None = None
-    pin_version: str | None = field(default=None, init=False)
-
-    def __post_init__(self) -> None:
-        normalized_app_version = (
-            validate_pinnable_app_version(self.app_version)
-            if self.app_version is not None
-            else None
-        )
-        normalized_deployment = (
-            normalize_deployment_arg(self.deployment)
-            if self.deployment is not None
-            else None
-        )
-        pin_version = normalized_app_version
-        if (
-            pin_version is None
-            and normalized_deployment is not None
-            and not self.create_version
-        ):
-            pin_version = validate_pinnable_app_version(
-                self.verified.descriptor.app_version
-            )
-        object.__setattr__(self, "app_version", normalized_app_version)
-        object.__setattr__(self, "deployment", normalized_deployment)
-        object.__setattr__(self, "pin_version", pin_version)
-
-
-def _validate_unsupported_archive_flags(args: argparse.Namespace) -> None:
-    for attr, flag, guidance in _UNSUPPORTED_ARCHIVE_VALUE_FLAGS:
-        if getattr(args, attr, None) is not None:
-            raise ValueError(
-                f"{flag} cannot be used with --archive; {guidance}."
-            )
-    if os.environ.get(ENV_NAME_VAR, "").strip():
-        raise ValueError(
-            f"{ENV_NAME_VAR} cannot be active with --archive; unset "
-            f"{ENV_NAME_VAR} and specify the target explicitly (for example "
-            "--to)."
-        )
-    for attr, flag, detail in _UNSUPPORTED_ARCHIVE_BOOL_FLAGS:
-        if getattr(args, attr, False):
-            raise ValueError(f"{flag} cannot be used with --archive{detail}")
-    if getattr(args, "on_console_diff", None) not in (
-        None,
-        _DEFAULT_ON_CONSOLE_DIFF,
-    ):
-        raise ValueError("--on-console-diff cannot be used with --archive.")
-
-
-def _validate_archive_flag_combinations(
-    args: argparse.Namespace,
-    *,
-    has_deployment: bool,
-    has_app_version: bool,
-) -> None:
-    if has_app_version:
-        if not has_deployment:
-            raise ValueError("--app-version requires --deployment.")
-        if getattr(args, "create_version", False):
-            raise ValueError(
-                "--app-version cannot be combined with --create-version."
-            )
-    _validate_unsupported_archive_flags(args)
-    targets = (
-        ("--to", getattr(args, "to", None)),
-        ("--app-name", getattr(args, "app_name", None)),
-    )
-    if all(value is not None for _, value in targets):
-        raise ValueError(
-            "--to and --app-name cannot be combined with --archive; "
-            "specify a single target."
-        )
-    for flag, value in targets:
-        if value is not None and not value.strip():
-            raise ValueError(
-                f"{flag} must be a non-empty app resource name or display name."
-            )
-
-
-def validate_push_flags(args: argparse.Namespace) -> None:
-    """Reject mutually incompatible ``cxas push`` archive/deployment flags."""
-    has_archive = getattr(args, "archive", None) is not None
-    has_deployment = getattr(args, "deployment", None) is not None
-    has_app_version = getattr(args, "app_version", None) is not None
-    has_archive_opt = any((has_archive, has_deployment, has_app_version))
-    if getattr(args, "patch", False) and has_archive_opt:
-        raise ValueError(
-            "--patch cannot be combined with --archive, --deployment, or "
-            "--app-version."
-        )
-    if has_deployment and not has_archive:
-        raise ValueError("--deployment requires --archive.")
-    if has_app_version and not has_archive:
-        raise ValueError("--app-version requires --archive.")
-    if has_archive:
-        _validate_archive_flag_combinations(
-            args, has_deployment=has_deployment, has_app_version=has_app_version
-        )
-
-
-def validate_local_deployment_target(
-    prepared: PreparedArchivePush, args: argparse.Namespace
-) -> None:
-    """Reject locally-detectable deployment/app mismatches before client setup."""
-    deployment = prepared.deployment
-    if deployment is None:
-        return
-    identifier = getattr(args, "to", None) or getattr(args, "app_name", None)
-    if not identifier:
-        local_target: str | None = None
-    elif _PROJECTS_PREFIX in identifier:
-        local_target = identifier
-    elif DEPLOYMENTS_SEGMENT in deployment:
-        local_target = deployment.rsplit(DEPLOYMENTS_SEGMENT, 1)[0]
-    else:
-        return
-    check_target_ownership(
-        deployment,
-        local_target,
-        concrete_version=prepared.pin_version,
-        create_version=prepared.create_version,
-    )
-
-
-def prepare_archive_push(
-    archive: str, args: argparse.Namespace
-) -> PreparedArchivePush:
-    """Validate local archive, descriptor, SHA-256, and pin preconditions."""
-    return PreparedArchivePush(
-        verified=load_verified_archive(archive),
-        deployment=getattr(args, "deployment", None),
-        create_version=bool(getattr(args, "create_version", False)),
-        app_version=getattr(args, "app_version", None),
-    )
 
 
 def _create_pushed_version(
@@ -282,17 +137,111 @@ def _pin_deployment_version(
     return concrete_version
 
 
+def _decode_cxas_value(raw: str) -> Any:
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def _desired_restored_cxas(
+    existing_meta: Mapping[str, str],
+    *,
+    active_lock: _CxasMapping | None,
+    create_version: bool,
+    was_natively_locked: bool,
+) -> _CxasPayload:
+    prefix_len = len(METADATA_PREFIX)
+    desired: _CxasPayload = {
+        k[prefix_len:]: _decode_cxas_value(v)
+        for k, v in existing_meta.items()
+        if k.startswith(METADATA_PREFIX)
+    }
+    if create_version:
+        desired.pop(LAST_PUSH_KEY, None)
+        desired.pop(LOCK_POLICY_KEY, None)
+    if not was_natively_locked or active_lock is not None:
+        desired.pop(LOCK_POLICY_KEY, None)
+    if active_lock is not None:
+        desired[LOCK_KEY] = dict(active_lock)
+    else:
+        desired.pop(LOCK_KEY, None)
+    return desired
+
+
+def _restore_archive_metadata(
+    meta_store: AppMetadataStore | None,
+    app_name: str | None,
+    desired: _CxasMapping,
+) -> None:
+    if meta_store is None or not app_name or not desired:
+        return
+
+    def _apply(current: _CxasPayload) -> None:
+        current.clear()
+        current.update(desired)
+
+    try:
+        meta_store.update(_apply, check_lock=True)
+    except ARCHIVE_PUSH_ERRORS as exc:
+        raise ValueError(
+            f"Uploaded archive to {app_name}, "
+            f"but failed to restore cxas.* metadata: {exc}"
+        ) from exc
+
+
+def _record_archive_baseline(
+    meta_store: AppMetadataStore | None,
+    app_name: str | None,
+    caller: str,
+    *,
+    quiet: bool = False,
+) -> None:
+    if meta_store is None or not app_name:
+        return
+    try:
+        record_last_push(app_name, store=meta_store, user=caller)
+    except ARCHIVE_PUSH_ERRORS as exc:
+        if not quiet:
+            print(
+                f"Warning: Could not record cxas.last_push baseline: {exc}",
+                file=sys.stderr,
+            )
+
+
+def _lock_new_archive_app(
+    meta_store: AppMetadataStore | None, app_name: str
+) -> None:
+    if meta_store is None:
+        return
+
+    def _set_policy(current: _CxasPayload) -> None:
+        current[LOCK_POLICY_KEY] = "managed"
+
+    try:
+        meta_store.update(_set_policy, native_lock=True, check_lock=False)
+    except ARCHIVE_PUSH_ERRORS as exc:
+        print(
+            f"Warning: Could not lock newly created app {app_name}: {exc}",
+            file=sys.stderr,
+        )
+
+
 def _run_post_upload_steps(
     apps_client: Apps,
     app_name: str,
     ready: PreparedArchivePush,
     args: argparse.Namespace | None,
+    *,
+    clear_ephemeral_lock: Callable[[], None] | None = None,
 ) -> tuple[ArtifactDescriptor, Exception | None]:
     """Run version creation and/or deployment pinning after upload."""
     descriptor = ready.verified.descriptor
     pin_version = ready.pin_version
     try:
         if ready.create_version:
+            if clear_ephemeral_lock is not None:
+                clear_ephemeral_lock()
             pin_version = _create_pushed_version(apps_client, app_name, args)
             descriptor = replace(descriptor, app_version=pin_version)
         if ready.deployment is not None and pin_version is not None:
@@ -350,6 +299,10 @@ def _finalize_archive_push(
     app_name: str | None,
     ready: PreparedArchivePush,
     args: argparse.Namespace | None,
+    *,
+    meta_store: AppMetadataStore | None = None,
+    caller: str = "",
+    clear_ephemeral_lock: Callable[[], None] | None = None,
 ) -> None:
     """Create an AppVersion and/or pin a deployment, persisting updates."""
     if not app_name:
@@ -358,9 +311,19 @@ def _finalize_archive_push(
             "resource name; cannot run --create-version or --deployment."
         )
     descriptor, post_error = _run_post_upload_steps(
-        apps_client, app_name, ready, args
+        apps_client,
+        app_name,
+        ready,
+        args,
+        clear_ephemeral_lock=clear_ephemeral_lock,
     )
     save_error = _persist_descriptor_update(ready, descriptor)
+    _record_archive_baseline(
+        meta_store,
+        app_name,
+        caller,
+        quiet=bool(post_error or save_error),
+    )
     desc_path = ready.verified.desc_path
 
     if post_error is not None:
@@ -380,6 +343,77 @@ def _finalize_archive_push(
         ) from save_error
 
 
+def _print_member_banner(
+    prepared: PreparedArchivePush, target_label: str | None
+) -> None:
+    member = prepared.verified.descriptor.member
+    if member is None:
+        return
+    parts = [f"profile={member.profile_id}"]
+    if member.channel is not None:
+        parts.append(f"channel={member.channel}")
+    parts.append(f"env={member.environment}")
+    print(f"Archive member: {', '.join(parts)} (target: {target_label})")
+
+
+def _resolve_post_store(
+    apps_client: Apps,
+    effective_app: str | None,
+    target_app_name: str | None,
+    meta_store: AppMetadataStore | None,
+    caller: str,
+) -> AppMetadataStore | None:
+    if not effective_app:
+        return None
+    if meta_store is not None and effective_app == target_app_name:
+        return meta_store
+    return AppMetadataStore(effective_app, apps=apps_client, user=caller)
+
+
+def _complete_archive_upload(
+    apps_client: Apps,
+    prepared: PreparedArchivePush,
+    args: argparse.Namespace | None,
+    *,
+    app_name: str | None,
+    target_app_name: str | None,
+    meta_store: AppMetadataStore | None,
+    existing_state: ExistingAppState,
+    active_push_lock: _CxasMapping | None,
+    clear_ephemeral_lock: Callable[[], None],
+    caller: str,
+    want_locked: bool,
+) -> None:
+    effective_app = app_name or target_app_name
+    effective_store = _resolve_post_store(
+        apps_client, effective_app, target_app_name, meta_store, caller
+    )
+    if existing_state.exists:
+        desired = _desired_restored_cxas(
+            existing_state.metadata,
+            active_lock=active_push_lock,
+            create_version=prepared.create_version,
+            was_natively_locked=existing_state.native_locked,
+        )
+        _restore_archive_metadata(effective_store, effective_app, desired)
+    try:
+        if prepared.create_version or prepared.deployment is not None:
+            _finalize_archive_push(
+                apps_client,
+                effective_app,
+                prepared,
+                args,
+                meta_store=effective_store,
+                caller=caller,
+                clear_ephemeral_lock=clear_ephemeral_lock,
+            )
+        else:
+            _record_archive_baseline(effective_store, effective_app, caller)
+    finally:
+        if want_locked and app_name and not target_app_name:
+            _lock_new_archive_app(effective_store, app_name)
+
+
 def push_archive(
     prepared: PreparedArchivePush,
     apps_client: Apps,
@@ -388,6 +422,7 @@ def push_archive(
     identifier: str | None = None,
     display_name: str | None = None,
     args: argparse.Namespace | None = None,
+    env: ResolvedEnv | None = None,
 ) -> str | None:
     """Upload a verified ``.zip`` archive verbatim and update its descriptor."""
     if prepared.deployment is not None:
@@ -397,27 +432,58 @@ def push_archive(
             concrete_version=prepared.pin_version,
             create_version=prepared.create_version,
         )
-    member = prepared.verified.descriptor.member
-    if member is not None:
-        parts = [f"profile={member.profile_id}"]
-        if member.channel is not None:
-            parts.append(f"channel={member.channel}")
-        parts.append(f"env={member.environment}")
-        print(
-            f"Archive member: {', '.join(parts)} "
-            f"(target: {target_app_name or display_name})"
-        )
-    app_name = upload_app_bytes(
-        apps_client,
-        prepared.verified.app_content,
-        target_app_name=target_app_name,
-        identifier=identifier,
-        display_name=display_name,
-        overwrite=bool(args and getattr(args, "overwrite", False)),
+    is_ephemeral = bool(getattr(args, "_ci_test_ephemeral", False))
+    env_locked = bool(getattr(env, "locked", False)) and not is_ephemeral
+    want_locked = bool(getattr(args, "with_lock", False)) or env_locked
+    with_lock = want_locked and bool(target_app_name)
+    on_console_diff = getattr(args, "on_console_diff", None) or "warn"
+    caller = current_user()
+    existing_state = fetch_existing_app_state(apps_client, target_app_name)
+    meta_store = (
+        AppMetadataStore(target_app_name, apps=apps_client, user=caller)
+        if target_app_name
+        else None
     )
-    if prepared.create_version or prepared.deployment is not None:
-        _finalize_archive_push(
-            apps_client, app_name or target_app_name, prepared, args
+    enforce_push_gates(
+        app_name=target_app_name,
+        meta_store=meta_store,
+        existing_meta=existing_state.metadata,
+        is_natively_locked=existing_state.native_locked,
+        active_lock=existing_state.active_lock,
+        caller=caller,
+        with_lock=with_lock,
+        on_console_diff=on_console_diff,
+        app_exists=existing_state.exists,
+    )
+    _print_member_banner(prepared, target_app_name or display_name)
+    with atomic_push_lock(
+        meta_store=meta_store,
+        with_lock=with_lock,
+        was_natively_locked=existing_state.native_locked,
+        active_lock=existing_state.active_lock,
+        caller=caller,
+    ) as (ignore_app_lock, active_push_lock, clear_ephemeral_lock):
+        app_name = upload_app_bytes(
+            apps_client,
+            prepared.verified.app_content,
+            target_app_name=target_app_name,
+            identifier=identifier,
+            display_name=display_name,
+            overwrite=bool(getattr(args, "overwrite", False)),
+            ignore_app_lock=ignore_app_lock,
+        )
+        _complete_archive_upload(
+            apps_client,
+            prepared,
+            args,
+            app_name=app_name,
+            target_app_name=target_app_name,
+            meta_store=meta_store,
+            existing_state=existing_state,
+            active_push_lock=active_push_lock,
+            clear_ephemeral_lock=clear_ephemeral_lock,
+            caller=caller,
+            want_locked=want_locked,
         )
     return app_name
 
@@ -430,24 +496,29 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
         print(f"Error: {e}")
         sys.exit(1)
 
+    push_env = resolve_push_env(args, include_local_paths=False)
+    guard_push_protected(
+        push_env.env, args, already_guarded=push_env.already_guarded
+    )
+
     archive = args.archive
     try:
         prepared = prepare_archive_push(archive, args)
-        validate_local_deployment_target(prepared, args)
-        print(f"Pushing archive {archive}...")
-        identifier = getattr(args, "to", None) or getattr(
-            args, "app_name", None
+        validate_local_deployment_target(
+            prepared, args, identifier=push_env.identifier
         )
+        print(f"Pushing archive {archive}...")
         apps_client, app_name, display_name = resolve_push_target(
-            identifier, getattr(args, "display_name", None), args
+            push_env.identifier, push_env.display_name_arg, args
         )
         return push_archive(
             prepared,
             apps_client,
             target_app_name=app_name,
-            identifier=identifier,
+            identifier=push_env.identifier,
             display_name=display_name,
             args=args,
+            env=push_env.env,
         )
     except ARCHIVE_PUSH_ERRORS as e:
         print(f"Failed to push app: {e}")

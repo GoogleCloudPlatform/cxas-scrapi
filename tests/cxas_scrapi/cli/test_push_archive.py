@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import datetime
 import hashlib
 import io
 import json
@@ -33,13 +34,20 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
-from google.api_core.exceptions import GoogleAPIError
+from google.api_core.exceptions import (
+    FailedPrecondition,
+    GoogleAPIError,
+    NotFound,
+)
 from google.auth.exceptions import DefaultCredentialsError, RefreshError
+from google.cloud.ces_v1beta import types as ces_types
 
 from cxas_scrapi.build import builder
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push, archive_verify, hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
+from cxas_scrapi.collab.drift import DriftEntry, DriftReport
+from cxas_scrapi.collab.workspace import workspace_info_from_app
 from cxas_scrapi.core import packaging as packaging_mod
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
@@ -51,7 +59,7 @@ from cxas_scrapi.core.contracts import (
     artifact_descriptor_path,
 )
 from cxas_scrapi.core.packaging import package_app_archive
-from cxas_scrapi.utils.envs import ENV_NAME_VAR
+from cxas_scrapi.utils.envs import ENV_ALLOW_PROTECTED_VAR, ENV_NAME_VAR
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
 from tests.cxas_scrapi.build_fixtures import make_build_workspace
 from tests.cxas_scrapi.cli.cli_helpers import (
@@ -88,7 +96,20 @@ _DEFAULT_NS: dict[str, Any] = {
     "version_description": None,
     "patch": False,
     "env_file": None,
+    "env": None,
+    "allow_protected": False,
+    "with_lock": False,
+    "on_console_diff": "warn",
 }
+
+
+@pytest.fixture(autouse=True)
+def _isolate_archive_push_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    monkeypatch.delenv(ENV_NAME_VAR, raising=False)
+    monkeypatch.delenv(ENV_ALLOW_PROTECTED_VAR, raising=False)
+    monkeypatch.setattr(archive_push, "record_last_push", lambda *_a, **_kw: {})
+    monkeypatch.setattr(app_mod, "record_last_push", lambda *_a, **_kw: {})
 
 
 def _archive_ns(
@@ -779,18 +800,6 @@ _PRE_API_REJECTION_CASES: list[Any] = [
     ),
     _rej("arch_env_file", _ENV_ARCH_ERR, to=_APP_NAME, use_env_file=True),
     _rej(
-        "arch_env",
-        "--env cannot be used with --archive",
-        to=_APP_NAME,
-        env="prod",
-    ),
-    _rej(
-        "arch_allow_protected",
-        "--allow-protected cannot be used with --archive",
-        to=_APP_NAME,
-        allow_protected=True,
-    ),
-    _rej(
         "arch_lint",
         "--lint cannot be used with --archive",
         to=_APP_NAME,
@@ -801,18 +810,6 @@ _PRE_API_REJECTION_CASES: list[Any] = [
         "--dry-run cannot be used with --archive",
         to=_APP_NAME,
         dry_run=True,
-    ),
-    _rej(
-        "arch_with_lock",
-        "--with-lock cannot be used with --archive",
-        to=_APP_NAME,
-        with_lock=True,
-    ),
-    _rej(
-        "arch_on_console_diff",
-        "--on-console-diff cannot be used with --archive",
-        to=_APP_NAME,
-        on_console_diff="fail",
     ),
     _rej(
         "arch_fail_if_version_exists",
@@ -861,19 +858,29 @@ def test_app_push_archive_rejects_invalid_args_before_api(
     _assert_app_push_rejected_before_api(monkeypatch, capsys, args, expected)
 
 
-def test_app_push_archive_rejects_active_cxas_env_var_before_api(
+def test_app_push_archive_rejects_cxas_env_var_conflict_with_explicit_to(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv(ENV_NAME_VAR, "prod")
-    zip_path, _, _ = _make_archive_pair(tmp_path)
-    _assert_app_push_rejected_before_api(
-        monkeypatch,
-        capsys,
-        _archive_ns(zip_path, to=_APP_NAME),
-        f"{ENV_NAME_VAR} cannot be active with --archive",
+    _write_env_config(
+        tmp_path,
+        "qa",
+        {"gcp": {"project_id": "qa-proj", "location": "us"}, "app_id": "qa-1"},
     )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(ENV_NAME_VAR, "qa")
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    monkeypatch.setattr(app_mod, "_resolve_app_args", _forbid_api_call)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(
+            _archive_ns(zip_path, to=_APP_NAME, project_id=None, location=None)
+        )
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "--to" in err
+    assert ENV_NAME_VAR in err
 
 
 def test_app_push_archive_accepts_parser_default_on_console_diff_warn(
@@ -1815,4 +1822,717 @@ def test_build_all_distributions_rolls_back_swapped_dirs_on_publish_failure(
     assert (
         hashlib.sha256((out_root / "profile_1.zip").read_bytes()).hexdigest()
         == r1_zip_sha
+    )
+
+
+def _write_env_config(
+    root: Path,
+    name: str,
+    data: dict[str, Any],
+    *,
+    sibling_env_json: dict[str, Any] | None = None,
+) -> Path:
+    (root / ".git").mkdir(exist_ok=True)
+    env_dir = root / "envs" / name
+    env_dir.mkdir(parents=True, exist_ok=True)
+    cfg = env_dir / "config.yaml"
+    cfg.write_text(yaml.safe_dump(data), encoding="utf-8")
+    if sibling_env_json is not None:
+        (env_dir / "environment.json").write_text(
+            json.dumps(sibling_env_json), encoding="utf-8"
+        )
+    return cfg
+
+
+def _future_iso(minutes: int = 30) -> str:
+    return (
+        datetime.datetime.now(datetime.timezone.utc)
+        + datetime.timedelta(minutes=minutes)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class _StatefulCesAppsClient:
+    """Fake ``Apps`` client simulating CES ImportApp metadata wipe and locks."""
+
+    def __init__(
+        self,
+        *,
+        app_name: str = _APP_NAME,
+        display_name: str = "Stateful App",
+        metadata: dict[str, str] | None = None,
+        locked: bool = False,
+        exists: bool = True,
+        imported_user_meta: dict[str, str] | None = None,
+        import_error: Exception | None = None,
+        update_error_after_import: Exception | None = None,
+    ) -> None:
+        self.creds = object()
+        self.app_name = app_name
+        self.display_name = display_name
+        self.metadata: dict[str, str] = dict(metadata or {})
+        self.locked = locked
+        self.exists = exists
+        self.etag = "e1"
+        self.imported_user_meta: dict[str, str] = dict(imported_user_meta or {})
+        self.import_error = import_error
+        self.update_error_after_import = update_error_after_import
+        self.imported = False
+        self.uploaded_zips: list[bytes] = []
+        self.import_calls: list[dict[str, Any]] = []
+        self.update_calls: list[dict[str, Any]] = []
+        self.version_snapshots: list[dict[str, str]] = []
+        self.events: list[str] = []
+        self.client = SimpleNamespace(update_app=self._update_app)
+
+    def get_app(self, app_name: str) -> ces_types.App:
+        if not self.exists:
+            raise NotFound(f"App {app_name} not found")
+        return ces_types.App(
+            name=app_name,
+            display_name=self.display_name,
+            metadata=dict(self.metadata),
+            locked=self.locked,
+            etag=self.etag,
+        )
+
+    def _update_app(
+        self, *, request: ces_types.UpdateAppRequest
+    ) -> ces_types.App:
+        paths = list(request.update_mask.paths)
+        self.update_calls.append(
+            {
+                "paths": paths,
+                "metadata": (
+                    dict(request.app.metadata) if "metadata" in paths else None
+                ),
+                "locked": (
+                    bool(request.app.locked) if "locked" in paths else None
+                ),
+            }
+        )
+        self.events.append(f"update:{','.join(paths)}")
+        if self.imported and self.update_error_after_import is not None:
+            raise self.update_error_after_import
+        if "metadata" in paths:
+            self.metadata = dict(request.app.metadata)
+        if "locked" in paths:
+            self.locked = bool(request.app.locked)
+        self.etag += "x"
+        return self.get_app(request.app.name)
+
+    def import_app(
+        self,
+        *,
+        app_name: str,
+        app_content: bytes,
+        conflict_strategy: str | None = None,
+        ignore_app_lock: bool = False,
+    ) -> Any:
+        self.uploaded_zips.append(app_content)
+        self.import_calls.append(
+            {
+                "app_name": app_name,
+                "conflict_strategy": conflict_strategy,
+                "ignore_app_lock": ignore_app_lock,
+            }
+        )
+        self.events.append("import_app")
+        if self.import_error is not None:
+            raise self.import_error
+        if self.locked and not ignore_app_lock:
+            raise FailedPrecondition("App is locked")
+        # Real CES ImportApp wipes existing App.metadata and replaces with
+        # whatever user metadata is embedded in the uploaded archive.
+        self.metadata = dict(self.imported_user_meta)
+        self.exists = True
+        self.imported = True
+        self.etag += "i"
+        return SimpleNamespace(
+            result=lambda: SimpleNamespace(name=app_name, warnings=[])
+        )
+
+    def make_versions_cls(self) -> type[Any]:
+        outer = self
+
+        class _StatefulVersions:
+            def __init__(self, *, app_name: str, creds: Any = None) -> None:
+                self.app_name, self.creds = app_name, creds
+
+            def create_version(
+                self,
+                *,
+                display_name: str | None = None,
+                description: str | None = None,
+            ) -> Any:
+                outer.events.append("create_version")
+                outer.version_snapshots.append(dict(outer.metadata))
+                return SimpleNamespace(
+                    name=f"{self.app_name}/versions/v1",
+                    display_name=display_name,
+                )
+
+        return _StatefulVersions
+
+
+def _make_qa_env_workspace(tmp_path: Path) -> tuple[Path, bytes, str]:
+    app_dir = _make_plain_app(tmp_path)
+    _write_env_config(
+        tmp_path,
+        "qa",
+        {
+            "gcp": {"project_id": "qa-proj", "location": "us"},
+            "app_id": "qa-app",
+            "app_dir": str(app_dir.relative_to(tmp_path)),
+            "deployment_id": "dep-qa-web",
+            "overrides": {"app.json": {"displayName": "Overridden QA"}},
+        },
+        sibling_env_json={"app": {"variableDeclarations": []}},
+    )
+    zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
+    qa_app = "projects/qa-proj/locations/us/apps/qa-app"
+    return zip_path, raw_bytes, qa_app
+
+
+def test_archive_push_env_resolves_target_and_ignores_auto_local_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, raw_bytes, qa_app = _make_qa_env_workspace(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    client = RecordingAppsClient(imported_app_name=qa_app)
+    dep_calls = _stub_deployments(monkeypatch)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env="qa",
+        overwrite=True,
+    )
+    assert app_mod.app_push(args) == qa_app
+    assert client.uploaded_zips == [raw_bytes]
+    assert client.calls == [_import_call(qa_app)]
+    assert dep_calls == []
+    assert args.app_dir is None
+    assert args.env_file is None
+
+
+def test_archive_push_cxas_env_auto_target_and_explicit_env_to_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, raw_bytes, qa_app = _make_qa_env_workspace(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    # Active CXAS_ENV without explicit target resolves qa_app cleanly.
+    monkeypatch.setenv(ENV_NAME_VAR, "qa")
+    client_env = RecordingAppsClient(imported_app_name=qa_app)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_env)
+    args_env = _archive_ns(
+        zip_path, to=None, app_name=None, project_id=None, location=None
+    )
+    assert app_mod.app_push(args_env) == qa_app
+    assert client_env.uploaded_zips == [raw_bytes]
+    assert client_env.calls == [_import_call(qa_app, strategy=None)]
+
+    # Explicit --env qa --to <override> lets --to win over env's app_id.
+    monkeypatch.delenv(ENV_NAME_VAR, raising=False)
+    override_app = "projects/qa-proj/locations/us/apps/override-app"
+    client_override = RecordingAppsClient(imported_app_name=override_app)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_override)
+    args_override = _archive_ns(
+        zip_path,
+        to=override_app,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env="qa",
+    )
+    assert app_mod.app_push(args_override) == override_app
+    assert client_override.calls == [_import_call(override_app, strategy=None)]
+
+
+def test_archive_push_env_rejects_cross_app_deployment_before_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, _, _ = _make_qa_env_workspace(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env="qa",
+        deployment=f"{_OTHER_APP_NAME}/deployments/web",
+        create_version=True,
+    )
+    _assert_app_push_rejected_before_api(
+        monkeypatch, capsys, args, "different app"
+    )
+
+
+def test_archive_push_protected_env_blocks_and_allows_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prod_app = "projects/prod-proj/locations/us/apps/prod-app"
+    _write_env_config(
+        tmp_path,
+        "prod",
+        {
+            "protected": True,
+            "gcp": {"project_id": "prod-proj", "location": "us"},
+            "app_id": "prod-app",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
+
+    # Blocked before any API call without override.
+    monkeypatch.setattr(app_mod, "Apps", _forbid_api_call)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(
+            _archive_ns(
+                zip_path,
+                to=None,
+                project_id=None,
+                location=None,
+                env="prod",
+            )
+        )
+    assert exc_info.value.code == 1
+    assert "protected" in capsys.readouterr().err
+
+    # Allowed with --allow-protected.
+    client_flag = RecordingAppsClient(imported_app_name=prod_app)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_flag)
+    assert (
+        app_mod.app_push(
+            _archive_ns(
+                zip_path,
+                to=None,
+                project_id=None,
+                location=None,
+                env="prod",
+                allow_protected=True,
+            )
+        )
+        == prod_app
+    )
+    assert client_flag.uploaded_zips == [raw_bytes]
+
+    # Allowed with CXAS_ALLOW_PROTECTED=1.
+    monkeypatch.setenv(ENV_ALLOW_PROTECTED_VAR, "1")
+    client_env = RecordingAppsClient(imported_app_name=prod_app)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_env)
+    assert (
+        app_mod.app_push(
+            _archive_ns(
+                zip_path,
+                to=None,
+                project_id=None,
+                location=None,
+                env="prod",
+            )
+        )
+        == prod_app
+    )
+    assert client_env.uploaded_zips == [raw_bytes]
+
+
+def test_archive_push_preserves_cxas_metadata_across_ces_wipe_without_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
+    pre_meta = {
+        "cxas.workspace": json.dumps(
+            {
+                "owner": "alice@example.com",
+                "branch": "feat/test",
+                "source_env": "dev",
+            }
+        ),
+        "cxas.expiry": json.dumps("2026-12-31T00:00:00Z"),
+        "cxas.team": json.dumps("platform"),
+        "cxas.parent": json.dumps(
+            {"app_name": _OTHER_APP_NAME, "changelog_seq": 7}
+        ),
+        "cxas.last_push": json.dumps({"seq": 10, "by": "alice@example.com"}),
+    }
+    client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        metadata=pre_meta,
+        imported_user_meta={"user.tier": "gold"},
+    )
+
+    def _forbid_yaml(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("YAML loader must not be called")
+
+    monkeypatch.setattr(yaml, "safe_load", _forbid_yaml)
+    monkeypatch.setattr(yaml, "load", _forbid_yaml)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    args = _archive_ns(zip_path, to=_APP_NAME, overwrite=True)
+    assert app_mod.app_push(args) == _APP_NAME
+    assert client.uploaded_zips == [raw_bytes]
+    assert client.metadata["user.tier"] == "gold"
+    for key in (
+        "cxas.workspace",
+        "cxas.expiry",
+        "cxas.team",
+        "cxas.parent",
+        "cxas.last_push",
+    ):
+        assert key in client.metadata
+    info = workspace_info_from_app(client.get_app(_APP_NAME))
+    assert info.is_workspace is True
+    assert info.owner == "alice@example.com"
+    assert info.team == "platform"
+    assert info.parent_app == _OTHER_APP_NAME
+
+
+def test_archive_push_zero_update_app_calls_when_no_cxas_metadata_or_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        metadata={"user.env": "qa"},
+        imported_user_meta={"user.env": "qa"},
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    args = _archive_ns(zip_path, to=_APP_NAME)
+    assert app_mod.app_push(args) == _APP_NAME
+    assert client.uploaded_zips == [raw_bytes]
+    assert client.update_calls == []
+
+
+def test_archive_push_metadata_restore_failure_exits_and_skips_post_steps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        metadata={"cxas.team": json.dumps("core")},
+        update_error_after_import=GoogleAPIError("metadata write failed"),
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    dep_calls = _stub_deployments(monkeypatch)
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        create_version=True,
+        deployment="prod-web",
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "failed to restore cxas.* metadata" in out
+    assert "metadata write failed" in out
+    assert client.version_snapshots == []
+    assert dep_calls == []
+
+
+@pytest.mark.parametrize(
+    ("metadata", "locked", "with_lock", "expected_err"),
+    [
+        pytest.param(
+            {
+                "cxas.lock": json.dumps(
+                    {"by": "bob@example.com", "until": _future_iso()}
+                )
+            },
+            True,
+            True,
+            "bob@example.com",
+            id="foreign_lock_even_with_lock_and_overwrite",
+        ),
+        pytest.param(
+            {},
+            True,
+            True,
+            "natively locked outside cxas",
+            id="untracked_native_console_lock",
+        ),
+    ],
+)
+def test_archive_push_blocks_foreign_and_untracked_native_locks_before_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    metadata: dict[str, str],
+    locked: bool,
+    with_lock: bool,
+    expected_err: str,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(
+        app_name=_APP_NAME, metadata=metadata, locked=locked
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        with_lock=with_lock,
+        overwrite=True,
+        on_console_diff="overwrite",
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+    assert exc_info.value.code == 1
+    assert expected_err in capsys.readouterr().err
+    assert client.import_calls == []
+
+
+@pytest.mark.parametrize(
+    "via_env_locked", [False, True], ids=["cli_with_lock", "env_locked"]
+)
+def test_archive_push_with_lock_and_create_version_across_ces_wipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    via_env_locked: bool,
+) -> None:
+    target_app = _APP_NAME
+    if via_env_locked:
+        _write_env_config(
+            tmp_path,
+            "locked_prod",
+            {
+                "locked": True,
+                "gcp": {"project_id": "test-proj", "location": "us"},
+                "app_id": "app-123",
+            },
+        )
+        monkeypatch.chdir(tmp_path)
+
+    zip_path, desc_path, _ = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(
+        app_name=target_app,
+        locked=True,
+        metadata={
+            "cxas.lock_policy": json.dumps("managed"),
+            "cxas.workspace": json.dumps({"owner": "alice@example.com"}),
+            "cxas.expiry": json.dumps("2026-12-31T00:00:00Z"),
+            "cxas.last_push": json.dumps({"seq": 5, "by": "alice@example.com"}),
+        },
+        imported_user_meta={"user.keep": "yes"},
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    dep_calls = _stub_deployments(monkeypatch)
+
+    recorded_baselines: list[str] = []
+
+    def _real_style_record(
+        app_name: str, *, store: Any, user: str
+    ) -> dict[str, Any]:
+        client.events.append("record_last_push")
+        recorded_baselines.append(app_name)
+        return store.set_last_push(42, by=user)
+
+    monkeypatch.setattr(archive_push, "record_last_push", _real_style_record)
+
+    args = _archive_ns(
+        zip_path,
+        to=None if via_env_locked else target_app,
+        project_id=None if via_env_locked else "test-proj",
+        location=None if via_env_locked else "us",
+        env="locked_prod" if via_env_locked else None,
+        with_lock=not via_env_locked,
+        on_console_diff="overwrite",
+        create_version=True,
+        deployment="prod-web",
+    )
+    assert app_mod.app_push(args) == target_app
+
+    # Snapshot captured by create_version keeps durable workspace/expiry keys
+    # and excludes ephemeral lock, lock_policy, and last_push.
+    assert len(client.version_snapshots) == 1
+    snap = client.version_snapshots[0]
+    assert snap["user.keep"] == "yes"
+    assert "cxas.workspace" in snap
+    assert "cxas.expiry" in snap
+    assert "cxas.lock" not in snap
+    assert "cxas.lock_policy" not in snap
+    assert "cxas.last_push" not in snap
+
+    # Deployment pinned, descriptor persisted, baseline recorded, app re-locked.
+    assert dep_calls == [(target_app, "prod-web", _V1, _DEP_FULL)]
+    assert ArtifactDescriptor.load_json(desc_path).app_version == _V1
+    assert recorded_baselines == [target_app]
+    assert client.events.index("create_version") < client.events.index(
+        "record_last_push"
+    )
+    assert client.locked is True
+    assert json.loads(client.metadata["cxas.lock_policy"]) == "managed"
+    assert "cxas.lock" not in client.metadata
+    assert json.loads(client.metadata["cxas.last_push"])["seq"] == 42
+
+
+def test_archive_push_with_lock_relocks_on_import_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        locked=True,
+        metadata={"cxas.lock_policy": json.dumps("managed")},
+        import_error=GoogleAPIError("simulated CES failure"),
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        with_lock=True,
+        on_console_diff="overwrite",
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(args)
+    assert exc_info.value.code == 1
+    assert client.locked is True
+    assert json.loads(client.metadata["cxas.lock_policy"]) == "managed"
+
+
+def test_archive_push_preowned_native_lock_survives_wipe_and_relocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
+    owner_lock = {
+        "by": "alice@example.com",
+        "until": _future_iso(),
+        "reason": "manual edit",
+    }
+    client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        locked=True,
+        metadata={
+            "cxas.lock": json.dumps(owner_lock),
+            "cxas.team": json.dumps("core"),
+        },
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        with_lock=False,
+        on_console_diff="overwrite",
+    )
+    assert app_mod.app_push(args) == _APP_NAME
+    assert client.uploaded_zips == [raw_bytes]
+    assert client.locked is True
+    assert json.loads(client.metadata["cxas.lock"]) == owner_lock
+    assert json.loads(client.metadata["cxas.team"]) == "core"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expect_exit", "expect_import", "expect_check"),
+    [
+        pytest.param("fail", True, False, True, id="fail_blocks"),
+        pytest.param("warn", False, True, True, id="warn_uploads"),
+        pytest.param("overwrite", False, True, False, id="overwrite_skips"),
+    ],
+)
+def test_archive_push_on_console_diff_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    expect_exit: bool,
+    expect_import: bool,
+    expect_check: bool,
+) -> None:
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        metadata={
+            "cxas.last_push": json.dumps({"seq": 10, "by": "alice@example.com"})
+        },
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+
+    drift_calls: list[str] = []
+
+    def _fake_check_drift(app_name: str, **_kw: Any) -> DriftReport:
+        drift_calls.append(app_name)
+        return DriftReport(
+            app_name=app_name,
+            has_baseline=True,
+            baseline_seq=10,
+            latest_seq=12,
+            entries=[
+                DriftEntry(
+                    seq=12,
+                    author="console@example.com",
+                    action="UPDATE",
+                    resource_type="AGENT",
+                    resource=f"{app_name}/agents/root",
+                    display_name="root",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(app_mod, "check_drift", _fake_check_drift)
+    args = _archive_ns(zip_path, to=_APP_NAME, on_console_diff=mode)
+
+    if expect_exit:
+        with pytest.raises(SystemExit) as exc_info:
+            app_mod.app_push(args)
+        assert exc_info.value.code == 1
+        assert "Drift detected" in capsys.readouterr().err
+    else:
+        assert app_mod.app_push(args) == _APP_NAME
+        err = capsys.readouterr().err
+        if mode == "warn":
+            assert "Drift detected" in err
+        else:
+            assert err == ""
+
+    assert bool(drift_calls) is expect_check
+    assert bool(client.import_calls) is expect_import
+
+
+def test_archive_push_record_last_push_failure_warns_non_fatally_after_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    zip_path, desc_path, _ = _make_archive_pair(tmp_path)
+    client = _StatefulCesAppsClient(app_name=_APP_NAME)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+
+    def _failing_record(*_a: Any, **_kw: Any) -> Any:
+        client.events.append("record_last_push_fail")
+        raise GoogleAPIError("changelog quota exceeded")
+
+    monkeypatch.setattr(archive_push, "record_last_push", _failing_record)
+
+    args = _archive_ns(
+        zip_path,
+        to=_APP_NAME,
+        create_version=True,
+        on_console_diff="overwrite",
+    )
+    assert app_mod.app_push(args) == _APP_NAME
+    err = capsys.readouterr().err
+    assert "Could not record cxas.last_push baseline" in err
+    assert "changelog quota exceeded" in err
+    assert ArtifactDescriptor.load_json(desc_path).app_version == _V1
+    assert client.events.index("create_version") < client.events.index(
+        "record_last_push_fail"
     )

@@ -129,7 +129,7 @@ blocks:
 
 ## Commands
 
-Build every `(profile, channel)` pair (or distribution) declared for an environment:
+Build every `(profile, channel)` pair (or distribution) declared for an environment (`--env` falls back to `CXAS_ENV` when omitted; `cxas build` is local-only and does not require `--allow-protected` for `protected: true` environments):
 
 ```bash
 cxas build --core-dir core/ --manifests-dir manifests/ --env prod --out dist/ --all
@@ -172,13 +172,11 @@ an explicit `--app-version`, or the `app_version` recorded in `.artifact.json`:
 
 ```bash
 cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --deployment <id>]
+cxas push --archive dist/profile_1_web.zip --env prod --allow-protected --with-lock --on-console-diff=fail --create-version --deployment <id>
 cxas push --archive dist/profile_1_web.zip --to my-ces-app --deployment <id> --app-version <app>/versions/<version_id>
 ```
 
-Local-source, environment, and collab push flags (`--app-dir`, `--env`,
-`--env-file`, `--allow-protected`, `--lint`, `--dry-run`, `--patch`,
-`--with-lock`, `--on-console-diff`, `--fail-if-version-exists`, or an active
-`CXAS_ENV` environment variable) are rejected with `--archive`.
+`cxas push --archive` supports `--env` / `CXAS_ENV` target resolution, `--allow-protected` / `CXAS_ALLOW_PROTECTED`, `--with-lock` (including `locked: true` environments), and `--on-console-diff`, while preserving server-side `App.metadata["cxas.*"]` collaboration/workspace metadata across `ImportApp` and updating the `cxas.last_push` drift baseline. Because the archive bytes are uploaded verbatim, auto-resolved `environment.json` and `app_dir` from `--env` are ignored. Local-source and incompatible push flags (`--app-dir`, `--env-file`, `--lint`, `--dry-run`, `--patch`, `--fail-if-version-exists`) are rejected with `--archive`.
 
 ## Python API & SHA-Dedupe Packaging
 

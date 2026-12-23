@@ -32,6 +32,12 @@ from cxas_scrapi.build.builder import (
 from cxas_scrapi.build.manifests import ManifestError
 from cxas_scrapi.core.contracts import artifact_descriptor_path
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.utils.envs import (
+    ENV_NAME_VAR,
+    EnvError,
+    print_env_warnings,
+    resolve_runtime_config,
+)
 
 if TYPE_CHECKING:
     import argparse
@@ -43,18 +49,12 @@ def _print_build_report(report: BuildReport) -> None:
         print(f"  Warning: {warning}")
 
 
-def _run_all_builds(args: argparse.Namespace) -> None:
-    if args.profile is not None or args.channel is not None:
-        print(
-            "Error: --all cannot be combined with --profile or --channel.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+def _run_all_builds(args: argparse.Namespace, env_ref: str) -> None:
     reports = build_all(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
         out_root=args.out,
-        environment=args.env,
+        environment=env_ref,
         package_zip=args.zip,
     )
     if args.json:
@@ -64,21 +64,13 @@ def _run_all_builds(args: argparse.Namespace) -> None:
         _print_build_report(report)
 
 
-def _run_single_build(args: argparse.Namespace) -> None:
-    if not args.profile or not args.channel:
-        print(
-            "Error: --profile and --channel are required unless "
-            "--all is specified.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
+def _run_single_build(args: argparse.Namespace, env_ref: str) -> None:
     report = build_app(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
         profile_id=args.profile,
         channel=args.channel,
-        environment=args.env,
+        environment=env_ref,
         out_dir=args.out,
         package_zip=args.zip,
     )
@@ -89,11 +81,10 @@ def _run_single_build(args: argparse.Namespace) -> None:
 
 
 def _require_non_empty_build_args(args: argparse.Namespace) -> None:
-    """Exit with an error when a required build path/name flag is blank."""
+    """Exit with an error when a required build path flag is blank."""
     for flag, value in (
         ("--core-dir", args.core_dir),
         ("--manifests-dir", args.manifests_dir),
-        ("--env", args.env),
         ("--out", args.out),
     ):
         if not value or not value.strip():
@@ -101,15 +92,68 @@ def _require_non_empty_build_args(args: argparse.Namespace) -> None:
             sys.exit(1)
 
 
+def _resolve_build_env(args: argparse.Namespace) -> str:
+    """Resolve ``--env`` or fall back to ``CXAS_ENV``, exiting on blank/unset."""
+    if args.env is not None:
+        env_ref = args.env.strip()
+        if not env_ref:
+            print("Error: --env must be a non-empty value.", file=sys.stderr)
+            sys.exit(1)
+        return env_ref
+    env_ref = os.environ.get(ENV_NAME_VAR, "").strip()
+    if not env_ref:
+        print(
+            f"Error: --env is required (or set {ENV_NAME_VAR}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return env_ref
+
+
+def _build_env_start_dir(manifests_dir: str) -> Path:
+    """Return the workspace start dir next to ``manifests_dir``."""
+    raw = Path(manifests_dir)
+    return (
+        Path(os.path.abspath(raw)).parent
+        if raw.is_symlink()
+        else raw.resolve().parent
+    )
+
+
+def _validate_build_target_flags(args: argparse.Namespace) -> None:
+    """Validate mutual exclusion between ``--all`` and ``--profile``/``--channel``."""
+    if args.all and (args.profile is not None or args.channel is not None):
+        print(
+            "Error: --all cannot be combined with --profile or --channel.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not args.all and (not args.profile or not args.channel):
+        print(
+            "Error: --profile and --channel are required unless "
+            "--all is specified.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def app_build(args: argparse.Namespace) -> None:
     """Build one target or the full profile/channel matrix and emit reports."""
     _require_non_empty_build_args(args)
+    env_ref = _resolve_build_env(args)
+    _validate_build_target_flags(args)
     try:
+        runtime = resolve_runtime_config(
+            env_ref, start_dir=_build_env_start_dir(args.manifests_dir)
+        )
+        print_env_warnings(runtime.warnings)
+        if not args.json and runtime.env is not None:
+            print(runtime.env.format_banner())
         if args.all:
-            _run_all_builds(args)
+            _run_all_builds(args, env_ref)
         else:
-            _run_single_build(args)
-    except (BuildError, ManifestError, OSError, shutil.Error) as exc:
+            _run_single_build(args, env_ref)
+    except (BuildError, EnvError, ManifestError, OSError, shutil.Error) as exc:
         print(f"Build Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -163,7 +207,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     parser_build.add_argument("--profile", help="Build profile ID.")
     parser_build.add_argument("--channel", help="Channel name.")
-    parser_build.add_argument("--env", required=True, help="Environment name.")
+    parser_build.add_argument(
+        "--env",
+        default=None,
+        help=(
+            "Environment name (envs/<name>/config.yaml or "
+            "envs/.local/<name>.yaml) or file path. Falls back to CXAS_ENV "
+            "env var."
+        ),
+    )
     parser_build.add_argument(
         "--out", required=True, help="Output directory or root."
     )

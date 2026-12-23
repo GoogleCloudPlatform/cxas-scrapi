@@ -20,8 +20,9 @@ import hashlib
 import io
 import stat
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import TYPE_CHECKING
 
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
@@ -30,21 +31,51 @@ from cxas_scrapi.core.contracts import (
 )
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
+if TYPE_CHECKING:
+    import argparse
+
 __all__ = [
     "DEPLOYMENTS_SEGMENT",
     "VERSIONS_SEGMENT",
+    "PreparedArchivePush",
     "VerifiedArchive",
     "check_target_ownership",
     "load_verified_archive",
     "normalize_deployment_arg",
+    "prepare_archive_push",
+    "validate_local_deployment_target",
     "validate_pinnable_app_version",
+    "validate_push_flags",
 ]
 
 DEPLOYMENTS_SEGMENT = "/deployments/"
 VERSIONS_SEGMENT = "/versions/"
+_PROJECTS_PREFIX = "projects/"
 _DRAFT_VERSION_SUFFIX = f"{VERSIONS_SEGMENT}-"
 _DRAFT_VERSION_LITERALS: tuple[str, ...] = ("-", "versions/-")
 _CES_APP_SEGMENTS: tuple[str, str, str] = ("projects", "locations", "apps")
+_UNSUPPORTED_ARCHIVE_VALUE_FLAGS: tuple[tuple[str, str, str], ...] = (
+    (
+        "app_dir",
+        "--app-dir",
+        "pass the app directory to 'cxas package' instead",
+    ),
+    (
+        "env_file",
+        "--env-file",
+        "pass --env-file to 'cxas package' instead so the packaged archive "
+        "stays verifiable",
+    ),
+)
+_UNSUPPORTED_ARCHIVE_BOOL_FLAGS: tuple[tuple[str, str, str], ...] = (
+    (
+        "lint",
+        "--lint",
+        "; run 'cxas lint' on the app directory before 'cxas package'.",
+    ),
+    ("dry_run", "--dry-run", "."),
+    ("fail_if_version_exists", "--fail-if-version-exists", "."),
+)
 
 
 @dataclass(frozen=True)
@@ -262,3 +293,143 @@ def check_target_ownership(
             f"than target '{target_app_name}'. Pass --create-version or "
             "--app-version for the target app."
         )
+
+
+@dataclass(frozen=True)
+class PreparedArchivePush:
+    """Verified archive bytes and descriptor ready for CES upload."""
+
+    verified: VerifiedArchive
+    deployment: str | None
+    create_version: bool
+    app_version: str | None = None
+    pin_version: str | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        normalized_app_version = (
+            validate_pinnable_app_version(self.app_version)
+            if self.app_version is not None
+            else None
+        )
+        normalized_deployment = (
+            normalize_deployment_arg(self.deployment)
+            if self.deployment is not None
+            else None
+        )
+        pin_version = normalized_app_version
+        if (
+            pin_version is None
+            and normalized_deployment is not None
+            and not self.create_version
+        ):
+            pin_version = validate_pinnable_app_version(
+                self.verified.descriptor.app_version
+            )
+        object.__setattr__(self, "app_version", normalized_app_version)
+        object.__setattr__(self, "deployment", normalized_deployment)
+        object.__setattr__(self, "pin_version", pin_version)
+
+
+def _validate_unsupported_archive_flags(args: argparse.Namespace) -> None:
+    for attr, flag, guidance in _UNSUPPORTED_ARCHIVE_VALUE_FLAGS:
+        if getattr(args, attr, None) is not None:
+            raise ValueError(
+                f"{flag} cannot be used with --archive; {guidance}."
+            )
+    for attr, flag, detail in _UNSUPPORTED_ARCHIVE_BOOL_FLAGS:
+        if getattr(args, attr, False):
+            raise ValueError(f"{flag} cannot be used with --archive{detail}")
+
+
+def _validate_archive_flag_combinations(
+    args: argparse.Namespace,
+    *,
+    has_deployment: bool,
+    has_app_version: bool,
+) -> None:
+    if has_app_version:
+        if not has_deployment:
+            raise ValueError("--app-version requires --deployment.")
+        if getattr(args, "create_version", False):
+            raise ValueError(
+                "--app-version cannot be combined with --create-version."
+            )
+    _validate_unsupported_archive_flags(args)
+    targets = (
+        ("--to", getattr(args, "to", None)),
+        ("--app-name", getattr(args, "app_name", None)),
+    )
+    if all(value is not None for _, value in targets):
+        raise ValueError(
+            "--to and --app-name cannot be combined with --archive; "
+            "specify a single target."
+        )
+    for flag, value in targets:
+        if value is not None and not value.strip():
+            raise ValueError(
+                f"{flag} must be a non-empty app resource name or display name."
+            )
+
+
+def validate_push_flags(args: argparse.Namespace) -> None:
+    """Reject mutually incompatible ``cxas push`` archive/deployment flags."""
+    has_archive = getattr(args, "archive", None) is not None
+    has_deployment = getattr(args, "deployment", None) is not None
+    has_app_version = getattr(args, "app_version", None) is not None
+    has_archive_opt = any((has_archive, has_deployment, has_app_version))
+    if getattr(args, "patch", False) and has_archive_opt:
+        raise ValueError(
+            "--patch cannot be combined with --archive, --deployment, or "
+            "--app-version."
+        )
+    if has_deployment and not has_archive:
+        raise ValueError("--deployment requires --archive.")
+    if has_app_version and not has_archive:
+        raise ValueError("--app-version requires --archive.")
+    if has_archive:
+        _validate_archive_flag_combinations(
+            args, has_deployment=has_deployment, has_app_version=has_app_version
+        )
+
+
+def validate_local_deployment_target(
+    prepared: PreparedArchivePush,
+    args: argparse.Namespace,
+    *,
+    identifier: str | None = None,
+) -> None:
+    """Reject locally-detectable deployment/app mismatches before client setup."""
+    deployment = prepared.deployment
+    if deployment is None:
+        return
+    target_ident = (
+        identifier
+        if identifier is not None
+        else (getattr(args, "to", None) or getattr(args, "app_name", None))
+    )
+    if not target_ident:
+        local_target: str | None = None
+    elif _PROJECTS_PREFIX in target_ident:
+        local_target = target_ident
+    elif DEPLOYMENTS_SEGMENT in deployment:
+        local_target = deployment.rsplit(DEPLOYMENTS_SEGMENT, 1)[0]
+    else:
+        return
+    check_target_ownership(
+        deployment,
+        local_target,
+        concrete_version=prepared.pin_version,
+        create_version=prepared.create_version,
+    )
+
+
+def prepare_archive_push(
+    archive: str, args: argparse.Namespace
+) -> PreparedArchivePush:
+    """Validate local archive, descriptor, SHA-256, and pin preconditions."""
+    return PreparedArchivePush(
+        verified=load_verified_archive(archive),
+        deployment=getattr(args, "deployment", None),
+        create_version=bool(getattr(args, "create_version", False)),
+        app_version=getattr(args, "app_version", None),
+    )

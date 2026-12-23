@@ -64,7 +64,9 @@ _PACKAGING_MODULE = "cxas_scrapi.core.packaging"
 
 @pytest.fixture(autouse=True)
 def _stub_record_last_push(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CXAS_USER", "test@example.com")
     monkeypatch.setattr(app_mod, "record_last_push", lambda *_a, **_kw: {})
+    monkeypatch.setattr(archive_push, "record_last_push", lambda *_a, **_kw: {})
 
 
 def _make_minimal_app(tmp_path: Path, name: str = "app") -> Path:
