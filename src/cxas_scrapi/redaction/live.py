@@ -65,112 +65,63 @@ def response_to_outputs(response: Any) -> list[dict[str, Any]]:
         return []
 
 
-def split_outputs_by_turn(
-    outputs: list[dict[str, Any]],
-) -> list[list[dict[str, Any]]]:
-    """Splits flat multi-turn Bidi session outputs into per-turn groups.
+def _tool_name(tool_call: Any) -> str:
+    if not isinstance(tool_call, dict):
+        return ""
+    return str(
+        tool_call.get("displayName")
+        or tool_call.get("display_name")
+        or tool_call.get("tool")
+        or tool_call.get("name")
+        or ""
+    )
 
-    Groups outputs by positive ``turnIndex`` and ``turnCompleted`` markers so
-    completed turns, trailing frames carrying the same ``turnIndex`` (such as
-    post-completion ``diagnosticInfo`` or audio), and trailing partial turns
-    stay aligned without duplicating or collapsing turns.
-    """
-    turns: list[list[dict[str, Any]]] = []
-    turn_indices: list[int | None] = []
-    current: list[dict[str, Any]] = []
-    current_turn_idx: int | None = None
-    current_has_messages = False
 
-    def _has_messages(out: dict[str, Any]) -> bool:
-        diag = out.get("diagnosticInfo") or out.get("diagnostic_info")
-        return isinstance(diag, dict) and bool(diag.get("messages"))
+def _outputs_end_session(outputs: list[dict[str, Any]]) -> bool:
+    """True when a turn's outputs signal that the agent ended the session."""
+    from cxas_scrapi.core.response_parser import (  # noqa: PLC0415
+        payload_ends_session,
+    )
 
-    def _flush() -> None:
-        nonlocal current, current_turn_idx, current_has_messages
-        if current:
-            turns.append(current)
-            turn_indices.append(current_turn_idx)
-            current = []
-            current_turn_idx = None
-            current_has_messages = False
-
-    for output in outputs or []:
-        if not isinstance(output, dict):
+    for out in outputs:
+        if not isinstance(out, dict):
             continue
-        raw_idx = output.get("turnIndex", output.get("turn_index"))
-        turn_idx = (
-            raw_idx
-            if isinstance(raw_idx, int)
-            and not isinstance(raw_idx, bool)
-            and raw_idx > 0
-            else None
-        )
-        turn_completed = bool(
-            output.get("turnCompleted") or output.get("turn_completed")
-        )
-        if turn_idx is not None:
-            if (
-                turns
-                and turn_indices[-1] == turn_idx
-                and (
-                    not current
-                    or (current_turn_idx is None and not current_has_messages)
-                )
-            ):
-                if current:
-                    turns[-1].extend(current)
-                    current = []
-                turns[-1].append(output)
-                continue
-            if current and (
-                (current_turn_idx is not None and turn_idx != current_turn_idx)
-                or (current_turn_idx is None and current_has_messages)
-            ):
-                _flush()
-            current_turn_idx = turn_idx
-        current.append(output)
-        if _has_messages(output):
-            current_has_messages = True
-        if turn_completed:
-            _flush()
-
-    _flush()
-    return turns
+        if (
+            out.get("endSession") is not None
+            or out.get("end_session") is not None
+        ):
+            return True
+        if payload_ends_session(out.get("payload")):
+            return True
+        tc_msg = out.get("toolCalls") or out.get("tool_calls")
+        if isinstance(tc_msg, dict):
+            tc_list = tc_msg.get("toolCalls") or tc_msg.get("tool_calls") or []
+            if any("end_session" in _tool_name(tc) for tc in tc_list):
+                return True
+        diag = out.get("diagnosticInfo") or out.get("diagnostic_info")
+        if isinstance(diag, dict):
+            for msg in diag.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                for chunk in msg.get("chunks") or []:
+                    if not isinstance(chunk, dict):
+                        continue
+                    if payload_ends_session(chunk.get("payload")):
+                        return True
+                    tc = (
+                        chunk.get("toolCall")
+                        or chunk.get("tool_call")
+                        or chunk.get("functionCall")
+                        or chunk.get("function_call")
+                    )
+                    if "end_session" in _tool_name(tc):
+                        return True
+    return False
 
 
 def response_to_turn_messages(response: Any) -> list[dict[str, Any]]:
     """Returns the raw (unredacted) messages for a single-turn response."""
     return session_outputs_to_messages(response_to_outputs(response))
-
-
-def _group_is_turn(group: list[dict[str, Any]]) -> bool:
-    """True when an output group is a server turn rather than control noise."""
-    for out in group:
-        raw_idx = out.get("turnIndex", out.get("turn_index"))
-        if (
-            isinstance(raw_idx, int)
-            and not isinstance(raw_idx, bool)
-            and raw_idx > 0
-        ):
-            return True
-        if out.get("turnCompleted") or out.get("turn_completed"):
-            return True
-    return False
-
-
-def response_to_turns_messages(response: Any) -> list[list[dict[str, Any]]]:
-    """Extracts per-turn raw messages from a single-stream session response.
-
-    Preserves empty ``[]`` placeholders for completed or indexed turns lacking
-    ``diagnosticInfo.messages`` so subsequent turns remain 1-to-1 aligned with
-    persisted conversation history.
-    """
-    turns: list[list[dict[str, Any]]] = []
-    for group in split_outputs_by_turn(response_to_outputs(response)):
-        msgs = session_outputs_to_messages(group)
-        if msgs or _group_is_turn(group):
-            turns.append(msgs)
-    return turns
 
 
 class LiveScriptConversation(pydantic.BaseModel):
@@ -348,9 +299,9 @@ class LiveRedactionCheck:
     ) -> LiveSessionCapture:
         """Runs scripted user turns and captures the raw turn messages.
 
-        In ``audio`` modality, all turns are passed to a single
-        ``Sessions.run()`` call so the conversation runs over one persistent
-        Bidi WebSocket stream instead of reconnecting per turn.
+        In ``audio`` modality, all turns run over one persistent
+        ``BidiInteractiveSession`` WebSocket stream instead of reconnecting
+        per turn.
         """
         session_id = session_id or f"redaction-{uuid.uuid4().hex[:12]}"
         capture = LiveSessionCapture(session_id=session_id)
@@ -360,17 +311,45 @@ class LiveRedactionCheck:
         if modality_name == "audio":
             if not turns:
                 return capture
-            kwargs: dict[str, Any] = {"modality": modality}
-            if variables:
-                kwargs["variables"] = variables
-            response = self.sessions.run(
-                session_id=session_id, text=list(turns), **kwargs
+            create_kwargs: dict[str, Any] = {
+                "session_id": session_id,
+                "use_tool_fakes": False,
+            }
+            locale = variables.get("locale") if variables else None
+            if isinstance(locale, str) and locale:
+                create_kwargs["voice_config"] = {"language_code": locale}
+            interactive = self.sessions.create_interactive_session(
+                **create_kwargs
             )
-            capture.turn_messages = response_to_turns_messages(response)
+            try:
+                interactive.start()
+                for idx, text in enumerate(turns):
+                    turn_vars = variables if idx == 0 and variables else None
+                    response = interactive.send_turn(
+                        text=text, variables=turn_vars
+                    )
+                    if response is None:
+                        break
+                    if isinstance(response, dict) and response.get(
+                        "session_ended"
+                    ):
+                        msgs = response_to_turn_messages(response)
+                        if msgs:
+                            capture.turn_messages.append(msgs)
+                        break
+                    outputs = response_to_outputs(response)
+                    msgs = session_outputs_to_messages(outputs)
+                    ended = _outputs_end_session(outputs)
+                    if msgs or not ended:
+                        capture.turn_messages.append(msgs)
+                    if ended:
+                        break
+            finally:
+                interactive.close()
             return capture
 
         for idx, text in enumerate(turns):
-            kwargs = {"modality": modality}
+            kwargs: dict[str, Any] = {"modality": modality}
             if idx == 0 and variables:
                 kwargs["variables"] = variables
             response = self.sessions.run(

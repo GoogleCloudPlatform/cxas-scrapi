@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import pathlib
+import subprocess
+import sys
 import typing
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
+from google.protobuf import json_format
 
 from cxas_scrapi.redaction.checker import FindingKind
 from cxas_scrapi.redaction.live import (
@@ -26,11 +30,10 @@ from cxas_scrapi.redaction.live import (
     load_live_script,
     response_to_outputs,
     response_to_turn_messages,
-    response_to_turns_messages,
-    split_outputs_by_turn,
 )
 
 APP = "projects/p/locations/l/apps/a"
+_REAL_MESSAGE_TO_DICT = json_format.MessageToDict
 
 
 def _check(policy: typing.Any, conversation: dict) -> LiveRedactionCheck:
@@ -160,72 +163,124 @@ def test_response_helpers() -> None:
     assert response_to_outputs(private_wrapped) == [{"text": "yo"}]
 
 
-def test_split_outputs_by_turn_handles_trailing_diag_and_empty_turns() -> None:
-    outputs = [
-        {"turnIndex": 1, "text": "hello"},
-        {"turnIndex": 1, "turnCompleted": True},
+def test_response_helpers_with_real_scrapi_response() -> None:
+    from google.cloud.ces_v1beta import types  # noqa: PLC0415
+
+    from cxas_scrapi.core.sessions import (  # noqa: PLC0415
+        ScrapiRunSessionResponse,
+    )
+
+    proto_resp = types.RunSessionResponse(
+        outputs=[
+            types.SessionOutput(
+                turn_index=1,
+                turn_completed=True,
+                diagnostic_info={
+                    "messages": [
+                        {
+                            "role": "user",
+                            "chunks": [{"transcript": "my card is 4242"}],
+                        }
+                    ]
+                },
+            ),
+            types.SessionOutput(end_session=types.EndSession()),
+        ]
+    )
+    wrapped = ScrapiRunSessionResponse(original_response=proto_resp)
+
+    with patch(
+        "google.protobuf.json_format.MessageToDict", _REAL_MESSAGE_TO_DICT
+    ):
+        outputs = response_to_outputs(wrapped)
+        messages = response_to_turn_messages(wrapped)
+
+    assert len(outputs) == 2
+    assert outputs[1].get("endSession") == {}
+    assert messages == [
         {
-            "turnIndex": 1,
-            "diagnosticInfo": {"messages": [{"role": "user", "chunks": []}]},
-        },
-        {"turnIndex": 2, "text": "no-diag-turn", "turnCompleted": True},
-        {
-            "turnIndex": 3,
-            "diagnosticInfo": {
-                "messages": [{"role": "agent", "chunks": [{"text": "done"}]}]
-            },
-            "turnCompleted": True,
-        },
-        {"endSession": {}},
+            "role": "user",
+            "chunks": [{"transcript": "my card is 4242"}],
+        }
     ]
 
-    groups = split_outputs_by_turn(outputs)
-    assert len(groups) == 4  # 3 turns + trailing control frame
 
-    turns = response_to_turns_messages({"outputs": outputs})
-    assert turns == [
-        [{"role": "user", "chunks": []}],
-        [],
-        [{"role": "agent", "chunks": [{"text": "done"}]}],
-    ]
+def test_redaction_import_stays_lazy() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, sys; import cxas_scrapi.redaction; "
+                "print(json.dumps({"
+                "'sessions': 'cxas_scrapi.core.sessions' in sys.modules, "
+                "'history': 'cxas_scrapi.core.conversation_history' "
+                "in sys.modules, "
+                "'parser': 'cxas_scrapi.core.response_parser' in sys.modules"
+                "}))"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    loaded = json.loads(proc.stdout.strip())
+    assert loaded == {"sessions": False, "history": False, "parser": False}
 
 
-def test_run_conversation_audio_uses_single_sessions_run(
+def test_run_conversation_audio_uses_interactive_session(
     policy: typing.Any,
     raw_turns: list,
     persisted_conversation: dict[str, typing.Any],
 ) -> None:
     check = _check(policy, persisted_conversation)
     sessions = MagicMock()
-    sessions.run.return_value = {
-        "outputs": [
-            {
-                "turnIndex": 1,
-                "diagnosticInfo": {"messages": raw_turns[0]},
-                "turnCompleted": True,
-            },
-            {
-                "turnIndex": 2,
-                "diagnosticInfo": {"messages": raw_turns[1]},
-                "turnCompleted": True,
-            },
-        ]
-    }
+    interactive = MagicMock()
+    interactive.send_turn.side_effect = [
+        {
+            "outputs": [
+                {
+                    "turnIndex": 1,
+                    "diagnosticInfo": {"messages": raw_turns[0]},
+                    "turnCompleted": True,
+                }
+            ]
+        },
+        {
+            "outputs": [
+                {
+                    "turnIndex": 2,
+                    "diagnosticInfo": {"messages": raw_turns[1]},
+                    "turnCompleted": True,
+                }
+            ]
+        },
+    ]
+    sessions.create_interactive_session.return_value = interactive
     check._sessions = sessions
 
     capture = check.run_conversation(
         ["turn one", "turn two"],
-        variables={"locale": "en-US"},
+        variables={"locale": "de-DE", "account_id": "a1"},
         modality="audio",
         session_id="s-audio-1",
     )
 
-    sessions.run.assert_called_once_with(
+    sessions.create_interactive_session.assert_called_once_with(
         session_id="s-audio-1",
-        text=["turn one", "turn two"],
-        modality="audio",
-        variables={"locale": "en-US"},
+        use_tool_fakes=False,
+        voice_config={"language_code": "de-DE"},
     )
+    sessions.run.assert_not_called()
+    interactive.start.assert_called_once_with()
+    assert interactive.send_turn.call_count == 2
+    first, second = interactive.send_turn.call_args_list
+    assert first.kwargs == {
+        "text": "turn one",
+        "variables": {"locale": "de-DE", "account_id": "a1"},
+    }
+    assert second.kwargs == {"text": "turn two", "variables": None}
+    interactive.close.assert_called_once_with()
     assert capture.turn_messages == raw_turns
 
     report = check.check_capture(capture, require=["payment_card"])
@@ -238,7 +293,163 @@ def test_run_conversation_audio_uses_single_sessions_run(
     assert report.count(FindingKind.NOT_EXERCISED) == 0
 
 
-def test_run_conversation_audio_empty_turns_skips_run(
+def test_run_conversation_audio_stops_when_agent_ends_session(
+    policy: typing.Any,
+    raw_turns: list,
+) -> None:
+    check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
+    sessions = MagicMock()
+    interactive = MagicMock()
+    interactive.send_turn.side_effect = [
+        {
+            "outputs": [
+                {
+                    "turnIndex": 1,
+                    "diagnosticInfo": {"messages": raw_turns[0]},
+                    "turnCompleted": True,
+                },
+                {"endSession": {}},
+            ]
+        },
+        {"outputs": [{"diagnosticInfo": {"messages": raw_turns[1]}}]},
+    ]
+    sessions.create_interactive_session.return_value = interactive
+    check._sessions = sessions
+
+    capture = check.run_conversation(
+        ["turn one", "turn two", "turn three"],
+        modality="audio",
+        session_id="s-ended-output",
+    )
+
+    sessions.create_interactive_session.assert_called_once_with(
+        session_id="s-ended-output",
+        use_tool_fakes=False,
+    )
+    assert interactive.send_turn.call_count == 1
+    assert capture.turn_messages == [raw_turns[0]]
+    interactive.close.assert_called_once_with()
+
+
+def test_run_conversation_audio_stops_on_session_ended_sentinel(
+    policy: typing.Any,
+    raw_turns: list,
+) -> None:
+    check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
+    sessions = MagicMock()
+    interactive = MagicMock()
+    interactive.send_turn.side_effect = [
+        {"outputs": [{"diagnosticInfo": {"messages": raw_turns[0]}}]},
+        {"session_ended": True, "outputs": [{"endSession": {}}]},
+    ]
+    sessions.create_interactive_session.return_value = interactive
+    check._sessions = sessions
+
+    capture = check.run_conversation(
+        ["turn one", "turn two", "turn three"],
+        modality="audio",
+        session_id="s-ended-sentinel",
+    )
+
+    assert interactive.send_turn.call_count == 2
+    assert capture.turn_messages == [raw_turns[0]]
+    interactive.close.assert_called_once_with()
+
+
+def test_run_conversation_audio_skips_empty_trailing_end_session_frame(
+    policy: typing.Any,
+    raw_turns: list,
+) -> None:
+    check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
+    sessions = MagicMock()
+    interactive = MagicMock()
+    interactive.send_turn.side_effect = [
+        {"outputs": [{"diagnosticInfo": {"messages": raw_turns[0]}}]},
+        {"outputs": [{"turnIndex": 1, "endSession": {}}]},
+    ]
+    sessions.create_interactive_session.return_value = interactive
+    check._sessions = sessions
+
+    capture = check.run_conversation(
+        ["turn one", "turn two", "turn three"],
+        modality="audio",
+        session_id="s-trailing-end",
+    )
+
+    assert interactive.send_turn.call_count == 2
+    assert capture.turn_messages == [raw_turns[0]]
+    interactive.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "ending_output",
+    [
+        {
+            "toolCalls": {
+                "toolCalls": [
+                    {"tool": "projects/p/locations/l/apps/a/tools/end_session"}
+                ]
+            }
+        },
+        {"payload": {"transferToNga": {"target": "agent"}}},
+    ],
+)
+def test_run_conversation_audio_stops_on_end_session_tool_or_transfer(
+    policy: typing.Any,
+    raw_turns: list,
+    ending_output: dict[str, typing.Any],
+) -> None:
+    check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
+    sessions = MagicMock()
+    interactive = MagicMock()
+    interactive.send_turn.side_effect = [
+        {
+            "outputs": [
+                {"diagnosticInfo": {"messages": raw_turns[0]}},
+                ending_output,
+            ]
+        },
+        {"outputs": [{"diagnosticInfo": {"messages": raw_turns[1]}}]},
+    ]
+    sessions.create_interactive_session.return_value = interactive
+    check._sessions = sessions
+
+    capture = check.run_conversation(
+        ["turn one", "turn two"],
+        modality="audio",
+        session_id="s-ended-signal",
+    )
+
+    assert interactive.send_turn.call_count == 1
+    assert capture.turn_messages == [raw_turns[0]]
+    interactive.close.assert_called_once_with()
+
+
+def test_run_conversation_audio_propagates_timeout_and_closes(
+    policy: typing.Any,
+    raw_turns: list,
+) -> None:
+    check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
+    sessions = MagicMock()
+    interactive = MagicMock()
+    interactive.send_turn.side_effect = [
+        {"outputs": [{"diagnosticInfo": {"messages": raw_turns[0]}}]},
+        TimeoutError("Timeout waiting for agent response via WebSocket"),
+    ]
+    sessions.create_interactive_session.return_value = interactive
+    check._sessions = sessions
+
+    with pytest.raises(TimeoutError, match="Timeout waiting"):
+        check.run_conversation(
+            ["turn one", "turn two"],
+            modality="audio",
+            session_id="s-timeout",
+        )
+
+    interactive.close.assert_called_once_with()
+
+
+def test_run_conversation_audio_empty_turns_skips_session(
     policy: typing.Any,
 ) -> None:
     check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
@@ -249,4 +460,5 @@ def test_run_conversation_audio_empty_turns_skips_run(
 
     assert capture.session_id == "s-empty"
     assert capture.turn_messages == []
+    sessions.create_interactive_session.assert_not_called()
     sessions.run.assert_not_called()
