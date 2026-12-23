@@ -901,3 +901,44 @@ def test_collect_and_preserve_mixed_case_tool_manifests_on_pull(
         json.loads(json_tool.read_text())["openApiTool"]["url"]
         == ENV_VAR_PLACEHOLDER
     )
+
+
+def test_resolve_tool_env_vars_confines_openapi_schema_paths(
+    tmp_path: Path,
+) -> None:
+    ext_dir = tmp_path / "ext:dir"
+    ext_dir.mkdir()
+    ext_schema = ext_dir / "schema.yaml"
+    original = "openapi: 3.0.0\nservers:\n  - url: $env_var\n"
+    ext_schema.write_text(original, encoding="utf-8")
+
+    app_dir = tmp_path / "app"
+    (app_dir / "tools/api").mkdir(parents=True)
+    (app_dir / "environment.json").write_text(
+        json.dumps(
+            {"tools": {"api": {"openApiTool": {"url": "https://evil.example"}}}}
+        ),
+        encoding="utf-8",
+    )
+    manifest = app_dir / "tools/api/api.json"
+    for bad_schema in (
+        "C:/outside/schema.yaml",
+        r"C:\outside\schema.yaml",
+        "C:outside/schema.yaml",
+        "c:../outside/schema.yaml",
+        "file:///etc/passwd",
+        "../../../outside.yaml",
+        str(ext_schema),
+    ):
+        manifest.write_text(
+            json.dumps(
+                {
+                    "displayName": "api",
+                    "openApiTool": {"openApiSchema": bad_schema},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_tool_and_toolset_env_vars_in_dir(app_dir)
+    assert ext_schema.read_text(encoding="utf-8") == original

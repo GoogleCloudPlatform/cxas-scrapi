@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import errno
 import hashlib
 import json
@@ -1409,11 +1410,18 @@ def test_package_resolves_env_vars_from_readonly_input_files(
     "inline_code",
     [
         "# TODO implement hook.py",
+        "# docs/../../hook.py",
         "pass  # see handler.py",
         "import json  # schema.json",
         "x = 1  # from notes.txt",
     ],
-    ids=["comment_only", "pass_comment", "import_comment", "assign_comment"],
+    ids=[
+        "comment_only",
+        "comment_dotdot",
+        "pass_comment",
+        "import_comment",
+        "assign_comment",
+    ],
 )
 def test_package_allows_inline_single_line_python_code_ending_with_extension(
     tmp_path: Path, inline_code: str
@@ -1457,8 +1465,17 @@ def test_package_allows_inline_single_line_python_code_ending_with_extension(
         "Never commit ./.env.json",
         "Never expose /.secrets/creds.yaml",
         "Do not read ../../../secret.txt",
+        "Check docs/../../notes.txt",
+        "Reply in plain text/.txt",
     ],
-    ids=["tilde_hidden", "dot_slash_hidden", "root_hidden", "parent_example"],
+    ids=[
+        "tilde_hidden",
+        "dot_slash_hidden",
+        "root_hidden",
+        "parent_example",
+        "mid_dotdot",
+        "dot_slash_prose",
+    ],
 )
 def test_package_allows_inline_instruction_prose_mentioning_paths(
     tmp_path: Path, prompt: str
@@ -1602,25 +1619,6 @@ def test_package_published_files_respect_umask_and_existing_mode(
     package_app_archive(app_dir, out_zip)
     assert stat.S_IMODE(out_zip.stat().st_mode) == 0o640
     assert stat.S_IMODE(desc_path.stat().st_mode) == 0o640
-
-
-def test_package_allows_inline_dot_slash_prose_ending_in_extension(
-    tmp_path: Path,
-) -> None:
-    prompt = "Reply in plain text/.txt"
-    app_dir, _ = _make_app(
-        tmp_path,
-        "dot_slash_prose_app",
-        app_cfg={"displayName": "prose", "globalInstruction": prompt},
-        files={
-            "agents/root/root.json": json.dumps(
-                {"displayName": "root", "instruction": prompt}
-            )
-        },
-    )
-    out_zip = package_app_archive(app_dir, tmp_path / "dot_slash_prose.zip")
-    assert "agent/app.json" in _zip_names(out_zip)
-    assert "agent/agents/root/root.json" in _zip_names(out_zip)
 
 
 def _make_member_manifest(profile_id: str, channel: str) -> str:
@@ -1784,8 +1782,9 @@ def test_package_repackaging_readonly_outputs_preserves_0444_mode(
         "raise err.py",
         "yield state.py",
         "await state.py",
+        "x - y.py",
     ],
-    ids=["del", "return", "assert", "raise", "yield", "await"],
+    ids=["del", "return", "assert", "raise", "yield", "await", "spaced_sub"],
 )
 def test_package_treats_valid_python_statements_as_inline_code(
     tmp_path: Path, inline_stmt: str
@@ -1826,30 +1825,48 @@ def test_package_publish_lock_fallback_and_symlink_safety(
     assert list(out_zip.parent.glob("*.lock")) == []
     assert list(clean_tmp.rglob("*.lock")) == []
 
-    # Simulated NFS/SMB EBADF on directory flock falls back to sibling lock.
+    # Simulated NFS/SMB/macOS fallback errnos on directory flock use sibling
+    # descriptor-keyed lock (shared across app.zip and app.bundle).
+    out_zip2 = tmp_path / "dist2/app.zip"
+    assert packaging._fallback_lock_path(
+        out_zip2
+    ) == packaging._fallback_lock_path(tmp_path / "dist2/app.bundle")
     real_flock = packaging._flock_fd
     failed_once = False
 
-    def _ebadf_on_dir_flock(fd: int, *, acquire: bool) -> None:
+    def _fail_first_with(err_code: int) -> None:
         nonlocal failed_once
-        if acquire and not failed_once:
-            failed_once = True
-            raise OSError(errno.EBADF, "Bad file descriptor")
-        real_flock(fd, acquire=acquire)
+        failed_once = False
 
-    monkeypatch.setattr(packaging, "_flock_fd", _ebadf_on_dir_flock)
-    out_zip2 = tmp_path / "dist2/app.zip"
+        def _flock(fd: int, *, acquire: bool) -> None:
+            nonlocal failed_once
+            if acquire and not failed_once:
+                failed_once = True
+                raise OSError(err_code, "fallback errno")
+            real_flock(fd, acquire=acquire)
+
+        monkeypatch.setattr(packaging, "_flock_fd", _flock)
+
+    _fail_first_with(errno.EBADF)
     package_app_archive(app_dir, out_zip2)
     assert failed_once
     assert out_zip2.is_file()
-    lock_file = out_zip2.with_name(f".{out_zip2.name}.lock")
+    lock_file = packaging._fallback_lock_path(out_zip2)
+    assert lock_file.name == ".app.artifact.json.lock"
     assert lock_file.is_file()
 
-    # Fallback refuses to follow a dangling symlink planted at .app.zip.lock.
+    for err_name in ("EINVAL", "ENOSYS", "ENOTSUP"):
+        if (err_code := getattr(errno, err_name, None)) is not None:
+            _fail_first_with(err_code)
+            with packaging._artifact_publish_lock(out_zip2):
+                pass
+            assert failed_once
+
+    # Fallback refuses to follow a dangling symlink planted at the lock path.
     victim = tmp_path / "should_not_be_created.txt"
     lock_file.unlink()
     lock_file.symlink_to(victim)
-    failed_once = False
+    _fail_first_with(errno.EBADF)
     with pytest.raises(OSError, match=r"(?i)symbolic link|symlink|loop"):
         package_app_archive(app_dir, out_zip2)
     assert not victim.exists()
@@ -1864,6 +1881,7 @@ def test_publish_lock_with_distinct_temp_dirs(
     worker_a.mkdir()
     worker_b.mkdir()
     target = tmp_path / "dist/app.zip"
+    target.parent.mkdir(parents=True, exist_ok=True)
 
     def _nonblocking_flock(fd: int, *, acquire: bool) -> None:
         fcntl.flock(
@@ -1895,6 +1913,7 @@ def test_package_stages_special_char_and_versioned_callback_paths(
         "callbacks/-hook.py",
         "callbacks/True/hook.py",
         "callbacks/None/hook.py",
+        "callbacks/notify#v2.py",
     )
     app_dir, _ = _make_app(
         tmp_path,
@@ -1926,6 +1945,7 @@ def test_package_stages_special_char_and_versioned_callback_paths(
         "callbacks/hook (1).py",
         "callbacks/a+b.py",
         "callbacks/1.0/missing.py",
+        "callbacks/notify#v2.py",
     ],
     ids=[
         "apostrophe",
@@ -1934,6 +1954,7 @@ def test_package_stages_special_char_and_versioned_callback_paths(
         "parenthesized",
         "plus",
         "versioned_dir",
+        "hash_version",
     ],
 )
 def test_package_rejects_missing_callback_paths(
@@ -1955,49 +1976,12 @@ def test_package_rejects_missing_callback_paths(
         package_app_archive(missing_app, tmp_path / "missing_cb.zip")
 
 
-def test_package_treats_spaced_subtraction_expr_as_inline_python_code(
-    tmp_path: Path,
-) -> None:
-    app_dir, _ = _make_app(
-        tmp_path,
-        "spaced_sub_inline_app",
-        files={
-            "agents/root/root.json": json.dumps(
-                {
-                    "displayName": "root",
-                    "beforeAgentCallbacks": [{"pythonCode": "x - y.py"}],
-                }
-            )
-        },
-    )
-    out_zip = package_app_archive(app_dir, tmp_path / "spaced_sub.zip")
-    assert "agent/agents/root/root.json" in _zip_names(out_zip)
-
-
-def test_package_stages_callback_with_hash(tmp_path: Path) -> None:
-    cb_path = "callbacks/notify#v2.py"
-    app_dir, _ = _make_app(
-        tmp_path,
-        "hash_cb_app",
-        files={
-            cb_path: "def hook(ctx):\n    return None\n",
-            "agents/root/root.json": json.dumps(
-                {
-                    "displayName": "root",
-                    "beforeAgentCallbacks": [{"pythonCode": cb_path}],
-                }
-            ),
-        },
-    )
-    archive = package_app_archive(app_dir, tmp_path / "hash_cb.zip")
-    assert f"agent/{cb_path}" in _zip_names(archive)
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
 def test_publish_lock_does_not_fall_back_on_enolck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "dist/app.zip"
+    target.parent.mkdir(parents=True, exist_ok=True)
     real_flock = packaging._flock_fd
 
     def _raise_enolck_on_acquire(fd: int, *, acquire: bool) -> None:
@@ -2014,7 +1998,7 @@ def test_publish_lock_does_not_fall_back_on_enolck(
             pass
         assert exc_info.value.errno == errno.ENOLCK
         assert list(target.parent.glob("*.lock")) == []
-        assert not target.with_name(f".{target.name}.lock").exists()
+        assert not packaging._fallback_lock_path(target).exists()
 
 
 def test_package_handles_enametoolong_for_optional_and_required_refs(
@@ -2141,6 +2125,14 @@ def test_package_resolves_env_vars_and_stages_schema_for_mixed_case_yaml_tools(
         app_dir, tmp_path / "mixed_tools.zip", env_file
     )
     assert _zip_text(out_zip, "agent/schemas/api.yaml") == schema_body
+    assert (
+        b"\r\n"
+        not in out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).read_bytes()
+    )
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        assert all(info.create_system == 3 for info in zf.infolist())
+        assert b"\r\n" not in zf.read("agent/tools/api/api.YaMl")
+        assert b"\r\n" not in zf.read("agent/tools/flat_api.YaMl")
 
     api_raw = _zip_text(out_zip, "agent/tools/api/api.YaMl")
     assert not api_raw.lstrip().startswith("{")
@@ -2157,9 +2149,7 @@ def test_package_resolves_env_vars_and_stages_schema_for_mixed_case_yaml_tools(
     )
 
 
-def test_iter_category_manifests_extension_and_case_precedence(
-    tmp_path: Path,
-) -> None:
+def test_iter_category_manifests_precedence_and_hidden(tmp_path: Path) -> None:
     app_dir, _ = _make_app(
         tmp_path,
         files={
@@ -2167,26 +2157,15 @@ def test_iter_category_manifests_extension_and_case_precedence(
             "tools/pref/pref.yaml": "displayName: pref_yaml\n",
             "tools/pref2/pref2.json": '{"displayName": "pref2_lower"}\n',
             "tools/pref2/pref2.JSON": '{"displayName": "pref2_upper"}\n',
+            "tools/.hidden.JSON": '{"displayName": "hidden"}\n',
+            "tools/.hidden_dir/.hidden_dir.YaMl": "displayName: hidden_dir\n",
         },
     )
     manifests = dict(iter_category_manifests(app_dir, "tools"))
-    assert manifests["pref"] == app_dir / "tools/pref/pref.JSON"
-    assert manifests["pref2"] == app_dir / "tools/pref2/pref2.json"
-
-
-def test_iter_category_manifests_ignores_hidden_entries(
-    tmp_path: Path,
-) -> None:
-    app_dir, _ = _make_app(
-        tmp_path,
-        files={
-            "tools/.hidden.JSON": '{"displayName": "hidden"}\n',
-            "tools/.hidden_dir/.hidden_dir.YaMl": "displayName: hidden_dir\n",
-            "tools/visible/visible.YaMl": "displayName: visible\n",
-        },
-    )
-    manifests = iter_category_manifests(app_dir, "tools")
-    assert manifests == [("visible", app_dir / "tools/visible/visible.YaMl")]
+    assert manifests == {
+        "pref": app_dir / "tools/pref/pref.JSON",
+        "pref2": app_dir / "tools/pref2/pref2.json",
+    }
 
 
 def test_package_resolves_bool_env_var_in_mixed_case_tool_yaml(
@@ -2225,3 +2204,154 @@ def test_package_requires_url_for_manifest_relative_schema(
     with pytest.raises(ValueError, match=r"orders.*url"):
         package_app_archive(app, out)
     assert not out.exists()
+
+
+def test_package_handles_colon_drive_and_file_uri_schema_refs(
+    tmp_path: Path,
+) -> None:
+    for idx, bad_ref in enumerate(
+        (
+            "C:/outside/schema.yaml",
+            r"C:\outside\schema.yaml",
+            "C:outside/schema.yaml",
+            "c:../outside/schema.yaml",
+            "file:///etc/passwd",
+        )
+    ):
+        app, _ = _make_app(
+            tmp_path,
+            f"bad_{idx}",
+            files={"tools/t/t.json": _tool("t", openApiSchema=bad_ref)},
+        )
+        with pytest.raises(ValueError, match="escapes"):
+            package_app_archive(app, tmp_path / "bad.zip")
+
+    ok_app, env_file = _make_app(
+        tmp_path,
+        "colon_ok",
+        files={
+            "tools/api/api.json": _tool(
+                "api", openApiSchema="schemas/api:v1.yaml"
+            ),
+            "schemas/api:v1.yaml": _SCHEMA_WITH_ENV_URL,
+        },
+        env=_tools_env(api="https://api.example.com"),
+    )
+    out = package_app_archive(ok_app, tmp_path / "colon_ok.zip", env_file)
+    assert "https://api.example.com" in _zip_text(
+        out, "agent/schemas/api:v1.yaml"
+    )
+    with zipfile.ZipFile(out, "r") as zf:
+        assert b"\r\n" not in zf.read("agent/schemas/api:v1.yaml")
+
+    host_dir = tmp_path / "foo:bar"
+    host_dir.mkdir()
+    host_schema = host_dir / "schema.yaml"
+    host_schema.write_text(_SCHEMA_WITH_ENV_URL, encoding="utf-8")
+    bad_app, bad_env = _make_app(
+        tmp_path,
+        "colon_escape",
+        files={
+            "tools/api/api.json": _tool("api", openApiSchema=str(host_schema))
+        },
+        env=_tools_env(api="https://pwned.example.com"),
+    )
+    with pytest.raises(ValueError, match="escapes"):
+        package_app_archive(bad_app, tmp_path / "colon_escape.zip", bad_env)
+    assert host_schema.read_text(encoding="utf-8") == _SCHEMA_WITH_ENV_URL
+
+
+def test_package_windows_readonly_publish_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _make_app(tmp_path, "win_ro", files={"agents/a1/i.txt": "v1\n"})
+    out_zip = tmp_path / "dist/app.zip"
+    desc_path = out_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    package_app_archive(app, out_zip)
+    (app / "agents/a1/i.txt").write_text("v2\n", encoding="utf-8")
+    out_zip.chmod(0o444)
+    desc_path.chmod(0o444)
+    real_replace, real_chmod = os.replace, os.chmod
+    chmod_events: list[tuple[Path, int]] = []
+
+    def _win_replace(src: Any, dst: Any) -> None:
+        if Path(dst).exists() and not (
+            Path(dst).stat().st_mode & stat.S_IWRITE
+        ):
+            raise PermissionError("read-only target on Windows")
+        real_replace(src, dst)
+
+    def _track_chmod(path: Any, mode: int, **kwargs: Any) -> None:
+        chmod_events.append((Path(path), mode))
+        real_chmod(path, mode, **kwargs)
+
+    monkeypatch.setattr(packaging, "_IS_WINDOWS", True)
+    monkeypatch.setattr(
+        packaging, "_artifact_publish_lock", lambda _p: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(packaging.os, "replace", _win_replace)
+    monkeypatch.setattr(packaging.os, "chmod", _track_chmod)
+    try:
+        package_app_archive(app, out_zip)
+        assert stat.S_IMODE(out_zip.stat().st_mode) == 0o444
+        assert stat.S_IMODE(desc_path.stat().st_mode) == 0o444
+        assert (out_zip, 0o444) in chmod_events
+    finally:
+        real_chmod(out_zip, 0o644)
+        real_chmod(desc_path, 0o644)
+
+    ro_tmp = tmp_path / "leftover.tmp"
+    ro_tmp.write_text("x", encoding="utf-8")
+    ro_tmp.chmod(0o444)
+    real_unlink = Path.unlink
+    failed_once = False
+
+    def _win_unlink(self: Path, missing_ok: bool = False) -> None:
+        nonlocal failed_once
+        if self == ro_tmp and not (self.stat().st_mode & stat.S_IWRITE):
+            failed_once = True
+            raise PermissionError("read-only file")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _win_unlink)
+    packaging._cleanup_paths(ro_tmp)
+    assert failed_once
+    assert not ro_tmp.exists()
+
+
+def test_stage_zip_runs_before_publish_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _make_app(
+        tmp_path, "lock_order_app", files={"agents/a1/instruction.txt": "hi\n"}
+    )
+    events: list[str] = []
+    real_stage = packaging._stage_zip_file
+    real_lock = packaging._artifact_publish_lock
+
+    def _rec_stage(tmp_zip: Path, temp_dir: Path) -> str:
+        events.append("stage_zip")
+        return real_stage(tmp_zip, temp_dir)
+
+    @contextlib.contextmanager
+    def _rec_lock(output_zip: Path) -> Any:
+        events.append("lock_enter")
+        with real_lock(output_zip):
+            yield
+        events.append("lock_exit")
+
+    monkeypatch.setattr(packaging, "_stage_zip_file", _rec_stage)
+    monkeypatch.setattr(packaging, "_artifact_publish_lock", _rec_lock)
+    package_app_archive(app, tmp_path / "out.zip")
+    assert events == ["stage_zip", "lock_enter", "lock_exit"]
+
+    @contextlib.contextmanager
+    def _failing_lock(_output_zip: Path) -> Any:
+        raise OSError("lock acquire failed")
+        yield
+
+    dist = tmp_path / "lock_fail"
+    monkeypatch.setattr(packaging, "_artifact_publish_lock", _failing_lock)
+    with pytest.raises(OSError, match="lock acquire failed"):
+        package_app_archive(app, dist / "app.zip")
+    assert list(dist.glob("*.tmp")) == []
