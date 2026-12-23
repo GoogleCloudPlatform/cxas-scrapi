@@ -68,6 +68,7 @@ def _run_all_builds(
         environment=env_ref,
         package_zip=args.zip,
         project_root=project_root,
+        native_python_env=args.native_python_env,
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports]))
@@ -88,6 +89,7 @@ def _run_single_build(
         out_dir=args.out,
         package_zip=args.zip,
         project_root=project_root,
+        native_python_env=args.native_python_env,
     )
     if args.json:
         print(report.model_dump_json())

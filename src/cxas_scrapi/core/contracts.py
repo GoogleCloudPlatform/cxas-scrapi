@@ -124,6 +124,13 @@ def _require_str(mapping: dict[str, Any], key: str, *, context: str) -> str:
     return val
 
 
+def _require_bool(mapping: dict[str, Any], key: str, *, context: str) -> bool:
+    val = mapping.get(key)
+    if not isinstance(val, bool):
+        raise ValueError(f"{context} requires a boolean '{key}'.")
+    return val
+
+
 def _validate_schema_version(value: Any, *, context: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(
@@ -188,6 +195,47 @@ class MemberSpec:
 
 
 @dataclass(frozen=True)
+class PythonLibSummary:
+    """How ``python_lib/`` was bundled (``BuildManifest.python_lib``).
+
+    ``entrypoints`` maps app-relative entrypoint paths to embedded bundle
+    bytes, sorted by path.
+    """
+
+    present: bool
+    native_python_env: bool
+    entrypoints: tuple[tuple[str, int], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "present": self.present,
+            "native_python_env": self.native_python_env,
+            "entrypoints": dict(self.entrypoints),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> PythonLibSummary:
+        if not isinstance(data, dict):
+            raise ValueError("Expected object for 'python_lib'.")
+        entrypoints = data.get("entrypoints", {})
+        if not isinstance(entrypoints, dict) or not all(
+            isinstance(k, str) and type(v) is int
+            for k, v in entrypoints.items()
+        ):
+            raise ValueError(
+                "Expected object of integer byte counts for "
+                "'python_lib.entrypoints'."
+            )
+        return cls(
+            present=_require_bool(data, "present", context="python_lib"),
+            native_python_env=_require_bool(
+                data, "native_python_env", context="python_lib"
+            ),
+            entrypoints=tuple(sorted(entrypoints.items())),
+        )
+
+
+@dataclass(frozen=True)
 class BuildManifest(_JsonContract):
     """Deterministic manifest emitted by ``cxas build`` into each member dir."""
 
@@ -197,6 +245,7 @@ class BuildManifest(_JsonContract):
     bundle_sha256: str | None = None
     artifact_path: str | None = None
     deployments: tuple[str, ...] = ()
+    python_lib: PythonLibSummary | None = None
 
     def __post_init__(self) -> None:
         _validate_schema_version(self.schema_version, context="Build manifest")
@@ -229,6 +278,8 @@ class BuildManifest(_JsonContract):
             payload["artifact_path"] = self.artifact_path
         if self.deployments:
             payload["deployments"] = list(self.deployments)
+        if self.python_lib is not None:
+            payload["python_lib"] = self.python_lib.to_dict()
         return payload
 
     @classmethod
@@ -247,6 +298,7 @@ class BuildManifest(_JsonContract):
                 "Build manifest 'deployments' must be a list of non-empty "
                 "strings."
             )
+        raw_python_lib = data.get("python_lib")
         return cls(
             schema_version=_validate_schema_version(
                 data.get("schema_version"), context="Build manifest"
@@ -256,6 +308,11 @@ class BuildManifest(_JsonContract):
             bundle_sha256=data.get("bundle_sha256"),
             artifact_path=data.get("artifact_path"),
             deployments=deployments,
+            python_lib=(
+                None
+                if raw_python_lib is None
+                else PythonLibSummary.from_dict(raw_python_lib)
+            ),
         )
 
 

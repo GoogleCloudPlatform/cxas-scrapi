@@ -97,6 +97,7 @@ def write_build_manifest(
         bundle_sha256=bundle_sha256,
         artifact_path=artifact_path,
         deployments=deployments,
+        python_lib=ctx.python_lib,
     )
     target_dir = dest_dir if dest_dir is not None else ctx.staging_dir
     manifest_path = target_dir / BUILD_MANIFEST_FILENAME
