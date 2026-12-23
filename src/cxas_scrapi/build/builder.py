@@ -78,7 +78,7 @@ from cxas_scrapi.build.tokens import (
     validate_modalities,
 )
 from cxas_scrapi.core.app_tree import is_openapi_schema_document
-from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
+from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, write_utf8_lf
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import EnvError, load_env
 from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS, load_yaml_12
@@ -190,8 +190,7 @@ def _render_json_file(path: Path, ctx: StagingContext) -> None:
         )
     except (TypeError, ValueError) as exc:
         raise BuildError(f"{rel_path}: cannot serialize JSON: {exc}") from exc
-    with path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(payload + "\n")
+    write_utf8_lf(path, payload + "\n")
 
 
 def _read_utf8_text(path: Path) -> str:
@@ -242,8 +241,9 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> None:
     elif isinstance(data, dict):
         modified = apply_default_model_settings(data, rel, ctx)
     if token_changed or modified:
-        with path.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        write_utf8_lf(
+            path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+        )
 
 
 def _render_extensionless_openapi(path: Path, ctx: StagingContext) -> bool:
@@ -325,11 +325,11 @@ def _read_env_file_layer(resolved_env: ResolvedEnv) -> dict[str, Any]:
 
 
 def _merge_env_layers(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Deep-merge env layers in order (later layers win)."""
+    """Deep-merge env layers in order (later layers win; null deletes)."""
     merged: dict[str, Any] = {}
     for layer in layers:
         if layer:
-            merged = merge_app_config(merged, layer, delete_none=False)
+            merged = merge_app_config(merged, layer, delete_none=True)
     return merged
 
 
@@ -356,10 +356,7 @@ def _prepare_staging_context(
     config_vars = _merge_env_layers(resolved_env.env_vars, dist_vars)
     env_vars = _merge_env_layers(file_vars, resolved_env.env_vars, dist_vars)
     if env_vars and not (staging_dir / _ENV_JSON_FILE).exists():
-        with (staging_dir / _ENV_JSON_FILE).open(
-            "w", encoding="utf-8", newline="\n"
-        ) as fh:
-            fh.write("{}\n")
+        write_utf8_lf(staging_dir / _ENV_JSON_FILE, "{}\n")
     env_lbl = str(resolved_env.source_path)
     # Only ``env_vars:`` strings are ``{placeholder}`` templates; sibling
     # ``environment.json`` values are literal and may contain braces.
@@ -406,10 +403,7 @@ def _run_staging_build(
         _render_single_file(fpath, ctx)
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
-    with (ctx.staging_dir / BUILD_MARKER_FILE).open(
-        "w", encoding="utf-8", newline="\n"
-    ) as fh:
-        fh.write("cxas-build\n")
+    write_utf8_lf(ctx.staging_dir / BUILD_MARKER_FILE, "cxas-build\n")
     if not content_only_zip:
         write_build_manifest(ctx)
     staged_zip: Path | None = None

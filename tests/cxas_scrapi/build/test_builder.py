@@ -1919,7 +1919,7 @@ def test_project_root_is_pinned_without_walking_up_to_parent_git_or_envs(
     assert "from_parent" not in single_env
 
 
-def test_extends_null_tombstone_deletes_core_model_setting(
+def test_extends_null_tombstone_deletes_model_settings_and_env_vars(
     tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
@@ -1931,11 +1931,31 @@ def test_extends_null_tombstone_deletes_core_model_setting(
             "modelSettings": {"model": "gemini-2.5-flash", "temperature": 0.9},
         },
     )
+    ws.w(
+        "agents/default_agent/default_agent.json",
+        {
+            "displayName": "default_agent",
+            "modelSettings": {"model": "gemini-2.5-flash", "temperature": 0.8},
+        },
+    )
     _write(
         tmp_path / "envs/base/config.yaml",
         {
             "namespace": "acme",
-            "env_vars": {"api": _API_TPL},
+            "env_vars": {
+                "api": _API_TPL,
+                "remove_me": "base_val",
+                "keep": "ok",
+            },
+            "models": {
+                "default": {
+                    "agent": {
+                        "model": "gemini-2.5-flash",
+                        "temperature": 0.2,
+                        "topP": 0.9,
+                    }
+                }
+            },
             "distributions": {
                 "profile_1": {
                     "app_id": "${namespace}-p1",
@@ -1962,6 +1982,8 @@ def test_extends_null_tombstone_deletes_core_model_setting(
         tmp_path / "envs/prod/config.yaml",
         {
             "extends": "base",
+            "env_vars": {"remove_me": None},
+            "models": {"default": {"agent": {"temperature": None}}},
             "distributions": {
                 "profile_1": {
                     "deployments": {
@@ -1976,6 +1998,78 @@ def test_extends_null_tombstone_deletes_core_model_setting(
     out = ws.build(tmp_path / "out_null_ms", ch="DIGITAL_APP").out_dir
     app_data = _rj(out / "app.json")
     assert app_data["modelSettings"] == {"model": "gemini-2.5-flash"}
+    agent_data = _rj(out / "agents/default_agent/default_agent.json")
+    assert agent_data["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "topP": 0.9,
+    }
+    env_data = _rj(out / "environment.json")
+    assert "remove_me" not in env_data
+    assert env_data["keep"] == "ok"
+
+
+def test_commit_distribution_zips_rolls_back_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-1",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+            "profile_2": {
+                "app_id": "${namespace}-profile-2",
+                "manifests": [
+                    "manifests/profiles/profile_2/identity.yaml",
+                    "manifests/profiles/profile_2/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-2",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+        },
+    )
+    out_dist = tmp_path / "dist_commit_rb"
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    p1_zip = out_dist / "profile_1.zip"
+    p1_art = out_dist / "profile_1.artifact.json"
+    p2_zip = out_dist / "profile_2.zip"
+    p2_art = out_dist / "profile_2.artifact.json"
+    orig_p1_zip, orig_p1_art = p1_zip.read_bytes(), p1_art.read_bytes()
+    orig_p2_zip, orig_p2_art = p2_zip.read_bytes(), p2_art.read_bytes()
+
+    ws.w(_GI, "Updated instruction for @@profile.display_name@@.\n")
+    real_replace = distribution_mod.os.replace
+
+    def _fail_second_zip(src: Path, dst: Path) -> None:
+        if Path(dst) == p2_zip and ".bak-" not in Path(src).name:
+            raise OSError("simulated replace failure on 2nd ZIP")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(distribution_mod.os, "replace", _fail_second_zip)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    assert p1_zip.read_bytes() == orig_p1_zip
+    assert p1_art.read_bytes() == orig_p1_art
+    assert p2_zip.read_bytes() == orig_p2_zip
+    assert p2_art.read_bytes() == orig_p2_art
+    assert not list(out_dist.glob("*.bak-*"))
 
 
 def test_build_app_distribution_ambiguous_missing_and_selector(
@@ -2037,17 +2131,24 @@ def test_build_app_distribution_ambiguous_missing_and_selector(
     assert bm.member.deployment_id == "dep-b"
 
 
-def test_build_writes_lf_newlines_even_when_os_linesep_is_crlf(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_build_writes_lf_newlines_even_from_crlf_inputs(
+    tmp_path: Path,
 ) -> None:
     ws = _ws(tmp_path)
-    monkeypatch.setattr(os, "linesep", "\r\n")
+    (ws.core / "app.json").write_bytes(
+        b'{\r\n  "displayName": "@@profile.display_name@@",\r\n  "rootAgent": "default_agent"\r\n}\r\n'
+    )
+    (ws.core / "agents/default_agent").mkdir(parents=True, exist_ok=True)
+    (ws.core / "agents/default_agent/default_agent.yaml").write_bytes(
+        b'displayName: default_agent\r\ndescription: "@@profile.display_name@@"\r\n'
+    )
     reports = build_all(
         ws.core, ws.manifests, tmp_path / "out_lf", "prod", package_zip=True
     )
     out = reports[0].out_dir
     for rel in (
         "app.json",
+        "agents/default_agent/default_agent.yaml",
         "environment.json",
         "deployments/digital-app.yaml",
         ".cxas-build-output",

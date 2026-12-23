@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -289,7 +290,7 @@ def collect_prior_distribution_artifacts(out_root: Path) -> set[str]:
             except (OSError, ValueError):
                 continue
             ap = bm.artifact_path
-            if ap and Path(ap).name == ap:
+            if ap and ap.endswith(".zip") and Path(ap).name == ap:
                 artifacts.add(ap)
                 artifacts.add(
                     Path(ap).with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).name
@@ -425,6 +426,39 @@ def stage_distribution_zips(
     return staged_zips
 
 
+def _replace_with_backup(
+    src: Path,
+    dest: Path,
+    token: str,
+    backups: list[tuple[Path, Path]],
+    moved_dests: list[Path],
+) -> None:
+    if dest.exists() or dest.is_symlink():
+        backup = dest.with_name(f".{dest.name}.bak-{token}")
+        os.replace(dest, backup)
+        backups.append((dest, backup))
+    os.replace(src, dest)
+    moved_dests.append(dest)
+
+
+def _rollback_distribution_zips(
+    moved_dests: list[Path], backups: list[tuple[Path, Path]]
+) -> None:
+    for dest in reversed(moved_dests):
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+    for dest, backup in reversed(backups):
+        try:
+            os.replace(backup, dest)
+        except OSError as rb_exc:
+            logger.warning(
+                "Failed to restore backup '%s' -> '%s': %s",
+                backup,
+                dest,
+                rb_exc,
+            )
+
+
 def commit_distribution_zips(
     staged_items: list[StagedBuild],
     staged_zips: list[tuple[Path, Path]],
@@ -432,14 +466,32 @@ def commit_distribution_zips(
     prior_artifacts: set[str],
 ) -> None:
     """Atomically move staged ZIPs/descriptors into ``out_root`` and prune."""
-    expected: set[Path] = set()
-    for stage_zip, dest_zip in staged_zips:
-        os.replace(stage_zip, dest_zip)
+    for stage_zip, _dest_zip in staged_zips:
         stage_art = stage_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-        dest_art = dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-        if stage_art.exists():
-            os.replace(stage_art, dest_art)
-        _record_expected(dest_zip, expected)
+        if not stage_art.exists():
+            raise BuildError(f"Missing staged artifact descriptor: {stage_art}")
+
+    token = uuid.uuid4().hex[:8]
+    backups: list[tuple[Path, Path]] = []
+    moved_dests: list[Path] = []
+    expected: set[Path] = set()
+    try:
+        for stage_zip, dest_zip in staged_zips:
+            stage_art = stage_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+            dest_art = dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+            _replace_with_backup(
+                stage_zip, dest_zip, token, backups, moved_dests
+            )
+            _replace_with_backup(
+                stage_art, dest_art, token, backups, moved_dests
+            )
+            _record_expected(dest_zip, expected)
+    except BaseException:
+        _rollback_distribution_zips(moved_dests, backups)
+        raise
+    for _dest, backup in backups:
+        if backup.exists() or backup.is_symlink():
+            backup.unlink()
     grouped = _group_by_brand(staged_items)
     owned_slugs = {
         brand: _BUILD_CHANNEL_SLUGS | {item.dep_slug for item in items}

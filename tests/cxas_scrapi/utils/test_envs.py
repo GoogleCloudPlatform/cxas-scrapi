@@ -2128,3 +2128,9 @@ class TestBuildSchemaExtensions:
         ms = resolved.distributions["brand_a"].deployments["web"].model_settings
         assert ms is not None
         assert ms["temperature"] is None
+
+    def test_pinned_nonexistent_project_root_raises_env_error(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(EnvError, match="Pinned project_root"):
+            load_env("prod", project_root=tmp_path / "does_not_exist")

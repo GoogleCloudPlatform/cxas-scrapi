@@ -1305,7 +1305,13 @@ def load_env(
         source_kind = "env"
 
     if project_root is not None:
-        pinned = Path(project_root).resolve()
+        pinned = Path(project_root)
+        if not pinned.is_dir():
+            raise EnvError(
+                "Pinned project_root does not exist or is not a directory: "
+                f"{pinned}"
+            )
+        pinned = pinned.resolve()
         resolved_root, workspace_root = pinned, pinned
     else:
         resolved_root, workspace_root = resolve_project_root(start_dir)
