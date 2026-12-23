@@ -296,6 +296,7 @@ def test_run_conversation_audio_uses_interactive_session(
 def test_run_conversation_audio_stops_when_agent_ends_session(
     policy: typing.Any,
     raw_turns: list,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
     sessions = MagicMock()
@@ -316,11 +317,12 @@ def test_run_conversation_audio_stops_when_agent_ends_session(
     sessions.create_interactive_session.return_value = interactive
     check._sessions = sessions
 
-    capture = check.run_conversation(
-        ["turn one", "turn two", "turn three"],
-        modality="audio",
-        session_id="s-ended-output",
-    )
+    with caplog.at_level("WARNING"):
+        capture = check.run_conversation(
+            ["turn one", "turn two", "turn three"],
+            modality="audio",
+            session_id="s-ended-output",
+        )
 
     sessions.create_interactive_session.assert_called_once_with(
         session_id="s-ended-output",
@@ -328,6 +330,7 @@ def test_run_conversation_audio_stops_when_agent_ends_session(
     )
     assert interactive.send_turn.call_count == 1
     assert capture.turn_messages == [raw_turns[0]]
+    assert "ended early after 1 of 3 scripted turns" in caplog.text
     interactive.close.assert_called_once_with()
 
 
@@ -422,6 +425,47 @@ def test_run_conversation_audio_stops_on_end_session_tool_or_transfer(
 
     assert interactive.send_turn.call_count == 1
     assert capture.turn_messages == [raw_turns[0]]
+    interactive.close.assert_called_once_with()
+
+
+def test_run_conversation_audio_does_not_stop_on_substring_tool_name(
+    policy: typing.Any,
+    raw_turns: list,
+) -> None:
+    check = LiveRedactionCheck(APP, policy, poll_interval_s=0)
+    sessions = MagicMock()
+    interactive = MagicMock()
+    interactive.send_turn.side_effect = [
+        {
+            "outputs": [
+                {"diagnosticInfo": {"messages": raw_turns[0]}},
+                {
+                    "toolCalls": {
+                        "toolCalls": [
+                            {
+                                "tool": (
+                                    "projects/p/locations/l/apps/a/tools/"
+                                    "send_session_link"
+                                )
+                            }
+                        ]
+                    }
+                },
+            ]
+        },
+        {"outputs": [{"diagnosticInfo": {"messages": raw_turns[1]}}]},
+    ]
+    sessions.create_interactive_session.return_value = interactive
+    check._sessions = sessions
+
+    capture = check.run_conversation(
+        ["turn one", "turn two"],
+        modality="audio",
+        session_id="s-substring-tool",
+    )
+
+    assert interactive.send_turn.call_count == 2
+    assert capture.turn_messages == raw_turns
     interactive.close.assert_called_once_with()
 
 

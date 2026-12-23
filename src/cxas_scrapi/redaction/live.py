@@ -24,6 +24,7 @@ audio transcripts and structured tool/variable values.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import pathlib
 import time
 import uuid
@@ -45,6 +46,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from cxas_scrapi.redaction.policy import RedactionPolicy
+
+logger = logging.getLogger(__name__)
 
 
 def response_to_outputs(response: Any) -> list[dict[str, Any]]:
@@ -77,6 +80,11 @@ def _tool_name(tool_call: Any) -> str:
     )
 
 
+def _is_end_session_tool(tool_call: Any) -> bool:
+    name = _tool_name(tool_call).strip().rstrip("/")
+    return name.rsplit("/", 1)[-1] == "end_session"
+
+
 def _outputs_end_session(outputs: list[dict[str, Any]]) -> bool:
     """True when a turn's outputs signal that the agent ended the session."""
     from cxas_scrapi.core.response_parser import (  # noqa: PLC0415
@@ -96,7 +104,7 @@ def _outputs_end_session(outputs: list[dict[str, Any]]) -> bool:
         tc_msg = out.get("toolCalls") or out.get("tool_calls")
         if isinstance(tc_msg, dict):
             tc_list = tc_msg.get("toolCalls") or tc_msg.get("tool_calls") or []
-            if any("end_session" in _tool_name(tc) for tc in tc_list):
+            if any(_is_end_session_tool(tc) for tc in tc_list):
                 return True
         diag = out.get("diagnosticInfo") or out.get("diagnostic_info")
         if isinstance(diag, dict):
@@ -114,7 +122,7 @@ def _outputs_end_session(outputs: list[dict[str, Any]]) -> bool:
                         or chunk.get("functionCall")
                         or chunk.get("function_call")
                     )
-                    if "end_session" in _tool_name(tc):
+                    if _is_end_session_tool(tc):
                         return True
     return False
 
@@ -344,6 +352,14 @@ class LiveRedactionCheck:
                         capture.turn_messages.append(msgs)
                     if ended:
                         break
+                if len(capture.turn_messages) < len(turns):
+                    logger.warning(
+                        "Audio session %s ended early after %d of %d scripted "
+                        "turns; remaining turns were skipped.",
+                        session_id,
+                        len(capture.turn_messages),
+                        len(turns),
+                    )
             finally:
                 interactive.close()
             return capture
