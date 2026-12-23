@@ -59,8 +59,51 @@ TOOL_NAME_CONTAINERS: tuple[str, ...] = (
     "systemTool",
     "system_tool",
 )
+TOOLSET_NAME_CONTAINERS: tuple[str, ...] = (
+    "openApiToolset",
+    "open_api_toolset",
+    "connectorToolset",
+    "connector_toolset",
+    "mcpToolset",
+    "mcp_toolset",
+)
 
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_NON_FILE_URL_SCHEME_RE = re.compile(
+    r"^(?:(?!file:)[A-Za-z][A-Za-z0-9+.-]+://|data:)",
+    re.IGNORECASE,
+)
+ENV_VAR_PLACEHOLDER = "$env_var"
+
+
+def is_escaping_path_ref(ref: str) -> bool:
+    """Return True for absolute, drive-qualified, or ``file:`` path refs."""
+    norm = ref.replace("\\", "/")
+    return (
+        Path(ref).is_absolute()
+        or norm.startswith("/")
+        or bool(_WINDOWS_DRIVE_RE.match(ref))
+        or norm.lower().startswith("file:")
+    )
+
+
+def parse_openapi_schema_file_ref(val: Any) -> str | None:
+    """Return a cleaned OpenAPI schema file path ref, or ``None`` for
+    non-strings, inline specs, URLs, or ``$env_var`` placeholders."""
+    if not isinstance(val, str) or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val
+    ):
+        return None
+    stripped = val.strip()
+    if (
+        not stripped
+        or ENV_VAR_PLACEHOLDER in stripped
+        or stripped.startswith(("{", "["))
+        or _NON_FILE_URL_SCHEME_RE.match(stripped)
+    ):
+        return None
+    return stripped
 
 
 def load_yaml_12(text: str, *, unique_keys: bool = False) -> Any:
@@ -149,12 +192,7 @@ def _check_confined_symlink(
 def _parse_confined_rel_parts(raw_rel: str, ctx: str) -> tuple[str, ...]:
     normalized = raw_rel.replace("\\", "/")
     posix = PurePosixPath(normalized)
-    if (
-        not normalized
-        or Path(raw_rel).is_absolute()
-        or normalized.startswith("/")
-        or ".." in posix.parts
-    ):
+    if not normalized or is_escaping_path_ref(raw_rel) or ".." in posix.parts:
         raise ValueError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
