@@ -42,7 +42,7 @@ from google.api_core.exceptions import (
 from google.auth.exceptions import DefaultCredentialsError, RefreshError
 from google.cloud.ces_v1beta import types as ces_types
 
-from cxas_scrapi.build import builder
+from cxas_scrapi.build import builder, output_fs
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push, archive_verify, hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
@@ -2793,3 +2793,313 @@ def test_preserved_cxas_metadata_retains_existing_lock_entry_when_inactive(
         "cxas.lock": stale_lock_value,
         "cxas.team": json.dumps("platform"),
     }
+
+
+def _make_archive_with_metadata(
+    tmp_path: Path, name: str, metadata: dict[str, str]
+) -> tuple[Path, dict[str, str]]:
+    app_dir = tmp_path / f"src_{name}"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "Pulled App", "metadata": metadata}),
+        encoding="utf-8",
+    )
+    zip_path = tmp_path / f"{name}.zip"
+    package_app_archive(app_dir, zip_path)
+    return zip_path, metadata
+
+
+def test_archive_push_strips_stale_cxas_metadata_imported_from_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive pushes must strip stale ``cxas.*`` metadata from the archive."""
+    # 1. Stale foreign lock in archive pushed to unlocked target with workspace.
+    stale_foreign_lock = {
+        "cxas.lock": json.dumps(
+            {"by": "bob@example.com", "until": _future_iso()}
+        ),
+        "user.env": "prod",
+    }
+    zip_locked, meta_locked = _make_archive_with_metadata(
+        tmp_path, "pulled_locked", stale_foreign_lock
+    )
+    client_restore = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        metadata={"cxas.workspace": json.dumps({"owner": "alice@example.com"})},
+        imported_user_meta=meta_locked,
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_restore)
+    monkeypatch.setattr(
+        archive_push,
+        "record_last_push",
+        lambda _app, *, store, user: store.set_last_push(11, by=user),
+    )
+    assert (
+        app_mod.app_push(
+            _archive_ns(
+                zip_locked,
+                to=_APP_NAME,
+                overwrite=True,
+                on_console_diff="overwrite",
+            )
+        )
+        == _APP_NAME
+    )
+    assert "cxas.lock" not in client_restore.metadata
+    assert "cxas.workspace" in client_restore.metadata
+    assert client_restore.metadata["user.env"] == "prod"
+
+    # 2. Stale workspace + expired expiry in archive pushed to clean prod app.
+    stale_ws = {
+        "cxas.workspace": json.dumps(
+            {"owner": "dev@example.com", "branch": "feat/x"}
+        ),
+        "cxas.expiry": json.dumps("2020-01-01T00:00:00Z"),
+        "user.env": "prod",
+    }
+    zip_ws, meta_ws = _make_archive_with_metadata(
+        tmp_path, "pulled_ws", stale_ws
+    )
+    client_clean = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        metadata={"user.tier": "prod"},
+        imported_user_meta=meta_ws,
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_clean)
+    assert (
+        app_mod.app_push(
+            _archive_ns(
+                zip_ws,
+                to=_APP_NAME,
+                overwrite=True,
+                on_console_diff="overwrite",
+            )
+        )
+        == _APP_NAME
+    )
+    assert (
+        workspace_info_from_app(client_clean.get_app(_APP_NAME)).is_workspace
+        is False
+    )
+    assert "cxas.workspace" not in client_clean.metadata
+    assert "cxas.expiry" not in client_clean.metadata
+
+    # 3. Stale workspace in archive pushed with --create-version when server
+    #    only has volatile cxas.last_push.
+    client_cv = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        metadata={
+            "cxas.last_push": json.dumps({"seq": 5, "by": "alice@example.com"})
+        },
+        imported_user_meta=meta_ws,
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_cv)
+    monkeypatch.setattr(archive_push, "Versions", client_cv.make_versions_cls())
+    assert (
+        app_mod.app_push(
+            _archive_ns(
+                zip_ws,
+                to=_APP_NAME,
+                create_version=True,
+                on_console_diff="overwrite",
+            )
+        )
+        == _APP_NAME
+    )
+    assert len(client_cv.version_snapshots) == 1
+    assert "cxas.workspace" not in client_cv.version_snapshots[0]
+    assert "cxas.expiry" not in client_cv.version_snapshots[0]
+
+    # 4. Stale foreign lock in archive imported as a brand-new app.
+    client_new = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        exists=False,
+        imported_user_meta=meta_locked,
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_new)
+    assert (
+        app_mod.app_push(
+            _archive_ns(
+                zip_locked,
+                to=None,
+                display_name="New App",
+                on_console_diff="overwrite",
+            )
+        )
+        == _APP_NAME
+    )
+    assert "cxas.lock" not in client_new.metadata
+    assert "cxas.last_push" in client_new.metadata
+
+
+def test_build_all_distributions_prune_preserves_concurrent_temp_and_backup_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pruning stale build dirs must never delete live staging or backup dirs."""
+    ws = _make_distribution_workspace(tmp_path)
+    out_root = tmp_path / "dist"
+    builder.build_all(
+        ws.core, ws.manifests, out_root, "prod", package_zip=False
+    )
+
+    # 1. Live .tmp-* staging dirs survive a concurrent build's prune pass.
+    staged_ready, allow_commit = threading.Event(), threading.Event()
+    role = threading.local()
+    orig_commit = builder._commit_staged_targets
+
+    def _pause_commit(
+        staged_items: Any, swapped: Any, dedupe_root: Path | None
+    ) -> None:
+        if getattr(role, "name", "") == "staged_builder":
+            staged_ready.set()
+            assert allow_commit.wait(timeout=5.0)
+        orig_commit(staged_items, swapped, dedupe_root)
+
+    monkeypatch.setattr(builder, "_commit_staged_targets", _pause_commit)
+
+    def _run_staged_builder() -> list[Any]:
+        role.name = "staged_builder"
+        return builder.build_all(
+            ws.core, ws.manifests, out_root, "prod", package_zip=False
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        worker_fut = pool.submit(_run_staged_builder)
+        assert staged_ready.wait(timeout=5.0)
+        role.name = "pruning_builder"
+        builder.build_all(
+            ws.core, ws.manifests, out_root, "prod", package_zip=False
+        )
+        allow_commit.set()
+        assert len(worker_fut.result(timeout=5.0)) == 2
+
+    # 2. Live .bak-* swap backup dirs survive prune during publish rollback.
+    monkeypatch.undo()
+    builder.build_all(ws.core, ws.manifests, out_root, "prod", package_zip=True)
+    r1_web_text = (
+        out_root / "profile_1" / "web" / "global_instruction.txt"
+    ).read_text(encoding="utf-8")
+
+    bak_live, allow_fail = threading.Event(), threading.Event()
+
+    def _pause_then_fail_publish(
+        _staged_items: Any, _dedupe_root: Path
+    ) -> None:
+        bak_live.set()
+        assert allow_fail.wait(timeout=5.0)
+        raise RuntimeError("simulated publish failure")
+
+    monkeypatch.setattr(
+        builder, "publish_distribution_zips", _pause_then_fail_publish
+    )
+
+    def _run_failing_publish() -> None:
+        with contextlib.suppress(RuntimeError):
+            builder.build_all(
+                ws.core, ws.manifests, out_root, "prod", package_zip=True
+            )
+
+    pub_worker = threading.Thread(target=_run_failing_publish)
+    pub_worker.start()
+    assert bak_live.wait(timeout=5.0)
+    output_fs.prune_stale_build_outputs(
+        out_root,
+        {
+            (out_root / "profile_1" / "web").resolve(),
+            (out_root / "profile_1" / "api").resolve(),
+        },
+    )
+    allow_fail.set()
+    pub_worker.join(timeout=5.0)
+    assert (
+        out_root / "profile_1" / "web" / "global_instruction.txt"
+    ).read_text(encoding="utf-8") == r1_web_text
+    assert (out_root / "profile_1" / "api" / "app.json").is_file()
+
+
+def test_concurrent_build_all_on_fresh_out_root_handles_dir_creation_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent builds targeting an uncreated out_root must not fail with EEXIST."""
+    ws = _make_distribution_workspace(tmp_path)
+    out_root = tmp_path / "fresh_dist"
+    barrier = threading.Barrier(2)
+    orig_mkdir = Path.mkdir
+
+    def _synchronized_mkdir(
+        self: Path,
+        mode: int = 0o777,
+        parents: bool = False,
+        exist_ok: bool = False,
+    ) -> None:
+        if self == out_root and not exist_ok:
+            barrier.wait(timeout=5.0)
+        orig_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", _synchronized_mkdir)
+
+    def _run() -> list[Any]:
+        return builder.build_all(
+            ws.core, ws.manifests, out_root, "prod", package_zip=True
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1, f2 = pool.submit(_run), pool.submit(_run)
+        r1, r2 = f1.result(timeout=15.0), f2.result(timeout=15.0)
+
+    assert len(r1) == 2
+    assert len(r2) == 2
+    assert (out_root / "profile_1.zip").is_file()
+
+
+def test_build_all_multi_brand_publish_failure_rolls_back_earlier_brand_zips(
+    tmp_path: Path,
+) -> None:
+    """A failure publishing a later brand must roll back earlier brand ZIPs too."""
+    ws = make_build_workspace(tmp_path)
+    ws.w("global_instruction.txt", "Release 1 for @@profile.display_name@@\n")
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            brand: {
+                "app_id": f"${{namespace}}-{brand}",
+                "manifests": [
+                    f"manifests/profiles/{brand}/identity.yaml",
+                    f"manifests/profiles/{brand}/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "app": {
+                        "deployment_id": f"dep-{brand}-app",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            }
+            for brand in ("profile_1", "profile_2")
+        },
+    )
+    out_root = tmp_path / "dist"
+    builder.build_all(ws.core, ws.manifests, out_root, "prod", package_zip=True)
+    r1_zip = out_root / "profile_1.zip"
+    r1_desc = artifact_descriptor_path(r1_zip)
+    r1_sha = hashlib.sha256(r1_zip.read_bytes()).hexdigest()
+    r1_text = (
+        out_root / "profile_1" / "app" / "global_instruction.txt"
+    ).read_text(encoding="utf-8")
+
+    # Mutate core for R2 and make profile_2.zip fail during publish via symlink.
+    ws.w("global_instruction.txt", "Release 2 for @@profile.display_name@@\n")
+    p2_zip = out_root / "profile_2.zip"
+    p2_zip.unlink()
+    p2_zip.symlink_to(tmp_path / "blocked_target.zip")
+
+    with pytest.raises(builder.BuildError):
+        builder.build_all(
+            ws.core, ws.manifests, out_root, "prod", package_zip=True
+        )
+
+    assert (
+        out_root / "profile_1" / "app" / "global_instruction.txt"
+    ).read_text(encoding="utf-8") == r1_text
+    assert hashlib.sha256(r1_zip.read_bytes()).hexdigest() == r1_sha
+    assert ArtifactDescriptor.load_json(r1_desc).zip_sha256 == r1_sha

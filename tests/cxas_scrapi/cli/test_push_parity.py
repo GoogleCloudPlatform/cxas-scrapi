@@ -615,3 +615,38 @@ def test_importing_cli_app_and_ordinary_push_keeps_archive_modules_unloaded(
     )
     assert returned == _EXISTING_APP_NAME
     assert [m for m in archive_mods if m in sys.modules] == []
+
+
+def test_flag_on_ordinary_push_keeps_build_and_packaging_unloaded() -> None:
+    """With profiles enabled, ordinary ``cxas push`` must stay lazy on build/packaging."""
+    forbidden_prefixes = (
+        "cxas_scrapi.build",
+        "cxas_scrapi.core.packaging",
+        "cxas_scrapi.core.artifact_lock",
+        "cxas_scrapi.cli.archive_push",
+        "cxas_scrapi.cli.archive_verify",
+    )
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    env[ENV_EXPERIMENTAL_PROFILES] = "1"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "from cxas_scrapi.cli.main import get_parser; "
+                "get_parser().parse_args(['push', '--app-dir', '.']); "
+                f"prefixes = {forbidden_prefixes!r}; "
+                "leaked = sorted(m for m in sys.modules if any("
+                "m == p or m.startswith(p + '.') for p in prefixes)); "
+                "assert not leaked, leaked"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
