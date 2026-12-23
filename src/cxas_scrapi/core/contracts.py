@@ -124,15 +124,6 @@ def _require_str(mapping: dict[str, Any], key: str, *, context: str) -> str:
     return val
 
 
-def _nullable_str(mapping: dict[str, Any], key: str) -> str | None:
-    val = mapping.get(key)
-    if val is None:
-        return None
-    if not isinstance(val, str):
-        raise ValueError(f"Expected string or null for '{key}'.")
-    return val
-
-
 def _validate_schema_version(value: Any, *, context: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(
@@ -313,5 +304,7 @@ class ArtifactDescriptor(_JsonContract):
             zip_sha256=_require_str(
                 data, "zip_sha256", context="Artifact descriptor"
             ),
-            app_version=_nullable_str(data, "app_version"),
+            app_version=_optional_str(
+                data, "app_version", context="Artifact descriptor"
+            ),
         )

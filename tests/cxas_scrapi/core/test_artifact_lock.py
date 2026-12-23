@@ -473,3 +473,59 @@ def test_fallback_locks_resolved_descriptor(
 def test_artifact_lock_requires_at_least_one_path() -> None:
     with pytest.raises(ValueError, match="at least one path"):
         artifact_lock()
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX flock semantics test",
+)
+@pytest.mark.parametrize(
+    "use_sibling_fallback", [False, True], ids=["dir_lock", "sibling_fallback"]
+)
+def test_artifact_lock_subset_reentrancy_and_unheld_path_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_sibling_fallback: bool,
+) -> None:
+    real_fcntl = (
+        _patch_dir_flock_error(monkeypatch, errno.EBADF)
+        if use_sibling_fallback
+        else artifact_lock_mod._fcntl
+    )
+    assert real_fcntl is not None
+    dir_a, dir_b = tmp_path / "dir_a", tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    zip_a, desc_a = dir_a / "app.zip", dir_a / "app.artifact.json"
+    unheld = (
+        dir_a / "other.zip" if use_sibling_fallback else dir_b / "other.zip"
+    )
+
+    def _lock_is_free() -> bool:
+        if use_sibling_fallback:
+            return _try_nonblocking_file_flock(
+                dir_a / ".app.zip.lock", real_fcntl
+            )
+        return _try_nonblocking_dir_flock(dir_a)
+
+    with artifact_lock(zip_a, desc_a):
+        # Covered subset re-entry is a no-op and keeps the outer lock held.
+        with artifact_lock(zip_a):
+            pass
+        assert not _lock_is_free()
+
+        # Requesting an unheld path (same dir under sibling lock, or new dir)
+        # fails closed without releasing the outer lock.
+        with (
+            pytest.raises(RuntimeError, match="Nested artifact_lock"),
+            artifact_lock(unheld),
+        ):
+            pass
+        with (
+            pytest.raises(RuntimeError, match="Nested artifact_lock"),
+            artifact_lock(dir_b / "other.zip"),
+        ):
+            pass
+        assert not _lock_is_free()
+
+    assert _lock_is_free()

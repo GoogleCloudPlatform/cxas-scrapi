@@ -43,8 +43,10 @@ from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.core import packaging as packaging_mod
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
     BUILD_MARKER_FILE,
     ArtifactDescriptor,
+    BuildManifest,
     MemberSpec,
     artifact_descriptor_path,
 )
@@ -406,7 +408,7 @@ def test_push_archive_deployment_with_create_version_pins_and_persists_once(
     ("bad_version", "expected_fragment"),
     [
         (None, "concrete app_version"),
-        ("", "concrete app_version"),
+        ("", "non-empty string"),
         ("-", "versions/-"),
         ("versions/-", "versions/-"),
         (f"{_APP_NAME}/versions/-", "versions/-"),
@@ -512,27 +514,19 @@ def test_push_archive_rejects_blank_or_malformed_deployment_before_import(
     zip_path, desc_path, zip_bytes = _make_archive_pair(
         tmp_path, app_version=_V1
     )
-    prepared = archive_push.PreparedArchivePush(
-        verified=archive_verify.VerifiedArchive(
-            app_content=zip_bytes,
-            zip_path=zip_path,
-            desc_path=desc_path,
-            resolved_desc_path=desc_path.resolve(),
-            descriptor=ArtifactDescriptor.load_json(desc_path),
-        ),
-        deployment=bad_deployment,
-        create_version=True,
+    verified = archive_verify.VerifiedArchive(
+        app_content=zip_bytes,
+        zip_path=zip_path,
+        desc_path=desc_path,
+        resolved_desc_path=desc_path.resolve(),
+        descriptor=ArtifactDescriptor.load_json(desc_path),
     )
-    client = RecordingAppsClient(imported_app_name=_APP_NAME)
     with pytest.raises(ValueError, match="--deployment"):
-        archive_push.push_archive(
-            prepared,
-            client,
-            target_app_name=_APP_NAME,
-            identifier=_APP_NAME,
-            args=_archive_ns(zip_path, deployment=bad_deployment),
+        archive_push.PreparedArchivePush(
+            verified=verified,
+            deployment=bad_deployment,
+            create_version=True,
         )
-    assert client.calls == []
 
 
 @pytest.mark.parametrize(
@@ -777,6 +771,12 @@ _PRE_API_REJECTION_CASES: list[Any] = [
     ),
     _rej("patch_arch", _PATCH_ERR, to=_APP_NAME, patch=True),
     _rej("patch_dep", _PATCH_ERR, deployment="prod-web", **_PATCH_NO_ARCH),
+    _rej(
+        "arch_app_dir",
+        "--app-dir cannot be used with --archive",
+        to=_APP_NAME,
+        with_plain_app=True,
+    ),
     _rej("arch_env_file", _ENV_ARCH_ERR, to=_APP_NAME, use_env_file=True),
     _rej(
         "arch_env",
@@ -1029,20 +1029,13 @@ def test_bare_descriptor_app_version_reports_full_resource_error_not_cross_app(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     zip_path, _, _ = _make_archive_pair(tmp_path, app_version="v9")
+    args = _archive_ns(zip_path, to=_APP_NAME, deployment="prod-web")
     out = _assert_app_push_rejected_before_api(
-        monkeypatch,
-        capsys,
-        _archive_ns(zip_path, to=_APP_NAME, deployment="prod-web"),
-        _FULL_VER_ERR,
+        monkeypatch, capsys, args, _FULL_VER_ERR
     )
     assert _DIFF_ERR not in out
     with pytest.raises(ValueError, match=_FULL_VER_ERR) as direct_exc:
-        archive_push._validate_deployment_target(
-            "prod-web",
-            _APP_NAME,
-            descriptor_app_version="v9",
-            create_version=False,
-        )
+        archive_push.prepare_archive_push(str(zip_path), args)
     assert _DIFF_ERR not in str(direct_exc.value)
 
 
@@ -1692,4 +1685,134 @@ def test_rebuild_during_descriptor_save(
     rebuilds[0].result()
     _assert_r2_final_state(
         archive, ready.verified.desc_path, ready.verified.descriptor.zip_sha256
+    )
+
+
+def _make_distribution_workspace(tmp_path: Path) -> Any:
+    ws = make_build_workspace(tmp_path)
+    ws.w("global_instruction.txt", "Release 1 for @@profile.display_name@@\n")
+    ws.m(
+        "profiles/profile_1/channel_policy.yaml",
+        "profile_id: profile_1\n"
+        "supported_countries: ['US']\n"
+        "api_routing:\n  core_api: https://core.profile1.example.com\n"
+        "channels:\n"
+        "  WEB:\n    supported_modalities: ['TEXT']\n"
+        "  API:\n    supported_modalities: ['TEXT']\n",
+    )
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "web": {
+                        "deployment_id": "dep-web",
+                        "channel": "WEB",
+                        "modality": "TEXT",
+                    },
+                    "api": {
+                        "deployment_id": "dep-api",
+                        "channel": "API",
+                        "modality": "TEXT",
+                    },
+                },
+            }
+        },
+    )
+    return ws
+
+
+def test_concurrent_build_all_distributions_serializes_swap_and_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _make_distribution_workspace(tmp_path)
+    out_root = tmp_path / "dist"
+    role, events = threading.local(), []
+    in_publish, allow_publish = threading.Event(), threading.Event()
+    b_waiting = _signal_on_lock(monkeypatch, builder, role, "build_b")
+    b_swapped = _make_recorder(monkeypatch, role, "build_b")(
+        builder, "swap_staging_dir", "b_swap", events
+    )
+    orig_publish = builder.publish_distribution_zips
+
+    def _wrapped_publish(staged_items: Any, dedupe_root: Path) -> None:
+        if getattr(role, "name", "") == "build_a":
+            in_publish.set()
+            assert allow_publish.wait(timeout=5.0)
+            orig_publish(staged_items, dedupe_root)
+            events.append("a_publish")
+            return
+        orig_publish(staged_items, dedupe_root)
+
+    monkeypatch.setattr(builder, "publish_distribution_zips", _wrapped_publish)
+    _run_serialized_pair(
+        role,
+        (
+            "build_a",
+            lambda: builder.build_all(
+                ws.core, ws.manifests, out_root, "prod", package_zip=True
+            ),
+        ),
+        (
+            "build_b",
+            lambda: builder.build_all(
+                ws.core, ws.manifests, out_root, "prod", package_zip=True
+            ),
+        ),
+        first_paused=in_publish,
+        release_first=allow_publish,
+        second_waiting=b_waiting,
+        second_entered=b_swapped,
+        before_second=lambda: ws.w(
+            "global_instruction.txt", "Release 2 for @@profile.display_name@@\n"
+        ),
+    )
+
+    assert events == ["a_publish", "b_swap", "b_swap"]
+    shared_zip = out_root / "profile_1.zip"
+    actual_sha = hashlib.sha256(shared_zip.read_bytes()).hexdigest()
+    desc = ArtifactDescriptor.load_json(artifact_descriptor_path(shared_zip))
+    assert desc.zip_sha256 == actual_sha
+    for dep in ("web", "api"):
+        manifest = BuildManifest.load_json(
+            out_root / "profile_1" / dep / BUILD_MANIFEST_FILENAME
+        )
+        assert manifest.bundle_sha256 == actual_sha
+        assert "Release 2" in (
+            out_root / "profile_1" / dep / "global_instruction.txt"
+        ).read_text(encoding="utf-8")
+
+
+def test_build_all_distributions_rolls_back_swapped_dirs_on_publish_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _make_distribution_workspace(tmp_path)
+    out_root = tmp_path / "dist"
+    builder.build_all(ws.core, ws.manifests, out_root, "prod", package_zip=True)
+    web_instruction = out_root / "profile_1" / "web" / "global_instruction.txt"
+    r1_text = web_instruction.read_text(encoding="utf-8")
+    r1_zip_sha = hashlib.sha256(
+        (out_root / "profile_1.zip").read_bytes()
+    ).hexdigest()
+
+    ws.w("global_instruction.txt", "Broken R2 for @@profile.display_name@@\n")
+
+    def _fail_publish(_staged_items: Any, _dedupe_root: Path) -> None:
+        raise RuntimeError("publish boom")
+
+    monkeypatch.setattr(builder, "publish_distribution_zips", _fail_publish)
+    with pytest.raises(RuntimeError, match="publish boom"):
+        builder.build_all(
+            ws.core, ws.manifests, out_root, "prod", package_zip=True
+        )
+
+    assert web_instruction.read_text(encoding="utf-8") == r1_text
+    assert (
+        hashlib.sha256((out_root / "profile_1.zip").read_bytes()).hexdigest()
+        == r1_zip_sha
     )

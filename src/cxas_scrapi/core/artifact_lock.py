@@ -46,6 +46,7 @@ _NO_LOCK_BACKEND_MSG = (
 _DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.EOPNOTSUPP)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
+_THREAD_HELD = threading.local()
 
 
 def _flock_ex(fd: int) -> None:
@@ -106,7 +107,9 @@ def _sibling_lock(target: Path) -> contextlib.AbstractContextManager[None]:
 
 
 @contextlib.contextmanager
-def _posix_dir_lock(parent: Path, fallback_paths: list[Path]) -> Iterator[None]:
+def _parent_dir_lock(
+    parent: Path, fallback_paths: list[Path]
+) -> Iterator[bool]:
     with _thread_key_lock(str(parent)):
         if not parent.is_dir():
             parent.mkdir(parents=True, exist_ok=True)
@@ -115,7 +118,7 @@ def _posix_dir_lock(parent: Path, fallback_paths: list[Path]) -> Iterator[None]:
                 # Windows cannot lock directories; use sibling lock files.
                 for path in fallback_paths:
                     stack.enter_context(_sibling_lock(path))
-                yield
+                yield False
                 return
             try:
                 stack.enter_context(
@@ -129,7 +132,31 @@ def _posix_dir_lock(parent: Path, fallback_paths: list[Path]) -> Iterator[None]:
                     raise
                 for path in fallback_paths:
                     stack.enter_context(_sibling_lock(path))
-            yield
+                yield False
+                return
+            yield True
+
+
+def _thread_held_sets() -> tuple[set[str], set[str]]:
+    parents: set[str] | None = getattr(_THREAD_HELD, "parents", None)
+    siblings: set[str] | None = getattr(_THREAD_HELD, "siblings", None)
+    if parents is None or siblings is None:
+        parents, siblings = set(), set()
+        _THREAD_HELD.parents = parents
+        _THREAD_HELD.siblings = siblings
+    return parents, siblings
+
+
+def _is_subset_covered(
+    groups: dict[Path, list[Path]],
+    held_parents: set[str],
+    held_siblings: set[str],
+) -> bool:
+    return all(
+        str(parent) in held_parents
+        or all(str(target) in held_siblings for target in targets)
+        for parent, targets in groups.items()
+    )
 
 
 def _lock_targets(paths: tuple[Path, ...]) -> dict[Path, list[Path]]:
@@ -152,10 +179,27 @@ def _lock_targets(paths: tuple[Path, ...]) -> dict[Path, list[Path]]:
 @contextlib.contextmanager
 def _lock_artifacts(paths: tuple[Path, ...]) -> Iterator[None]:
     groups = _lock_targets(paths)
-    with contextlib.ExitStack() as stack:
-        for parent in sorted(groups, key=str):
-            stack.enter_context(_posix_dir_lock(parent, groups[parent]))
+    held_parents, held_siblings = _thread_held_sets()
+    if held_parents or held_siblings:
+        if not _is_subset_covered(groups, held_parents, held_siblings):
+            raise RuntimeError(
+                "Nested artifact_lock cannot acquire additional paths not "
+                "held by the outer lock."
+            )
         yield
+        return
+    try:
+        with contextlib.ExitStack() as stack:
+            for parent in sorted(groups, key=str):
+                targets = groups[parent]
+                if stack.enter_context(_parent_dir_lock(parent, targets)):
+                    held_parents.add(str(parent))
+                else:
+                    held_siblings.update(str(t) for t in targets)
+            yield
+    finally:
+        held_parents.clear()
+        held_siblings.clear()
 
 
 def artifact_lock(
@@ -165,15 +209,19 @@ def artifact_lock(
 
     Each path is locked by name in its resolved parent directory, so locking a
     directory serializes against callers that replace it wholesale (such as
-    build publish). Acquires a non-reentrant ``fcntl.flock`` on each parent
-    directory (``O_RDONLY | O_DIRECTORY``) without creating lock files or
-    depending on ``TMPDIR``; if directory locking fails with ``EBADF`` or
-    ``EOPNOTSUPP`` (for example on NFS/SMB), falls back to locking sibling
-    ``.<name>.lock`` files opened with ``O_NOFOLLOW`` and mode ``0o600``.
-    Without ``fcntl`` (Windows), those sibling lock files are locked with
-    ``msvcrt.locking`` instead.
+    build publish). Acquires ``fcntl.flock`` on each parent directory
+    (``O_RDONLY | O_DIRECTORY``) without creating lock files or depending on
+    ``TMPDIR``; if directory locking fails with ``EBADF`` or ``EOPNOTSUPP``
+    (for example on NFS/SMB), falls back to locking sibling ``.<name>.lock``
+    files opened with ``O_NOFOLLOW`` and mode ``0o600``. Without ``fcntl``
+    (Windows), those sibling lock files are locked with ``msvcrt.locking``
+    instead.
+
     Symlink targets are resolved before lock acquisition, and locks are
-    acquired in sorted canonical order. Must not be nested.
+    acquired in sorted canonical order. Subset-reentrant on the same thread:
+    nested calls whose targets are already covered by the outer lock are
+    no-ops, while nested calls requesting any additional unheld path raise
+    ``RuntimeError`` to prevent lock-order deadlocks.
     """
     if not paths:
         raise ValueError("artifact_lock requires at least one path.")

@@ -36,14 +36,6 @@ from typing import TYPE_CHECKING, Any
 import yaml
 from google.api_core import exceptions as gexc
 
-from cxas_scrapi.cli.archive_push import (
-    ARCHIVE_PUSH_ERRORS,
-    prepare_archive_push,
-    push_archive,
-    upload_app_bytes,
-    validate_local_deployment_target,
-    validate_push_flags,
-)
 from cxas_scrapi.collab.drift import (
     DriftDetectedError,
     changes_since_creation,
@@ -94,9 +86,26 @@ from cxas_scrapi.utils.envs import (
 from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 
 if TYPE_CHECKING:
+    from cxas_scrapi.cli.archive_push import (
+        dispatch_archive_push as _dispatch_archive_push,
+    )
     from cxas_scrapi.utils.linter import LintReport, RuleRegistry
+else:
+    from cxas_scrapi.cli.utils import LazyCallable
+
+    _dispatch_archive_push = LazyCallable(
+        "cxas_scrapi.cli.archive_push", "dispatch_archive_push"
+    )
 
 logger = logging.getLogger(__name__)
+
+_OVERWRITE_CONFLICT_STRATEGY = "OVERWRITE"
+_DEFAULT_PUSH_DISPLAY_NAME = "Pushed Agent"
+_ARCHIVE_OPTION_ATTRS: tuple[str, ...] = (
+    "archive",
+    "deployment",
+    "app_version",
+)
 
 # Top-level folders and files that CES ExportApp omits entirely once their last
 # resource is deleted. Folders present in the new export are pruned
@@ -163,6 +172,64 @@ def _resolve_app_args(
             sys.exit(1)
 
     return apps_client, app_name, display_name
+
+
+def _handle_import_result(result: Any, success_verb: str) -> str | None:
+    """Wait for an import LRO and exit non-zero on validation warnings."""
+    if hasattr(result, "result"):
+        print("Waiting for import to complete...")
+        app = result.result()
+    else:
+        app = result
+
+    app_name = getattr(app, "name", None)
+    warnings = list(getattr(app, "warnings", None) or [])
+
+    if warnings:
+        print(
+            f"ERROR: {len(warnings)} resource(s) were rejected by the server "
+            "and are not present in the imported app:",
+            file=sys.stderr,
+        )
+        for warning in warnings:
+            print(f"  - {warning}", file=sys.stderr)
+        print("Fix the reported resources and push again.", file=sys.stderr)
+        sys.exit(1)
+
+    suffix = f": {app_name}" if app_name else "."
+    print(f"Successfully {success_verb}{suffix}")
+    return app_name
+
+
+def upload_app_bytes(
+    apps_client: Apps,
+    app_content: bytes,
+    *,
+    target_app_name: str | None = None,
+    identifier: str | None = None,
+    display_name: str | None = None,
+    overwrite: bool = False,
+    ignore_app_lock: bool = False,
+) -> str | None:
+    """Upload packaged ZIP bytes to CES and wait for the import LRO."""
+    print("Uploading to CES...")
+    if target_app_name:
+        conflict_strategy = _OVERWRITE_CONFLICT_STRATEGY if overwrite else None
+        import_kwargs: dict[str, Any] = {
+            "app_name": target_app_name,
+            "app_content": app_content,
+            "conflict_strategy": conflict_strategy,
+        }
+        if ignore_app_lock:
+            import_kwargs["ignore_app_lock"] = True
+        result = apps_client.import_app(**import_kwargs)
+    else:
+        result = apps_client.import_as_new_app(
+            display_name=display_name, app_content=app_content
+        )
+    return _handle_import_result(
+        result, "pushed to" if identifier else "pushed"
+    )
 
 
 def _resolve_existing_dir(cwd: str | None) -> str:
@@ -814,52 +881,29 @@ def _app_pull(
         sys.exit(1)
 
 
-def _dispatch_archive_push(
-    archive: str, args: argparse.Namespace
-) -> str | None:
-    """Validate, resolve target, and upload a pre-packaged ``--archive``."""
-    try:
-        prepared = prepare_archive_push(archive, args)
-        validate_local_deployment_target(prepared, args)
-        print(f"Pushing archive {archive}...")
-        identifier = getattr(args, "to", None) or getattr(
-            args, "app_name", None
+def _resolve_push_target(
+    identifier: str | None,
+    display_name_arg: str | None,
+    args: argparse.Namespace,
+) -> tuple[Apps, str | None, str]:
+    """Resolve the target ``Apps`` client, resource name, and display name."""
+    if identifier:
+        apps_client, app_name, resolved_display_name = _resolve_app_args(
+            identifier, args
         )
-        if identifier:
-            apps_client, app_name, display_name = _resolve_app_args(
-                identifier, args
-            )
-            print("Pushing to existing app... Overwriting if supported.")
-        else:
-            apps_client = Apps(
-                project_id=args.project_id, location=args.location
-            )
-            app_name = None
-            print("No target specified, using existing name if needed.")
-            display_name = getattr(args, "display_name", None) or "Pushed Agent"
-        return push_archive(
-            prepared,
-            apps_client,
-            target_app_name=app_name,
-            identifier=identifier,
-            display_name=getattr(args, "display_name", None) or display_name,
-            args=args,
-        )
-    except ARCHIVE_PUSH_ERRORS as e:
-        print(f"Failed to push app: {e}")
-        sys.exit(1)
+        print("Pushing to existing app... Overwriting if supported.")
+        return apps_client, app_name, display_name_arg or resolved_display_name
+    apps_client = Apps(project_id=args.project_id, location=args.location)
+    print("No target specified, using existing name if needed.")
+    return apps_client, None, display_name_arg or _DEFAULT_PUSH_DISPLAY_NAME
 
 
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
-    try:
-        validate_push_flags(args)
-    except ValueError as e:
-        print(f"Error: {e}")
-        sys.exit(1)
-
-    if (archive := getattr(args, "archive", None)) is not None:
-        return _dispatch_archive_push(archive, args)
+    if any(
+        getattr(args, attr, None) is not None for attr in _ARCHIVE_OPTION_ATTRS
+    ):
+        return _dispatch_archive_push(args, _resolve_push_target)
 
     explicit_to = getattr(args, "to", None)
     explicit_app_name = getattr(args, "app_name", None)
@@ -1118,23 +1162,16 @@ def app_push(args: argparse.Namespace) -> str | None:
 
     print(f"Pushing app from {app_dir}...")
 
-    if identifier:
-        apps_client, app_name, display_name = _resolve_app_args(
-            identifier, args
-        )
-        print("Pushing to existing app... Overwriting if supported.")
-    else:
-        apps_client = Apps(project_id=args.project_id, location=args.location)
-        app_name = None
-        print("No target specified, using existing name if needed.")
-        display_name = display_name_arg or "Pushed Agent"
+    apps_client, app_name, display_name = _resolve_push_target(
+        identifier, display_name_arg, args
+    )
 
     return _app_push(
         app_dir=app_dir,
         apps_client=apps_client,
         target_app_name=app_name_arg or app_name,
         identifier=identifier,
-        display_name=display_name_arg or display_name,
+        display_name=display_name,
         env_file=env_file,
         args=args,
         env=env,

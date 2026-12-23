@@ -30,7 +30,10 @@ from cxas_scrapi.build.manifests import (
 )
 from cxas_scrapi.build.output_fs import validate_output_target
 from cxas_scrapi.build.tokens import BuildError
-from cxas_scrapi.core.contracts import ARTIFACT_DESCRIPTOR_SUFFIX
+from cxas_scrapi.core.contracts import (
+    ARTIFACT_DESCRIPTOR_SUFFIX,
+    artifact_descriptor_path,
+)
 from cxas_scrapi.core.packaging import package_app_archive
 
 if TYPE_CHECKING:
@@ -52,6 +55,7 @@ __all__ = [
     "compute_sha256",
     "find_matching_deployment",
     "plan_build_targets",
+    "planned_distribution_paths",
     "publish_distribution_zips",
 ]
 
@@ -198,7 +202,7 @@ def _unlink_staged_zip_and_descriptor(staged_zip: Path | None) -> None:
         return
     for candidate in (
         staged_zip,
-        staged_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX),
+        artifact_descriptor_path(staged_zip),
     ):
         if candidate.exists() or candidate.is_symlink():
             candidate.unlink()
@@ -223,7 +227,25 @@ def _package_to_out_root(src_dir: Path, dest_zip: Path) -> str:
 
 def _record_expected(dest_zip: Path, expected: set[Path]) -> None:
     expected.add(dest_zip.resolve())
-    expected.add(dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).resolve())
+    expected.add(artifact_descriptor_path(dest_zip).resolve())
+
+
+def planned_distribution_paths(
+    staged_items: list[StagedBuild], out_root: Path
+) -> list[Path]:
+    """Return every ZIP and descriptor path published for ``staged_items``."""
+    paths: list[Path] = []
+    for brand, items in _group_by_brand(staged_items).items():
+        dest_zips = (
+            (out_root / f"{brand}.zip",)
+            if items[0].report.deduped
+            else tuple(
+                out_root / f"{brand}-{item.dep_slug}.zip" for item in items
+            )
+        )
+        for dest_zip in dest_zips:
+            paths.extend((dest_zip, artifact_descriptor_path(dest_zip)))
+    return paths
 
 
 def _is_owned_distribution_file(

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Locked archive reading, SHA-256 verification, and ZIP validation."""
+"""Locked archive verification, descriptor loading, and target validation."""
 
 from __future__ import annotations
 
@@ -29,6 +29,22 @@ from cxas_scrapi.core.contracts import (
     artifact_descriptor_path,
 )
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+
+__all__ = [
+    "DEPLOYMENTS_SEGMENT",
+    "VERSIONS_SEGMENT",
+    "VerifiedArchive",
+    "check_target_ownership",
+    "load_verified_archive",
+    "normalize_deployment_arg",
+    "validate_pinnable_app_version",
+]
+
+DEPLOYMENTS_SEGMENT = "/deployments/"
+VERSIONS_SEGMENT = "/versions/"
+_DRAFT_VERSION_SUFFIX = f"{VERSIONS_SEGMENT}-"
+_DRAFT_VERSION_LITERALS: tuple[str, ...] = ("-", "versions/-")
+_CES_APP_SEGMENTS: tuple[str, str, str] = ("projects", "locations", "apps")
 
 
 @dataclass(frozen=True)
@@ -126,3 +142,123 @@ def load_verified_archive(archive: str) -> VerifiedArchive:
         resolved_desc_path=resolved_desc_path,
         descriptor=descriptor,
     )
+
+
+def _is_valid_ces_app_name(prefix: str) -> bool:
+    """Return ``True`` for ``projects/<p>/locations/<l>/apps/<a>``."""
+    parts = prefix.split("/")
+    return (
+        len(parts) == 6
+        and tuple(parts[::2]) == _CES_APP_SEGMENTS
+        and all(parts)
+        and not any(c.isspace() for c in prefix)
+    )
+
+
+def _is_valid_resource_or_id(value: str, segment: str) -> bool:
+    """Return ``True`` for a bare ID or ``<app><segment><leaf_id>``."""
+    if segment not in value:
+        return (
+            bool(value)
+            and "/" not in value
+            and not any(c.isspace() for c in value)
+        )
+    prefix, leaf_id = value.rsplit(segment, 1)
+    return (
+        _is_valid_ces_app_name(prefix)
+        and bool(leaf_id)
+        and "/" not in leaf_id
+        and not any(c.isspace() for c in leaf_id)
+    )
+
+
+def validate_pinnable_app_version(app_version: str | None) -> str:
+    """Return ``app_version`` when it names a concrete immutable version."""
+    normalized = (app_version or "").strip()
+    if not normalized:
+        raise ValueError(
+            "Cannot pin --deployment without a concrete app_version "
+            "(pass --create-version, a non-empty --app-version "
+            "'<app>/versions/<version_id>', or provide an artifact descriptor "
+            "with a concrete app_version)."
+        )
+    if normalized in _DRAFT_VERSION_LITERALS or normalized.endswith(
+        _DRAFT_VERSION_SUFFIX
+    ):
+        raise ValueError(
+            f"Refusing to pin --deployment to draft version '{normalized}'; "
+            "CES serves the mutable draft at 'versions/-'. Pass "
+            "--create-version to create a concrete immutable version first."
+        )
+    if VERSIONS_SEGMENT not in normalized and "/" not in normalized:
+        raise ValueError(
+            f"app_version '{normalized}' must be a full "
+            "'<app>/versions/<version_id>' resource name (pass "
+            "--create-version or --app-version with a full resource name)."
+        )
+    if VERSIONS_SEGMENT not in normalized or not _is_valid_resource_or_id(
+        normalized, VERSIONS_SEGMENT
+    ):
+        raise ValueError(
+            f"Invalid app_version '{normalized}': expected "
+            "'<app>/versions/<version_id>' with a single non-empty "
+            "concrete version ID."
+        )
+    return normalized
+
+
+def normalize_deployment_arg(deployment: str) -> str:
+    """Validate and trim a ``--deployment`` ID or full resource name."""
+    normalized = deployment.strip()
+    if not normalized:
+        raise ValueError(
+            "--deployment must be a non-empty deployment ID or resource name."
+        )
+    if not _is_valid_resource_or_id(normalized, DEPLOYMENTS_SEGMENT):
+        raise ValueError(
+            f"Invalid --deployment '{deployment}': expected a non-empty "
+            "deployment ID or '<app>/deployments/<id>' resource name."
+        )
+    return normalized
+
+
+def check_target_ownership(
+    deployment: str,
+    target_app_name: str | None,
+    *,
+    concrete_version: str | None,
+    create_version: bool,
+) -> None:
+    """Verify validated ``deployment`` and ``app_version`` match target."""
+    has_full_path = DEPLOYMENTS_SEGMENT in deployment
+    if target_app_name is None:
+        if has_full_path:
+            raise ValueError(
+                f"--deployment '{deployment}' specifies an existing app "
+                "resource and cannot be used when importing a new app."
+            )
+        if not create_version:
+            raise ValueError(
+                "Cannot pin --deployment when importing a new app without "
+                "--create-version (an existing app's app_version cannot be "
+                "reused)."
+            )
+        return
+    if (
+        has_full_path
+        and deployment.rsplit(DEPLOYMENTS_SEGMENT, 1)[0] != target_app_name
+    ):
+        raise ValueError(
+            f"--deployment '{deployment}' belongs to a different app than "
+            f"target '{target_app_name}'."
+        )
+    if (
+        not create_version
+        and concrete_version is not None
+        and concrete_version.rsplit(VERSIONS_SEGMENT, 1)[0] != target_app_name
+    ):
+        raise ValueError(
+            f"app_version '{concrete_version}' belongs to a different app "
+            f"than target '{target_app_name}'. Pass --create-version or "
+            "--app-version for the target app."
+        )

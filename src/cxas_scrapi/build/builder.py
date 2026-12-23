@@ -39,6 +39,7 @@ from cxas_scrapi.build.distribution import (
     compute_sha256,
     find_matching_deployment,
     plan_build_targets,
+    planned_distribution_paths,
     publish_distribution_zips,
 )
 from cxas_scrapi.build.file_renderer import (
@@ -356,20 +357,22 @@ def _commit_staged_targets(
 ) -> None:
     if dedupe_root is not None:
         cleanup_staged_distribution_zips(staged_items)
-    outputs = [item.report.out_dir for item in staged_items]
-    with artifact_lock(*outputs):
+    lock_paths = [item.report.out_dir for item in staged_items]
+    if dedupe_root is not None:
+        lock_paths.extend(planned_distribution_paths(staged_items, dedupe_root))
+    with artifact_lock(*lock_paths):
         try:
             for item in staged_items:
                 backup = swap_staging_dir(
                     item.ctx.staging_dir, item.report.out_dir
                 )
                 swapped.append((item.report.out_dir, backup))
+            if dedupe_root is not None:
+                publish_distribution_zips(staged_items, dedupe_root)
         except BaseException:
             rollback_swapped_targets(swapped)
             swapped.clear()
             raise
-    if dedupe_root is not None:
-        publish_distribution_zips(staged_items, dedupe_root)
 
 
 def _cleanup_failed_build(

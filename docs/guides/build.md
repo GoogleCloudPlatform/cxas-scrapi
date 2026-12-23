@@ -175,10 +175,10 @@ cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --d
 cxas push --archive dist/profile_1_web.zip --to my-ces-app --deployment <id> --app-version <app>/versions/<version_id>
 ```
 
-Local-source, environment, and collab push flags (`--env`, `--env-file`,
-`--allow-protected`, `--lint`, `--dry-run`, `--patch`, `--with-lock`,
-`--on-console-diff`, `--fail-if-version-exists`, or an active `CXAS_ENV`
-environment variable) are rejected with `--archive`.
+Local-source, environment, and collab push flags (`--app-dir`, `--env`,
+`--env-file`, `--allow-protected`, `--lint`, `--dry-run`, `--patch`,
+`--with-lock`, `--on-console-diff`, `--fail-if-version-exists`, or an active
+`CXAS_ENV` environment variable) are rejected with `--archive`.
 
 ## Python API & SHA-Dedupe Packaging
 

@@ -26,6 +26,8 @@ import argparse
 import hashlib
 import io
 import json
+import os
+import subprocess
 import sys
 import zipfile
 from typing import TYPE_CHECKING
@@ -36,6 +38,7 @@ import yaml
 from cxas_scrapi.cli import app as app_mod
 from cxas_scrapi.cli import archive_push
 from cxas_scrapi.cli import main as cli_main
+from cxas_scrapi.cli.utils import LazyCallable
 from cxas_scrapi.core.contracts import (
     ARTIFACT_DESCRIPTOR_SUFFIX,
     ArtifactDescriptor,
@@ -43,6 +46,7 @@ from cxas_scrapi.core.contracts import (
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
 from tests.cxas_scrapi.app_fixtures import write_file
 from tests.cxas_scrapi.cli.cli_helpers import (
+    REPO_ROOT,
     CallRecord,
     RecordingAppsClient,
     clear_build_modules,
@@ -562,3 +566,50 @@ def test_archive_push_does_not_import_build_or_packaging(
     assert returned == _EXISTING_APP_NAME
     assert loaded_build_modules() == []
     assert _PACKAGING_MODULE not in sys.modules
+
+
+def test_importing_cli_app_and_ordinary_push_keeps_archive_modules_unloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GA ``cxas_scrapi.cli.app`` import and ordinary push stay lazy on archive code."""
+    archive_mods = (
+        "cxas_scrapi.cli.archive_push",
+        "cxas_scrapi.cli.archive_verify",
+        "cxas_scrapi.core.artifact_lock",
+    )
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, cxas_scrapi.cli.app; "
+                f"loaded = [m for m in {archive_mods!r} if m in sys.modules]; "
+                "assert not loaded, loaded"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    for mod_name in archive_mods:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(
+        app_mod,
+        "_dispatch_archive_push",
+        LazyCallable("cxas_scrapi.cli.archive_push", "dispatch_archive_push"),
+    )
+    app_dir = _make_minimal_app(tmp_path, "ga_push_app")
+    client = RecordingAppsClient(imported_app_name=_EXISTING_APP_NAME)
+    returned, _, _ = _dispatch_cli_push(
+        monkeypatch,
+        ["--app-dir", str(app_dir), "--to", _EXISTING_APP_NAME],
+        client,
+    )
+    assert returned == _EXISTING_APP_NAME
+    assert [m for m in archive_mods if m in sys.modules] == []

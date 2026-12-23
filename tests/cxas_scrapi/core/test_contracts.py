@@ -220,6 +220,8 @@ def test_artifact_descriptor_app_version_round_trip() -> None:
     assert "app_version" not in bare.to_dict()
     with pytest.raises(ValueError, match="app_version"):
         ArtifactDescriptor.from_dict({**bare.to_dict(), "app_version": 123})
+    with pytest.raises(ValueError, match="non-empty string"):
+        ArtifactDescriptor.from_dict({**bare.to_dict(), "app_version": ""})
 
 
 def test_save_json_writes_atomically_and_preserves_existing_on_failure(
