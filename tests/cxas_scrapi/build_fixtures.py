@@ -69,26 +69,39 @@ class BuildWorkspace:
         self,
         *,
         app: dict[str, Any] | str | None = None,
-        overrides: dict[str, Any] | None = None,
+        env_vars: dict[str, Any] | None = None,
         templates: dict[str, str] | None = None,
+        models: dict[str, Any] | None = None,
+        namespace: str | None = None,
+        distributions: dict[str, Any] | None = None,
         raw: str | None = None,
     ) -> Path:
+        cfg_path = self.tmp / "envs" / "prod" / "config.yaml"
         if raw is not None:
-            return self.m("envs/prod.yaml", raw)
+            return write_file(cfg_path, raw)
         if isinstance(app, str):
-            return self.m(
-                "envs/prod.yaml",
-                f"environment: prod\ntemplates:\n  api: {API_TEMPLATE}\napp:\n{app}",
+            indented = "\n".join(
+                f"  {line}" if line else "" for line in app.splitlines()
             )
-        data: dict[str, Any] = {
-            "environment": "prod",
-            "templates": {"api": API_TEMPLATE}
-            if templates is None
-            else templates,
-            **({"overrides": overrides} if overrides is not None else {}),
-            **({"app": app} if app is not None else {}),
+            return write_file(
+                cfg_path,
+                f"env_vars:\n  api: {API_TEMPLATE}\n"
+                f"overrides:\n  app.json:\n{indented}\n",
+            )
+        merged_env_vars: dict[str, Any] = dict(
+            templates if templates is not None else {"api": API_TEMPLATE}
+        )
+        if env_vars is not None:
+            merged_env_vars.update(env_vars)
+        optional_fields: dict[str, Any] = {
+            "namespace": namespace,
+            "env_vars": merged_env_vars or None,
+            "models": models,
+            "overrides": {"app.json": app} if app is not None else None,
+            "distributions": distributions,
         }
-        return self.m("envs/prod.yaml", data)
+        data = {k: v for k, v in optional_fields.items() if v is not None}
+        return write_file(cfg_path, data)
 
     def build(
         self,
@@ -115,6 +128,7 @@ class BuildWorkspace:
 
 def make_build_workspace(tmp_path: Path) -> BuildWorkspace:
     """Create a realistic two-profile ``core/`` + ``manifests/`` workspace."""
+    (tmp_path / ".git").mkdir(exist_ok=True)
     ws = BuildWorkspace(tmp_path, tmp_path / "core", tmp_path / "manifests")
     for rel, body in {
         "app.json": '{"displayName":"Sample App","rootAgent":"default_agent","variableDeclarations":[{"name":"var1","schema":{"type":"STRING"}}]}',
@@ -139,7 +153,7 @@ def make_build_workspace(tmp_path: Path) -> BuildWorkspace:
     }.items():
         ws.m(rel, body)
     ws.env_prod(
-        overrides={"overridden_key": "prod_val", "nested": {"replace": 2}}
+        env_vars={"overridden_key": "prod_val", "nested": {"replace": 2}}
     )
     return ws
 

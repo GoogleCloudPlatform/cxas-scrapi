@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -30,6 +31,7 @@ from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import ArtifactDescriptor
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.core.versions import Versions
+from cxas_scrapi.utils.envs import ENV_NAME_VAR
 
 if TYPE_CHECKING:
     import argparse
@@ -41,7 +43,6 @@ if TYPE_CHECKING:
 __all__ = [
     "ARCHIVE_PUSH_ERRORS",
     "PreparedArchivePush",
-    "create_pushed_version",
     "prepare_archive_push",
     "push_archive",
     "upload_app_bytes",
@@ -57,6 +58,18 @@ _DRAFT_VERSION_SUFFIX = "/versions/-"
 _DRAFT_VERSION_LITERALS: tuple[str, ...] = ("-", "versions/-")
 ARCHIVE_PUSH_ERRORS = (OSError, ValueError, GoogleAPIError, GoogleAuthError)
 _CES_APP_SEGMENTS: tuple[str, str, str] = ("projects", "locations", "apps")
+_DEFAULT_ON_CONSOLE_DIFF = "warn"
+_UNSUPPORTED_ARCHIVE_BOOL_FLAGS: tuple[tuple[str, str, str], ...] = (
+    (
+        "lint",
+        "--lint",
+        "run 'cxas lint' on the app directory before 'cxas package'",
+    ),
+    ("dry_run", "--dry-run", ""),
+    ("allow_protected", "--allow-protected", ""),
+    ("with_lock", "--with-lock", ""),
+    ("fail_if_version_exists", "--fail-if-version-exists", ""),
+)
 
 
 @dataclass(frozen=True)
@@ -111,16 +124,20 @@ def upload_app_bytes(
     identifier: str | None = None,
     display_name: str | None = None,
     overwrite: bool = False,
+    ignore_app_lock: bool = False,
 ) -> str | None:
     """Upload packaged ZIP bytes to CES and wait for the import LRO."""
     print("Uploading to CES...")
     if target_app_name:
         conflict_strategy = _OVERWRITE_CONFLICT_STRATEGY if overwrite else None
-        result = apps_client.import_app(
-            app_name=target_app_name,
-            app_content=app_content,
-            conflict_strategy=conflict_strategy,
-        )
+        import_kwargs: dict[str, Any] = {
+            "app_name": target_app_name,
+            "app_content": app_content,
+            "conflict_strategy": conflict_strategy,
+        }
+        if ignore_app_lock:
+            import_kwargs["ignore_app_lock"] = True
+        result = apps_client.import_app(**import_kwargs)
     else:
         result = apps_client.import_as_new_app(
             display_name=display_name, app_content=app_content
@@ -268,6 +285,35 @@ def _validate_deployment_target(
     )
 
 
+def _validate_unsupported_archive_flags(args: argparse.Namespace) -> None:
+    if getattr(args, "env_file", None) is not None:
+        raise ValueError(
+            "--env-file cannot be used with --archive; pass --env-file to "
+            "'cxas package' instead so the packaged archive stays verifiable."
+        )
+    if getattr(args, "env", None) is not None:
+        raise ValueError(
+            "--env cannot be used with --archive; bake environment "
+            "configuration during 'cxas build' or 'cxas package' instead so "
+            "the packaged archive stays verifiable."
+        )
+    if os.environ.get(ENV_NAME_VAR, "").strip():
+        raise ValueError(
+            f"{ENV_NAME_VAR} cannot be active with --archive; unset "
+            f"{ENV_NAME_VAR} and specify the target explicitly (for example "
+            "--to)."
+        )
+    for attr, flag, guidance in _UNSUPPORTED_ARCHIVE_BOOL_FLAGS:
+        if getattr(args, attr, False):
+            detail = f"; {guidance}." if guidance else "."
+            raise ValueError(f"{flag} cannot be used with --archive{detail}")
+    if getattr(args, "on_console_diff", None) not in (
+        None,
+        _DEFAULT_ON_CONSOLE_DIFF,
+    ):
+        raise ValueError("--on-console-diff cannot be used with --archive.")
+
+
 def _validate_archive_flag_combinations(
     args: argparse.Namespace,
     *,
@@ -281,11 +327,7 @@ def _validate_archive_flag_combinations(
             raise ValueError(
                 "--app-version cannot be combined with --create-version."
             )
-    if getattr(args, "env_file", None) is not None:
-        raise ValueError(
-            "--env-file cannot be used with --archive; pass --env-file to "
-            "'cxas package' instead so the packaged archive stays verifiable."
-        )
+    _validate_unsupported_archive_flags(args)
     targets = (
         ("--to", getattr(args, "to", None)),
         ("--app-name", getattr(args, "app_name", None)),
@@ -375,7 +417,7 @@ def prepare_archive_push(
     )
 
 
-def create_pushed_version(
+def _create_pushed_version(
     apps_client: Apps,
     app_name: str,
     args: argparse.Namespace | None = None,
@@ -431,7 +473,7 @@ def _run_post_upload_steps(
     descriptor = ready.verified.descriptor
     try:
         if ready.create_version:
-            version_name = create_pushed_version(apps_client, app_name, args)
+            version_name = _create_pushed_version(apps_client, app_name, args)
             descriptor = replace(descriptor, app_version=version_name)
 
         if ready.deployment is None:
@@ -546,9 +588,12 @@ def push_archive(
         prepared = replace(prepared, deployment=deployment)
     member = prepared.verified.descriptor.member
     if member is not None:
+        parts = [f"profile={member.profile_id}"]
+        if member.channel is not None:
+            parts.append(f"channel={member.channel}")
+        parts.append(f"env={member.environment}")
         print(
-            f"Archive member: profile={member.profile_id}, "
-            f"channel={member.channel}, env={member.environment} "
+            f"Archive member: {', '.join(parts)} "
             f"(target: {target_app_name or display_name})"
         )
     app_name = upload_app_bytes(

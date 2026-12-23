@@ -63,7 +63,18 @@ audio_response = sessions.run(
         - parse_result
         - send_event
         - async_bidi_run_session
+        - create_interactive_session
         - make_text_request
         - get_file_data
+
+::: cxas_scrapi.core.sessions.BidiInteractiveSession
+    options:
+      members:
+        - start
+        - send_turn
+        - send_turn_with_barge_in
+        - close
+
+::: cxas_scrapi.core.sessions.BidiSessionError
 
 ::: cxas_scrapi.core.sessions.Modality

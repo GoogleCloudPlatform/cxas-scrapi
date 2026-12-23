@@ -53,6 +53,39 @@ def test_parser_top_level_end_session() -> None:
     parsed = ParsedSessionResponse(response)
     assert parsed.consolidated_agent_text == "Goodbye!"
     assert parsed.session_ended is True
+    assert parsed.detailed_trace == ["Agent Text: Goodbye!", "End Session"]
+
+
+def test_parser_top_level_end_session_metadata_and_empty_dict() -> None:
+    """Empty dict end_session sets session_ended and metadata is traced."""
+    proto_resp = types.RunSessionResponse(
+        outputs=[
+            types.SessionOutput(
+                end_session=types.EndSession(metadata={"reason": "completed"})
+            )
+        ]
+    )
+    parsed_proto = ParsedSessionResponse(proto_resp)
+    assert parsed_proto.session_ended is True
+    assert parsed_proto.detailed_trace == [
+        "End Session: {'reason': 'completed'}"
+    ]
+
+    for payload in ({"end_session": {}}, {"endSession": {}}):
+        parsed_dict = ParsedSessionResponse([payload])
+        assert parsed_dict.session_ended is True
+        assert parsed_dict.detailed_trace == ["End Session"]
+
+    for non_dict in ({"end_session": False}, {"end_session": None}):
+        parsed_none = ParsedSessionResponse([non_dict])
+        assert parsed_none.session_ended is False
+        assert parsed_none.detailed_trace == []
+
+    parsed_fallback = ParsedSessionResponse(
+        [{"end_session": False, "endSession": {"metadata": {"reason": "done"}}}]
+    )
+    assert parsed_fallback.session_ended is True
+    assert parsed_fallback.detailed_trace == ["End Session: {'reason': 'done'}"]
 
 
 def test_parser_top_level_tool_calls() -> None:

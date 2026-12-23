@@ -111,6 +111,7 @@ def _run_main_exit(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
 
 
 def _setup_cli_workspace(tmp_path: Path) -> tuple[Path, Path]:
+    (tmp_path / ".git").mkdir(exist_ok=True)
     core_dir = tmp_path / "core"
     write_file(
         core_dir / "app.json", {"displayName": "CLI App", "rootAgent": "root"}
@@ -131,7 +132,7 @@ def _setup_cli_workspace(tmp_path: Path) -> tuple[Path, Path]:
         "  WEB:\n    supported_modalities: ['TEXT']\n"
         "  VOICE_TELEPHONY:\n    supported_modalities: ['AUDIO']\n",
     )
-    write_file(manifests_dir / "envs/prod.yaml", "environment: prod\n")
+    write_file(tmp_path / "envs/prod/config.yaml", "env_vars: {}\n")
     return core_dir, manifests_dir
 
 
@@ -574,3 +575,54 @@ def test_cli_build_and_package_use_windows_lock_backend(
     main()
     assert zip_path.is_file()
     assert (tmp_path / "win_packaged.artifact.json").is_file()
+
+
+def test_cli_build_all_distributions_emits_deduped_zip_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    core, manifests = _setup_cli_workspace(tmp_path)
+    write_file(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "namespace": "acme-prod",
+            "env_vars": {},
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-profile-1",
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        "web": {
+                            "deployment_id": "dep-web",
+                            "channel": "WEB",
+                            "modality": "TEXT",
+                        },
+                        "voice": {
+                            "deployment_id": "dep-voice",
+                            "channel": "VOICE_TELEPHONY",
+                            "modality": "AUDIO",
+                        },
+                    },
+                }
+            },
+        },
+    )
+
+    out_root = tmp_path / "deduped_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _build_argv(core, manifests, out_root, "--all", "--zip", "--json"),
+    )
+    main()
+    reports = json.loads(capsys.readouterr().out)
+    assert len(reports) == 2
+    assert all(r["deduped"] is True for r in reports)
+    shared_zip = out_root / "profile_1.zip"
+    assert shared_zip.is_file()
+    assert all(Path(r["zip_path"]) == shared_zip for r in reports)

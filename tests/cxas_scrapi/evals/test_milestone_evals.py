@@ -1375,3 +1375,403 @@ def test_simulation_evals_run_level_audio_routing(
             )
             mock_plat.assert_not_called()
             mock_local.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("test_case", "expected_reason"),
+    [
+        (
+            {"name": "redaction_bool", "redaction_expectations": True},
+            "redaction_expectations",
+        ),
+        (
+            {
+                "name": "redaction_path",
+                "redaction_expectations": "redaction_policy.yaml",
+            },
+            "redaction_expectations",
+        ),
+        (
+            {
+                "name": "redaction_dict",
+                "redaction_expectations": {"require": ["payment_card"]},
+            },
+            "redaction_expectations",
+        ),
+        ({"name": "bg_str", "background_noise": "cafe"}, "background_noise"),
+        (
+            {"name": "bg_shorthand", "background_noise": "cafe:HIGH"},
+            "background_noise",
+        ),
+        (
+            {
+                "name": "bg_dict",
+                "background_noise": {"preset": "call_center", "snr": 12.0},
+            },
+            "background_noise",
+        ),
+        (
+            {"name": "bg_bool_true", "background_noise": True},
+            "background_noise",
+        ),
+        (
+            {"name": "bg_nested", "config": {"background_noise": "traffic"}},
+            "background_noise",
+        ),
+        (
+            {"name": "bg_file", "background_noise_file": "cafe.wav"},
+            "background_noise",
+        ),
+        (
+            {
+                "name": "bg_file_nested",
+                "config": {"background_noise_file": "cafe.wav"},
+            },
+            "background_noise",
+        ),
+        (
+            {"name": "burst_list", "burst_noise": ["dog_barking"]},
+            "burst_noise",
+        ),
+        (
+            {
+                "name": "burst_dict",
+                "burst_noise": {"files": ["dog_barking"], "snr": "HIGH"},
+            },
+            "burst_noise",
+        ),
+        ({"name": "burst_str", "burst_noise": "dog_barking"}, "burst_noise"),
+        (
+            {
+                "name": "burst_nested",
+                "config": {"burst_noise": ["dog_barking"]},
+            },
+            "burst_noise",
+        ),
+        (
+            {"name": "burst_files", "burst_noise_files": ["click.wav"]},
+            "burst_noise",
+        ),
+        (
+            {
+                "name": "burst_files_nested",
+                "config": {"burst_noise_files": ["click.wav"]},
+            },
+            "burst_noise",
+        ),
+        (
+            {
+                "name": "bg_opt_out_with_burst",
+                "background_noise": False,
+                "burst_noise": ["dog_barking"],
+            },
+            "burst_noise",
+        ),
+        (
+            {
+                "name": "nat_config_alias",
+                "naturalness_config": {"pass_threshold": 3.5},
+            },
+            "naturalness_metric",
+        ),
+        (
+            {"name": "nat_config_bool", "naturalness_config": True},
+            "naturalness_metric",
+        ),
+        (
+            {"name": "nat_empty_dict", "naturalness_metric": {}},
+            "naturalness_metric",
+        ),
+    ],
+)
+def test_requires_local_execution_client_only_fields(
+    test_case: dict[str, Any], expected_reason: str
+) -> None:
+    """Client-only redaction, noise, and naturalness alias keys route locally."""
+    requires_local, reason = SimulationEvals.requires_local_execution(test_case)
+    assert requires_local is True
+    assert expected_reason in reason
+
+
+@pytest.mark.parametrize(
+    "test_case",
+    [
+        {"name": "redaction_false", "redaction_expectations": False},
+        {"name": "redaction_none", "redaction_expectations": None},
+        {"name": "redaction_empty", "redaction_expectations": {}},
+        {"name": "bg_false", "background_noise": False},
+        {"name": "bg_none", "background_noise": None},
+        {"name": "bg_empty_str", "background_noise": ""},
+        {"name": "bg_empty_dict", "background_noise": {}},
+        {"name": "bg_file_false", "background_noise_file": False},
+        {
+            "name": "bg_nested_false",
+            "config": {"background_noise": False},
+        },
+        {
+            "name": "bg_top_false_overrides_nested",
+            "background_noise": False,
+            "config": {"background_noise": "cafe"},
+        },
+        {"name": "burst_false", "burst_noise": False},
+        {"name": "burst_none", "burst_noise": None},
+        {"name": "burst_empty_list", "burst_noise": []},
+        {"name": "burst_files_false", "burst_noise_files": False},
+        {
+            "name": "burst_top_false_overrides_nested",
+            "burst_noise": False,
+            "config": {"burst_noise": ["dog_barking"]},
+        },
+        {"name": "nat_false", "naturalness_metric": False},
+        {"name": "nat_disabled_dict", "naturalness_metric": {"enabled": False}},
+        {"name": "nat_config_false", "naturalness_config": False},
+        {"name": "barge_in_false", "barge_in_after_ms": False},
+        {"name": "steps_none", "steps": None},
+    ],
+)
+def test_requires_local_execution_opt_outs_stay_platform_compatible(
+    test_case: dict[str, Any],
+) -> None:
+    """Explicit opt-outs and empty client-only fields do not force local routing."""
+    requires_local, reason = SimulationEvals.requires_local_execution(test_case)
+    assert requires_local is False
+    assert reason == ""
+
+
+@patch("cxas_scrapi.evals.simulation_evals.Sessions")
+@patch("cxas_scrapi.evals.simulation_evals.Tools")
+@patch("cxas_scrapi.evals.simulation_evals.GeminiGenerate")
+def test_run_simulations_platform_routing_for_redaction_and_noise(
+    mock_genai: Any,
+    mock_tools: Any,
+    mock_sessions: Any,
+    mock_app_name: str,
+) -> None:
+    """run_on_platform=True routes redaction/noise/naturalness_config locally while keeping opt-outs on platform."""
+    sim = SimulationEvals(app_name=mock_app_name)
+    steps = [{"goal": "Check account", "success_criteria": "Done"}]
+    tc_quiet = {
+        "name": "quiet_platform_case",
+        "background_noise": False,
+        "burst_noise": False,
+        "redaction_expectations": False,
+        "naturalness_metric": {"enabled": False},
+        "steps": steps,
+    }
+    tc_redaction = {
+        "name": "redaction_case",
+        "redaction_expectations": {"require": ["payment_card"]},
+        "steps": steps,
+    }
+    tc_bg_noise = {
+        "name": "bg_noise_case",
+        "background_noise": "cafe:HIGH",
+        "steps": steps,
+    }
+    tc_burst_noise = {
+        "name": "burst_noise_case",
+        "burst_noise": ["dog_barking"],
+        "steps": steps,
+    }
+    tc_nat_config = {
+        "name": "nat_config_case",
+        "naturalness_config": {"pass_threshold": 3.5},
+        "steps": steps,
+    }
+
+    with (
+        patch.object(
+            sim,
+            "run_simulations_on_platform",
+            return_value=[{"name": "quiet_platform_case", "passed": True}],
+        ) as mock_plat,
+        patch.object(
+            sim,
+            "_aggregate_simulation_results",
+            side_effect=lambda jobs, *a, **kw: [
+                {"name": tc["name"], "passed": True} for tc, _ in jobs
+            ],
+        ) as mock_local,
+    ):
+        results = sim.run_simulations(
+            [
+                tc_quiet,
+                tc_redaction,
+                tc_bg_noise,
+                tc_burst_noise,
+                tc_nat_config,
+            ],
+            runs=1,
+            run_on_platform=True,
+        )
+
+    assert len(results) == 5
+    mock_plat.assert_called_once_with([tc_quiet], runs=1, timeout_seconds=600)
+    mock_local.assert_called_once()
+    local_names = [tc["name"] for tc, _ in mock_local.call_args.args[0]]
+    assert local_names == [
+        "redaction_case",
+        "bg_noise_case",
+        "burst_noise_case",
+        "nat_config_case",
+    ]
+
+
+def test_convert_sim_evals_warns_on_redaction_noise_tool_and_alias_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """convert_sim_evals_to_milestone_yaml strips and warns on all active client-only fields."""
+    raw_data = {
+        "evals": [
+            {
+                "name": "full_client_only_eval",
+                "modality": "audio",
+                "tool_expectations": [
+                    {"type": "tool_called", "tool": "lookup_account"}
+                ],
+                "redaction_expectations": {"require": ["payment_card"]},
+                "background_noise": "cafe",
+                "bg_noise_snr": 0.0,
+                "burst_noise": ["dog_barking"],
+                "burst_noise_level": "HIGH",
+                "naturalness_config": {"pass_threshold": 3.5},
+                "barge_in_after_ms": 0,
+                "steps": [
+                    {
+                        "goal": "Step 0",
+                        "success_criteria": "Done",
+                        "barge_in_after_ms": 0,
+                    }
+                ],
+            },
+            {
+                "name": "nested_config_eval",
+                "config": {
+                    "background_noise": "call_center",
+                    "burst_noise_files": ["click.wav"],
+                },
+                "steps": [{"goal": "Step 0", "success_criteria": "Done"}],
+            },
+        ]
+    }
+    with caplog.at_level("WARNING"):
+        yaml_out = EvalUtils.convert_sim_evals_to_milestone_yaml(raw_data)
+
+    parsed = yaml.safe_load(yaml_out)
+    for ev in parsed["evals"]:
+        for key in ev:
+            assert key in MILESTONE_ALLOWED_EVAL_KEYS
+
+    for expected in (
+        "modality",
+        "tool_expectations",
+        "redaction_expectations",
+        "background_noise",
+        "bg_noise_snr",
+        "burst_noise",
+        "burst_noise_level",
+        "naturalness_config",
+        "barge_in_after_ms",
+        "config.background_noise",
+        "config.burst_noise_files",
+    ):
+        assert expected in caplog.text
+
+
+def test_sanitize_milestone_eval_dict_no_warning_for_opt_outs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Explicit opt-outs and text modality do not emit spurious client-only stripping warnings."""
+    raw_data = {
+        "common_background_noise": False,
+        "common_redaction_expectations": False,
+        "evals": [
+            {
+                "name": "quiet_text_eval",
+                "modality": "text",
+                "background_noise": False,
+                "bg_noise_snr": 12.0,
+                "burst_noise": False,
+                "redaction_expectations": False,
+                "naturalness_metric": {"enabled": False},
+                "naturalness_config": False,
+                "tool_expectations": [],
+                "audio_expectations": [],
+                "audio_analysis": False,
+                "config": {"background_noise": False},
+                "steps": [{"goal": "Greet", "success_criteria": "Greeted"}],
+            }
+        ],
+    }
+    with caplog.at_level("WARNING"):
+        sanitized = EvalUtils.sanitize_milestone_eval_dict(raw_data)
+
+    assert caplog.text == ""
+    ev = sanitized["evals"][0]
+    assert set(ev.keys()) <= MILESTONE_ALLOWED_EVAL_KEYS
+
+
+def test_convert_sim_evals_warns_on_root_client_only_fields_file_and_dir(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Single-file and directory conversion warn when stripping root-level client-only fields."""
+    suite = {
+        "common_redaction_expectations": True,
+        "common_naturalness_metric": {"pass_threshold": 3.5},
+        "common_background_noise": "cafe",
+        "common_bg_noise_level": "MEDIUM",
+        "common_burst_noise": ["dog_barking"],
+        "common_expectations": ["Always greet politely"],
+        "evals": [
+            {
+                "name": "case_a",
+                "steps": [{"goal": "Pay bill", "success_criteria": "Paid"}],
+            },
+            {
+                "name": "case_opt_out_common_exp",
+                "exclude_common_expectations": True,
+                "expectations": ["Only case expectation"],
+                "steps": [
+                    {"goal": "Ask hours", "success_criteria": "Answered"}
+                ],
+            },
+        ],
+    }
+    suite_file = tmp_path / "payments.yaml"
+    suite_file.write_text(yaml.safe_dump(suite), encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        file_yaml = EvalUtils.convert_sim_evals_to_milestone_yaml(
+            str(suite_file)
+        )
+    file_parsed = yaml.safe_load(file_yaml)
+    assert set(file_parsed.keys()) <= MILESTONE_ALLOWED_ROOT_KEYS
+    for expected in (
+        "common_redaction_expectations",
+        "common_naturalness_metric",
+        "common_background_noise",
+        "common_bg_noise_level",
+        "common_burst_noise",
+        "exclude_common_expectations",
+    ):
+        assert expected in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        dir_yaml = EvalUtils.convert_sim_evals_to_milestone_yaml(str(tmp_path))
+    dir_parsed = yaml.safe_load(dir_yaml)
+    for expected in (
+        "common_redaction_expectations",
+        "common_naturalness_metric",
+        "common_background_noise",
+        "common_bg_noise_level",
+        "common_burst_noise",
+        "payments.yaml",
+    ):
+        assert expected in caplog.text
+    by_name = {ev["name"]: ev for ev in dir_parsed["evals"]}
+    assert by_name["case_a"]["expectations"] == ["Always greet politely"]
+    assert by_name["case_opt_out_common_exp"]["expectations"] == [
+        "Only case expectation"
+    ]

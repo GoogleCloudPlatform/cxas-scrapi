@@ -799,11 +799,14 @@ def _handle_dynamic_tool_hiding(
   if not (config and config.tools and config.system_instruction and config.system_instruction.parts):
     return None
   instruction = config.system_instruction.parts[0].text
-  for func_decl in config.tools[0].function_declarations:
-    if re.search(rf"\b{re.escape(func_decl.name)}\b", instruction):
-      continue
-    if config.excluded_tools is None or func_decl.name not in config.excluded_tools:
-      config.hide_tool(func_decl.name)
+  for tool_decl in config.tools:
+    for func_decl in tool_decl.function_declarations or []:
+      if func_decl.name != "transfer_to_agent" and re.search(
+          rf"\b{re.escape(func_decl.name)}\b", instruction
+      ):
+        continue
+      if config.excluded_tools is None or func_decl.name not in config.excluded_tools:
+        config.hide_tool(func_decl.name)
   return None
 ```
 
@@ -916,8 +919,15 @@ def _handle_next_agent_actions(callback_context, llm_request):
   if end_session := actions.get("end_session"):
     # Part.from_end_session takes reason and escalated (not session_escalated).
     parts.append(Part.from_end_session(**end_session))
+    callback_context.state["next_agent_actions"] = {"end_session": end_session}
   return LlmResponse.from_parts(parts=parts)
 ```
+
+Keeping `{"end_session": end_session}` in `next_agent_actions` latches session
+teardown across streaming `BidiRunSession` voice turns: if speech or keypad
+input arrives while the goodbye or transfer audio is still playing and starts
+another turn before the stream closes, the callback re-sends `end_session`
+without repeating `customized_response` or waking the model.
 
 `graceful_end_session(goodbye_message)` queues the goodbye with
 `{"reason": "completed", "escalated": False}`, and
@@ -1045,6 +1055,16 @@ can render and verify it.
 - **Deployment propagation:** After `cxas push`, wait about a minute before
   testing. `cxas push` doesn't change an existing app's display name; rename
   it in the console.
+
+- **Guardrail `transferAgent` targets:** CES resolves a guardrail
+  `transferAgent` target only when the target agent is listed in the root
+  agent's `childAgents`; leaving `childAgents` empty makes every guardrail
+  transfer loop on the root agent and answer with a fallback line instead of
+  escalating. When you attach a `transferAgent` guardrail, list only its
+  handler agent in `childAgents` and keep domain tool names out of the
+  handler's `description` (CES appends child-agent descriptions to
+  `system_instruction`), while `_handle_dynamic_tool_hiding` always hides
+  `transfer_to_agent` on normal turns.
 
 ## Sample agent
 

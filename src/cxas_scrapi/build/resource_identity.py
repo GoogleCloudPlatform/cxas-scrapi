@@ -17,9 +17,10 @@
 from __future__ import annotations
 
 import contextlib
-import itertools
-from collections.abc import Mapping
+from bisect import bisect_left
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import yaml
@@ -80,7 +81,6 @@ _IDENTITY_KEYS = frozenset(RESOURCE_ID_KEYS)
 _CANONICAL_IDENTITY_KEYS = ("name", DISPLAY_NAME_KEYS[0])
 _TOOL_CONTAINER_KEYS = frozenset(TOOL_NAME_CONTAINERS)
 _ROOT_WATCHED_KEYS = _IDENTITY_KEYS | _TOOL_CONTAINER_KEYS
-_MAX_DYNAMIC_KEY_TAGS = 6
 _EMPTY_IDENTITY: IdentitySnapshot = ((), ())
 # ``systemTool.name`` names the built-in system tool being wrapped, so it is
 # only used as an identity when the tool declares no displayName.
@@ -135,11 +135,7 @@ def read_yaml_with_conditionals(
     Returns ``(data, cond_changed)``.
     """
     try:
-        processed = (
-            renderer.eval_conditional_blocks(text)
-            if has_conditional_markers(text)
-            else text
-        )
+        processed = _render_yaml(text, renderer)
         data = load_yaml_12(processed, unique_keys=True)
     except (yaml.YAMLError, BuildError) as exc:
         raise _prefix_error(path, exc) from exc
@@ -167,7 +163,6 @@ def read_config_with_conditionals(
                 lambda _: False, lambda _: False
             ).eval_conditional_blocks(text)
             base_data = load_yaml_12(stripped, unique_keys=True)
-            _check_yaml_inline_dynamic_keys(text, path, renderer, watched_keys)
             _verify_yaml_dynamic_blocks(
                 text, base_data, stripped, renderer, watched_keys
             )
@@ -257,82 +252,55 @@ def _duplicate_identity_count(
     return 0
 
 
-def _verify_branch_identity(
-    base_ids: IdentitySnapshot,
-    dyn_kind: str,
-    branch_text: str,
-    renderer: BuildRenderer,
-    base_dups: int,
-    watched_keys: frozenset[str],
-    *,
-    ignore_yaml_error: bool = False,
-) -> None:
-    if (
-        _duplicate_identity_count(branch_text, renderer, watched_keys)
-        > base_dups
-    ):
-        raise ConditionalSyntaxError(
-            IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
-        )
-    branch_data: Any = None
-    with contextlib.suppress(yaml.YAMLError):
-        branch_data = load_yaml_12(branch_text)
-    if not isinstance(branch_data, dict):
-        if not ignore_yaml_error:
-            raise ConditionalSyntaxError(
-                IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
-            )
+def _dynamic_kind(text: str) -> str | None:
+    for match in TAG_RE.finditer(text):
+        if match[2] in DYNAMIC_COND_KINDS:
+            return match[2]
+    return None
+
+
+def _alias_key_spans(source: str) -> Iterator[tuple[int, int]]:
+    # Composition resolves aliases, losing the location of each use.
+    if "*" not in source:
         return
-    if (
-        _extract_resource_identity(
-            branch_data, renderer, watched_keys=watched_keys
-        )
-        != base_ids
-    ):
-        raise ConditionalSyntaxError(
-            IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
-        )
-
-
-def _check_mapping_dynamic_keys(
-    node: yaml.MappingNode,
-    path: Path,
-    renderer: BuildRenderer,
-    target_keys: frozenset[str],
-) -> None:
-    for k, _ in node.value:
-        if isinstance(k, yaml.ScalarNode) and "{@" in k.value:
-            _check_inline_dynamic_key(k.value, path, renderer, target_keys)
-
-
-def _check_yaml_inline_dynamic_keys(
-    text: str,
-    path: Path,
-    renderer: BuildRenderer,
-    watched_keys: frozenset[str],
-) -> None:
-    root: yaml.Node | None = None
-    with contextlib.suppress(yaml.YAMLError):
-        root = yaml.compose(text, Loader=Yaml12SafeLoader)
-    if not isinstance(root, yaml.MappingNode):
-        return
-    include_containers = watched_keys != NAME_KEYS
-    root_targets = (
-        watched_keys | _TOOL_CONTAINER_KEYS
-        if include_containers
-        else watched_keys
-    )
-    _check_mapping_dynamic_keys(root, path, renderer, root_targets)
-    if not include_containers:
-        return
-    for k, v in root.value:
-        if (
-            isinstance(k, yaml.ScalarNode)
-            and isinstance(v, yaml.MappingNode)
-            and _try_resolve_key_tokens(k.value, renderer)
-            in _TOOL_CONTAINER_KEYS
+    tokens = yaml.scan(source, Loader=Yaml12SafeLoader)
+    for prev, token in pairwise(tokens):
+        if isinstance(prev, yaml.KeyToken) and isinstance(
+            token, yaml.AliasToken
         ):
-            _check_mapping_dynamic_keys(v, path, renderer, NAME_KEYS)
+            yield token.start_mark.index, token.end_mark.index
+
+
+def _yaml_key_spans(source: str) -> Iterator[tuple[int, int]]:
+    yield from _alias_key_spans(source)
+    stack, seen = [yaml.compose(source, Loader=Yaml12SafeLoader)], set()
+    while stack:
+        node = stack.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+        elif isinstance(node, yaml.MappingNode):
+            yield from (
+                (key.start_mark.index, key.end_mark.index)
+                for key, _ in node.value
+            )
+            stack.extend(value for _, value in node.value)
+
+
+def _render_yaml(text: str, renderer: BuildRenderer) -> str:
+    # Validate the actual YAML, not a masked approximation of its syntax.
+    marks: list[tuple[int, str]] = []
+    rendered = renderer.eval_conditional_blocks(text, dynamic_offsets=marks)
+    if marks:
+        for start, end in _yaml_key_spans(rendered):
+            i = bisect_left(marks, (start, ""))
+            if i < len(marks) and marks[i][0] <= end:
+                raise ConditionalSyntaxError(
+                    IDENTITY_COND_ERROR_TEMPLATE.format(marks[i][1])
+                )
+    return rendered
 
 
 def _verify_yaml_dynamic_blocks(
@@ -342,14 +310,13 @@ def _verify_yaml_dynamic_blocks(
     renderer: BuildRenderer,
     watched_keys: frozenset[str],
 ) -> None:
-    dyn_tags = sorted(
-        {
-            (m.group(2), m.group(3))
-            for m in TAG_RE.finditer(text)
-            if m.group(2) in DYNAMIC_COND_KINDS
-        }
+    dyn_kind = _dynamic_kind(text)
+    if dyn_kind is None:
+        return
+    all_on = _render_yaml(
+        text, renderer.with_predicates(lambda _: True, lambda _: True)
     )
-    if not dyn_tags:
+    if all_on == stripped:
         return
     base_ids = (
         _extract_resource_identity(
@@ -358,66 +325,27 @@ def _verify_yaml_dynamic_blocks(
         if isinstance(base_data, Mapping)
         else _EMPTY_IDENTITY
     )
-    dups = _duplicate_identity_count(stripped, renderer, watched_keys)
-    for kind, arg in dyn_tags:
-        single = renderer.with_predicates(
-            lambda a, k=kind, t=arg: k == "AgentEnabled" and a == t,
-            lambda a, k=kind, t=arg: k == "ToolEnabled" and a == t,
+    branch_data: Any = None
+    with contextlib.suppress(yaml.YAMLError):
+        branch_data = load_yaml_12(all_on)
+    if (
+        not isinstance(branch_data, dict)
+        or _duplicate_identity_count(all_on, renderer, watched_keys)
+        > _duplicate_identity_count(stripped, renderer, watched_keys)
+        or _extract_resource_identity(
+            branch_data, renderer, watched_keys=watched_keys
         )
-        branch = single.eval_conditional_blocks(text)
-        if branch != stripped:
-            _verify_branch_identity(
-                base_ids, kind, branch, renderer, dups, watched_keys
-            )
-    all_on = renderer.with_predicates(
-        lambda _: True, lambda _: True
-    ).eval_conditional_blocks(text)
-    if all_on != stripped:
-        _verify_branch_identity(
-            base_ids,
-            dyn_tags[0][0],
-            all_on,
-            renderer,
-            dups,
-            watched_keys,
-            ignore_yaml_error=True,
+        != base_ids
+    ):
+        raise ConditionalSyntaxError(
+            IDENTITY_COND_ERROR_TEMPLATE.format(dyn_kind)
         )
 
 
-def _check_inline_dynamic_key(
-    raw_key: str,
-    cfg_path: Path,
-    renderer: BuildRenderer,
-    target_keys: frozenset[str],
-) -> None:
-    dyn_tags = sorted(
-        {
-            (m.group(2), m.group(3))
-            for m in TAG_RE.finditer(raw_key)
-            if m.group(2) in DYNAMIC_COND_KINDS
-        }
-    )
-    if not dyn_tags:
-        return
-    dyn = dyn_tags[0][0]
-    if len(dyn_tags) > _MAX_DYNAMIC_KEY_TAGS:
+def _check_inline_dynamic_key(raw_key: str, cfg_path: Path) -> None:
+    if kind := _dynamic_kind(raw_key):
         raise ConditionalSyntaxError(
-            f"{cfg_path}: {IDENTITY_COND_ERROR_TEMPLATE.format(dyn)}"
-        )
-    try:
-        vals = [
-            renderer.with_predicates(
-                lambda a, t=truth: t.get(("AgentEnabled", a), False),
-                lambda a, t=truth: t.get(("ToolEnabled", a), False),
-            ).eval_conditional_blocks(raw_key)
-            for bits in itertools.product((False, True), repeat=len(dyn_tags))
-            for truth in (dict(zip(dyn_tags, bits, strict=True)),)
-        ]
-    except BuildError as exc:
-        raise _prefix_error(cfg_path, exc) from exc
-    if any(_try_resolve_key_tokens(v, renderer) in target_keys for v in vals):
-        raise ConditionalSyntaxError(
-            f"{cfg_path}: {IDENTITY_COND_ERROR_TEMPLATE.format(dyn)}"
+            f"{cfg_path}: {IDENTITY_COND_ERROR_TEMPLATE.format(kind)}"
         )
 
 
@@ -435,11 +363,8 @@ def resolve_identity_key(
         "@@" not in raw_key and "{@" not in raw_key
     ):
         return None
-    if not renderer.allow_resource_conditionals and any(
-        m.group(2) in DYNAMIC_COND_KINDS for m in TAG_RE.finditer(raw_key)
-    ):
-        _check_inline_dynamic_key(raw_key, cfg_path, renderer, target_keys)
-        return None
+    if not renderer.allow_resource_conditionals:
+        _check_inline_dynamic_key(raw_key, cfg_path)
     rendered_key = render_string_for_path(renderer, raw_key, cfg_path)
     return rendered_key if rendered_key in target_keys else None
 
@@ -665,10 +590,7 @@ def record_expected_identity_if_dynamic(
         return
     if (col := _resource_collection(rel_path)) is None:
         return
-    has_dyn = has_conditional_markers(raw_text) and any(
-        m.group(2) in DYNAMIC_COND_KINDS for m in TAG_RE.finditer(raw_text)
-    )
-    if not has_dyn and "\\" not in raw_text:
+    if not _dynamic_kind(raw_text) and "\\" not in raw_text:
         return
     prelim = replace(renderer, allow_resource_conditionals=False)
     res = read_entry_identities(path, prelim, col, allow_token_error=False)

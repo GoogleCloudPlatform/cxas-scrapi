@@ -189,6 +189,28 @@ print(deployment.name)
 # projects/.../apps/my-app/deployments/production
 ```
 
+### Example: provisioning a Google Telephony Platform (GTP) phone number
+
+When creating a `GOOGLE_TELEPHONY_PLATFORM` deployment, you can atomically provision a `PSTN` or `VIRTUAL` phone number via `google_telephony_config` (or `--phone-number-type`, `--country-code`, `--telephony-region` in `cxas deployments create`):
+
+```python
+deployment = deployments.create_deployment(
+    deployment_id="voice-prod",
+    display_name="Voice Production",
+    app_version="v1",
+    channel_type=Deployments.ChannelType.GOOGLE_TELEPHONY_PLATFORM,
+    phone_number_type=Deployments.PhoneNumberType.PSTN,
+    country_code=1,  # optional, defaults to 1
+    telephony_region="us-central1",  # optional, defaults to deployment location
+)
+
+phone_info = Deployments.extract_phone_number(deployment)
+if phone_info:
+    print(phone_info["phone_number"])  # E.164 format, e.g. +15551234567
+```
+
+Note: `google_telephony_config` is immutable after deployment creation. Deleting the deployment automatically cleans up the provisioned phone number and conversation profile.
+
 The `deployed_app_id` in `gecx-config.json` should point to this deployment's resource name when using the skills system.
 
 ---

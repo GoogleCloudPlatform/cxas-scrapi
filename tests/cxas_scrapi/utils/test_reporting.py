@@ -1455,6 +1455,53 @@ def test_run_all_evals_forwards_sim_user_tts_model(
     assert mock_sim_evals.call_args.kwargs["sim_user_tts_model"] == ""
 
 
+@patch("cxas_scrapi.evals.runner.Evaluations")
+@patch("cxas_scrapi.evals.runner.ToolEvals")
+@patch("cxas_scrapi.evals.runner.SimulationEvals")
+@patch("cxas_scrapi.evals.runner.CallbackEvals")
+@patch("cxas_scrapi.evals.runner.EvalUtils")
+@patch("glob.glob")
+@patch("os.path.exists")
+@patch("os.path.isdir")
+@patch("yaml.safe_load")
+@patch("builtins.open", new_callable=mock_open)
+def test_run_all_evals_forwards_custom_audio_analysis_config(
+    mock_open_file: typing.Any,
+    mock_yaml_load: typing.Any,
+    mock_isdir: typing.Any,
+    mock_exists: typing.Any,
+    mock_glob: typing.Any,
+    mock_eval_utils: typing.Any,
+    mock_callback_evals: typing.Any,
+    mock_sim_evals: typing.Any,
+    mock_tool_evals: typing.Any,
+    mock_evaluations: typing.Any,
+) -> None:
+    mock_exists.return_value = True
+    mock_isdir.return_value = True
+    mock_glob.side_effect = [["evals/simulations/sim1.yaml"]]
+    mock_yaml_load.return_value = [{"name": "sim1"}]
+
+    run_all_evals(
+        app_name="projects/p",
+        include=["sims"],
+        simulation_dir="evals/simulations/",
+        audio_analysis=True,
+        trace_config_path="/tmp/trace.yaml",
+        audio_analysis_questions_path="/tmp/questions.json",
+        audio_analysis_metrics=["agent_cutoff", "cymbal_tone"],
+    )
+
+    sim_kwargs = mock_sim_evals.call_args.kwargs
+    assert sim_kwargs["audio_analysis"] is True
+    assert sim_kwargs["trace_config_path"] == "/tmp/trace.yaml"
+    assert sim_kwargs["audio_analysis_questions_path"] == "/tmp/questions.json"
+    assert sim_kwargs["audio_analysis_metrics"] == [
+        "agent_cutoff",
+        "cymbal_tone",
+    ]
+
+
 def test_load_sim_test_cases_merges_common_parameters() -> None:
     yaml_data = """
 common_session_parameters:
@@ -4801,3 +4848,142 @@ def test_resolve_recordings_buckets_dual_eval_only_and_explicit(
             enricher.resolve_recordings_bucket("projects/p/locations/us/apps/a")
             == "eval-only-bkt"
         )
+
+
+def test_attach_perceived_latency_resolves_once_and_skips_missing_dirs(
+    tmp_path: typing.Any,
+) -> None:
+    traces_dir = tmp_path / "traces"
+    traces_dir.mkdir()
+    trace_payload = {
+        "session_id": "sess-local-1",
+        "turns": [
+            {
+                "root_span": {
+                    "name": "root",
+                    "startTime": "2026-01-01T00:00:00Z",
+                    "endTime": "2026-01-01T00:00:01Z",
+                    "attributes": {"perceived latency (ms)": 420.0},
+                }
+            }
+        ],
+    }
+    (traces_dir / "sess-local-1_trace.json").write_text(
+        json.dumps(trace_payload), encoding="utf-8"
+    )
+    results = [
+        {"name": "case_a", "run": 1, "session_id": "sess-local-1"},
+        {"name": "case_b", "run": 1, "session_id": "sess-missing"},
+    ]
+
+    with patch.object(
+        enricher,
+        "_resolve_conv_trace_dict",
+        wraps=enricher._resolve_conv_trace_dict,
+    ) as spy_resolve:
+        analyses = enricher._attach_perceived_latency(
+            results,
+            app_name="",
+            output_path=str(tmp_path / "out" / "report.html"),
+            traces_dir=str(traces_dir),
+        )
+
+    assert len(analyses) == 1
+    assert spy_resolve.call_count == len(results)
+    assert "_conv_latency_html" in results[0]
+    assert "_conv_latency_html" not in results[1]
+
+
+def test_attach_perceived_latency_fetches_remote_traces_deduplicated(
+    tmp_path: typing.Any, monkeypatch: typing.Any
+) -> None:
+    monkeypatch.delenv("CXAS_OAUTH_TOKEN", raising=False)
+    fetched: list[str] = []
+
+    class _FakeCH:
+        def __init__(self, app_name: str) -> None:
+            self.app_name = app_name
+
+        def get_conversation(self, sid: str) -> dict[str, typing.Any]:
+            fetched.append(sid)
+            return {
+                "session_id": sid,
+                "turns": [
+                    {
+                        "root_span": {
+                            "name": "root",
+                            "startTime": "2026-01-01T00:00:00Z",
+                            "endTime": "2026-01-01T00:00:01Z",
+                            "attributes": {"perceived latency (ms)": 310.0},
+                        }
+                    }
+                ],
+            }
+
+    results = [
+        {"name": "case_a", "run": 1, "session_id": "sid-1"},
+        {"name": "case_a", "run": 2, "session_id": "sid-2"},
+        {"name": "case_b", "run": 1, "session_id": "sid-1"},
+    ]
+
+    with patch(
+        "cxas_scrapi.core.conversation_history.ConversationHistory", _FakeCH
+    ):
+        analyses = enricher._attach_perceived_latency(
+            results,
+            app_name="projects/p/locations/us/apps/a",
+            output_path=str(tmp_path / "report.html"),
+        )
+
+    assert sorted(fetched) == ["sid-1", "sid-2"]
+    assert len(analyses) == 3
+    assert all("_conv_latency_html" in r for r in results)
+
+
+def test_generate_html_report_many_runs_unicode(tmp_path: typing.Any) -> None:
+    results = [
+        {
+            "name": f"cymbal_case_{i}",
+            "run": k,
+            "session_id": f"sid-{i}-{k}",
+            "passed": k % 2 == 1,
+            "goals": "1/1",
+            "expectations": "1/1",
+            "turns": 1,
+            "duration_s": 1.2,
+            "step_details": [
+                {
+                    "goal": "Vérifier la facture",
+                    "success_criteria": "Montant confirmé",
+                    "status": "Completed",
+                    "justification": "Confirmé — succès.",
+                }
+            ],
+            "expectation_details": [
+                {
+                    "expectation": "Réponse polie",
+                    "status": "Met",
+                    "justification": "Ton naturel.",
+                }
+            ],
+            "detailed_trace": [
+                "User: Bonjour, vérifiez ma facture.",
+                "Agent Text: Votre solde est à jour.",
+            ],
+        }
+        for i in range(15)
+        for k in (1, 2)
+    ]
+    out_file = tmp_path / "report.html"
+    enricher.generate_html_report(
+        results=results,
+        output_path=str(out_file),
+        modality="text",
+        model="gemini-3.5-flash-lite",
+        app_name="",
+        wall_clock_s=12.5,
+    )
+    html = out_file.read_text(encoding="utf-8")
+    assert html.count('class="eval-card"') == 15
+    assert html.count('class="run-detail"') == 30
+    assert "Vérifier la facture" in html

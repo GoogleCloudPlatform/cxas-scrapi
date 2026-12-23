@@ -13,8 +13,11 @@
 # limitations under the License.
 
 
+import io
 import json
+import struct
 import typing
+import wave
 
 import yaml
 
@@ -216,3 +219,94 @@ def test_load_audio_questions_from_custom_json_and_yaml(
     )
     loaded_yaml = aa.load_audio_questions(str(yaml_file))
     assert "yaml_q" in loaded_yaml
+
+
+def _make_wav_bytes(nframes: int, *, extra_chunk: bytes = b"") -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x01\x02" * nframes)
+    raw = buf.getvalue()
+    if not extra_chunk:
+        return raw
+    payload = raw[12:] + extra_chunk
+    return b"RIFF" + struct.pack("<I", 4 + len(payload)) + b"WAVE" + payload
+
+
+def test_is_empty_wav_bytes() -> None:
+    empty_44 = _make_wav_bytes(0)
+    assert len(empty_44) == aa.MIN_NONEMPTY_WAV_BYTES
+    assert aa.is_empty_wav_bytes(b"") is True
+    assert aa.is_empty_wav_bytes(empty_44) is True
+
+    padded_zero_frames = _make_wav_bytes(
+        0, extra_chunk=b"JUNK" + struct.pack("<I", 8) + b"\x00" * 8
+    )
+    assert len(padded_zero_frames) > aa.MIN_NONEMPTY_WAV_BYTES
+    assert aa.is_empty_wav_bytes(padded_zero_frames) is True
+
+    assert aa.is_empty_wav_bytes(_make_wav_bytes(10)) is False
+    corrupt_riff = b"RIFF" + struct.pack("<I", 60) + b"WAVE" + b"\x00" * 56
+    assert aa.is_empty_wav_bytes(corrupt_riff) is False
+    assert aa.is_empty_wav_bytes(b"OggS-not-a-wav") is False
+
+
+def test_is_empty_local_wav(tmp_path: typing.Any) -> None:
+    assert aa.is_empty_local_wav(str(tmp_path / "missing.wav")) is False
+
+    zero_byte = tmp_path / "zero.wav"
+    zero_byte.write_bytes(b"")
+    assert aa.is_empty_local_wav(str(zero_byte)) is True
+
+    header_only = tmp_path / "header.wav"
+    header_only.write_bytes(_make_wav_bytes(0))
+    assert aa.is_empty_local_wav(str(header_only)) is True
+
+    padded_empty = tmp_path / "padded.wav"
+    padded_empty.write_bytes(
+        _make_wav_bytes(
+            0, extra_chunk=b"JUNK" + struct.pack("<I", 8) + b"\x00" * 8
+        )
+    )
+    assert aa.is_empty_local_wav(str(padded_empty)) is True
+
+    nonempty = tmp_path / "speech.wav"
+    nonempty.write_bytes(_make_wav_bytes(160))
+    assert aa.is_empty_local_wav(str(nonempty)) is False
+
+    non_wav = tmp_path / "notes.txt"
+    non_wav.write_bytes(b"hello")
+    assert aa.is_empty_local_wav(str(non_wav)) is False
+
+
+def test_filter_nonempty_wav_entries() -> None:
+    mixed = [
+        ("gs://b/c1/METADATA.json", 120),
+        ("gs://b/c1/agent-turn-1.wav", 44),
+        ("gs://b/c1/agent-turn-2.WAV", 16044),
+        ("gs://b/c1/full-session.wav", None),
+    ]
+    assert aa.filter_nonempty_wav_entries(mixed) == [
+        "gs://b/c1/METADATA.json",
+        "gs://b/c1/agent-turn-2.WAV",
+        "gs://b/c1/full-session.wav",
+    ]
+
+    all_empty_wavs = [
+        ("gs://b/c1/METADATA.json", 120),
+        ("gs://b/c1/agent-turn-1.wav", 44),
+        ("gs://b/c1/full-session.wav", 0),
+    ]
+    assert aa.filter_nonempty_wav_entries(all_empty_wavs) == []
+
+    metadata_only = [("gs://b/c1/METADATA.json", 120)]
+    assert aa.filter_nonempty_wav_entries(metadata_only) == [
+        "gs://b/c1/METADATA.json"
+    ]
+
+    bool_size = [("gs://b/c1/agent-turn-1.wav", True)]
+    assert aa.filter_nonempty_wav_entries(bool_size) == [
+        "gs://b/c1/agent-turn-1.wav"
+    ]

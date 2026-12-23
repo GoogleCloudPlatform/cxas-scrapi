@@ -21,9 +21,12 @@ import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -75,6 +78,14 @@ def clear_build_modules(monkeypatch: pytest.MonkeyPatch) -> None:
 class _FakeApp(NamedTuple):
     name: str
     display_name: str
+    metadata: Mapping[str, str] = MappingProxyType({})
+    locked: bool = False
+    etag: str = ""
+
+
+class _NoopGrpcClient:
+    def update_app(self, *, request: Any) -> Any:
+        return request.app
 
 
 class _FakeResponse:
@@ -132,12 +143,16 @@ class RecordingAppsClient:
         apps_by_display_name: dict[str, str] | None = None,
     ) -> None:
         self.creds = object()
+        self.client = _NoopGrpcClient()
         self.imported_app_name = imported_app_name
         self.warnings = list(warnings or [])
         self.import_error = import_error
         self.apps_by_display_name = dict(apps_by_display_name or {})
         self.calls: list[CallRecord] = []
         self.uploaded_zips: list[bytes] = []
+
+    def get_app(self, app_name: str) -> _FakeApp:
+        return _FakeApp(name=app_name, display_name=app_name)
 
     def get_app_by_display_name(self, display_name: str) -> _FakeApp | None:
         self.calls.append(
@@ -156,12 +171,15 @@ class RecordingAppsClient:
         app_name: str,
         app_content: bytes,
         conflict_strategy: str | None = None,
+        ignore_app_lock: bool = False,
     ) -> _FakeOperation:
         self.uploaded_zips.append(app_content)
-        payload: dict[str, str | None] = {
+        payload: dict[str, Any] = {
             "app_name": app_name,
             "conflict_strategy": conflict_strategy,
         }
+        if ignore_app_lock:
+            payload["ignore_app_lock"] = True
         self.calls.append(("import_app", payload))
         if self.import_error is not None:
             raise self.import_error

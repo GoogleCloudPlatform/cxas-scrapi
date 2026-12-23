@@ -19,15 +19,28 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from cxas_scrapi.build.app_config import validate_final_app_configs
+from cxas_scrapi.build.app_config import (
+    merge_app_config,
+    validate_final_app_configs,
+)
 from cxas_scrapi.build.brand_variables import compute_brand_variables
+from cxas_scrapi.build.config_io import read_json_strict
 from cxas_scrapi.build.context import ENV_JSON_FILENAME, StagingContext
+from cxas_scrapi.build.distribution import (
+    BuildTarget,
+    StagedBuild,
+    cleanup_staged_distribution_zips,
+    compute_sha256,
+    find_matching_deployment,
+    plan_build_targets,
+    publish_distribution_zips,
+)
 from cxas_scrapi.build.file_renderer import (
     extract_app_resource_name,
     render_single_file,
@@ -36,13 +49,12 @@ from cxas_scrapi.build.manifest_writer import (
     write_build_manifest,
     write_deployment_manifest,
 )
-from cxas_scrapi.build.manifests import Manifests, load_manifests
-from cxas_scrapi.build.resource_pruning import (
-    PruneResult,
-    prune_resource_dir,
-    validate_entry_agent,
+from cxas_scrapi.build.manifests import (
+    Manifests,
+    load_manifests,
+    load_manifests_for_env,
 )
-from cxas_scrapi.build.staging import (
+from cxas_scrapi.build.output_fs import (
     BUILD_MARKER_FILE,
     collect_manifest_referenced_files,
     is_in_archive_roots,
@@ -57,6 +69,10 @@ from cxas_scrapi.build.staging import (
     validate_build_paths,
     validate_output_target,
 )
+from cxas_scrapi.build.resource_pruning import (
+    prune_resource_dir,
+    validate_entry_agent,
+)
 from cxas_scrapi.build.template_engine import (
     AGENTS_DIR,
     TOOLS_DIR,
@@ -66,10 +82,14 @@ from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.utils.envs import EnvError, load_env
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from cxas_scrapi.build.manifests import ChannelCapabilities, ChannelPolicy
     from cxas_scrapi.build.resource_identity import IdentitySnapshot
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 __all__ = [
     "BuildError",
@@ -87,69 +107,74 @@ class BuildReport(BaseModel):
     environment: str
     out_dir: Path
     zip_path: Path | None = None
+    zip_sha256: str | None = None
+    deduped: bool = False
     manifest_path: Path | None = None
     warnings: list[str] = Field(default_factory=list)
     brand_variables: dict[str, Any] = Field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class _StagedPruning:
-    agents: PruneResult
-    tools: PruneResult
-    expected_ids: dict[Path, IdentitySnapshot]
-
-
 def _resolve_channel_caps(
-    pol: ChannelPolicy, profile_id: str, channel: str
+    pol: ChannelPolicy,
+    profile_id: str,
+    channel: str,
+    *,
+    modality: str | None = None,
 ) -> ChannelCapabilities:
     try:
-        return pol.channels[channel]
+        caps = pol.channels[channel]
     except KeyError as exc:
         raise BuildError(
             f"Channel {channel} not permitted for profile {profile_id}."
         ) from exc
+    if modality is not None and modality not in caps.supported_modalities:
+        raise BuildError(
+            f"Modality '{modality}' not permitted for profile '{profile_id}' "
+            f"channel '{channel}' (allowed: {caps.supported_modalities})."
+        )
+    return caps
 
 
-def _prune_staged_collections(
-    staging_dir: Path,
-    caps: ChannelCapabilities,
-    prelim: BuildRenderer,
-) -> _StagedPruning:
-    exp: dict[Path, IdentitySnapshot] = {}
-    tools_res = (
-        prune_resource_dir(
-            staging_dir, set(caps.disabled_tools), TOOLS_DIR, prelim, exp
-        )
-        if caps.disabled_tools
-        else PruneResult()
-    )
-    agents_res = (
-        prune_resource_dir(
-            staging_dir, set(caps.disabled_agents), AGENTS_DIR, prelim, exp
-        )
-        if caps.disabled_agents
-        else PruneResult()
-    )
-    return _StagedPruning(
-        agents=agents_res,
-        tools=tools_res,
-        expected_ids=exp,
-    )
+def _load_build_env(environment: str, *, start_dir: Path) -> ResolvedEnv:
+    try:
+        resolved = load_env(environment, start_dir=start_dir)
+    except EnvError as exc:
+        raise BuildError(str(exc)) from exc
+    if resolved is None:
+        raise BuildError(f"Environment '{environment}' could not be resolved.")
+    return resolved
+
+
+def _read_env_file_layer(resolved_env: ResolvedEnv) -> dict[str, Any]:
+    env_file = resolved_env.env_file
+    if env_file is None or not env_file.is_file():
+        return {}
+    file_data = read_json_strict(env_file)
+    if not isinstance(file_data, dict):
+        raise BuildError(f"{env_file}: expected a JSON object at top level.")
+    return file_data
+
+
+def _merge_env_layers(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Deep-merge env layers in order (later layers win)."""
+    merged: dict[str, Any] = {}
+    for layer in layers:
+        if layer:
+            merged = merge_app_config(merged, layer, delete_none=False)
+    return merged
 
 
 def _prepare_staging_context(
     core_dir: Path,
     staging_dir: Path,
     manifests: Manifests,
-    target: tuple[str, str, str],
+    resolved_env: ResolvedEnv,
+    target: BuildTarget,
 ) -> StagingContext:
-    pid, ch, env = target
-    p, pol, env_m = (
-        manifests.profile(pid),
-        manifests.policy(pid),
-        manifests.env(env),
-    )
-    caps = _resolve_channel_caps(pol, pid, ch)
+    pid, ch, env = target.profile_id, target.channel, target.environment
+    p, pol = manifests.profile(pid), manifests.policy(pid)
+    modality = target.deployment.modality if target.deployment else None
+    caps = _resolve_channel_caps(pol, pid, ch, modality=modality)
     shutil.copytree(
         core_dir,
         staging_dir,
@@ -157,27 +182,43 @@ def _prepare_staging_context(
         ignore=stage_ignore(core_dir, manifests.root),
     )
     make_tree_writable(staging_dir)
-    if env_m.overrides and not (staging_dir / ENV_JSON_FILENAME).exists():
+    file_vars = _read_env_file_layer(resolved_env)
+    dist_vars = target.distribution.env_vars if target.distribution else None
+    config_vars = _merge_env_layers(resolved_env.env_vars, dist_vars)
+    env_vars = _merge_env_layers(file_vars, resolved_env.env_vars, dist_vars)
+    if env_vars and not (staging_dir / ENV_JSON_FILENAME).exists():
         (staging_dir / ENV_JSON_FILENAME).write_text("{}\n", "utf-8")
     prelim = BuildRenderer.from_context(
-        p, pol, env_m, ch, env, allow_resource_conditionals=False
+        p,
+        pol,
+        config_vars,
+        ch,
+        env,
+        literal_env_vars=file_vars,
+        allow_resource_conditionals=False,
     )
     app_name = extract_app_resource_name(staging_dir, prelim)
     if app_name is not None:
         prelim = replace(prelim, app_resource_name=app_name)
-    pruning = _prune_staged_collections(staging_dir, caps, prelim)
+    expected_ids: dict[Path, IdentitySnapshot] = {}
+    tools_res = prune_resource_dir(
+        staging_dir, set(caps.disabled_tools), TOOLS_DIR, prelim, expected_ids
+    )
+    agents_res = prune_resource_dir(
+        staging_dir, set(caps.disabled_agents), AGENTS_DIR, prelim, expected_ids
+    )
     renderer = prelim.with_disabled(
-        pruning.agents.disabled_ids, pruning.tools.disabled_ids
+        agents_res.disabled_ids, tools_res.disabled_ids
     )
     if caps.disabled_agents:
         validate_entry_agent(
             caps.entry_agent,
             ch,
-            pruning.agents.disabled_ids,
-            pruning.agents.surviving_ids,
+            agents_res.disabled_ids,
+            agents_res.surviving_ids,
             app_resource_name=renderer.app_resource_name,
         )
-    env_lbl = str(manifests.root / "envs" / f"{env}.yaml")
+    env_lbl = str(resolved_env.source_path)
     return StagingContext(
         core_dir=core_dir,
         staging_dir=staging_dir,
@@ -185,20 +226,28 @@ def _prepare_staging_context(
         renderer=renderer,
         profile=p,
         policy=pol,
-        env_manifest=env_m,
+        resolved_env=resolved_env,
         channel=ch,
         environment=env,
         channel_caps=caps,
         env_source_label=env_lbl,
-        brand_variables=compute_brand_variables(p, ch, env),
-        expected_resource_ids=pruning.expected_ids,
-        surviving_agents=pruning.agents.surviving_ids,
+        distribution=target.distribution,
+        deployment=target.deployment,
+        env_vars=env_vars,
+        brand_variables=compute_brand_variables(
+            p, ch, env, include_channel=target.distribution is None
+        ),
+        expected_resource_ids=expected_ids,
+        surviving_agents=agents_res.surviving_ids,
     )
 
 
 def _run_staging_build(
-    ctx: StagingContext, *, package_zip: bool
-) -> tuple[list[str], str]:
+    ctx: StagingContext,
+    *,
+    package_zip: bool,
+    content_only_zip: bool = False,
+) -> tuple[list[str], str, Path | None]:
     warnings: list[str] = []
     for root, dirs, files in os.walk(ctx.staging_dir):
         dirs.sort()
@@ -213,7 +262,9 @@ def _run_staging_build(
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
     (ctx.staging_dir / BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
-    write_build_manifest(ctx)
+    if not content_only_zip:
+        write_build_manifest(ctx)
+    staged_zip: Path | None = None
     if package_zip:
         staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
         try:
@@ -222,36 +273,53 @@ def _run_staging_build(
             raise BuildError(
                 f"Failed to package {staged_zip.name}: {exc}"
             ) from exc
-    return warnings, slug
+    return warnings, slug, staged_zip
 
 
 def _stage_target(
     core_dir: Path,
     manifests: Manifests,
-    target: tuple[str, str, str],
-    out_dir: Path,
+    resolved_env: ResolvedEnv,
+    target: BuildTarget,
     staging: Path,
     *,
     package_zip: bool,
-) -> tuple[Path, BuildReport]:
-    pid, ch, env = target
+    content_only_zip: bool = False,
+) -> StagedBuild:
     try:
-        ctx = _prepare_staging_context(core_dir, staging, manifests, target)
-        warnings, slug = _run_staging_build(ctx, package_zip=package_zip)
+        ctx = _prepare_staging_context(
+            core_dir, staging, manifests, resolved_env, target
+        )
+        warnings, slug, staged_zip = _run_staging_build(
+            ctx,
+            package_zip=package_zip,
+            content_only_zip=content_only_zip,
+        )
     except BuildError as exc:
         # Report source paths, never the temporary staging dir.
         raise BuildError(str(exc).replace(str(staging), str(core_dir))) from exc
+    zip_sha = compute_sha256(staged_zip) if staged_zip is not None else None
     report = BuildReport(
-        profile_id=pid,
-        channel=ch,
-        environment=env,
-        out_dir=out_dir,
-        zip_path=out_dir / f"{pid}_{slug}.zip" if package_zip else None,
-        manifest_path=out_dir / BUILD_MANIFEST_FILENAME,
+        profile_id=target.profile_id,
+        channel=target.channel,
+        environment=target.environment,
+        out_dir=target.out_dir,
+        zip_path=(
+            target.out_dir / f"{target.profile_id}_{slug}.zip"
+            if package_zip
+            else None
+        ),
+        zip_sha256=zip_sha,
+        manifest_path=target.out_dir / BUILD_MANIFEST_FILENAME,
         warnings=warnings,
         brand_variables=dict(ctx.brand_variables),
     )
-    return staging, report
+    return StagedBuild(
+        ctx=ctx,
+        staged_zip=staged_zip,
+        report=report,
+        dep_slug=target.dep_slug,
+    )
 
 
 def _create_staging_dir(out_dir: Path, created: list[Path]) -> Path:
@@ -266,72 +334,104 @@ def _create_staging_dir(out_dir: Path, created: list[Path]) -> Path:
         ) from exc
 
 
-def _publish_staged_targets(
-    staged: list[tuple[Path, BuildReport]],
-) -> list[tuple[Path, Path | None]]:
-    """Swap staged targets into place under ``artifact_lock`` with rollback."""
-    # Lock the names in their stable parents across swaps and rollback.
-    outputs = [report.out_dir for _, report in staged]
-    swapped: list[tuple[Path, Path | None]] = []
+def _validate_targets(
+    core_dir: Path, manifests: Manifests, targets: list[BuildTarget]
+) -> None:
+    for tgt in targets:
+        manifests.profile(tgt.profile_id)
+        modality = tgt.deployment.modality if tgt.deployment else None
+        _resolve_channel_caps(
+            manifests.policy(tgt.profile_id),
+            tgt.profile_id,
+            tgt.channel,
+            modality=modality,
+        )
+        validate_build_paths(core_dir, manifests.root, tgt.out_dir)
+
+
+def _commit_staged_targets(
+    staged_items: list[StagedBuild],
+    swapped: list[tuple[Path, Path | None]],
+    dedupe_root: Path | None,
+) -> None:
+    if dedupe_root is not None:
+        cleanup_staged_distribution_zips(staged_items)
+    outputs = [item.report.out_dir for item in staged_items]
     with artifact_lock(*outputs):
         try:
-            for staging, report in staged:
-                backup = swap_staging_dir(staging, report.out_dir)
-                swapped.append((report.out_dir, backup))
+            for item in staged_items:
+                backup = swap_staging_dir(
+                    item.ctx.staging_dir, item.report.out_dir
+                )
+                swapped.append((item.report.out_dir, backup))
         except BaseException:
             rollback_swapped_targets(swapped)
+            swapped.clear()
             raise
-    return swapped
+    if dedupe_root is not None:
+        publish_distribution_zips(staged_items, dedupe_root)
+
+
+def _cleanup_failed_build(
+    swapped: list[tuple[Path, Path | None]],
+    staging_dirs: list[Path],
+    created: list[Path],
+) -> None:
+    if swapped:
+        with artifact_lock(*(out_dir for out_dir, _ in swapped)):
+            rollback_swapped_targets(swapped)
+    for staging_dir in staging_dirs:
+        make_tree_writable(staging_dir)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    remove_empty_dirs(created)
 
 
 def _build_targets(
     core_dir: Path,
     manifests: Manifests,
-    targets: list[tuple[tuple[str, str, str], Path]],
+    resolved_env: ResolvedEnv,
+    targets: list[BuildTarget],
     *,
     package_zip: bool = False,
+    dedupe_out_root: Path | None = None,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
     No output directory is touched unless every target staged successfully.
     """
-    for (pid, ch, env), out_dir in targets:
-        manifests.profile(pid)
-        manifests.env(env)
-        _resolve_channel_caps(manifests.policy(pid), pid, ch)
-        validate_build_paths(core_dir, manifests.root, out_dir)
+    _validate_targets(core_dir, manifests, targets)
     if not targets:
         return []
+    dedupe_root = dedupe_out_root if package_zip else None
     created: list[Path] = []
     staging_dirs: list[Path] = []
-    staged: list[tuple[Path, BuildReport]] = []
+    staged_items: list[StagedBuild] = []
+    swapped: list[tuple[Path, Path | None]] = []
     try:
-        for target, out_dir in targets:
+        for tgt in targets:
             # Stage as a sibling of out_dir so the final swap is a
             # same-directory (same-filesystem) rename.
-            staging_dir = _create_staging_dir(out_dir, created)
+            staging_dir = _create_staging_dir(tgt.out_dir, created)
             staging_dirs.append(staging_dir)
-            staged.append(
+            staged_items.append(
                 _stage_target(
                     core_dir,
                     manifests,
-                    target,
-                    out_dir,
+                    resolved_env,
+                    tgt,
                     staging_dir,
                     package_zip=package_zip,
+                    content_only_zip=dedupe_root is not None,
                 )
             )
-        swapped = _publish_staged_targets(staged)
+        _commit_staged_targets(staged_items, swapped, dedupe_root)
     except BaseException:
-        for staging_dir in staging_dirs:
-            make_tree_writable(staging_dir)
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        remove_empty_dirs(created)
+        _cleanup_failed_build(swapped, staging_dirs, created)
         raise
     for _out_dir, backup in swapped:
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
-    return [report for _, report in staged]
+    return [item.report for item in staged_items]
 
 
 def build_app(
@@ -343,16 +443,37 @@ def build_app(
     out_dir: str | Path,
     *,
     package_zip: bool = False,
+    project_root: str | Path | None = None,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
     out = validate_output_target(Path(out_dir), "output directory")
     validate_build_paths(core, mpath, out)
-    tgt = (profile_id, channel, environment)
+    start_dir = Path(project_root) if project_root is not None else mpath.parent
+    resolved_env = _load_build_env(environment, start_dir=start_dir)
+    manifests = (
+        load_manifests_for_env(
+            resolved_env.project_root, resolved_env, manifests_root=mpath
+        )
+        if resolved_env.distributions
+        else load_manifests(mpath)
+    )
+    dist = resolved_env.distributions.get(profile_id)
+    dep, dep_slug = find_matching_deployment(dist, channel)
+    tgt = BuildTarget(
+        profile_id=profile_id,
+        channel=channel,
+        environment=environment,
+        out_dir=out,
+        dep_slug=dep_slug,
+        distribution=dist,
+        deployment=dep,
+    )
     return _build_targets(
         core,
-        load_manifests(mpath),
-        [(tgt, out)],
+        manifests,
+        resolved_env,
+        [tgt],
         package_zip=package_zip,
     )[0]
 
@@ -364,30 +485,26 @@ def build_all(
     environment: str,
     *,
     package_zip: bool = False,
+    project_root: str | Path | None = None,
 ) -> list[BuildReport]:
-    """Build every ``(profile_id, channel)`` pair declared in manifests."""
+    """Build every distribution or ``(profile_id, channel)`` pair for env."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
     out_root_path = validate_output_target(Path(out_root), "output root")
     validate_build_paths(core, mpath, out_root_path, require_marker=False)
-    manifests = load_manifests(mpath)
-    manifests.env(environment)
-    targets: list[tuple[tuple[str, str, str], Path]] = []
-    for pid, pol in sorted(manifests.policies.items()):
-        p_out = validate_output_target(
-            out_root_path / pid, "profile output directory"
-        )
-        for ch in sorted(pol.channels):
-            c_out = validate_output_target(
-                p_out / ch.lower(), "output directory", require_marker=True
-            )
-            targets.append(((pid, ch, environment), c_out))
+    start_dir = Path(project_root) if project_root is not None else mpath.parent
+    resolved_env = _load_build_env(environment, start_dir=start_dir)
+    manifests, targets, dedupe_root = plan_build_targets(
+        mpath, out_root_path, environment, resolved_env
+    )
     reports = _build_targets(
         core,
         manifests,
+        resolved_env,
         targets,
         package_zip=package_zip,
+        dedupe_out_root=dedupe_root,
     )
     prune_stale_build_outputs(
-        out_root_path, {out_dir.resolve() for _, out_dir in targets}
+        out_root_path, {tgt.out_dir.resolve() for tgt in targets}
     )
     return reports

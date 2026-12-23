@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import os
 import shutil
 import zipfile
@@ -27,14 +28,14 @@ import pytest
 import yaml
 
 from cxas_scrapi.build import builder as builder_mod
-from cxas_scrapi.build import staging as staging_mod
+from cxas_scrapi.build import output_fs as output_fs_mod
 from cxas_scrapi.build.app_config import merge_app_config
 from cxas_scrapi.build.builder import (
     BuildError,
     build_all,
 )
 from cxas_scrapi.build.manifests import ManifestError
-from cxas_scrapi.build.staging import is_build_output
+from cxas_scrapi.build.output_fs import is_build_output
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     CONTRACT_SCHEMA_VERSION,
@@ -104,11 +105,18 @@ def _snap_tree(root: Path) -> dict[str, bytes]:
     }
 
 
-def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
+@pytest.fixture
+def voice_report(tmp_path: Path) -> Any:
     ws, out1 = _ws(tmp_path), tmp_path / "out1"
     r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     assert len(r1) == 3
-    p1v = out1 / "profile_1/voice_telephony"
+    assert r1[1].out_dir == out1 / "profile_1/voice_telephony"
+    return r1[1]
+
+
+def test_channel_settings(tmp_path: Path, voice_report: Any) -> None:
+    out1 = tmp_path / "out1"
+    p1v = voice_report.out_dir
     assert (p1v / "tools/active_tool").exists()
     aj = _rj(p1v / "app.json")
     assert aj["rootAgent"] == "custom_entry"
@@ -123,34 +131,46 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     assert aj["languageSettings"] == _LANG_EN_ES
     env_e = {
         "some_key": "val1",
+        "api": _API_TPL,
         "overridden_key": "prod_val",
         "nested": {"keep": 1, "replace": 2},
     }
     assert _rj(p1v / "environment.json") == env_e
+
+
+def test_rendered_voice_content(voice_report: Any) -> None:
+    p1v = voice_report.out_dir
     gr = _rj(p1v / "guardrails/profile_guardrail/profile_guardrail.json")
     assert (
         gr["llmPolicy"]["prompt"]
         == "Guardrail for Profile One (Checking Account)."
     )
     gi = _rt(p1v / _GI)
-    gi_exp = (
-        "# Profile: Profile One",
-        "[US-en] disclosure: Regulated disclosure.",
-        "URL: https://api.example.com/profile-1/prod/auth",
-        "Support: https://support.profile1.example.com",
-        "Routing: https://core.profile1.example.com",
-    )
-    assert all(s in gi for s in gi_exp)
+    assert "# Profile: Profile One" in gi
+    assert "[US-en] disclosure: Regulated disclosure." in gi
+    assert "URL: https://api.example.com/profile-1/prod/auth" in gi
+    assert "Support: https://support.profile1.example.com" in gi
+    assert "Routing: https://core.profile1.example.com" in gi
+
+
+def test_voice_deployment(voice_report: Any) -> None:
+    rv = voice_report
+    p1v = rv.out_dir
     dep = _ry(p1v / "deployments/voice-telephony.yaml")
     assert dep["profileId"] == "profile_1"
     assert dep["channelProfile"]["channelType"] == "GOOGLE_TELEPHONY_PLATFORM"
     assert dep["entryAgent"] == "custom_entry"
-    rv = next(r for r in r1 if r.channel == "VOICE_TELEPHONY")
+    assert rv.channel == "VOICE_TELEPHONY"
     assert rv.zip_path is not None
     assert rv.zip_path.is_file()
     names = _zip_names(rv.zip_path)
     assert "agent/app.json" in names
     assert "agent/deployments/voice-telephony.yaml" not in names
+
+
+def test_voice_manifest_and_brand_variables(voice_report: Any) -> None:
+    rv = voice_report
+    p1v = rv.out_dir
     assert rv.manifest_path == p1v / BUILD_MANIFEST_FILENAME
     assert rv.manifest_path.is_file()
     bm = BuildManifest.load_json(rv.manifest_path)
@@ -162,12 +182,17 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     )
     assert rv.brand_variables["profile_display_name"] == "Profile One"
     assert rv.brand_variables["profile_channel"] == "VOICE_TELEPHONY"
+
+
+def test_build_all_determinism_across_mtimes(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    out1, out2 = tmp_path / "out1", tmp_path / "out2"
+    r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     os.utime(ws.core / "app.json", (1_750_000_000, 1_750_000_000))
-    out2 = tmp_path / "out2"
     r2 = build_all(ws.core, ws.manifests, out2, "prod", package_zip=True)
     assert _snap_tree(out1) == _snap_tree(out2)
-    z1 = [r.zip_path.read_bytes() for r in r1 if r.zip_path]
-    z2 = [r.zip_path.read_bytes() for r in r2 if r.zip_path]
+    z1 = [r.zip_path.read_bytes() for r in r1 if r.zip_path is not None]
+    z2 = [r.zip_path.read_bytes() for r in r2 if r.zip_path is not None]
     assert z1 == z2
 
 
@@ -409,9 +434,7 @@ def test_symlinks_and_output_dir_safety_guards(
     ]
 
 
-def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
-    tmp_path: Path,
-) -> None:
+def test_app_yml_voice_package(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     (ws.core / "app.json").unlink()
     yml = 'displayName: "@@profile.display_name@@"\nrootAgent: default_agent\n'
@@ -423,7 +446,9 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     assert staged["rootAgent"] == "custom_entry"
     assert staged["languageSettings"]["supportedLanguageCodes"] == ["en", "es"]
 
-    (ws.core / "app.yml").unlink()
+
+def test_text_only_yaml12_country_no(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     ws.w("app.json", '{"displayName":"Sample App","rootAgent":"default_agent"}')
     no_files = {
         "profiles/profile_no/identity.yaml": "profile_id: profile_no\ndisplay_name: Nordic\nprofile_variables:\n  lexicon:\n    account: Konto\n  urls:\n    support: https://support.nordic.example.com\nsettings:\n  languages: [en, no]\n",
@@ -441,6 +466,9 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     assert dep_no["supportedLanguages"] == ["en", "no"]
     assert "[NO-no] disclosure: Norsk informasjon." in _rt(out_no / _GI)
 
+
+def test_unicode_app_and_binary_asset(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     ws.w(_PY, "def active_tool() -> str:\n    return 'ok'\n")
     tricky = 'Acme "Prime" \\ Bank äöüß€\nLine 2'
     id_uni = {
@@ -471,7 +499,11 @@ def test_env_json_overrides_without_base_and_unicode_dep(
     ws = _ws(tmp_path)
     (ws.core / "environment.json").unlink()
     out1 = ws.build("out1").out_dir
-    exp1 = {"overridden_key": "prod_val", "nested": {"replace": 2}}
+    exp1 = {
+        "api": _API_TPL,
+        "overridden_key": "prod_val",
+        "nested": {"replace": 2},
+    }
     assert _rj(out1 / "environment.json") == exp1
     ws.edit_m(_ID1, lambda d: d.__setitem__("display_name", "Nordic ÅÄÖ Bank"))
     ws.w("environment.json", '{"agents":{"default_agent":{"temp":0.5}}}')
@@ -479,7 +511,7 @@ def test_env_json_overrides_without_base_and_unicode_dep(
         "tools": {"active_tool": {"endpoint": "https://active.local"}},
         "agents": {"default_agent": {"kept": True}},
     }
-    ws.env_prod(overrides=ovr, app={"displayName": "From Env App"})
+    ws.env_prod(env_vars=ovr, app={"displayName": "From Env App"})
     (ws.core / "app.json").unlink()
     ws.w("app.yaml", "# empty app config\n")
     out2 = ws.build("out2", ch="VOICE_TELEPHONY").out_dir
@@ -600,13 +632,13 @@ def test_env_app_block_merge_order_tokens_profile_precedence_and_errors(
     assert d0 == {"my_snake_key": 1}
 
     ws.env_prod(app='  displayName: "@@profile.does_not_exist@@"\n')
-    _fail(ws, r"prod\.yaml:.*Unresolved", "out_bad_tok")
+    _fail(ws, r"config\.yaml:.*Unresolved", "out_bad_tok")
     ws.edit_m(_POL1, lambda d: d["api_routing"].__setitem__("bad_key", "etag"))
     ws.env_prod(app='  "@@routing.bad_key@@": "abc"\n')
-    _fail(ws, r"prod\.yaml:.*Forbidden key 'app\.etag'", "out_forbid")
+    _fail(ws, r"config\.yaml:.*Forbidden key 'app\.etag'", "out_forbid")
     (ws.core / "app.json").unlink()
     ws.env_prod(app={"displayName": "Orphan App"})
-    _fail(ws, r"prod\.yaml.*no app config", "out_missing_app")
+    _fail(ws, r"config\.yaml.*no app config", "out_missing_app")
 
 
 @pytest.mark.parametrize("filename", ["app.json", "app.yaml", "app.yml"])
@@ -616,7 +648,7 @@ def test_env_app_block_parity_across_json_yaml_yml_and_anchors(
     ws = _ws(tmp_path)
     (ws.core / "app.json").unlink()
     ws.w(filename, {"displayName": "Core App", "rootAgent": "default_agent"})
-    raw_env = f"environment: prod\ntemplates:\n  api: {_API_TPL}\noverrides:\n  anchor_src: &audio_base\n    inactivityTimeout: 120s\napp:\n  timeZoneSettings:\n    timeZone: Europe/Oslo\n  audioProcessingConfig:\n    <<: *audio_base\n    inactivityTimeout: 300s\n  variableDeclarations:\n    - name: country\n      schema:\n        type: STRING\n        default: NO\n"
+    raw_env = f'env_vars:\n  api: {_API_TPL}\n  anchor_src: &audio_base\n    inactivityTimeout: 120s\noverrides:\n  app.json:\n    timeZoneSettings:\n      timeZone: Europe/Oslo\n    audioProcessingConfig:\n      <<: *audio_base\n      inactivityTimeout: 300s\n    variableDeclarations:\n      - name: country\n        schema:\n          type: STRING\n          default: "NO"\n'
     ws.env_prod(raw=raw_env)
     out = ws.build(
         f"out_{filename.replace('.', '_')}", profile="profile_2"
@@ -637,20 +669,20 @@ _BLAME_CASES = [
     (
         _APP_OK,
         "  rootAgent: null\n",
-        ("envs/prod.yaml", "cannot be null"),
+        ("envs/prod/config.yaml", "cannot be null"),
         ("core/app.yaml",),
     ),
     (
         "displayName: App\n",
         None,
         ("core/app.yaml", "missing 'rootAgent'"),
-        ("envs/prod.yaml",),
+        ("envs/prod/config.yaml",),
     ),
     (
         'displayName: App\nrootAgent: ""\n',
         None,
         ("core/app.yaml", "empty or null"),
-        ("envs/prod.yaml",),
+        ("envs/prod/config.yaml",),
     ),
 ]
 
@@ -686,11 +718,15 @@ def test_docs_build_guide_env_app_example_passes_cxas_lint(
         "tools/end_session/end_session.json": '{"displayName":"end_session","systemTool":{"name":"end_session","description":"Ends session."}}',
         gr: '{"displayName":"profile_safety_guardrail","enabled":true,"contentFilter":{"bannedContents":["forbidden_phrase"],"matchType":"SIMPLE_STRING_MATCH"},"action":{"respondImmediately":{"responses":[{"text":"Cannot help."}]}}}',
     }
+    (tmp_path / ".git").mkdir()
     man_f = {
         _ID1: "profile_id: profile_1\ndisplay_name: Profile One\nsettings:\n  languages: [en]\n  tts_voices:\n    en:\n      voice: en-US-Standard-A\n      speaking_rate: 1.0\n",
         _POL1: "profile_id: profile_1\nsupported_countries: [US]\nchannels:\n  WEB:\n    supported_modalities: [TEXT]\n",
-        "envs/prod.yaml": "environment: prod\ntemplates:\n  gcp_project: example-prod-{profile_slug}-{env}\n  api: https://api.example.com/{env}/{service}\noverrides:\n  endpoint_region: us-central1\napp:\n  timeZoneSettings:\n    timeZone: America/New_York\n  guardrails: [profile_safety_guardrail]\n  audioProcessingConfig:\n    inactivityTimeout: 300s\n",
     }
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        "env_vars:\n  gcp_project: example-prod-{profile_slug}-{env}\n  api: https://api.example.com/{env}/{service}\n  endpoint_region: us-central1\noverrides:\n  app.json:\n    timeZoneSettings:\n      timeZone: America/New_York\n    guardrails: [profile_safety_guardrail]\n    audioProcessingConfig:\n      inactivityTimeout: 300s\n",
+    )
     _put(ws, core_f)
     _put(ws, man_f, manifest=True)
     out = ws.build(tmp_path / "out_docs", ch="WEB").out_dir
@@ -809,7 +845,7 @@ def test_build_all_atomic_on_second_target_failure_and_invalid_selection_leaves_
     bad = (
         ("profile_1", "NONEXISTENT_CHANNEL", "prod", BuildError),
         ("no_such_profile", "DIGITAL_APP", "prod", ManifestError),
-        ("profile_1", "DIGITAL_APP", "no_such_env", ManifestError),
+        ("profile_1", "DIGITAL_APP", "no_such_env", BuildError),
     )
     for idx, (pid, ch, env_name, exc_type) in enumerate(bad):
         nested = tmp_path / f"empty_parent_{idx}"
@@ -889,9 +925,9 @@ def test_build_app_and_build_all_stage_as_sibling_of_each_out_dir(
     ws, seen = _ws(tmp_path), []
     real_prep = builder_mod._prepare_staging_context
 
-    def _spy(*a: Any) -> Any:
+    def _spy(*a: Any, **kw: Any) -> Any:
         seen.append(a[1])
-        return real_prep(*a)
+        return real_prep(*a, **kw)
 
     monkeypatch.setattr(builder_mod, "_prepare_staging_context", _spy)
     out_dir = tmp_path / "fresh/nested/app"
@@ -1123,17 +1159,21 @@ def test_invalid_json_duplicate_keys_and_non_object_env_fail_fast(
     _fail(ws, match, "out_bad_json")
 
 
-def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ws, out_root, m = (
-        _ws(tmp_path),
-        tmp_path / "dist_stale",
-        ".cxas-build-output",
-    )
+@pytest.fixture
+def stale_ws(tmp_path: Path) -> _WS:
+    ws = _ws(tmp_path)
+    out_root = tmp_path / "dist_stale"
     build_all(ws.core, ws.manifests, out_root, "prod")
+    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
+    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    return ws
+
+
+def test_build_all_preserves_unrelated_files(
+    tmp_path: Path, stale_ws: _WS
+) -> None:
+    out_root = tmp_path / "dist_stale"
+    m = output_fs_mod.BUILD_MARKER_FILE
     user_root = _write(out_root / "user_notes/keep.txt", "keep")
     user_prof = _write(out_root / "profile_1/hand_notes/keep.txt", "keep")
     custom_var = _write(out_root / f"profile_1/custom_variant/{m}", "cxas\n")
@@ -1142,8 +1182,17 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     _write(outside / m, "cxas\n")
     _write(outside / "keep.txt", "keep")
     (sym_ch := out_root / "profile_1/sym_channel").symlink_to(outside)
-    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
-    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    build_all(stale_ws.core, stale_ws.manifests, out_root, "prod")
+    assert all(p.is_file() for p in (custom_var, bk))
+    assert sym_ch.is_symlink()
+    assert all(
+        _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
+    )
+
+
+def test_failed_then_successful_rebuild(tmp_path: Path, stale_ws: _WS) -> None:
+    ws = stale_ws
+    out_root = tmp_path / "dist_stale"
     orig_gi = _rt(ws.core / _GI)
     ws.w(_GI, "@@profile.missing@@\n")
     with pytest.raises(BuildError, match="Unresolved"):
@@ -1158,21 +1207,28 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     assert not (out_root / "profile_1/voice_telephony").exists()
     assert not (out_root / "profile_2").exists()
     assert (out_root / "profile_1/digital_app").is_dir()
-    assert all(p.is_file() for p in (custom_var, bk))
-    assert sym_ch.is_symlink()
-    assert all(
-        _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
+
+
+def test_locked_channel_warning(
+    tmp_path: Path,
+    stale_ws: _WS,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws = stale_ws
+    out_root = tmp_path / "dist_stale"
+    _write(
+        out_root / "profile_1/web" / output_fs_mod.BUILD_MARKER_FILE, "cxas\n"
     )
-    _write(out_root / f"profile_1/web/{m}", "cxas\n")
-    real_rm = staging_mod.shutil.rmtree
+    real_rm = output_fs_mod.shutil.rmtree
 
     def _fail_web(p: Path, *a: Any, **k: Any) -> None:
         if os.fspath(p).endswith("/web"):
             raise PermissionError("locked")
         real_rm(p, *a, **k)
 
-    monkeypatch.setattr(staging_mod.shutil, "rmtree", _fail_web)
-    with caplog.at_level("WARNING", logger=staging_mod.__name__):
+    monkeypatch.setattr(output_fs_mod.shutil, "rmtree", _fail_web)
+    with caplog.at_level("WARNING", logger=output_fs_mod.__name__):
         assert len(build_all(ws.core, ws.manifests, out_root, "prod")) == 1
     assert "Failed to remove stale build output" in caplog.text
 
@@ -1304,7 +1360,7 @@ def test_build_all_logs_warning_when_pruning_unreadable_output_subdir(
         return real_iterdir(self)
 
     monkeypatch.setattr(Path, "iterdir", _fail_locked)
-    with caplog.at_level("WARNING", logger=staging_mod.__name__):
+    with caplog.at_level("WARNING", logger=output_fs_mod.__name__):
         reports = build_all(ws.core, ws.manifests, out_root, "prod")
     assert len(reports) == 3
     assert "locked_user_dir" in caplog.text
@@ -1506,3 +1562,313 @@ def test_yaml_escaped_placeholder_delimiters(
         _fail(ws, "Unresolved.*profle")
     else:
         assert _ry(ws.build().out_dir / rel)["title"] == "Profile One"
+
+
+def _setup_deduped_distribution_ws(tmp_path: Path) -> _WS:
+    ws = _ws(tmp_path)
+    # Remove @@build.channel@@ from global_instruction.txt so both channels
+    # produce identical staged trees when entry_agent and model_settings match.
+    ws.w(
+        _GI,
+        "Instruction for @@profile.display_name@@ (@@build.environment@@).\n",
+    )
+    ws.edit_m(
+        _POL1,
+        lambda d: d["channels"]["VOICE_TELEPHONY"].pop("entry_agent", None),
+    )
+    _write(
+        tmp_path / "envs/prod/environment.json",
+        {"from_sibling": "yes", "nested": {"keep": 99}},
+    )
+    ws.env_prod(
+        namespace="acme-prod",
+        env_vars={"from_env_vars": "ok"},
+        models={
+            "default": {
+                "agent": {"model": "gemini-2.5-flash", "temperature": 0.2},
+                "guardrail": {"model": "gemini-2.5-flash-lite"},
+            }
+        },
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "env_vars": {"brand_tier": "enterprise"},
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                    "manifests/locales/content_blocks.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-dig",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    },
+                    "voice_telephony": {
+                        "deployment_id": "dep-voice",
+                        "channel": "VOICE_TELEPHONY",
+                        "modality": "AUDIO",
+                    },
+                },
+            }
+        },
+    )
+    return ws
+
+
+def _assert_deduped_member(rep: Any, shared_zip: Path) -> str | None:
+    assert rep.zip_path == shared_zip
+    assert not list(rep.out_dir.glob("*.artifact.json"))
+    assert "defaultChannelProfile" not in _rj(rep.out_dir / "app.json")
+    env_data = _rj(rep.out_dir / "environment.json")
+    assert env_data["from_sibling"] == "yes"
+    assert env_data["from_env_vars"] == "ok"
+    assert env_data["brand_tier"] == "enterprise"
+    assert _rj(rep.out_dir / "agents/default_agent/default_agent.json")[
+        "modelSettings"
+    ] == {"model": "gemini-2.5-flash", "temperature": 0.2}
+    assert _rj(
+        rep.out_dir / "guardrails/profile_guardrail/profile_guardrail.json"
+    )["llmPolicy"]["modelSettings"] == {"model": "gemini-2.5-flash-lite"}
+    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
+    assert bm.deduped is True
+    assert bm.artifact_path == "profile_1.zip"
+    assert bm.deployments == ("digital-app", "voice-telephony")
+    assert bm.member.app_id == "acme-prod-profile-1"
+    return bm.member.deployment_id
+
+
+@pytest.fixture
+def deduped_reports(tmp_path: Path) -> list[Any]:
+    ws = _setup_deduped_distribution_ws(tmp_path)
+    out_dist = tmp_path / "dist_out"
+    out_dist.mkdir()
+    _write(out_dist / "user_backup.zip", b"keep-me")
+    _write(out_dist / "notes.artifact.json", '{"keep": true}\n')
+    return build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+
+
+def test_distribution_files(tmp_path: Path, deduped_reports: list[Any]) -> None:
+    out_dist = tmp_path / "dist_out"
+    reps = deduped_reports
+    assert len(reps) == 2
+    assert reps[0].deduped
+    assert reps[1].deduped
+    assert (out_dist / "user_backup.zip").read_bytes() == b"keep-me"
+    assert (out_dist / "notes.artifact.json").is_file()
+    shared_zip = out_dist / "profile_1.zip"
+    assert shared_zip.is_file()
+    assert (out_dist / "profile_1.artifact.json").is_file()
+    assert not (out_dist / "profile_1-digital-app.zip").exists()
+    assert not (out_dist / "profile_1-voice-telephony.zip").exists()
+
+
+def test_distribution_manifests(
+    tmp_path: Path, deduped_reports: list[Any]
+) -> None:
+    shared_zip = tmp_path / "dist_out/profile_1.zip"
+    reps = deduped_reports
+    with zipfile.ZipFile(shared_zip) as zf:
+        zip_bm = BuildManifest.from_dict(
+            json.loads(zf.read(f"agent/{BUILD_MANIFEST_FILENAME}"))
+        )
+    assert zip_bm.member.channel is None
+    assert zip_bm.member.app_id == "acme-prod-profile-1"
+    assert zip_bm.member.deployment_id is None
+    assert zip_bm.deduped is True
+    assert zip_bm.bundle_sha256 is None
+    assert zip_bm.deployments == ("digital-app", "voice-telephony")
+    dep_ids = {_assert_deduped_member(rep, shared_zip) for rep in reps}
+    assert dep_ids == {"dep-dig", "dep-voice"}
+
+
+@pytest.fixture
+def split_reports(tmp_path: Path) -> list[Any]:
+    ws = _setup_deduped_distribution_ws(tmp_path)
+    out_dist = tmp_path / "dist_out"
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    shared_zip = out_dist / "profile_1.zip"
+    assert shared_zip.is_file()
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-dig",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                        "model_settings": {"model": "gemini-2.5-flash"},
+                    },
+                    "voice_telephony": {
+                        "deployment_id": "dep-voice",
+                        "channel": "VOICE_TELEPHONY",
+                        "modality": "AUDIO",
+                        "model_settings": {"model": "gemini-live-2.5-flash"},
+                    },
+                },
+            }
+        },
+    )
+    return build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+
+
+def test_rebuilt_distributions_split(split_reports: list[Any]) -> None:
+    reps_split = split_reports
+    assert len(reps_split) == 2
+    assert not reps_split[0].deduped
+    assert not reps_split[1].deduped
+    assert reps_split[0].zip_sha256 != reps_split[1].zip_sha256
+
+
+@pytest.mark.usefixtures("split_reports")
+def test_split_rebuild_replaces_shared_artifacts(tmp_path: Path) -> None:
+    out_dist = tmp_path / "dist_out"
+    shared_zip = out_dist / "profile_1.zip"
+    shared_art = out_dist / "profile_1.artifact.json"
+    assert not shared_zip.exists()
+    assert not shared_art.exists()
+    assert (out_dist / "profile_1-digital-app.zip").is_file()
+    assert (out_dist / "profile_1-digital-app.artifact.json").is_file()
+    assert (out_dist / "profile_1-voice-telephony.zip").is_file()
+    assert (out_dist / "profile_1-voice-telephony.artifact.json").is_file()
+
+
+def test_distributions_disallowed_modality_fails_closed(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-dig",
+                        "channel": "DIGITAL_APP",
+                        "modality": "AUDIO",
+                    },
+                },
+            }
+        },
+    )
+    with pytest.raises(BuildError, match="modality 'AUDIO'"):
+        build_all(ws.core, ws.manifests, tmp_path / "dist_bad_mod", "prod")
+
+
+def test_models_default_skips_non_llm_guardrails_and_non_manifest_agent_files(
+    tmp_path: Path,
+) -> None:
+    """models.default must not inject modelSettings into non-llmPolicy
+    guardrails or non-manifest JSON/YAML files under agents/."""
+    ws = _WS(tmp_path, tmp_path / "core", tmp_path / "manifests")
+    gr = "guardrails/profile_safety_guardrail/profile_safety_guardrail.json"
+    helper = "agents/root_agent/helper_schema.json"
+    top_schema = "agents/schema.json"
+    aux_yaml = "agents/root_agent/settings.yaml"
+    _put(
+        ws,
+        {
+            "app.json": '{"name":"projects/example-prod/locations/us/apps/p1","displayName":"P1","rootAgent":"root_agent","globalInstruction":"global_instruction.txt"}',
+            _GI: "Follow @@profile.display_name@@ policies.\n",
+            "agents/root_agent/root_agent.json": '{"displayName":"root_agent","instruction":"agents/root_agent/instruction.txt","tools":["end_session"]}',
+            "agents/root_agent/instruction.txt": "<role>You are a helpful assistant.</role>\n<persona>Clear and concise.</persona>\n<constraints>Stay on topic. Call {@TOOL: end_session} when done.</constraints>\n",
+            helper: '{"type":"object","properties":{"id":{"type":"string"}}}',
+            top_schema: '{"openapi":"3.0.3","info":{"title":"Internal"},"paths":{}}',
+            aux_yaml: "title: Auxiliary\n",
+            "tools/end_session/end_session.json": '{"displayName":"end_session","systemTool":{"name":"end_session","description":"Ends session."}}',
+            gr: '{"displayName":"profile_safety_guardrail","enabled":true,"contentFilter":{"bannedContents":["forbidden_phrase"],"matchType":"SIMPLE_STRING_MATCH"},"action":{"respondImmediately":{"responses":[{"text":"Cannot help."}]}}}',
+        },
+    )
+    (tmp_path / ".git").mkdir()
+    _put(
+        ws,
+        {
+            _ID1: "profile_id: profile_1\ndisplay_name: Profile One\nsettings:\n  languages: [en]\n",
+            _POL1: "profile_id: profile_1\nsupported_countries: [US]\nchannels:\n  WEB:\n    supported_modalities: [TEXT]\n",
+        },
+        manifest=True,
+    )
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        "models:\n"
+        "  default:\n"
+        "    agent: { model: gemini-2.5-flash, temperature: 0.2 }\n"
+        "    guardrail: { model: gemini-2.5-flash-lite }\n"
+        "overrides:\n"
+        "  app.json:\n"
+        "    guardrails: [profile_safety_guardrail]\n",
+    )
+    out = ws.build(tmp_path / "out_models", ch="WEB").out_dir
+    assert _rj(out / "agents/root_agent/root_agent.json")["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "temperature": 0.2,
+    }
+    assert "modelSettings" not in _rj(out / gr)
+    assert "modelSettings" not in _rj(out / helper)
+    assert "modelSettings" not in _rj(out / top_schema)
+    assert "modelSettings" not in _ry(out / aux_yaml)
+    cfg, disc, rep = LintConfig(), Discovery(out, out / "evals"), LintReport()
+    run_rules(build_registry(), cfg, build_context(out, cfg, disc), disc, rep)
+    assert [r for r in rep.results if r.severity == Severity.ERROR] == []
+
+
+def test_build_all_preserves_unrelated_prefix_matching_user_zips(
+    tmp_path: Path,
+) -> None:
+    """build_all must not delete unrelated user .zip files whose name starts
+    with '<brand>-'."""
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-dig",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    },
+                },
+            }
+        },
+    )
+    out_dist = tmp_path / "dist_user_zip"
+    out_dist.mkdir()
+    unrelated = _write(out_dist / "profile_1-backup.zip", b"precious-backup")
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    assert unrelated.is_file()
+    assert unrelated.read_bytes() == b"precious-backup"
+
+
+def test_sibling_environment_json_allows_literal_braces_in_strings(
+    tmp_path: Path,
+) -> None:
+    """Sibling envs/<name>/environment.json string values with literal '{...}'
+    braces must not fail env_vars template parsing."""
+    ws = _ws(tmp_path)
+    _write(
+        tmp_path / "envs/prod/environment.json",
+        {"user_url_pattern": "https://api.example.com/users/{user_id}"},
+    )
+    out = ws.build(tmp_path / "out_sibling_braces").out_dir
+    env_data = _rj(out / "environment.json")
+    assert (
+        env_data["user_url_pattern"]
+        == "https://api.example.com/users/{user_id}"
+    )

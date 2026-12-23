@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+import binascii
 import json
 import logging
 import math
@@ -19,7 +21,7 @@ import mimetypes
 import os
 import queue
 import re
-import struct
+import ssl
 import sys
 import threading
 import time
@@ -31,6 +33,7 @@ from enum import Enum
 from typing import Any
 
 import certifi
+import numpy as np
 import requests
 import websocket
 from google.auth.transport.requests import Request
@@ -107,13 +110,18 @@ SAMPLE_WIDTH = AUDIO_SAMPLE_WIDTH
 VAD_RMS_THRESHOLD = 200.0
 
 
-# Clean WebSocket close codes (RFC 6455)
-_WS_CLEAN_CLOSE_CODES = frozenset(
+# Clean WebSocket close codes for interactive sessions (RFC 6455: 1000, 1001)
+_CLEAN_WS_CLOSE_CODES = frozenset(
     {
         websocket.STATUS_NORMAL,
         websocket.STATUS_GOING_AWAY,
-        websocket.STATUS_STATUS_NOT_AVAILABLE,
     }
+)
+
+# Clean WebSocket close codes for batch multi-stream runs, where
+# client-initiated close() may yield 1005 (STATUS_STATUS_NOT_AVAILABLE).
+_WS_CLEAN_CLOSE_CODES = _CLEAN_WS_CLOSE_CODES | frozenset(
+    {websocket.STATUS_STATUS_NOT_AVAILABLE}
 )
 
 # Extract error kind from WS close reason payload
@@ -126,6 +134,8 @@ _BIDI_TRACE_RE = re.compile(
 
 # Maximum timeout per WebSocket turn run
 _BIDI_RUN_TIMEOUT_S = 120
+
+_PURE_AUDIO_OUTPUT_KEYS = frozenset({"audio", "turnIndex", "turn_index"})
 
 
 @dataclass
@@ -233,20 +243,24 @@ class AgentTurnManager:
         count = len(audio_bytes) // 2
         if count == 0:
             return 0.0
-        shorts = struct.unpack(f"<{count}h", audio_bytes[: count * 2])
-        sum_squares = sum(s * s for s in shorts)
-        return math.sqrt(sum_squares / count)
+        samples = np.frombuffer(audio_bytes[: count * 2], dtype="<i2").astype(
+            np.float64
+        )
+        return math.sqrt(float(np.dot(samples, samples)) / count)
 
-    def add_audio(self, audio_bytes: bytes) -> None:
+    def add_audio(self, audio_bytes: bytes, rms: float | None = None) -> None:
         with self.lock:
             self.raw_audio_bytes_received += len(audio_bytes)
             if self.interactive:
                 if self.turn_completed_flag:
                     return
-                rms = self._calculate_rms(audio_bytes)
-                if rms < VAD_RMS_THRESHOLD:
-                    return
-            if self.first_audio_received_time is None:
+                if self.first_audio_received_time is None:
+                    if rms is None:
+                        rms = self._calculate_rms(audio_bytes)
+                    if rms < VAD_RMS_THRESHOLD:
+                        return
+                    self.first_audio_received_time = time.time()
+            elif self.first_audio_received_time is None:
                 self.first_audio_received_time = time.time()
             self.len_audio_bytes_received += len(audio_bytes)
 
@@ -322,6 +336,18 @@ class AgentTurnManager:
             self.barge_in_triggered = True
             if self.barge_in_triggered_time is None:
                 self.barge_in_triggered_time = time.time()
+
+    def is_barge_in_triggered(self) -> bool:
+        with self.lock:
+            return self.barge_in_triggered
+
+    def is_barge_in_window_missed(self) -> bool:
+        with self.lock:
+            return self.barge_in_window_missed
+
+    def has_received_audio(self) -> bool:
+        with self.lock:
+            return self.first_audio_received_time is not None
 
     def get_barge_in_metadata(
         self, agent_text: str = "", barge_in_ignored: bool = False
@@ -505,6 +531,7 @@ class BidiSessionHandler:
         self.outputs = []
         self.audio_lock = threading.Lock()
         self.current_turn_outputs = []
+        self._current_turn_text_outputs = []
         self.current_agent_turn_idx = 0
         self.turn_audio_buffers = {}
         self.max_server_turn_idx = 0
@@ -520,6 +547,9 @@ class BidiSessionHandler:
         # Set once a self-terminating transfer payload is seen: the session is
         # over, so the socket close that follows is the expected teardown.
         self._self_terminated_transfer = False
+        # Set once the server ends the session (end_session frame or output):
+        # subsequent socket closes/errors are expected teardown, not failures.
+        self._server_ended_session = False
 
         self._defer_turn_flush = False
         self._barge_in_pair_active = False
@@ -605,20 +635,68 @@ class BidiSessionHandler:
     def _is_session_aborted(self) -> bool:
         return self._ws_closed or self._connection_error is not None
 
+    def _barge_in_wait_aborted(self) -> bool:
+        return (
+            self._connection_error is not None
+            or self._server_ended_session
+            or self._self_terminated_transfer
+            or not (
+                self.ws_app and self.ws_app.sock and self.ws_app.sock.connected
+            )
+        )
+
+    _static_silence_100ms_json: str | None = None
+    _ws_ssl_contexts: typing.ClassVar[
+        dict[tuple[str, str | None], ssl.SSLContext]
+    ] = {}
+    _ws_ssl_context_lock: typing.ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def _get_ws_ssl_context(cls) -> ssl.SSLContext:
+        ca_certs = certifi.where()
+        key = (ca_certs, os.environ.get("SSLKEYLOGFILE"))
+        ctx = cls._ws_ssl_contexts.get(key)
+        if ctx is None:
+            with cls._ws_ssl_context_lock:
+                ctx = cls._ws_ssl_contexts.get(key)
+                if ctx is None:
+                    ctx = ssl.create_default_context(cafile=ca_certs)
+                    cls._ws_ssl_contexts[key] = ctx
+        return ctx
+
+    @classmethod
+    def _get_static_silence_100ms_json(cls) -> str:
+        if cls._static_silence_100ms_json is None:
+            chunk_bytes_len = int(SAMPLE_RATE * SAMPLE_WIDTH * 0.1)
+            query_message = types.BidiSessionClientMessage(
+                realtime_input=types.SessionInput(
+                    audio=b"\x00" * chunk_bytes_len
+                )
+            )
+            cls._static_silence_100ms_json = json_format.MessageToJson(
+                query_message._pb,
+                preserving_proto_field_name=False,
+                indent=None,
+            )
+        return cls._static_silence_100ms_json
+
     def _send_silence(self, num_chunks: int) -> None:
         chunk_duration_ms = 100
         for _ in range(num_chunks):
             if self._is_session_aborted():
                 break
-            noise_chunk = self._get_next_noise_chunk(chunk_duration_ms)
-            query_message = types.BidiSessionClientMessage(
-                realtime_input=types.SessionInput(audio=noise_chunk)
-            )
-            query_json = json_format.MessageToJson(
-                query_message._pb,
-                preserving_proto_field_name=False,
-                indent=None,
-            )
+            if self.bg_noise_segment is None:
+                query_json = self._get_static_silence_100ms_json()
+            else:
+                noise_chunk = self._get_next_noise_chunk(chunk_duration_ms)
+                query_message = types.BidiSessionClientMessage(
+                    realtime_input=types.SessionInput(audio=noise_chunk)
+                )
+                query_json = json_format.MessageToJson(
+                    query_message._pb,
+                    preserving_proto_field_name=False,
+                    indent=None,
+                )
             with self._ws_send_lock:
                 if (
                     self.ws_app
@@ -660,7 +738,9 @@ class BidiSessionHandler:
                     "Sending variables before audio chunks: %s", variables
                 )
                 var_message = types.BidiSessionClientMessage(
-                    realtime_input=types.SessionInput(variables=variables)
+                    realtime_input=types.SessionInput(
+                        variables=variables, will_continue=True
+                    )
                 )
                 var_json = json_format.MessageToJson(
                     var_message._pb,
@@ -674,7 +754,6 @@ class BidiSessionHandler:
                         and self.ws_app.sock.connected
                     ):
                         self.ws_app.send(var_json)
-                time.sleep(0.5)
 
             if leading_silence:
                 logging.debug(
@@ -759,7 +838,9 @@ class BidiSessionHandler:
                         and self.ws_app.sock.connected
                     ):
                         self.ws_app.send(query_json)
-                if "variables" in input_item:
+                if "variables" in input_item and not input_item.get(
+                    "will_continue"
+                ):
                     time.sleep(0.5)
             except Exception as e:
                 logging.debug(
@@ -831,15 +912,15 @@ class BidiSessionHandler:
             )
 
             while not self.agent_turn_manager.is_agent_done_talking():
-                if self._connection_error is not None or not (
-                    self.ws_app
-                    and self.ws_app.sock
-                    and self.ws_app.sock.connected
-                ):
+                if self._barge_in_wait_aborted():
                     break
                 self._send_silence(1)
 
-            if self._connection_error is not None:
+            if (
+                self._connection_error is not None
+                and not self._self_terminated_transfer
+                and not self._server_ended_session
+            ):
                 if self.response_queue is not None:
                     self.response_queue.put(
                         {
@@ -849,88 +930,83 @@ class BidiSessionHandler:
                     )
                 return
 
-            self.agent_turn_manager.record_barge_in_triggered()
-            self._stream_input_payload(
-                turn_n1_input,
-                idx + 1,
-                leading_silence=False,
-                trailing_silence=True,
-            )
-
-            wait_start = time.time()
-            while (
-                (time.time() - wait_start < 2.0)
-                and not self.agent_turn_manager.interrupted_flag
-                and not self.next_turn_outputs
+            if not (
+                self._self_terminated_transfer or self._server_ended_session
             ):
-                if self._connection_error is not None or not (
-                    self.ws_app
+                if (
+                    not self.agent_turn_manager.is_barge_in_window_missed()
+                    and not self._is_session_aborted()
+                    and self.ws_app
                     and self.ws_app.sock
                     and self.ws_app.sock.connected
                 ):
-                    break
-                self._send_silence(1)
+                    self.agent_turn_manager.record_barge_in_triggered()
+                self._stream_input_payload(
+                    turn_n1_input,
+                    idx + 1,
+                    leading_silence=False,
+                    trailing_silence=True,
+                )
 
-            if (
-                self.agent_turn_manager.interrupted_flag
-                and not self.agent_turn_manager.turn_completed_flag
-            ):
-                turn_n_wait_start = time.time()
+                wait_start = time.time()
                 while (
-                    time.time() - turn_n_wait_start < 2.0
-                ) and not self.agent_turn_manager.turn_completed_flag:
-                    if self._connection_error is not None or not (
-                        self.ws_app
-                        and self.ws_app.sock
-                        and self.ws_app.sock.connected
-                    ):
-                        break
-                    self._send_silence(1)
-
-            if (
-                not self.agent_turn_manager.interrupted_flag
-                and not self.agent_turn_manager.barge_in_window_missed
-            ):
-                while not self.agent_turn_manager.is_full_playback_done():
-                    if self._connection_error is not None or not (
-                        self.ws_app
-                        and self.ws_app.sock
-                        and self.ws_app.sock.connected
-                    ):
-                        break
-                    self._send_silence(1)
-
-            if (
-                not self.agent_turn_manager.interrupted_flag
-                and not self.agent_turn_manager.barge_in_window_missed
-                and not self.next_turn_outputs
-            ):
-                grace_start = time.time()
-                while (
-                    (time.time() - grace_start < 1.5)
-                    and not self.next_turn_outputs
+                    (time.time() - wait_start < 2.0)
                     and not self.agent_turn_manager.interrupted_flag
+                    and not self.next_turn_outputs
                 ):
-                    if self._connection_error is not None or not (
-                        self.ws_app
-                        and self.ws_app.sock
-                        and self.ws_app.sock.connected
-                    ):
+                    if self._barge_in_wait_aborted():
                         break
                     self._send_silence(1)
+
+                if (
+                    self.agent_turn_manager.interrupted_flag
+                    and not self.agent_turn_manager.turn_completed_flag
+                ):
+                    turn_n_wait_start = time.time()
+                    while (
+                        time.time() - turn_n_wait_start < 2.0
+                    ) and not self.agent_turn_manager.turn_completed_flag:
+                        if self._barge_in_wait_aborted():
+                            break
+                        self._send_silence(1)
+
+                if (
+                    not self.agent_turn_manager.interrupted_flag
+                    and not self.agent_turn_manager.barge_in_window_missed
+                ):
+                    while not self.agent_turn_manager.is_full_playback_done():
+                        if self._barge_in_wait_aborted():
+                            break
+                        self._send_silence(1)
+
+                if (
+                    not self.agent_turn_manager.interrupted_flag
+                    and not self.agent_turn_manager.barge_in_window_missed
+                    and not self.next_turn_outputs
+                ):
+                    grace_start = time.time()
+                    while (
+                        (time.time() - grace_start < 1.5)
+                        and not self.next_turn_outputs
+                        and not self.agent_turn_manager.interrupted_flag
+                    ):
+                        if self._barge_in_wait_aborted():
+                            break
+                        self._send_silence(1)
 
             barge_in_ignored = (
                 not self.agent_turn_manager.interrupted_flag
                 and not self.agent_turn_manager.barge_in_window_missed
                 and not self.next_turn_outputs
+                and not self._self_terminated_transfer
+                and not self._server_ended_session
             )
 
             with self._barge_in_lock:
                 turn_n_outputs_snapshot = list(self.current_turn_outputs)
 
-            agent_text = ParsedSessionResponse(
-                turn_n_outputs_snapshot
-            ).consolidated_agent_text
+            parsed_turn_n = ParsedSessionResponse(turn_n_outputs_snapshot)
+            agent_text = parsed_turn_n.consolidated_agent_text
             metadata = self.agent_turn_manager.get_barge_in_metadata(
                 agent_text=agent_text,
                 barge_in_ignored=barge_in_ignored,
@@ -951,18 +1027,28 @@ class BidiSessionHandler:
                 agent_audio_paths=turn_n_audio,
                 barge_in_metadata=metadata,
             )
-            if self.response_queue is not None:
-                self.response_queue.put(turn_n_response)
-
-            turn_n_ended = False
-            for out in turn_n_outputs_snapshot:
-                if self._output_ends_session(out):
-                    turn_n_ended = True
-                    break
-            if self._self_terminated_transfer or turn_n_ended:
+            turn_n_ended = parsed_turn_n.session_ended or any(
+                self._output_ends_session(out)
+                for out in turn_n_outputs_snapshot
+            )
+            if (
+                self._self_terminated_transfer
+                or self._server_ended_session
+                or turn_n_ended
+            ):
+                self._server_ended_session = True
+                with self._barge_in_lock:
+                    self.current_turn_outputs = []
+                    self._current_turn_text_outputs = []
+                    self.next_turn_outputs = []
+                self.current_agent_turn_idx = turn_n_local_idx + 1
                 if self.response_queue is not None:
+                    self.response_queue.put(turn_n_response)
                     self.response_queue.put({"session_ended": True})
                 return
+
+            if self.response_queue is not None:
+                self.response_queue.put(turn_n_response)
 
             if (
                 self.agent_turn_manager.interrupted_flag
@@ -986,26 +1072,25 @@ class BidiSessionHandler:
                     while not self.next_turn_completed_flag and (
                         time.time() - n1_wait_start < 85.0
                     ):
-                        if self._connection_error is not None or not (
-                            self.ws_app
-                            and self.ws_app.sock
-                            and self.ws_app.sock.connected
-                        ):
+                        if self._barge_in_wait_aborted():
                             break
                         self._send_silence(1)
 
                 if self.next_turn_completed_flag:
                     while not self.agent_turn_manager.is_agent_done_talking():
-                        if self._connection_error is not None or not (
-                            self.ws_app
-                            and self.ws_app.sock
-                            and self.ws_app.sock.connected
-                        ):
+                        if self._barge_in_wait_aborted():
                             break
                         self._send_silence(1)
 
                 with self._barge_in_lock:
                     turn_n1_outputs_snapshot = list(self.next_turn_outputs)
+
+                parsed_turn_n1 = ParsedSessionResponse(turn_n1_outputs_snapshot)
+                if parsed_turn_n1.session_ended or any(
+                    self._output_ends_session(out)
+                    for out in turn_n1_outputs_snapshot
+                ):
+                    self._server_ended_session = True
 
                 turn_n1_audio = self._save_agent_audio_for_index(
                     turn_n_local_idx + 1
@@ -1023,13 +1108,13 @@ class BidiSessionHandler:
                 turn_n1_response = ScrapiRunSessionResponse(
                     original_response=types.RunSessionResponse(outputs=[]),
                     agent_audio_paths={},
-                    barge_in_metadata=metadata,
                 )
                 if self.response_queue is not None:
                     self.response_queue.put(turn_n1_response)
 
             self.current_agent_turn_idx = turn_n_local_idx + 2
             self.current_turn_outputs = []
+            self._current_turn_text_outputs = []
             self.next_turn_outputs = []
             self._barge_in_pair_active = False
             self._defer_turn_flush = False
@@ -1044,30 +1129,20 @@ class BidiSessionHandler:
             with self.lock:
                 self.is_sending_audio = False
 
+    def _build_session_config(self) -> types.SessionConfig:
+        if isinstance(self.config, types.SessionConfig):
+            return self.config
+        # Pass via mapping= so keys named "mapping" or "ignore_unknown_fields"
+        # are validated as SessionConfig fields instead of constructor kwargs.
+        return types.SessionConfig(mapping=self.config)
+
     def _send_inputs(self) -> None:
         assert self.ws_app is not None
         try:
             logging.debug("Config dict: %s", self.config)
-            if isinstance(self.config, types.SessionConfig):
-                config_message = types.BidiSessionClientMessage(
-                    config=self.config
-                )
-            else:
-                config_message = types.BidiSessionClientMessage(
-                    config=types.SessionConfig(
-                        session=self.config.get("session"),
-                        input_audio_config=self.config.get(
-                            "input_audio_config"
-                        ),
-                        output_audio_config=self.config.get(
-                            "output_audio_config"
-                        ),
-                        use_tool_fakes=self.config.get("use_tool_fakes", False),
-                        historical_contexts=self.config.get(
-                            "historical_contexts"
-                        ),
-                    )
-                )
+            config_message = types.BidiSessionClientMessage(
+                config=self._build_session_config()
+            )
             config_json = json_format.MessageToJson(
                 config_message._pb,
                 preserving_proto_field_name=False,
@@ -1164,6 +1239,8 @@ class BidiSessionHandler:
                     # Keep caller audio flowing so CES records audio replies.
                     if not self.interactive and self._has_input_audio_config():
                         self._send_silence(1)
+                    elif self.interactive:
+                        time.sleep(0.1)
                     else:
                         time.sleep(1)
 
@@ -1174,7 +1251,9 @@ class BidiSessionHandler:
                     self._save_and_increment_agent_audio()
 
                 time.sleep(1)
-            elif "variables" in input_item:
+            elif "variables" in input_item and not input_item.get(
+                "will_continue"
+            ):
                 logging.debug(
                     "Sent variables, pausing to allow state update..."
                 )
@@ -1237,7 +1316,8 @@ class BidiSessionHandler:
     def _silence_loop(self) -> None:
         while True:
             if (
-                not self.ws_app
+                self._is_session_aborted()
+                or not self.ws_app
                 or not self.ws_app.sock
                 or not self.ws_app.sock.connected
             ):
@@ -1255,12 +1335,114 @@ class BidiSessionHandler:
             else:
                 time.sleep(0.1)
 
-    def _on_message(self, ws: typing.Any, message: typing.Any) -> None:
-        logging.debug("===============")
-        logging.debug("Received message: %s...", message[:100])
+    def _try_handle_pure_audio_output(self, raw_output: dict[str, Any]) -> bool:
+        audio_b64 = raw_output.get("audio")
+        if (
+            not isinstance(audio_b64, str)
+            or not audio_b64
+            or not (raw_output.keys() <= _PURE_AUDIO_OUTPUT_KEYS)
+            or ("turnIndex" in raw_output and "turn_index" in raw_output)
+        ):
+            return False
+
+        raw_turn_idx = raw_output.get(
+            "turnIndex", raw_output.get("turn_index", 0)
+        )
+        if not isinstance(raw_turn_idx, int) or isinstance(raw_turn_idx, bool):
+            return False
+        turn_idx = raw_turn_idx
+
         try:
-            response_pb = types.BidiSessionServerMessage()._pb
+            raw_audio = base64.b64decode(audio_b64, validate=True)
+        except binascii.Error:
+            return False
+        if not raw_audio:
+            return False
+
+        audio_rms: float | None = None
+        if self.interactive or self._barge_in_pair_active:
+            speech_active = (
+                self.agent_turn_manager.has_received_audio()
+                and not self.agent_turn_manager.turn_completed_flag
+            )
+            if not speech_active:
+                audio_rms = self.agent_turn_manager._calculate_rms(raw_audio)
+                if audio_rms < VAD_RMS_THRESHOLD:
+                    logging.debug(
+                        "Ignoring empty/silent server response packet."
+                    )
+                    return True
+
+        self.max_server_turn_idx = max(self.max_server_turn_idx, turn_idx)
+
+        if (
+            self._barge_in_pair_active
+            and self._turn_n_server_idx is None
+            and turn_idx >= (self.agent_turn_manager.current_turn_index or 1)
+        ):
+            self._turn_n_server_idx = turn_idx
+
+        if (
+            self._barge_in_pair_active
+            and self._turn_n_server_idx is not None
+            and turn_idx > self._turn_n_server_idx
+        ):
+            session_output = types.SessionOutput(
+                turn_index=turn_idx, audio=raw_audio
+            )
+            with self._barge_in_lock:
+                self.outputs.append(session_output)
+                self.next_turn_outputs.append(session_output)
+                with self.audio_lock:
+                    next_idx = self.current_agent_turn_idx + 1
+                    if next_idx not in self.turn_audio_buffers:
+                        self.turn_audio_buffers[next_idx] = bytearray()
+                    self.turn_audio_buffers[next_idx].extend(raw_audio)
+                if self._barge_in_phase == "turn_n1":
+                    self.agent_turn_manager.add_audio(raw_audio)
+            return True
+
+        if self.interactive and not self.agent_turn_manager.update_turn_index(
+            turn_idx
+        ):
+            return True
+
+        if self.interactive:
+            self.agent_turn_manager.is_welcome_turn = turn_idx <= 1
+
+        session_output = types.SessionOutput(
+            turn_index=turn_idx, audio=raw_audio
+        )
+        self.outputs.append(session_output)
+        self.current_turn_outputs.append(session_output)
+
+        self.agent_turn_manager.add_audio(raw_audio, rms=audio_rms)
+        with self.audio_lock:
+            if self.current_agent_turn_idx not in self.turn_audio_buffers:
+                self.turn_audio_buffers[self.current_agent_turn_idx] = (
+                    bytearray()
+                )
+            self.turn_audio_buffers[self.current_agent_turn_idx].extend(
+                raw_audio
+            )
+        return True
+
+    def _on_message(self, ws: typing.Any, message: typing.Any) -> None:
+        if logging.getLogger().isEnabledFor(logging.DEBUG):
+            logging.debug("===============")
+            logging.debug("Received message: %s...", message[:100])
+        try:
             message_dict = json.loads(message)
+            if isinstance(message_dict, dict) and len(message_dict) == 1:
+                raw_output = message_dict.get(
+                    "sessionOutput"
+                ) or message_dict.get("session_output")
+                if isinstance(
+                    raw_output, dict
+                ) and self._try_handle_pure_audio_output(raw_output):
+                    return
+
+            response_pb = types.BidiSessionServerMessage()._pb
             if self.interactive:
                 output = message_dict.get("sessionOutput") or message_dict.get(
                     "session_output"
@@ -1270,7 +1452,8 @@ class BidiSessionHandler:
                         "diagnostic_info"
                     )
                     if isinstance(diag, dict):
-                        logging.debug("DIAG DUMP: %s", json.dumps(diag))
+                        if logging.getLogger().isEnabledFor(logging.DEBUG):
+                            logging.debug("DIAG DUMP: %s", json.dumps(diag))
                         root_span = diag.get("rootSpan") or diag.get(
                             "root_span"
                         )
@@ -1312,20 +1495,66 @@ class BidiSessionHandler:
                     barge_in_val = raw_sig
 
             if has_interruption:
-                logging.info(
-                    "Received server interruption_signal (barge-in=%s)",
-                    barge_in_val,
-                )
-                self.agent_turn_manager.mark_interrupted(barge_in=barge_in_val)
-
-            if response.session_output:
-                if (
-                    self.interactive or self._barge_in_pair_active
-                ) and self._is_empty_output(response.session_output):
+                if not barge_in_val:
                     logging.debug(
-                        "Ignoring empty/silent server response packet."
+                        "Ignoring non-barge-in interruption_signal "
+                        "(barge-in=False)."
                     )
-                    return
+                elif (
+                    self._barge_in_pair_active
+                    and not self.agent_turn_manager.is_barge_in_triggered()
+                ):
+                    if self.agent_turn_manager.has_received_audio():
+                        logging.warning(
+                            "Ignoring pre-trigger interruption_signal "
+                            "(barge-in=True) received after Turn N audio "
+                            "started but before barge_in_after_ms."
+                        )
+                    else:
+                        logging.debug(
+                            "Ignoring pre-barge-in interruption_signal "
+                            "(barge-in=True) before Turn N barge-in trigger."
+                        )
+                else:
+                    logging.info(
+                        "Received server interruption_signal (barge-in=%s)",
+                        barge_in_val,
+                    )
+                    self.agent_turn_manager.mark_interrupted(
+                        barge_in=barge_in_val
+                    )
+
+            has_session_output = bool(response.session_output) or (
+                hasattr(response, "_pb")
+                and response._pb.HasField("session_output")
+                and self._output_has_end_session(response.session_output)
+            )
+            if has_session_output:
+                audio_rms: float | None = None
+                if self.interactive or self._barge_in_pair_active:
+                    speech_active = (
+                        self.agent_turn_manager.has_received_audio()
+                        and not self.agent_turn_manager.turn_completed_flag
+                    )
+                    chunk_audio = getattr(
+                        response.session_output, "audio", None
+                    )
+                    if chunk_audio and not speech_active:
+                        audio_rms = self.agent_turn_manager._calculate_rms(
+                            chunk_audio
+                        )
+                    if self._is_empty_output(
+                        response.session_output,
+                        audio_rms=audio_rms,
+                        speech_active=speech_active,
+                    ):
+                        logging.debug(
+                            "Ignoring empty/silent server response packet."
+                        )
+                        return
+
+                if self._output_has_end_session(response.session_output):
+                    self._server_ended_session = True
 
                 turn_idx = response.session_output.turn_index
                 self.max_server_turn_idx = max(
@@ -1389,7 +1618,7 @@ class BidiSessionHandler:
 
                 if response.session_output.audio:
                     self.agent_turn_manager.add_audio(
-                        response.session_output.audio
+                        response.session_output.audio, rms=audio_rms
                     )
                     with self.audio_lock:
                         if (
@@ -1403,8 +1632,27 @@ class BidiSessionHandler:
                             self.current_agent_turn_idx
                         ].extend(response.session_output.audio)
 
-                if self.interactive:
+                if self.interactive and (
+                    getattr(response.session_output, "text", None)
+                    or getattr(response.session_output, "diagnostic_info", None)
+                ):
+                    self._current_turn_text_outputs.append(
+                        response.session_output
+                    )
                     self._update_estimated_duration()
+
+                # A self-terminating transfer payload hands off without
+                # end_session; the server streams TTS and attaches
+                # diagnostic_info (final-turn tool calls + root_span) on the
+                # subsequent turn_completed frame before closing the socket.
+                # Mark the transfer now and defer flushing until turn_completed
+                # (or socket close/error if the server closes without one).
+                if (
+                    self.interactive
+                    and not self._self_terminated_transfer
+                    and self._output_ends_session(response.session_output)
+                ):
+                    self._self_terminated_transfer = True
 
                 if response.session_output.turn_completed:
                     logging.debug(
@@ -1416,62 +1664,99 @@ class BidiSessionHandler:
                     if not self.interactive or self._defer_turn_flush:
                         return
 
-                    turn_audio_path = self._save_agent_audio_for_index(
-                        self.current_agent_turn_idx
-                    )
-
                     if self.response_queue is not None:
-                        original_response = types.RunSessionResponse(
-                            outputs=list(self.current_turn_outputs)
+                        self._flush_current_turn_to_queue()
+                        if self._self_terminated_transfer:
+                            self.response_queue.put({"session_ended": True})
+                    else:
+                        self._save_agent_audio_for_index(
+                            self.current_agent_turn_idx
                         )
-                        turn_response = ScrapiRunSessionResponse(
-                            original_response=original_response,
-                            agent_audio_paths=turn_audio_path,
+                        self.current_agent_turn_idx += 1
+
+            has_end_session = (
+                response._pb.HasField("end_session")
+                if hasattr(response, "_pb")
+                else bool(getattr(response, "end_session", None))
+            )
+            if has_end_session:
+                self._server_ended_session = True
+                if self._defer_turn_flush:
+                    with self._barge_in_lock:
+                        target_outputs = (
+                            self.next_turn_outputs
+                            if self._barge_in_phase == "turn_n1"
+                            else self.current_turn_outputs
                         )
-                        self.response_queue.put(turn_response)
-                        self.current_turn_outputs = []
-
-                    self.current_agent_turn_idx += 1
-
-            if response.end_session:  # noqa: SIM102
-                if self.response_queue is not None:
-                    self.response_queue.put(
-                        {
-                            "session_ended": True,
-                            "end_session": response.end_session,
-                        }
-                    )
-
-            # A self-terminating transfer (transferToNga /
-            # transferToDialogflow) hands off with the payload ALONE and no
-            # end_session; the server then closes the socket
-            # (failed_precondition "goodbye"). turn_completed may or may not
-            # fire first, so emit the turn here (if not already flushed) to
-            # capture the transfer, end the session, and mark it so the
-            # impending close reads as a clean teardown, not a connection
-            # error.
-            if (
-                self.interactive
-                and not self._self_terminated_transfer
-                and self.response_queue is not None
-                and response.session_output
-                and self._output_ends_session(response.session_output)
-            ):
-                self._self_terminated_transfer = True
-                if self.current_turn_outputs:
-                    self.response_queue.put(
-                        ScrapiRunSessionResponse(
-                            original_response=types.RunSessionResponse(
-                                outputs=list(self.current_turn_outputs)
-                            ),
-                            agent_audio_paths={},
+                        if not any(
+                            self._output_has_end_session(out)
+                            for out in target_outputs
+                        ):
+                            target_outputs.append(
+                                types.SessionOutput(
+                                    end_session=response.end_session
+                                )
+                            )
+                        if self._barge_in_phase == "turn_n1":
+                            self.next_turn_completed_flag = True
+                    self.agent_turn_manager.mark_turn_completed()
+                else:
+                    self.agent_turn_manager.mark_turn_completed()
+                    if self.response_queue is not None:
+                        if self.current_turn_outputs:
+                            turn_audio_path = self._save_agent_audio_for_index(
+                                self.current_agent_turn_idx
+                            )
+                            outputs_copy = list(self.current_turn_outputs)
+                            if not any(
+                                self._output_has_end_session(out)
+                                for out in outputs_copy
+                            ):
+                                outputs_copy.append(
+                                    types.SessionOutput(
+                                        end_session=response.end_session
+                                    )
+                                )
+                            self.current_turn_outputs = []
+                            self._current_turn_text_outputs = []
+                            self.current_agent_turn_idx += 1
+                            self.response_queue.put(
+                                ScrapiRunSessionResponse(
+                                    original_response=types.RunSessionResponse(
+                                        outputs=outputs_copy
+                                    ),
+                                    agent_audio_paths=turn_audio_path,
+                                )
+                            )
+                        self.response_queue.put(
+                            {
+                                "session_ended": True,
+                                "end_session": response.end_session,
+                            }
                         )
-                    )
-                    self.current_turn_outputs = []
-                self.response_queue.put({"session_ended": True})
 
         except Exception as e:
             logging.debug("Failed to parse message: %s", e)
+
+    def _flush_current_turn_to_queue(self) -> None:
+        """Saves captured audio and enqueues buffered turn outputs once."""
+        if self.response_queue is None or not self.current_turn_outputs:
+            return
+        turn_audio_path = self._save_agent_audio_for_index(
+            self.current_agent_turn_idx
+        )
+        outputs_copy = list(self.current_turn_outputs)
+        self.current_turn_outputs = []
+        self._current_turn_text_outputs = []
+        self.current_agent_turn_idx += 1
+        self.response_queue.put(
+            ScrapiRunSessionResponse(
+                original_response=types.RunSessionResponse(
+                    outputs=outputs_copy
+                ),
+                agent_audio_paths=turn_audio_path,
+            )
+        )
 
     @staticmethod
     def _output_ends_session(session_output: typing.Any) -> bool:
@@ -1481,8 +1766,29 @@ class BidiSessionHandler:
             return False
         return payload_ends_session(expand_pb_struct(payload))
 
-    def _is_empty_output(self, session_output: typing.Any) -> bool:
+    @staticmethod
+    def _output_has_end_session(session_output: typing.Any) -> bool:
+        """True if a session_output carries an end_session field."""
+        if hasattr(session_output, "_pb"):
+            return bool(session_output._pb.HasField("end_session"))
+        if isinstance(session_output, dict):
+            return (
+                session_output.get("end_session") is not None
+                or session_output.get("endSession") is not None
+            )
+        return getattr(session_output, "end_session", None) is not None
+
+    def _is_empty_output(
+        self,
+        session_output: typing.Any,
+        audio_rms: float | None = None,
+        speech_active: bool = False,
+    ) -> bool:
         """Checks if a session_output is an empty comfort-noise/ack packet."""
+        if session_output is None:
+            return True
+        if self._output_has_end_session(session_output):
+            return False
         if not session_output:
             return True
         if getattr(session_output, "turn_completed", False):
@@ -1502,7 +1808,13 @@ class BidiSessionHandler:
             return False
         audio = getattr(session_output, "audio", None)
         if audio:
-            rms = self.agent_turn_manager._calculate_rms(audio)
+            if speech_active:
+                return False
+            rms = (
+                audio_rms
+                if audio_rms is not None
+                else self.agent_turn_manager._calculate_rms(audio)
+            )
             if rms >= VAD_RMS_THRESHOLD:
                 return False
         return True
@@ -1527,7 +1839,8 @@ class BidiSessionHandler:
 
     def _update_estimated_duration(self) -> None:
         """Updates the estimated speech duration from text received so far."""
-        parsed = ParsedSessionResponse(self.current_turn_outputs)
+        outputs = self._current_turn_text_outputs or self.current_turn_outputs
+        parsed = ParsedSessionResponse(outputs)
         agent_text = parsed.consolidated_agent_text
         if agent_text:
             word_count = len(agent_text.split())
@@ -1549,12 +1862,16 @@ class BidiSessionHandler:
         self._ws_closed = True
         self.agent_turn_manager.mark_turn_completed()
         if self.response_queue is not None:
-            if self._self_terminated_transfer:
-                # A self-terminating transfer already ended the session; the
-                # socket close that follows (failed_precondition "goodbye") is
-                # the expected teardown, not a connection failure -- report a
-                # clean end.
-                self.response_queue.put({"session_ended": True})
+            if self._self_terminated_transfer or self._server_ended_session:
+                # A self-terminating transfer or server end_session already
+                # ended the session; the socket close that follows
+                # (failed_precondition "goodbye") is the expected teardown, not
+                # a connection failure -- flush any remaining turn outputs and
+                # report a clean end.
+                if not self._defer_turn_flush:
+                    if self.interactive and self.current_turn_outputs:
+                        self._flush_current_turn_to_queue()
+                    self.response_queue.put({"session_ended": True})
             else:
                 self.response_queue.put(
                     {
@@ -1580,16 +1897,35 @@ class BidiSessionHandler:
         self._ws_closed = True
         self.agent_turn_manager.mark_turn_completed()
         if self.response_queue is not None:
-            self.response_queue.put(
-                {
-                    "session_ended": True,
-                    "connection_closed": True,
-                    "close_status_code": close_status_code,
-                    "close_msg": close_msg,
-                }
+            is_clean_close = (
+                close_status_code in _CLEAN_WS_CLOSE_CODES
+                or self._self_terminated_transfer
+                or self._server_ended_session
             )
+            if (
+                self.interactive
+                and not self._defer_turn_flush
+                and self.current_turn_outputs
+                and is_clean_close
+            ):
+                self._flush_current_turn_to_queue()
+            if not (
+                self._defer_turn_flush
+                and (
+                    self._self_terminated_transfer or self._server_ended_session
+                )
+            ):
+                self.response_queue.put(
+                    {
+                        "session_ended": True,
+                        "connection_closed": True,
+                        "close_status_code": close_status_code,
+                        "close_msg": close_msg,
+                    }
+                )
 
     def run(self) -> typing.Any:
+        self._build_session_config()
         logging.debug("Connecting to WebSocket: %s", self.uri)
         self.ws_app = websocket.WebSocketApp(
             self.uri,
@@ -1605,7 +1941,10 @@ class BidiSessionHandler:
 
         wst = threading.Thread(
             target=self.ws_app.run_forever,
-            kwargs={"sslopt": {"ca_certs": certifi.where()}},
+            kwargs={
+                "sslopt": {"context": self._get_ws_ssl_context()},
+                "skip_utf8_validation": True,
+            },
         )
         wst.daemon = True
         wst.start()
@@ -1744,18 +2083,21 @@ class BidiInteractiveSession:
             if variables:
                 audio_payload["variables"] = variables
             return [{"audio": audio_payload}]
-        elif text.startswith("event:"):
-            event_name = text[len("event:") :].strip()
+
+        stripped = text.strip()
+        lowered = stripped.lower()
+        if lowered.startswith("event:"):
+            event_name = stripped[len("event:") :].strip()
             items: list[dict[str, Any]] = []
             if variables:
-                items.append({"variables": variables})
+                items.append({"variables": variables, "will_continue": True})
             items.append({"event": {"event": event_name}})
             return items
-        elif text.startswith("dtmf:"):
-            dtmf_digits = text[len("dtmf:") :].strip()
+        elif lowered.startswith("dtmf:"):
+            dtmf_digits = stripped[len("dtmf:") :].strip()
             items = []
             if variables:
-                items.append({"variables": variables})
+                items.append({"variables": variables, "will_continue": True})
             items.append({"dtmf": dtmf_digits})
             return items
         else:
@@ -1789,6 +2131,47 @@ class BidiInteractiveSession:
                 audio_payload["variables"] = variables
             return [{"audio": audio_payload}]
 
+    def _raise_if_connection_failed(
+        self, response: Any, *, allow_closed: bool = False
+    ) -> None:
+        """Raises BidiSessionError on transport errors or abnormal closes."""
+        if not isinstance(response, dict):
+            return
+        if response.get("connection_error") is not None:
+            conn_err = response["connection_error"]
+            raise BidiSessionError(
+                f"CXAS bidi connection error: {conn_err}",
+                close_status_code=response.get("close_status_code"),
+                close_msg=response.get("close_msg"),
+            )
+        if response.get("connection_closed") and not allow_closed:
+            close_code = response.get("close_status_code")
+            close_msg = str(response.get("close_msg") or "")
+            terminated_cleanly = (
+                response.get("end_session") is not None
+                or getattr(self.handler, "_self_terminated_transfer", False)
+                is True
+                or getattr(self.handler, "_server_ended_session", False) is True
+            )
+            if (
+                not terminated_cleanly
+                and close_code not in _CLEAN_WS_CLOSE_CODES
+            ):
+                kind_match = _BIDI_KIND_RE.search(close_msg)
+                trace_match = _BIDI_TRACE_RE.search(close_msg)
+                raise BidiSessionError(
+                    "CXAS bidi session closed abnormally "
+                    f"(code={close_code}, msg={close_msg!r})",
+                    close_status_code=close_code,
+                    close_msg=close_msg,
+                    server_error_kind=(
+                        kind_match.group(1) if kind_match else None
+                    ),
+                    server_trace_id=(
+                        trace_match.group(1) if trace_match else None
+                    ),
+                )
+
     def send_turn(
         self,
         text: str,
@@ -1797,6 +2180,12 @@ class BidiInteractiveSession:
     ) -> Any:
         """Sends a user query (via raw audio bytes, event/dtmf, or TTS) and
         returns the agent's turn response.
+
+        Raises:
+            BidiSessionError: On WebSocket connection errors or abnormal close
+                frames (codes outside ``{1000, 1001}`` unless preceded by
+                server ``end_session`` or a self-terminating transfer).
+            TimeoutError: If no response arrives within the queue timeout.
         """
         input_items = self._prepare_turn_input(
             text, variables=variables, audio_bytes=audio_bytes
@@ -1806,13 +2195,7 @@ class BidiInteractiveSession:
 
         try:
             response = self.response_queue.get(timeout=90)
-            if isinstance(response, dict) and "connection_error" in response:
-                conn_err = response["connection_error"]
-                raise BidiSessionError(
-                    f"CXAS bidi connection error: {conn_err}",
-                    close_status_code=response.get("close_status_code"),
-                    close_msg=response.get("close_msg"),
-                )
+            self._raise_if_connection_failed(response)
             return response
         except queue.Empty as err:
             logging.error(
@@ -1835,6 +2218,12 @@ class BidiInteractiveSession:
     ) -> tuple[Any, Any]:
         """Sends Turn N and schedules Turn N+1 to interrupt after
         barge_in_after_ms.
+
+        Raises:
+            BidiSessionError: On WebSocket connection errors or abnormal close
+                frames during Turn N, or during Turn N+1 when Turn N did not
+                already terminate the session.
+            TimeoutError: If no response arrives within the queue timeout.
         """
         turn_n = self._prepare_turn_input(
             text, variables=variables, audio_bytes=audio_bytes
@@ -1853,25 +2242,24 @@ class BidiInteractiveSession:
         )
         try:
             resp_n = self.response_queue.get(timeout=90)
-            if isinstance(resp_n, dict):
-                if "connection_error" in resp_n:
-                    conn_err = resp_n["connection_error"]
-                    raise BidiSessionError(
-                        f"CXAS bidi connection error: {conn_err}",
-                        close_status_code=resp_n.get("close_status_code"),
-                        close_msg=resp_n.get("close_msg"),
-                    )
-                if resp_n.get("session_ended"):
-                    return resp_n, None
+            self._raise_if_connection_failed(resp_n)
+            if isinstance(resp_n, dict) and resp_n.get("session_ended"):
+                return resp_n, None
+
+            turn_n_ended = (
+                isinstance(resp_n, ScrapiRunSessionResponse)
+                and ParsedSessionResponse(resp_n).session_ended
+            )
 
             resp_n1 = self.response_queue.get(timeout=90)
-            if isinstance(resp_n1, dict) and "connection_error" in resp_n1:
-                conn_err = resp_n1["connection_error"]
-                raise BidiSessionError(
-                    f"CXAS bidi connection error: {conn_err}",
-                    close_status_code=resp_n1.get("close_status_code"),
-                    close_msg=resp_n1.get("close_msg"),
-                )
+            if turn_n_ended:
+                self._raise_if_connection_failed(resp_n1, allow_closed=True)
+                if isinstance(resp_n1, dict) and resp_n1.get(
+                    "connection_closed"
+                ):
+                    resp_n1 = {"session_ended": True}
+            else:
+                self._raise_if_connection_failed(resp_n1)
             return resp_n, resp_n1
         except queue.Empty as err:
             logging.error(
@@ -1884,9 +2272,15 @@ class BidiInteractiveSession:
 
     def close(self) -> None:
         """Closes the WebSocket connection cleanly."""
+        self.handler._ws_closed = True
+        self.handler.agent_turn_manager.mark_turn_completed()
         self.input_queue.put(None)  # Sentinel to close sending loop
+        ws_app = self.handler.ws_app
+        if ws_app is not None:
+            with contextlib.suppress(Exception):
+                ws_app.close()
         if self.wst is not None:
-            self.wst.join(timeout=10)
+            self.wst.join(timeout=5)
 
 
 class Modality(str, Enum):

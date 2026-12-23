@@ -27,13 +27,16 @@ scorecard template file or inline in `trace.yaml` under `gemini.audio_metrics`.
 from __future__ import annotations
 
 import enum
+import io
 import json
+import logging
 import os
+import wave
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 import json5
 import yaml
@@ -44,6 +47,79 @@ DEFAULT_QUESTIONS_PATH = os.path.join(
     os.path.dirname(__file__), "audio_analysis_questions.json"
 )
 DEFAULT_FILE_FILTER = "agent-turn"
+MIN_NONEMPTY_WAV_BYTES = 44
+
+logger = logging.getLogger(__name__)
+
+
+def is_empty_wav_bytes(data: bytes) -> bool:
+    """Returns True when raw bytes are empty or a zero-frame RIFF/WAVE."""
+    if not data:
+        return True
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        if len(data) <= MIN_NONEMPTY_WAV_BYTES:
+            return True
+        try:
+            with wave.open(io.BytesIO(data), "rb") as wav_in:
+                return wav_in.getnframes() == 0
+        except (wave.Error, EOFError):
+            return False
+    return False
+
+
+def is_empty_local_wav(path: str) -> bool:
+    """Returns True when a local WAV exists and contains zero audio frames."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return False
+    if size == 0:
+        return True
+    try:
+        with open(path, "rb") as wav_file:
+            head = wav_file.read(12)
+    except OSError:
+        return False
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        if size <= MIN_NONEMPTY_WAV_BYTES:
+            return True
+        try:
+            with wave.open(path, "rb") as wav_in:
+                return wav_in.getnframes() == 0
+        except (wave.Error, EOFError, OSError):
+            return False
+    return False
+
+
+def filter_nonempty_wav_entries(
+    entries: Sequence[tuple[str, int | None]],
+) -> list[str]:
+    """Drops header-only (<=44-byte) WAV URIs from `(uri, size)` pairs."""
+    filtered: list[str] = []
+    skipped = 0
+    remaining_wavs = 0
+    for uri, size in entries:
+        is_wav = uri.lower().endswith(".wav")
+        if (
+            is_wav
+            and isinstance(size, int)
+            and not isinstance(size, bool)
+            and size <= MIN_NONEMPTY_WAV_BYTES
+        ):
+            skipped += 1
+            continue
+        if is_wav:
+            remaining_wavs += 1
+        filtered.append(uri)
+    if skipped:
+        logger.info(
+            "Skipped %d empty (<=%d-byte) WAV recording(s).",
+            skipped,
+            MIN_NONEMPTY_WAV_BYTES,
+        )
+        if remaining_wavs == 0:
+            return []
+    return filtered
 
 
 class AnalysisType(str, enum.Enum):

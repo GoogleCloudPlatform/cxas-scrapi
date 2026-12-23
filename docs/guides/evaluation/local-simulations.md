@@ -61,7 +61,7 @@ evals:
 | `expectations` | list | Post-conversation quality assertions evaluated by Gemini |
 | `tool_expectations` | list | Deterministic assertions on tool calls, inputs, outputs, ordering, and termination (see [Tool Expectations](tool-expectations.md)) |
 | `exclude_common_expectations` | bool | When `true`, skips merging file-level `common_expectations` into this test case |
-| `voice_config` | dict | Optional per-case TTS voice override (`{"voice_name": "...", "language_code": "...", "model_name": "..."}`; `model_name: ""` is plain Cloud TTS); otherwise selected deterministically from `--sim-user-voices`, with `--sim-user-tts-model` as the model |
+| `voice_config` | dict | Optional per-case TTS voice override (`{"voice_name": "...", "language_code": "...", "model_name": "..."}`; `model_name: ""` is plain Cloud TTS); otherwise selected deterministically from `--sim-user-voices` (regional Cloud TTS, `<locale>:<voice>`, or bare Gemini voices), with `--sim-user-tts-model` as the model |
 
 ### Step fields
 
@@ -124,7 +124,7 @@ In addition to running locally via the Sessions API, SCRAPI can convert your sim
 When converting simulation test cases to CXAS 2.0 Milestone YAML (`EvalUtils.convert_sim_evals_to_milestone_yaml` or `SimulationEvals.to_milestone_yaml`):
 
 - Each evaluation and step is sanitized against the CES platform `MilestoneYamlTranslator` whitelists (`MILESTONE_ALLOWED_ROOT_KEYS`, `MILESTONE_ALLOWED_EVAL_KEYS`, `MILESTONE_ALLOWED_STEP_KEYS`).
-- Client-only keys (`audio_expectations`, `audio_analysis`, `voice_config`, `naturalness_metric`, `barge_in_after_ms`, `modality`) are stripped automatically with logging warnings.
+- Client-only keys (`modality: "audio"`, `audio_expectations`, `audio_analysis`, `voice_config`, `naturalness_metric` / `naturalness` / `naturalness_config`, `tool_expectations`, `redaction_expectations`, `background_noise` / `background_noise_file`, `burst_noise` / `burst_noise_files`, noise SNR/level keys, `barge_in_after_ms`, and root-level `common_*` client-only keys) are stripped automatically with logging warnings when active (explicit `false` opt-outs and `modality: "text"` are stripped quietly).
 - Step-level `inject_variables` on `step 0` are preserved, while `inject_variables` on later steps (`step_idx > 0`) are automatically hoisted into `session_parameters` with a warning.
 - When converting a directory of YAML files, file-level `common_session_parameters`, `common_expectations`, and `initial_event` are merged into each test case.
 - The sanitized YAML is imported via the CES REST `:importEvaluations` (`yamlContent`) endpoint, where each milestone is scored by the platform as `COMPLETED` (Pass), `IN_PROGRESS` (Fail), or `NOT_STARTED` (Fail) with a `justification`.
@@ -182,7 +182,7 @@ results = sim_evals.run_simulations(
 ```
 
 !!! info "Automatic hybrid routing (`run_on_platform=True`)"
-    When `run_on_platform=True` (or `--platform-sims` on the CLI) is enabled, `SimulationEvals.requires_local_execution(test_case)` inspects each test case. Standard text simulations (including those with `use_tool_fakes=True`, executed via platform `EvaluationConfig.tool_call_behaviour = FAKE`) run on the platform as CXAS 2.0 Milestone evaluations, while test cases that require local-only features (`modality: "audio"`, `audio_expectations`, `audio_analysis`, `voice_config`, `naturalness_metric`, or `barge_in_after_ms`) are automatically partitioned and executed locally.
+    When `run_on_platform=True` (or `--platform-sims` on the CLI) is enabled, `SimulationEvals.requires_local_execution(test_case)` inspects each test case. Standard text simulations (including those with `use_tool_fakes=True`, executed via platform `EvaluationConfig.tool_call_behaviour = FAKE`) run on the platform as CXAS 2.0 Milestone evaluations, while test cases that require local-only features (`modality: "audio"`, `audio_expectations`, `audio_analysis`, `voice_config`, `naturalness_metric` / `naturalness` / `naturalness_config`, `tool_expectations`, `redaction_expectations`, `background_noise` / `background_noise_file`, `burst_noise` / `burst_noise_files`, or `barge_in_after_ms`) are automatically partitioned and executed locally. Explicit `false` opt-outs (such as `background_noise: false` or `redaction_expectations: false`) remain platform-compatible.
 
 ---
 
@@ -357,6 +357,26 @@ eval_conv = sim_evals.simulate_conversation(
 ```
 
 In audio mode, SCRAPI uses the Sessions API's audio streaming endpoint. The simulated user's messages are still text internally, but they're processed by the agent's audio pipeline, which exercises TTS/STT and any audio-specific callbacks.
+
+### Sim-user TTS voice & locale resolution
+
+When running multi-scenario audio suites, pass `--sim-user-voices` (or `sim_user_voices=[...]`) and optionally `--sim-user-tts-model` (or `sim_user_tts_model=...`) to assign simulated caller voices deterministically per scenario name via CRC32 hashing:
+
+- **Voice specs**:
+  - **Regional Cloud TTS names**: e.g. `en-US-Journey-D`, `es-US-Chirp3-HD-Aoede`, or script-tagged names such as `cmn-Hans-CN-Wavenet-A` (normalized to `cmn-CN`).
+  - **Locale-tagged Gemini voices (`<locale>:<voice>`)**: e.g. `fr-CA:Aoede`, `en-US:Puck`. Selects the bare Gemini voice name with the declared `language_code`.
+  - **Bare multilingual Gemini voices**: e.g. `Aoede`, `Puck`. Act as locale-agnostic fallbacks when no exact-locale voice exists in the pool.
+- **Locale resolution precedence**:
+  1. `session_parameters.locale`
+  2. `session_parameters.language_code`
+  3. `test_case.language_code`
+  4. `session_parameters.language`
+  5. `session_parameters.user_lang` (`S` / `ES*` → `es-US`)
+  6. Default `en-US`
+
+  Only regional BCP-47 tags (`<lang>-<REGION>` or `<lang>-<Script>-<REGION>`, canonicalized to `<lang>-<REGION>`) are accepted in steps 1–4; bare 2-letter codes such as `es` or `fr` fall through so `user_lang` or language-prefix matching (`session_parameters.language: "fr"` → `fr-CA:Aoede`) can run.
+- **No silent locale mismatch**: If no pool voice matches a non-default locale (for example `de-DE` with an `en-US`-only pool), or if `session_parameters.locale` contains a non-BCP-47 value, SCRAPI emits `{"language_code": locale}` rather than assigning a wrong-locale voice.
+- **TTS model attachment**: A non-empty `sim_user_tts_model` (such as `gemini-3.8-flash-lite-tts`) attaches only to Gemini voices (or when no `voice_name` is set) and is not attached to regional Cloud TTS voices. Passing `sim_user_tts_model=""` explicitly selects plain Cloud TTS. A test case's own `voice_config.model_name` always takes precedence.
 
 ---
 
@@ -736,12 +756,16 @@ For audio and voice simulations, `SimulationEvals` can perform comprehensive per
 sim_evals = SimulationEvals(
     app_name="projects/my-project/locations/us/apps/my-app",
     audio_analysis=True,  # Opt-in comprehensive audio evaluation
+    trace_config_path="configs/trace.yaml",  # Optional trace.yaml (custom metrics, model, questions_file)
+    audio_analysis_questions_path="configs/audio_questions.json",  # Optional custom scorecard template
+    audio_analysis_metrics=["agent_voice_consistency", "custom_clarity"],  # Optional subset of checks
 )
 ```
 
 When `audio_analysis=True`:
 - **Naturalness Grading**: Evaluates the 5-point naturalness rubric across all conversation runs.
-- **Multimodal Audio Checks**: Evaluates 5 Gemini perceptual checks (voice consistency, no long pauses, agent having trouble, agent looping, agent cutoff) directly on agent speech audio.
+- **Multimodal Audio Checks**: Evaluates built-in Gemini perceptual checks (voice consistency, no long pauses, agent having trouble, agent looping, agent cutoff) in parallel plus any custom questions supplied via `trace_config_path` or `audio_analysis_questions_path` (scoped by `audio_analysis_metrics` if provided). Uses `eval_model` by default unless `trace.yaml` explicitly sets `gemini.model` (standalone `Traces` defaults to `gemini-3.5-flash`). Relative `audio.questions_file` paths in `trace.yaml` resolve against the `trace.yaml` directory. If GCS audio is unavailable or individual GCS checks return `SKIP`, eligible agent-turn checks automatically fall back to non-empty locally captured WAVs.
+- **Empty-WAV Filtering**: Empty or header-only (`<= 44`-byte / zero-frame) WAV files are automatically excluded from both GCS listings and local audio captures before sending audio to Gemini or DSP analyzers.
 - **Signal-Level Acoustic Consistency**: Calculates ITU-R BS.1770 integrated loudness (LUFS), articulation rate, and median pitch (F0 in Hz and semitones).
 - **Voice Drift & Seam Detection**: Detects cross-turn timbre and pitch seams, abrupt loudness steps, audio truncation, and cached-versus-fresh TTS boundaries.
 

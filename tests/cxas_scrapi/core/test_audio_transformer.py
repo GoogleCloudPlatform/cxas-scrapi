@@ -228,6 +228,46 @@ class TestAudioTransformer:
         )
 
     @patch("cxas_scrapi.core.audio_transformer.texttospeech")
+    def test_text_to_speech_bytes_regional_voice_omitted_model_uses_cloud_tts(
+        self, mock_tts: typing.Any
+    ) -> None:
+        mock_client = MagicMock()
+        mock_tts.TextToSpeechClient.return_value = mock_client
+
+        with io.BytesIO() as wav_io:
+            with wave.open(wav_io, "wb") as wav_file:
+                wav_file.setnchannels(1)
+                wav_file.setsampwidth(2)
+                wav_file.setframerate(16000)
+                wav_file.writeframes(b"audio_data")
+            wav_bytes = wav_io.getvalue()
+
+        mock_response = MagicMock()
+        mock_response.audio_content = wav_bytes
+        mock_client.synthesize_speech.return_value = mock_response
+
+        with patch.object(
+            self.transformer, "_synthesize_vertex_gemini_tts"
+        ) as mock_vertex:
+            result = self.transformer.text_to_speech_bytes(
+                text="Hello",
+                credentials=MagicMock(),
+                project_id="test-project",
+                voice_config={
+                    "language_code": "en-US",
+                    "voice_name": "en-US-Chirp3-HD-Charon",
+                },
+            )
+
+        assert result["text"] == "Hello"
+        assert result["audio_bytes"] == b"audio_data"
+        mock_vertex.assert_not_called()
+        mock_tts.VoiceSelectionParams.assert_called_once_with(
+            language_code="en-US",
+            name="en-US-Chirp3-HD-Charon",
+        )
+
+    @patch("cxas_scrapi.core.audio_transformer.texttospeech")
     def test_text_to_speech_bytes_with_prompt(
         self, mock_tts: typing.Any
     ) -> None:
@@ -668,13 +708,23 @@ class TestAudioTransformer:
         tmp_path: typing.Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        import pathlib as pl  # noqa: PLC0415
-
         import cxas_scrapi.core.audio_transformer as audio_mod  # noqa: PLC0415
 
-        # Simulate the inverse layout where __file__ is a standalone symlink
-        # pointing back to the real module inside the source tree.
-        real_module_file = pl.Path(audio_mod.__file__).resolve()
+        real_core_dir = tmp_path / "real_pkg" / "core"
+        real_noise_dir = tmp_path / "real_pkg" / "resources" / "noise"
+        real_core_dir.mkdir(parents=True)
+        real_noise_dir.mkdir(parents=True)
+
+        real_module_file = real_core_dir / "audio_transformer.py"
+        real_module_file.write_text("# stub\n", encoding="utf-8")
+
+        wav_path = real_noise_dir / "cafe.wav"
+        with wave.open(str(wav_path), "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(16000)
+            wav_file.writeframes(b"\x01\x00" * 4000)
+
         isolated_dir = tmp_path / "isolated" / "core"
         isolated_dir.mkdir(parents=True)
         symlinked_module_file = isolated_dir / "audio_transformer.py"

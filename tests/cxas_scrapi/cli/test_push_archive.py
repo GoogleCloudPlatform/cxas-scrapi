@@ -49,6 +49,7 @@ from cxas_scrapi.core.contracts import (
     artifact_descriptor_path,
 )
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.utils.envs import ENV_NAME_VAR
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
 from tests.cxas_scrapi.build_fixtures import make_build_workspace
 from tests.cxas_scrapi.cli.cli_helpers import (
@@ -112,6 +113,7 @@ def _make_archive_pair(
     write_descriptor: bool = True,
     override_sha: str | None = None,
     include_member: bool = True,
+    channel: str | None = "WEB",
 ) -> tuple[Path, Path, bytes]:
     if zip_bytes is None:
         zip_bytes = _make_zip_bytes(
@@ -122,7 +124,13 @@ def _make_archive_pair(
     desc_path = artifact_descriptor_path(zip_path)
     if write_descriptor:
         member = (
-            MemberSpec("brand_a", "WEB", "prod") if include_member else None
+            MemberSpec(
+                profile_id="brand_a",
+                environment="prod",
+                channel=channel,
+            )
+            if include_member
+            else None
         )
         sha = override_sha or hashlib.sha256(zip_bytes).hexdigest()
         ArtifactDescriptor(
@@ -617,6 +625,7 @@ def test_ordinary_push_on_build_output_hint_respects_feature_flag(
     flag_enabled: bool,
 ) -> None:
     clear_build_modules(monkeypatch)
+    monkeypatch.setattr(app_mod, "record_last_push", lambda *_a, **_kw: {})
     if flag_enabled:
         monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
     else:
@@ -769,6 +778,48 @@ _PRE_API_REJECTION_CASES: list[Any] = [
     _rej("patch_arch", _PATCH_ERR, to=_APP_NAME, patch=True),
     _rej("patch_dep", _PATCH_ERR, deployment="prod-web", **_PATCH_NO_ARCH),
     _rej("arch_env_file", _ENV_ARCH_ERR, to=_APP_NAME, use_env_file=True),
+    _rej(
+        "arch_env",
+        "--env cannot be used with --archive",
+        to=_APP_NAME,
+        env="prod",
+    ),
+    _rej(
+        "arch_allow_protected",
+        "--allow-protected cannot be used with --archive",
+        to=_APP_NAME,
+        allow_protected=True,
+    ),
+    _rej(
+        "arch_lint",
+        "--lint cannot be used with --archive",
+        to=_APP_NAME,
+        lint=True,
+    ),
+    _rej(
+        "arch_dry_run",
+        "--dry-run cannot be used with --archive",
+        to=_APP_NAME,
+        dry_run=True,
+    ),
+    _rej(
+        "arch_with_lock",
+        "--with-lock cannot be used with --archive",
+        to=_APP_NAME,
+        with_lock=True,
+    ),
+    _rej(
+        "arch_on_console_diff",
+        "--on-console-diff cannot be used with --archive",
+        to=_APP_NAME,
+        on_console_diff="fail",
+    ),
+    _rej(
+        "arch_fail_if_version_exists",
+        "--fail-if-version-exists cannot be used with --archive",
+        to=_APP_NAME,
+        fail_if_version_exists=True,
+    ),
     _bad_ver("ver_dep_no_arch", _DEP_ARCH, _V1, use_archive=False),
     _bad_ver("ver_no_arch", _VER_ARCH, _V1, use_archive=False, deployment=None),
     _bad_ver("ver_no_dep", _VER_DEP, _V1, deployment=None),
@@ -810,6 +861,38 @@ def test_app_push_archive_rejects_invalid_args_before_api(
     _assert_app_push_rejected_before_api(monkeypatch, capsys, args, expected)
 
 
+def test_app_push_archive_rejects_active_cxas_env_var_before_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(ENV_NAME_VAR, "prod")
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+    _assert_app_push_rejected_before_api(
+        monkeypatch,
+        capsys,
+        _archive_ns(zip_path, to=_APP_NAME),
+        f"{ENV_NAME_VAR} cannot be active with --archive",
+    )
+
+
+def test_app_push_archive_accepts_parser_default_on_console_diff_warn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    monkeypatch.delenv(ENV_NAME_VAR, raising=False)
+    zip_path, _, raw_bytes = _make_archive_pair(tmp_path)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    _stub_resolve_app_args(monkeypatch, client)
+
+    args = cli_main.get_parser().parse_args(
+        ["push", "--archive", str(zip_path), "--to", _APP_NAME]
+    )
+    assert args.on_console_diff == "warn"
+    assert app_mod.app_push(args) == _APP_NAME
+    assert client.uploaded_zips == [raw_bytes]
+
+
 @pytest.mark.parametrize(
     ("to", "app_name", "expected_resolved", "expected_target"),
     [
@@ -827,6 +910,7 @@ def test_ordinary_push_preserves_app_name_precedence_when_flag_off(
     expected_target: str,
 ) -> None:
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
+    monkeypatch.setattr(app_mod, "record_last_push", lambda *_a, **_kw: {})
     app_dir = _make_plain_app(tmp_path)
     client = RecordingAppsClient(imported_app_name=expected_target)
     resolved = _stub_resolve_app_args(monkeypatch, client)
@@ -1035,6 +1119,21 @@ def test_push_archive_prints_descriptor_member_before_upload(
         plain_zip, client, _archive_ns(plain_zip, to=_APP_NAME)
     )
     assert "Archive member:" not in capsys.readouterr().out
+
+    brand_dir = tmp_path / "brand_level"
+    brand_dir.mkdir()
+    brand_zip, _, _ = _make_archive_pair(
+        brand_dir, include_member=True, channel=None
+    )
+    _prepare_and_push_archive(
+        brand_zip, client, _archive_ns(brand_zip, to=_APP_NAME)
+    )
+    brand_out = capsys.readouterr().out
+    assert (
+        f"Archive member: profile=brand_a, env=prod (target: {_APP_NAME})"
+        in brand_out
+    )
+    assert "channel=None" not in brand_out
 
 
 @pytest.mark.parametrize("wrapper_dir", ["custom_bundle", "a/b"])

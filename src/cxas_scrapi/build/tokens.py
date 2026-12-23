@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 import string
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 
     from cxas_scrapi.build.manifests import (
         ChannelPolicy,
-        EnvManifest,
         Manifests,
         ProfileIdentity,
     )
@@ -103,11 +102,19 @@ def find_dangling_tokens(text: str) -> list[str]:
 def build_token_replacements(
     p: ProfileIdentity,
     pol: ChannelPolicy,
-    env_m: EnvManifest,
+    env_vars: Mapping[str, Any],
     channel: str,
     env: str,
+    *,
+    literal_env_vars: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Return ``(replacements, env_templates)`` for a build target."""
+    """Return ``(replacements, env_templates)`` for a build target.
+
+    ``env_vars`` string values are parsed as ``{placeholder}`` templates;
+    ``literal_env_vars`` string values (e.g. a sibling ``environment.json``)
+    are exposed verbatim as ``@@env.<key>@@`` unless ``env_vars`` overrides
+    the same key.
+    """
     pv = p.profile_variables
     reps: dict[str, str] = {
         "@@profile.profile_id@@": p.profile_id,
@@ -129,12 +136,17 @@ def build_token_replacements(
         "service": _SERVICE_PLACEHOLDER,
     }
     tpls: dict[str, str] = {}
-    for k, v in sorted(env_m.templates.items()):
+    for k, v in sorted((literal_env_vars or {}).items()):
+        if isinstance(v, str) and k not in env_vars:
+            reps[f"@@{_ENV_TOKEN_PREFIX}{k}@@"] = v
+    for k, v in sorted(env_vars.items()):
+        if not isinstance(v, str):
+            continue
         rendered = _render_env_template(k, v, tv)
         if _SERVICE_PLACEHOLDER in rendered:
             tpls[k] = rendered
-        else:
-            reps[f"@@{_ENV_TOKEN_PREFIX}{k}@@"] = rendered
+            continue
+        reps[f"@@{_ENV_TOKEN_PREFIX}{k}@@"] = rendered
     return reps, tpls
 
 

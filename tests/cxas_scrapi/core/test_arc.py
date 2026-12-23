@@ -42,7 +42,7 @@ from cxas_scrapi.utils.arc_confirmation_policy import (
     make_policy,
 )
 
-_TESTDATA = pathlib.Path(__file__).resolve().parents[2] / "testdata" / "arc"
+_TESTDATA = pathlib.Path(__file__).absolute().parents[2] / "testdata" / "arc"
 _APP = "projects/p/locations/us/apps/a"
 _BASE = f"https://ces.googleapis.com/v1beta/{_APP}"
 _SSE_HEADERS = {"content-type": "text/event-stream"}

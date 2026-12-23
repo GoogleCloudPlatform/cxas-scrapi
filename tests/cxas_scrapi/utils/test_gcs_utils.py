@@ -207,6 +207,32 @@ def test_list_with_prefix_returns_sorted(mock_client_cls: typing.Any) -> None:
 
 
 @patch("cxas_scrapi.utils.gcs_utils.storage.Client")
+def test_list_with_prefix_and_sizes_returns_sorted_pairs(
+    mock_client_cls: typing.Any,
+) -> None:
+    mock_client = mock_client_cls.return_value
+    a, b, c = Mock(), Mock(), Mock()
+    a.name = "p/c1/agent-turn-2.wav"
+    a.size = 16044
+    b.name = "p/c1/agent-turn-1.wav"
+    b.size = 44
+    c.name = "p/c1/METADATA.json"
+    c.size = None
+    mock_client.list_blobs.return_value = [a, b, c]
+
+    gcs = GCSUtils()
+    out = gcs.list_with_prefix_and_sizes("gs://my-bucket", prefix="p/c1/")
+    assert out == [
+        ("gs://my-bucket/p/c1/METADATA.json", None),
+        ("gs://my-bucket/p/c1/agent-turn-1.wav", 44),
+        ("gs://my-bucket/p/c1/agent-turn-2.wav", 16044),
+    ]
+    mock_client.list_blobs.assert_called_once_with(
+        "my-bucket", prefix="p/c1/", max_results=5000
+    )
+
+
+@patch("cxas_scrapi.utils.gcs_utils.storage.Client")
 def test_find_dir_for_conversation(mock_client_cls: typing.Any) -> None:
     mock_client = mock_client_cls.return_value
     a, b = Mock(), Mock()

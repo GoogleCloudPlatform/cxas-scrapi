@@ -75,7 +75,6 @@ class PruneResult:
     """Outcome of pruning one resource collection directory."""
 
     disabled_ids: frozenset[str] = frozenset()
-    removed_ids: frozenset[str] = frozenset()
     surviving_ids: frozenset[str] = frozenset()
 
 
@@ -311,11 +310,9 @@ def prune_resource_dir(
         return PruneResult()
     removed, kept = _inspect_collection(staging_dir, disabled, col, renderer)
     disabled_ids: set[str] = set()
-    removed_ids: set[str] = set()
     surviving: set[str] = set()
     for info in removed:
         disabled_ids.update(info.all_ids)
-        removed_ids.add(info.entry_id)
         if info.entry.is_dir():
             shutil.rmtree(info.entry)
         else:
@@ -328,7 +325,6 @@ def prune_resource_dir(
             )
     return PruneResult(
         disabled_ids=frozenset(disabled_ids),
-        removed_ids=frozenset(removed_ids),
         surviving_ids=frozenset(surviving),
     )
 

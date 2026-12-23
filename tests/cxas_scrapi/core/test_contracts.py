@@ -117,7 +117,7 @@ def test_artifact_descriptor_round_trip_with_and_without_member(
     assert ArtifactDescriptor.from_dict(plain_raw) == plain
 
     plain_raw["member"] = {"profile_id": "only_one_field"}
-    with pytest.raises(ValueError, match="channel"):
+    with pytest.raises(ValueError, match="environment"):
         ArtifactDescriptor.from_dict(plain_raw)
 
 
@@ -318,3 +318,39 @@ def test_atomic_write_target_handles_target_vanishing_before_stat(
 
     assert target.read_text(encoding="utf-8") == "replaced"
     assert sorted(target.parent.iterdir()) == [target]
+
+
+def test_build_manifest_dedupe_fields_round_trip(tmp_path: Path) -> None:
+    manifest = BuildManifest(
+        member=MemberSpec(
+            profile_id="brand_a",
+            channel="WEB",
+            environment="prod",
+        ),
+        deduped=True,
+        bundle_sha256="a" * 64,
+        artifact_path="brand_a.zip",
+        deployments=("web", "voice"),
+    )
+    out_path = tmp_path / BUILD_MANIFEST_FILENAME
+    manifest.save_json(out_path)
+    loaded = BuildManifest.load_json(out_path)
+    assert loaded == manifest
+    assert loaded.deduped is True
+    assert loaded.bundle_sha256 == "a" * 64
+    assert loaded.artifact_path == "brand_a.zip"
+    assert loaded.deployments == ("web", "voice")
+
+    # Channel-free brand-level MemberSpec omits channel in JSON.
+    shared = BuildManifest(
+        member=MemberSpec(
+            profile_id="brand_a",
+            environment="prod",
+            app_id="app-a",
+        ),
+        deduped=True,
+        deployments=("web", "voice"),
+    )
+    shared_dict = shared.to_dict()
+    assert "channel" not in shared_dict["member"]
+    assert BuildManifest.from_dict(shared_dict) == shared

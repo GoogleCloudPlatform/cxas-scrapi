@@ -20,8 +20,12 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from cxas_scrapi.build.app_config import KEY_ROOT_AGENT
-from cxas_scrapi.build.brand_variables import KEY_VAR_DECLS_CAMEL
+from cxas_scrapi.build.app_config import KEY_ROOT_AGENT, KEY_ROOT_AGENT_SNAKE
+from cxas_scrapi.build.brand_variables import (
+    KEY_VAR_DECLS_CAMEL,
+    KEY_VAR_DECLS_SNAKE,
+    PROFILE_VAR_PREFIX,
+)
 from cxas_scrapi.build.resource_identity import RESOURCE_ID_KEYS
 from cxas_scrapi.build.resource_pruning import (
     CHILD_AGENT_KEYS,
@@ -45,7 +49,7 @@ __all__ = ["check_dangling_pruned_refs"]
 _AGENT_REF_FIELDS = frozenset(
     {
         KEY_ROOT_AGENT,
-        "root_agent",
+        KEY_ROOT_AGENT_SNAKE,
         "entryAgent",
         "entry_agent",
         "targetAgent",
@@ -88,10 +92,9 @@ _ARBITRARY_PAYLOAD_KEYS = frozenset(
     }
 )
 _SKIPPED_TOP_DIRS = frozenset({"deployments", ".github"})
-_VAR_DECL_KEYS = frozenset({KEY_VAR_DECLS_CAMEL, "variable_declarations"})
+_VAR_DECL_KEYS = frozenset({KEY_VAR_DECLS_CAMEL, KEY_VAR_DECLS_SNAKE})
 _MCP_TOOLSET_KEYS = frozenset({"mcpToolset", "mcp_toolset"})
 _TOOL_OVERRIDES_KEYS = frozenset({"toolOverrides", "tool_overrides"})
-_PROFILE_VAR_PREFIX = "profile_"
 _FULL_RESOURCE_RE = re.compile(
     r"projects/[^/\s]+/locations/[^/\s]+/apps/[^/\s]+/"
     rf"({AGENTS_DIR}|{TOOLS_DIR})/([^/\s]+)"
@@ -248,7 +251,7 @@ def _walk_var_decls(
         is_profile_var = (
             isinstance(item, Mapping)
             and isinstance(name := item.get("name"), str)
-            and name.startswith(_PROFILE_VAR_PREFIX)
+            and name.startswith(PROFILE_VAR_PREFIX)
         )
         if not is_profile_var:
             _walk_node(

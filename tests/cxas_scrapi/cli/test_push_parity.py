@@ -58,6 +58,11 @@ _OTHER_APP_NAME = "projects/test-proj/locations/us/apps/app-other"
 _PACKAGING_MODULE = "cxas_scrapi.core.packaging"
 
 
+@pytest.fixture(autouse=True)
+def _stub_record_last_push(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_mod, "record_last_push", lambda *_a, **_kw: {})
+
+
 def _make_minimal_app(tmp_path: Path, name: str = "app") -> Path:
     app_dir = tmp_path / name
     write_file(app_dir / "app.json", {"displayName": "CLI Dispatch App"})
@@ -81,7 +86,7 @@ def _dispatch_cli_push(
         return client
 
     monkeypatch.setattr(app_mod, "Apps", _fake_apps)
-    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    monkeypatch.setattr(app_mod, "Versions", client.make_versions_cls())
 
     args = cli_main.get_parser().parse_args(["push", *argv])
     returned = args.func(args)

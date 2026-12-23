@@ -10,22 +10,23 @@
 
 ## Overview
 
-The `cxas build` command builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory and Pydantic-validated YAML manifests. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
+The `cxas build` command builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory, profile manifests, and `envs/<name>/config.yaml` environment configs. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
 
-## One App per environment
+## Environment & Distribution Layout
 
-Each environment manifest (`envs/dev.yaml`, `envs/staging.yaml`, `envs/prod.yaml`) targets its own dedicated CES App and GCP project. CES Deployments are **never** used for environment promotion; each `(profile, channel)` build produces a standalone App bundle. Environment-specific App settings live under `app:` in `envs/<env>.yaml` so they stay declarative, diffable, and Git-tracked.
-
-## Manifest Layout
+Environment configuration lives in `envs/<name>/config.yaml` (with optional sibling `envs/<name>/environment.json` and inheritance via `extends:`). Shared profiles and regulated copy live under `manifests/`:
 
 ```text
+envs/
+  prod/
+    config.yaml          # namespace, env_vars, models, overrides, distributions
+    environment.json     # optional sibling env var defaults
 manifests/
-  profiles/<profile_id>/{identity.yaml, channel_policy.yaml}
-  envs/{prod.yaml, staging.yaml}
+  profiles/<brand>/{identity.yaml, channel_policy.yaml}
   locales/content_blocks.yaml  # optional
 ```
 
-### `profiles/profile_1/identity.yaml`
+### `profiles/<brand>/identity.yaml`
 
 Domain-owned profile identity, grouped `profile_variables` (persona, lexicon, URLs), and `settings` (explicit `languages` — optional, defaults to `tts_voices` keys — and TTS voice bindings):
 
@@ -44,7 +45,7 @@ settings:
     en: { voice: en-US-Standard-A, speaking_rate: 1.0 }
 ```
 
-### `profiles/profile_1/channel_policy.yaml`
+### `profiles/<brand>/channel_policy.yaml`
 
 Platform-owned channel capabilities, agent/tool pruning, API routing, and supported ISO-3166 alpha-2 countries:
 
@@ -61,31 +62,58 @@ channels:
     supported_modalities: ["AUDIO"]
 ```
 
-### `envs/prod.yaml`
+### `envs/<name>/config.yaml`
 
-Environment templates (`{profile}`, `{profile_slug}`, `{env}`, `{channel}`, `{service}`), `environment.json` overrides, and optional CES `App` config overrides (`app:`):
+Environment configs declare `namespace`, `env_vars` (merged into `environment.json` and exposed as `@@env.<key>@@` / `@@env.<key>:<service>@@` templates), `models.default.{agent,guardrail,data_store}` defaults, `overrides.app.json` overlays, and `distributions.<brand>` targets:
 
 ```yaml
-environment: prod
-templates:
-  gcp_project: example-prod-{profile_slug}-{env}
+namespace: acme-prod
+gcp:
+  project_id: example-prod-project
+  location: us-central1
+env_vars:
   api: https://api.example.com/{env}/{service}
-overrides: { endpoint_region: us-central1 }
-app:
-  timeZoneSettings: { timeZone: America/New_York }
-  guardrails: [profile_safety_guardrail]
-  audioProcessingConfig: { inactivityTimeout: 300s }
+  endpoint_region: us-central1
+models:
+  default:
+    agent: { model: gemini-2.5-flash, temperature: 0.2 }
+    guardrail: { model: gemini-2.5-flash-lite }
+    data_store: { model: gemini-2.5-flash }
+overrides:
+  app.json:
+    timeZoneSettings: { timeZone: America/New_York }
+    guardrails: [profile_safety_guardrail]
+    audioProcessingConfig: { inactivityTimeout: 300s }
+distributions:
+  profile_1:
+    app_id: "${namespace}-profile-1"
+    gcp: { project_id: profile1-prod-project, location: us }
+    env_vars: { brand_tier: enterprise }
+    manifests:
+      - manifests/profiles/profile_1/identity.yaml
+      - manifests/profiles/profile_1/channel_policy.yaml
+      - manifests/locales/content_blocks.yaml
+    deployments:
+      web:
+        deployment_id: dep-web
+        channel: WEB
+        modality: TEXT
+      voice:
+        deployment_id: dep-voice
+        channel: VOICE_TELEPHONY
+        modality: AUDIO
+        model_settings: { model: gemini-live-2.5-flash }
 ```
 
-Full CES `App` proto/schema linting is `cxas lint`'s responsibility. `build_app` and `build_all` validate manifest schemas, token resolution, `rootAgent` alignment (rejecting top-level `snake_case` `root_agent` and forbidden server-managed keys), shipped `profile_*` Python references, and cross-profile identity leaks. When `app:` is present, overlays apply in order (later layers win):
+Full CES `App` proto/schema linting is `cxas lint`'s responsibility. `build_app` and `build_all` validate manifest schemas, token resolution, `rootAgent` alignment (rejecting top-level `snake_case` `root_agent` and forbidden server-managed keys), shipped `profile_*` Python references, and cross-profile identity leaks. When `overrides.app.json` / `overrides.app.yaml` is present, overlays apply in order (later layers win):
 
 1. `core/app.{json,yaml,yml}` (after token/conditional rendering)
-2. `envs/<env>.yaml` `app:` (tokens and conditionals rendered before merging)
-3. Profile-derived settings (`rootAgent` from channel `entry_agent`, `audioProcessingConfig.synthesizeSpeechConfigs`, `languageSettings`)
+2. `envs/<name>/config.yaml` `overrides.app.{json,yaml}` (tokens and conditionals rendered before merging)
+3. Profile-derived settings (`rootAgent` from channel `entry_agent`, `audioProcessingConfig.synthesizeSpeechConfigs`, `languageSettings`) and `deployment.model_settings`
 
-Merge semantics for `app:`: nested mappings deep-merge recursively (so `audioProcessingConfig.inactivityTimeout` does not clobber `synthesizeSpeechConfigs`); lists replace wholesale; scalars replace; explicit `null` deletes the key at any depth; use canonical camelCase CES `App` keys (`timeZoneSettings`, `audioProcessingConfig`, `rootAgent`).
+`app.{json,yaml,yml}` always remains **channel-neutral**: `defaultChannelProfile` is never baked into `app.json`, so deployments that produce identical staged trees share a single `AppVersion` bundle.
 
-Forbidden top-level `app:` keys (camelCase and snake_case): `name`, `locked`, `etag`, `scmSettings`/`scm_settings`, `createTime`/`create_time`, `updateTime`/`update_time`, `deploymentCount`/`deployment_count`, `predefinedVariableDeclarations`/`predefined_variable_declarations`, `validationErrors`/`validation_errors`.
+Merge semantics for `overrides.app.json`: nested mappings deep-merge recursively (so `audioProcessingConfig.inactivityTimeout` does not clobber `synthesizeSpeechConfigs`); lists replace wholesale; scalars replace; explicit `null` deletes the key at any depth; use canonical camelCase CES `App` keys (`timeZoneSettings`, `audioProcessingConfig`, `rootAgent`).
 
 ### `locales/content_blocks.yaml` (Optional)
 
@@ -101,7 +129,7 @@ blocks:
 
 ## Commands
 
-Build every `(profile, channel)` pair declared in `manifests/`:
+Build every `(profile, channel)` pair (or distribution) declared for an environment:
 
 ```bash
 cxas build --core-dir core/ --manifests-dir manifests/ --env prod --out dist/ --all
@@ -133,7 +161,7 @@ Inject a custom `environment.json` while packaging:
 ```bash
 cxas package \
   --app-dir dist/profile_1/web \
-  --env-file envs/prod_environment.json \
+  --env-file envs/prod/environment.json \
   --zip dist/profile_1_web.zip
 ```
 
@@ -147,22 +175,32 @@ cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --d
 cxas push --archive dist/profile_1_web.zip --to my-ces-app --deployment <id> --app-version <app>/versions/<version_id>
 ```
 
-## Python API
+Local-source, environment, and collab push flags (`--env`, `--env-file`,
+`--allow-protected`, `--lint`, `--dry-run`, `--patch`, `--with-lock`,
+`--on-console-diff`, `--fail-if-version-exists`, or an active `CXAS_ENV`
+environment variable) are rejected with `--archive`.
 
-`build_app` builds one `(profile, channel, environment)` target and `build_all`
-builds every `(profile, channel)` pair declared in `manifests/` for one
-environment. Both return `BuildReport` objects:
+## Python API & SHA-Dedupe Packaging
+
+`build_app` builds one `(profile, channel, environment)` target and `build_all` builds every distribution (or `(profile, channel)` pair) for one environment. Both return `BuildReport` objects:
 
 ```python
 from cxas_scrapi.build.builder import build_all, build_app
 
-report = build_app("core", "manifests", "profile_1", "WEB", "prod", "dist/profile_1/web", package_zip=True)
-reports = build_all("core", "manifests", "dist", "prod")
+report = build_app("core", "manifests", "profile_1", "WEB", "prod", "dist/prod/profile_1/web", package_zip=True)
+reports = build_all("core", "manifests", "dist/prod", "prod", package_zip=True)
 ```
 
-Output is staged and swapped atomically so failed builds never leave half-written targets and non-build directories are never overwritten. After swapping all targets, `build_all` prunes stale `<profile>/<channel>` dirs matching a known `BuildChannel` slug with a `.cxas-build-output` marker—never touching custom dirs, user files, or symlinks—and logs any cleanup `OSError` as a warning. `package_zip=True` produces a deterministic ZIP under `agent/`.
+When `build_all` compiles `distributions:` with `package_zip=True`:
 
-**YAML parsing and serialization**: every YAML file under the archive roots (`agents/`, `tools/`, `toolsets/`, `guardrails/`) and `app.{yaml,yml}`, as well as manifests, is validated with unique-key `Yaml12SafeLoader` (rejecting duplicate keys, multi-document streams, and custom tags; only `true`/`false` are booleans, so unquoted `NO`/`no`/`yes`/`on`/`off` stay strings). Unmodified YAML files stay byte-verbatim; rewritten YAML files use `yaml.safe_dump` (dropping comments/block-scalar styles). With `package_zip=True`, YAML files containing `$env_var` are re-serialized under PyYAML 1.1 rules (matching `cxas push`), so unquoted `NO` becomes `false` in the ZIP; quote such values.
+- Each `(brand, ch)` deployment is staged and packaged into a deterministic ZIP and its `zip_sha256` is computed.
+- If all deployments for `<brand>` produce the **same `zip_sha256`**, `build_all` emits a single deduplicated `<out_root>/<brand>.zip` (e.g. `dist/<env>/<brand>.zip`).
+- If per-channel `entry_agent`, `disabled_agents`/`disabled_tools`, conditional blocks (`{@startChannel_*}`, `{@startModality_*}`), `@@build.channel@@`, or `deployment.model_settings` produce **distinct `zip_sha256`s**, `build_all` emits `<out_root>/<brand>-<ch>.zip` for each deployment.
+- Each member's `.cxas-build-manifest.json` records `deduped`, `bundle_sha256`, `artifact_path`, and `deployments`.
+
+Output is staged and swapped atomically so failed builds never leave half-written targets and non-build directories are never overwritten. After swapping all targets, `build_all` prunes stale `<profile>/<channel>` dirs carrying a `.cxas-build-output` marker whose name matches a known `BuildChannel` dir (`voice_telephony` or hyphenated `voice-telephony`) or whose `.cxas-build-manifest.json` records a distribution `deployment_id` for that profile—as well as stale `<brand>.zip` / `<brand>-<slug>.zip` (and `.artifact.json`) files for the current `distributions:`, where `<slug>` is a current deployment slug or a `BuildChannel` slug—never touching custom dirs, other user `.zip`/`.artifact.json` files (e.g. `<brand>-backup.zip`), or symlinks.
+
+`distributions` brand keys and `deployments` keys become output path components, so they must start with a letter or digit and contain only letters, digits, `-` or `_`. Deployment keys whose slugs collide (e.g. `web_us` and `web-us`) are rejected.
 
 ## Placeholders and Conditional Blocks
 
@@ -175,12 +213,11 @@ brand_name = context.get_variable("profile_display_name")
 greeting = f"Welcome to {brand_name}"
 ```
 
-The build merges typed `profile_*` entries into `variableDeclarations` (`profile_id`, `profile_display_name`, `profile_channel`, `profile_environment`, plus configured `profile_assistant_title`, `profile_legal_entity`, `profile_tone_guidelines`, `profile_lexicon_<key>`, `profile_urls_<key>`) and verifies every `profile_*` variable referenced in shipped `.py` files is declared in the built app.
-
 - **Profile**: `@@profile.{profile_id,display_name,assistant_title,legal_entity,tone_guidelines}@@`, `@@profile.lexicon.<key>@@`, `@@profile.urls.<key>@@`
 - **Global identity block**: `@@profile.identity_block@@` in `global_instruction.txt` (prepended if omitted)
 - **Routing & build metadata**: `@@routing.<key>@@`, `@@build.channel@@`, `@@build.environment@@`
-- **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@`
+- **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@` (from `env_vars:` string templates supporting `{profile}`, `{profile_slug}`, `{env}`, `{channel}`, `{service}`); string values from a sibling `envs/<name>/environment.json` are exposed verbatim as `@@env.<key>@@` (literal `{...}` braces allowed)
+- `models.default.*` and `deployment.model_settings` values are token-rendered too. `models.default.agent` applies to `agents/<name>/<name>.{json,yaml,yml}` manifests, `guardrail` only to guardrail manifests with an `llmPolicy`, and `data_store` only to enabled `rewriterConfig` / `summarizationConfig` entries under `dataStoreTool.modalityConfigs` (since CES `DataStoreTool` has no top-level `modelSettings` field)
 
 Conditional blocks let shared prompts and config files branch cleanly by
 channel, profile, or active resource without runtime branching:
@@ -190,7 +227,7 @@ channel, profile, or active resource without runtime branching:
 - `{@startAgentEnabled_<AGENT>} ... {@endAgentEnabled_<AGENT>}`
 - `{@startToolEnabled_<TOOL>} ... {@endToolEnabled_<TOOL>}`
 
-`AgentEnabled` and `ToolEnabled` check whether the referenced resource was disabled for the channel: unknown resource names evaluate as enabled, whereas `disabled_agents` and `disabled_tools` fail closed on unmatched entries. Neither may appear inside resource identity fields (`displayName`/`name`) or `app.{json,yaml,yml}`'s `name` (use `Channel` or `Profile` conditionals there). `@@...@@` tokens are validated only inside kept branches, so an unknown token inside a removed branch only fails on channels or profiles that keep that branch.
+`AgentEnabled` and `ToolEnabled` check whether the referenced resource was disabled for the channel: unknown resource names evaluate as enabled, whereas `disabled_agents` and `disabled_tools` fail closed on unmatched entries. Neither may appear inside mapping keys, resource identity fields (`displayName`/`name`), or `app.{json,yaml,yml}`'s `name` (use `Channel` or `Profile` conditionals there). `@@...@@` tokens are validated only inside kept branches, so an unknown token inside a removed branch only fails on channels or profiles that keep that branch.
 
 ## Output Artifacts
 
@@ -202,8 +239,8 @@ Each built app directory includes:
   - Agent configs have pruned references cleaned across `childAgents`, `transferRules`, and `tools` (`disabled_tools` targets `tools/` resources, not `toolsets[].toolIds` OpenAPI operation IDs), and `environment.json` drops pruned `agents` / `tools` entries.
   - Stale `{@AGENT: ...}` / `{@TOOL: ...}` mentions in surviving `.txt`/`.md` files and rendered JSON/YAML string values emit `BuildReport.warnings`.
   - Any remaining structural reference to a pruned agent or tool in rendered JSON/YAML files (for example `evaluations/`, `examples/`, or `agentTool.rootAgent`) fails the build closed, including qualified `projects/.../apps/<x>/{agents,tools}/<disabled>` references when `app.{json,yaml,yml}` omits `name` (because same-app vs cross-app cannot be distinguished without `app.name`).
-- Updated `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to any configured `entry_agent`, which must match a staged agent under `agents/`—a surviving one when agent pruning is active)
-- Merged `environment.json`
+- Channel-neutral `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to any configured `entry_agent`, which must match a staged agent under `agents/`—a surviving one when agent pruning is active—without `defaultChannelProfile`)
+- Merged `environment.json` (from `core/environment.json`, sibling `envs/<name>/environment.json`, `env_vars`, and `distribution.env_vars`, with pruned `agents`/`tools` entries dropped)
 - Generated `deployments/<channel-slug>.yaml` **build metadata** (`profileId`, `channelProfile`, countries, languages, modalities, `entryAgent`; local metadata excluded from ZIPs, **not** a live CES Deployment)
-- `.cxas-build-manifest.json` (schema version and target member identity)
-- Optional `<profile_id>_<channel-slug>.zip` and sibling `<profile_id>_<channel-slug>.artifact.json` descriptor when `package_zip=True`
+- `.cxas-build-manifest.json` (member metadata and optional SHA-dedupe `deduped`, `bundle_sha256`, `artifact_path`, `deployments`)
+- `<out_root>/<brand>.zip` (deduplicated) or `<out_root>/<brand>-<ch>.zip` (per-deployment) when `package_zip=True` (or `<profile_id>_<channel-slug>.zip` and `.artifact.json` for single-target builds)

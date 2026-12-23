@@ -67,7 +67,7 @@ def test_explicit_path_overrides(tmp_path: typing.Any) -> None:
     assert cfg.audio.download_dir == "./customdir"
     assert cfg.cloud_logging.default_level == "ERROR"
     # Defaults still populate the rest.
-    assert cfg.gemini.model == "gemini-3-flash-preview"
+    assert cfg.gemini.model == "gemini-3.5-flash"
     assert cfg.gemini.thinking_level == "low"
 
 

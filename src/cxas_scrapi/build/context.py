@@ -25,12 +25,16 @@ if TYPE_CHECKING:
     from cxas_scrapi.build.manifests import (
         ChannelCapabilities,
         ChannelPolicy,
-        EnvManifest,
         Manifests,
         ProfileIdentity,
     )
     from cxas_scrapi.build.resource_identity import IdentitySnapshot
     from cxas_scrapi.build.template_engine import BuildRenderer
+    from cxas_scrapi.utils.env_distributions import (
+        DistributionConfig,
+        DistributionDeploymentConfig,
+    )
+    from cxas_scrapi.utils.envs import ResolvedEnv
 
 ConfigMap: TypeAlias = dict[str, Any]
 ENV_JSON_FILENAME = "environment.json"
@@ -52,11 +56,14 @@ class StagingContext:
     renderer: BuildRenderer
     profile: ProfileIdentity
     policy: ChannelPolicy
-    env_manifest: EnvManifest
+    resolved_env: ResolvedEnv
     channel: str
     environment: str
     channel_caps: ChannelCapabilities
     env_source_label: str
+    distribution: DistributionConfig | None = None
+    deployment: DistributionDeploymentConfig | None = None
+    env_vars: dict[str, Any] = field(default_factory=dict)
     brand_variables: dict[str, Any] = field(default_factory=dict)
     root_agent_sources: dict[str, tuple[str, bool]] = field(
         default_factory=dict

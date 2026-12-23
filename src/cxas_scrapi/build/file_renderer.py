@@ -23,7 +23,12 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from cxas_scrapi.build.app_config import finalize_app_config, merge_app_config
+from cxas_scrapi.build.app_config import (
+    apply_default_model_settings,
+    default_model_settings_for_path,
+    finalize_app_config,
+    merge_app_config,
+)
 from cxas_scrapi.build.config_io import read_json_text, read_yaml_text
 from cxas_scrapi.build.context import ENV_JSON_FILENAME, StagingContext
 from cxas_scrapi.build.dangling_refs import check_dangling_pruned_refs
@@ -177,12 +182,12 @@ def _prepare_env_json(
             f"got {type(data).__name__}."
         )
     prepared: ConfigMap = (
-        merge_app_config(data, ctx.env_manifest.overrides, delete_none=False)
-        if ctx.env_manifest.overrides
+        merge_app_config(data, ctx.env_vars, delete_none=False)
+        if ctx.env_vars
         else dict(data)
     )
     _prune_env_sections(prepared, path, ctx.renderer)
-    env_changed = bool(ctx.env_manifest.overrides) or prepared != data
+    env_changed = bool(ctx.env_vars) or prepared != data
     return prepared, env_changed
 
 
@@ -212,6 +217,30 @@ def _render_data_for_path(path: Path, data: Any, ctx: StagingContext) -> Any:
         raise BuildError(f"{path}: {exc}") from exc
 
 
+def _apply_config_transforms(
+    data: Any, rel_path: Path, ctx: StagingContext, *, allow_null_app: bool
+) -> tuple[Any, bool]:
+    assert_rendered_resource_not_disabled(
+        data, rel_path, ctx.renderer, ctx.expected_resource_ids, ctx.channel
+    )
+    refs_pruned = is_resource_config_file(
+        rel_path, AGENTS_DIR
+    ) and prune_agent_config_refs(data, ctx.renderer)
+    is_app = rel_path.as_posix() in APP_CONFIG_FILENAMES
+    if is_app and (isinstance(data, dict) or (allow_null_app and data is None)):
+        _assert_app_name_invariant(data, rel_path, ctx)
+        data, updated = finalize_app_config(
+            data if data is not None else {}, rel_path.name, ctx
+        )
+        return data, refs_pruned or updated
+    model_updated = (
+        apply_default_model_settings(data, rel_path, ctx)
+        if isinstance(data, dict)
+        else False
+    )
+    return data, refs_pruned or model_updated
+
+
 def _finalize_config_payload(
     data: Any,
     rel_path: Path,
@@ -222,21 +251,9 @@ def _finalize_config_payload(
 ) -> tuple[Any, list[str], bool]:
     post_modified = False
     if not is_env:
-        assert_rendered_resource_not_disabled(
-            data, rel_path, ctx.renderer, ctx.expected_resource_ids, ctx.channel
+        data, post_modified = _apply_config_transforms(
+            data, rel_path, ctx, allow_null_app=allow_null_app
         )
-        refs_pruned = is_resource_config_file(
-            rel_path, AGENTS_DIR
-        ) and prune_agent_config_refs(data, ctx.renderer)
-        app_updated = False
-        if rel_path.as_posix() in APP_CONFIG_FILENAMES and (
-            isinstance(data, dict) or (allow_null_app and data is None)
-        ):
-            _assert_app_name_invariant(data, rel_path, ctx)
-            data, app_updated = finalize_app_config(
-                data if data is not None else {}, rel_path.name, ctx
-            )
-        post_modified = refs_pruned or app_updated
     _validate_data_modalities(data, rel_path)
     check_dangling_pruned_refs(data, rel_path, ctx.renderer)
     warnings = (
@@ -315,9 +332,10 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     has_pruning = bool(
         ctx.renderer.disabled_agents or ctx.renderer.disabled_tools
     )
+    has_model_defaults = default_model_settings_for_path(rel, ctx) is not None
     # Double-quoted YAML scalars can spell template markers using escapes.
     needs_render = has_conditional_markers(text) or "@@" in text or "\\" in text
-    if not any((needs_render, is_app, has_pruning)):
+    if not any((needs_render, is_app, has_pruning, has_model_defaults)):
         parsed = read_yaml_text(path, text)
         if MODALITY_KIND in text:
             _validate_data_modalities(parsed, rel)

@@ -27,11 +27,16 @@ import pandas as pd
 import yaml
 from google.cloud.ces_v1beta.types import RunEvaluationOperationMetadata
 
+from cxas_scrapi.collab import snapshot_testing
 from cxas_scrapi.core.evaluations import Evaluations
 from cxas_scrapi.evals.callback_evals import CallbackEvals
 from cxas_scrapi.evals.shadow_evals import ShadowEvals
 from cxas_scrapi.evals.simulation_evals import SimulationEvals
 from cxas_scrapi.evals.tool_evals import ToolEvals
+from cxas_scrapi.redaction.evals import (
+    check_golden_results,
+    golden_redaction_expectations,
+)
 from cxas_scrapi.utils.eval_utils import (
     CALLBACK_RESULTS_FILENAME,
     SHADOW_RESULTS_FILENAME,
@@ -93,6 +98,7 @@ def _discover_yaml_and_extra_files(
     return files
 
 
+@snapshot_testing.cleanup_ephemeral_snapshots
 def run_all_evals(
     app_name: str,
     modality: str = "text",
@@ -129,6 +135,9 @@ def run_all_evals(
     vertex_location: str = "global",
     naturalness: bool | dict[str, typing.Any] | None = None,
     audio_analysis: bool = False,
+    trace_config_path: str | None = None,
+    audio_analysis_questions_path: str | None = None,
+    audio_analysis_metrics: list[str] | None = None,
     infra_retries: int = 2,
     retry_parallel: int | None = None,
     retry_cooldown: float = 60.0,
@@ -136,15 +145,30 @@ def run_all_evals(
     platform_sims: bool = False,
     sim_user_voices: list[str] | None = None,
     sim_user_tts_model: str | None = None,
+    snapshot: bool = False,
+    snapshot_label: str | None = None,
 ) -> typing.Any:
     """Runs all evaluations and returns aggregated results.
 
     This high-level orchestration function decouples execution logic from pure
     HTML report generation.
+
+    With ``snapshot=True`` the app is first frozen into a version + a personal
+    ``cxas-test-snapshot-<user>`` deployment and all session-based tests run
+    against it. Results always carry a ``run_context`` stamp naming the app
+    version used (or "draft (unfrozen)").
     """
     from cxas_scrapi.utils.reporting import (  # noqa: PLC0415
         _load_sim_test_cases,
     )
+
+    run_ctx = snapshot_testing.begin_run(
+        app_name,
+        snapshot=snapshot,
+        label=snapshot_label,
+        deployment_id=deployment_id,
+    )
+    deployment_id = run_ctx.deployment_id
 
     if audio_analysis:
         if modality == "audio":
@@ -163,6 +187,8 @@ def run_all_evals(
 
     # 1. Platform goldens (Trigger async)
     evaluations_to_run = []
+    # Goldens that opted into redaction checks: display name -> spec.
+    golden_redaction: dict[str, dict[str, typing.Any]] = {}
     if "goldens" in include:
         if not goldens_dir:
             goldens_dir = "evals/goldens/"
@@ -184,6 +210,7 @@ def run_all_evals(
 
             for gf in golden_files:
                 print(f"Pushing golden file {gf}")
+                golden_redaction.update(golden_redaction_expectations(gf))
                 evals = eval_utils.load_golden_evals_from_yaml(gf)
                 for eval_dict in evals:
                     if filter_tags:
@@ -228,6 +255,7 @@ def run_all_evals(
             if progress_callback:
                 progress_callback("callbacks", 0, 1)
             callback_evals = CallbackEvals()
+            run_ctx.mark_ran("callback")
             df = callback_evals.test_all_callbacks_in_app_dir(app_dir=app_dir)
             dfs.append(df)
             if progress_callback:
@@ -279,16 +307,6 @@ def run_all_evals(
                 dfs[0] if len(dfs) == 1 else pd.concat(dfs, ignore_index=True)
             )
             results["callback"] = combined_df.to_dict(orient="records")
-            if output_dir:
-                combined_df.to_csv(
-                    os.path.join(
-                        output_dir,
-                        add_timestamp_suffix(
-                            CALLBACK_RESULTS_FILENAME, timestamp
-                        ),
-                    ),
-                    index=False,
-                )
 
     # 3. Tool tests
     if "tools" in include:
@@ -351,20 +369,11 @@ def run_all_evals(
                 print(f"Running {len(test_cases)} tool tests")
                 if progress_callback:
                     progress_callback("tools", 0, 1)
+                run_ctx.mark_ran("tool")
                 df = tool_evals.run_tool_tests(test_cases)
                 results["tool"] = df.to_dict(orient="records")
                 if progress_callback:
                     progress_callback("tools", 1, 1)
-                if output_dir:
-                    df.to_csv(
-                        os.path.join(
-                            output_dir,
-                            add_timestamp_suffix(
-                                TOOL_RESULTS_FILENAME, timestamp
-                            ),
-                        ),
-                        index=False,
-                    )
 
     # 4. Local simulations
     if "sims" in include:
@@ -397,6 +406,16 @@ def run_all_evals(
                     sim_eval_kwargs["sim_user_voices"] = sim_user_voices
                 if sim_user_tts_model is not None:
                     sim_eval_kwargs["sim_user_tts_model"] = sim_user_tts_model
+                if trace_config_path:
+                    sim_eval_kwargs["trace_config_path"] = trace_config_path
+                if audio_analysis_questions_path:
+                    sim_eval_kwargs["audio_analysis_questions_path"] = (
+                        audio_analysis_questions_path
+                    )
+                if audio_analysis_metrics:
+                    sim_eval_kwargs["audio_analysis_metrics"] = (
+                        audio_analysis_metrics
+                    )
                 sim_evals = SimulationEvals(**sim_eval_kwargs)
                 test_cases = []
                 for sf in sim_files:
@@ -433,41 +452,39 @@ def run_all_evals(
                         sim_kwargs["audio_analysis"] = audio_analysis
                     if platform_sims:
                         sim_kwargs["run_on_platform"] = platform_sims
+                        if run_ctx.pinned_version:
+                            sim_kwargs["app_version"] = run_ctx.pinned_version
                     if sim_user_voices:
                         sim_kwargs["sim_user_voices"] = sim_user_voices
-                    sim_results = sim_evals.run_simulations(
-                        test_cases,
-                        runs=runs,
-                        parallel=parallel,
-                        sim_user_model=sim_user_model,
-                        eval_model=eval_model,
-                        modality=modality,
-                        background_noise_file=bg_noise_file,
-                        bg_noise_snr=bg_noise_snr,
-                        burst_noise_files=burst_noise_files,
-                        burst_noise_snr=burst_noise_snr,
-                        use_tool_fakes=use_tool_fakes,
-                        skip_playback_wait=skip_playback_wait,
-                        single_bidi_stream=single_bidi_stream,
-                        progress_callback=lambda c, t: (
-                            progress_callback("simulations", c, t)
-                            if progress_callback
-                            else None
-                        ),
-                        capture_agent_audio=capture_agent_audio,
-                        naturalness=naturalness,
-                        **sim_kwargs,
-                    )
+                    run_ctx.mark_ran("simulation")
+                    with snapshot_testing.pinned_app_version(
+                        run_ctx.pinned_version if platform_sims else None
+                    ):
+                        sim_results = sim_evals.run_simulations(
+                            test_cases,
+                            runs=runs,
+                            parallel=parallel,
+                            sim_user_model=sim_user_model,
+                            eval_model=eval_model,
+                            modality=modality,
+                            background_noise_file=bg_noise_file,
+                            bg_noise_snr=bg_noise_snr,
+                            burst_noise_files=burst_noise_files,
+                            burst_noise_snr=burst_noise_snr,
+                            use_tool_fakes=use_tool_fakes,
+                            skip_playback_wait=skip_playback_wait,
+                            single_bidi_stream=single_bidi_stream,
+                            progress_callback=lambda c, t: (
+                                progress_callback("simulations", c, t)
+                                if progress_callback
+                                else None
+                            ),
+                            capture_agent_audio=capture_agent_audio,
+                            naturalness=naturalness,
+                            **sim_kwargs,
+                        )
                     results["simulation"] = sim_results
                     if output_dir:
-                        save_path = os.path.join(
-                            output_dir,
-                            add_timestamp_suffix(
-                                SIM_RESULTS_FILENAME, timestamp
-                            ),
-                        )
-                        with open(save_path, "w") as f:
-                            json.dump(sim_results, f, indent=2)
                         cases_path = os.path.join(
                             output_dir,
                             add_timestamp_suffix("sim_cases.yaml", timestamp),
@@ -527,6 +544,7 @@ def run_all_evals(
                     shadow_modality = (
                         modality if modality != "text" else "audio"
                     )
+                    run_ctx.mark_ran("shadow")
                     shadow_results = shadow_evals.run_shadow_evals(
                         shadow_cases,
                         runs=runs,
@@ -560,15 +578,6 @@ def run_all_evals(
                         ),
                     )
                     results["shadow"] = shadow_results
-                    if output_dir:
-                        save_path = os.path.join(
-                            output_dir,
-                            add_timestamp_suffix(
-                                SHADOW_RESULTS_FILENAME, timestamp
-                            ),
-                        )
-                        with open(save_path, "w") as f:
-                            json.dump(shadow_results, f, indent=2)
 
     # 5. Platform goldens (Run and Wait in Batches)
     if "goldens" in include and evaluations_to_run:
@@ -594,7 +603,11 @@ def run_all_evals(
             }
             if golden_run_method != "STABLE":
                 run_eval_kwargs["golden_run_method"] = golden_run_method
-            operation = eval_client.run_evaluation(**run_eval_kwargs)
+            if run_ctx.pinned_version:
+                run_eval_kwargs["app_version"] = run_ctx.pinned_version
+            run_ctx.mark_ran("golden")
+            with snapshot_testing.pinned_app_version(run_ctx.pinned_version):
+                operation = eval_client.run_evaluation(**run_eval_kwargs)
 
             # Resolve run name
             batch_run_name = None
@@ -628,12 +641,60 @@ def run_all_evals(
                     f"    ERROR: Failed to resolve run name for batch "
                     f"{idx + 1}. Skipping."
                 )
-        if output_dir and results["golden"]:
+    try:
+        stamp = snapshot_testing.report_finish(run_ctx)
+        snapshot_testing.stamp_results(results, stamp)
+        if output_dir:
+            snapshot_testing.write_run_context(output_dir, stamp, timestamp)
+    except Exception as e:  # noqa: BLE001
+        print(f"Warning: could not stamp app version on results: {e}")
+
+    if output_dir:
+        if results.get("callback"):
+            pd.DataFrame(results["callback"]).to_csv(
+                os.path.join(
+                    output_dir,
+                    add_timestamp_suffix(CALLBACK_RESULTS_FILENAME, timestamp),
+                ),
+                index=False,
+            )
+        if results.get("tool"):
+            pd.DataFrame(results["tool"]).to_csv(
+                os.path.join(
+                    output_dir,
+                    add_timestamp_suffix(TOOL_RESULTS_FILENAME, timestamp),
+                ),
+                index=False,
+            )
+        if results.get("simulation"):
+            save_path = os.path.join(
+                output_dir,
+                add_timestamp_suffix(SIM_RESULTS_FILENAME, timestamp),
+            )
+            with open(save_path, "w", encoding="utf-8") as f:
+                json.dump(results["simulation"], f, indent=2)
+        if results.get("shadow"):
+            save_path = os.path.join(
+                output_dir,
+                add_timestamp_suffix(SHADOW_RESULTS_FILENAME, timestamp),
+            )
+            with open(save_path, "w", encoding="utf-8") as f:
+                json.dump(results["shadow"], f, indent=2)
+        if results.get("golden"):
             ces_save_path = os.path.join(
                 output_dir,
                 add_timestamp_suffix("ces_results.json", timestamp),
             )
             with open(ces_save_path, "w", encoding="utf-8") as f:
                 json.dump(results["golden"], f, indent=2, default=str)
+
+        # Golden conversations are not redacted by the platform; replay the
+        # opted-in ones through the app's DLP templates.
+        if golden_redaction and results["golden"]:
+            print(
+                f"\nChecking redaction for {len(golden_redaction)} golden "
+                "eval(s) via DLP replay..."
+            )
+            check_golden_results(app_name, results["golden"], golden_redaction)
 
     return results

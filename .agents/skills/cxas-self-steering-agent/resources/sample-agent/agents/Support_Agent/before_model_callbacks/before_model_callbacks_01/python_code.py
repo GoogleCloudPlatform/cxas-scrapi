@@ -45,6 +45,7 @@ def _handle_next_agent_actions(
   if end_session := actions.get("end_session"):
     # Part.from_end_session takes reason and escalated (not session_escalated).
     parts.append(Part.from_end_session(**end_session))
+    callback_context.state["next_agent_actions"] = {"end_session": end_session}
   return LlmResponse.from_parts(parts=parts)
 
 
@@ -74,12 +75,15 @@ def _handle_dynamic_tool_hiding(
     return None
 
   instruction = config.system_instruction.parts[0].text
-  for func_decl in config.tools[0].function_declarations:
-    if re.search(rf"\b{re.escape(func_decl.name)}\b", instruction):
-      continue
-    if (
-        config.excluded_tools is None
-        or func_decl.name not in config.excluded_tools
-    ):
-      config.hide_tool(func_decl.name)
+  for tool_decl in config.tools:
+    for func_decl in tool_decl.function_declarations or []:
+      if func_decl.name != "transfer_to_agent" and re.search(
+          rf"\b{re.escape(func_decl.name)}\b", instruction
+      ):
+        continue
+      if (
+          config.excluded_tools is None
+          or func_decl.name not in config.excluded_tools
+      ):
+        config.hide_tool(func_decl.name)
   return None

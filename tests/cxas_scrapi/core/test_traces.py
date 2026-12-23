@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import concurrent.futures
 import datetime
 import json
 import os
+import threading
 import typing
 import zipfile
 from types import SimpleNamespace
@@ -567,10 +569,11 @@ def test_analyze_audio_runs_named_subset(
 ) -> None:
     _patch_audio_files(traces_obj, monkeypatch)
     fake_gem = MagicMock()
-    fake_gem.generate_with_parts.side_effect = [
-        "PASS — voices match",
-        "FAIL — pause at 0:42",
-    ]
+    fake_gem.generate_with_parts.side_effect = lambda parts, **_kw: (
+        "PASS — voices match"
+        if "same speaker" in parts[-1]
+        else "FAIL — pause at 0:42"
+    )
     monkeypatch.setattr(
         traces_mod, "GeminiGenerate", MagicMock(return_value=fake_gem)
     )
@@ -1826,3 +1829,364 @@ def test_direct_analyze_audio_and_transcribe_infer_eval_context(
     assert len(probed) == 1
     assert probed[0][0] == "gs://cymbal-eval-audio"
     assert "p/l/a/2026-09-18" in probed[0][1]
+
+
+def test_list_audio_files_drops_empty_wavs_with_real_gcs_utils(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    traces_obj.trace_config.audio.bucket_override = "gs://cymbal-audio"
+    marker = SimpleNamespace(name="evaluations/conv-1/METADATA.json", size=120)
+    empty_wav = SimpleNamespace(
+        name="evaluations/conv-1/agent-turn-1.wav", size=44
+    )
+    valid_wav = SimpleNamespace(
+        name="evaluations/conv-1/agent-turn-2.wav", size=16044
+    )
+
+    mock_client = MagicMock()
+
+    def _list_blobs(
+        _bucket: str, prefix: str = "", max_results: int = 5000
+    ) -> list[typing.Any]:
+        if prefix == "evaluations/conv-1/":
+            if max_results == 1:
+                return [marker]
+            return [marker, empty_wav, valid_wav]
+        return []
+
+    mock_client.list_blobs.side_effect = _list_blobs
+    monkeypatch.setattr(
+        "cxas_scrapi.utils.gcs_utils.storage.Client",
+        MagicMock(return_value=mock_client),
+    )
+
+    assert traces_obj.list_audio_files("conv-1") == [
+        "gs://cymbal-audio/evaluations/conv-1/METADATA.json",
+        "gs://cymbal-audio/evaluations/conv-1/agent-turn-2.wav",
+    ]
+
+
+def test_list_audio_files_returns_empty_when_only_empty_wavs_remain(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    traces_obj.trace_config.audio.bucket_override = "gs://cymbal-audio"
+    marker = SimpleNamespace(name="evaluations/conv-2/METADATA.json", size=120)
+    empty_wav = SimpleNamespace(
+        name="evaluations/conv-2/agent-turn-1.wav", size=44
+    )
+    zero_wav = SimpleNamespace(
+        name="evaluations/conv-2/full-session.wav", size=0
+    )
+
+    mock_client = MagicMock()
+
+    def _list_blobs(
+        _bucket: str, prefix: str = "", max_results: int = 5000
+    ) -> list[typing.Any]:
+        if prefix == "evaluations/conv-2/":
+            if max_results == 1:
+                return [marker]
+            return [marker, empty_wav, zero_wav]
+        return []
+
+    mock_client.list_blobs.side_effect = _list_blobs
+    monkeypatch.setattr(
+        "cxas_scrapi.utils.gcs_utils.storage.Client",
+        MagicMock(return_value=mock_client),
+    )
+
+    assert traces_obj.list_audio_files("conv-2") == []
+
+
+def test_resolve_audio_analyses_relative_questions_file_against_config_dir(
+    tmp_path: typing.Any, monkeypatch: typing.Any
+) -> None:
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+
+    q_file = cfg_dir / "cymbal_audio_questions.json"
+    q_file.write_text(
+        json.dumps(
+            {
+                "qaScorecard": {"displayName": "Cymbal Audio"},
+                "qaQuestions": [
+                    {
+                        "abbreviation": "cymbal_clarity",
+                        "questionBody": "Was the Cymbal agent audio clear?",
+                        "fileFilter": "agent-turn",
+                    }
+                ],
+            }
+        )
+    )
+    trace_yaml = cfg_dir / "trace.yaml"
+    trace_yaml.write_text(
+        "audio:\n  questions_file: cymbal_audio_questions.json\n"
+    )
+
+    monkeypatch.chdir(other_dir)
+    traces = Traces(
+        app_name=APP,
+        app_dir=str(tmp_path / "missing"),
+        trace_config_path=str(trace_yaml),
+    )
+    resolved = traces._resolve_audio_analyses()
+    assert "cymbal_clarity" in resolved
+    assert "Cymbal agent audio clear" in resolved["cymbal_clarity"].prompt
+
+
+def test_list_audio_files_honors_gcs_subclass_list_with_prefix_override(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    traces_obj.trace_config.audio.bucket_override = "gs://cymbal-audio"
+
+    class _CustomGCS(traces_mod.GCSUtils):
+        def __init__(self, **_kwargs: typing.Any) -> None:
+            pass
+
+        def find_dir_for_conversation(
+            self, *_args: typing.Any, **_kwargs: typing.Any
+        ) -> str:
+            return "evaluations/conv-3/"
+
+        def list_with_prefix(
+            self, *_args: typing.Any, **_kwargs: typing.Any
+        ) -> list[str]:
+            return ["gs://cymbal-audio/evaluations/conv-3/agent-turn-1.wav"]
+
+        def list_with_prefix_and_sizes(
+            self, *_args: typing.Any, **_kwargs: typing.Any
+        ) -> list[tuple[str, int | None]]:
+            raise AssertionError("should call overridden list_with_prefix")
+
+    monkeypatch.setattr(traces_mod, "GCSUtils", _CustomGCS)
+    assert traces_obj.list_audio_files("conv-3") == [
+        "gs://cymbal-audio/evaluations/conv-3/agent-turn-1.wav"
+    ]
+
+
+def test_analyze_audio_runs_checks_in_parallel_and_reuses_audio_files(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    monkeypatch.setattr(
+        traces_mod.genai.types.Part, "from_uri", lambda **kw: kw["file_uri"]
+    )
+    traces_obj.list_audio_files = MagicMock(
+        side_effect=AssertionError("should reuse supplied audio_files")
+    )
+
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _parallel_generate(parts: list[typing.Any], **kw: typing.Any) -> str:
+        assert kw.get("thinking_level") == "low"
+        barrier.wait()
+        return "PASS — parallel ok"
+
+    fake_gem = MagicMock()
+    fake_gem.generate_with_parts.side_effect = _parallel_generate
+    gem_cls = MagicMock(return_value=fake_gem)
+    monkeypatch.setattr(traces_mod, "GeminiGenerate", gem_cls)
+
+    out = traces_obj.analyze_audio(
+        "c1",
+        metrics=["agent_voice_consistency", "no_long_pauses"],
+        model_name="gemini-3.5-flash-lite",
+        audio_files=[
+            "gs://b/p/conv-1/agent-turn-1.wav",
+            "gs://b/p/conv-1/full-session.wav",
+        ],
+    )
+
+    assert list(out.keys()) == ["agent_voice_consistency", "no_long_pauses"]
+    assert all(entry["result"] == "PASS" for entry in out.values())
+    assert gem_cls.call_args.kwargs["model_name"] == "gemini-3.5-flash-lite"
+    traces_obj.list_audio_files.assert_not_called()
+
+    fake_gem_g2 = MagicMock()
+    fake_gem_g2.generate_with_parts.return_value = "PASS — ok"
+    monkeypatch.setattr(
+        traces_mod, "GeminiGenerate", MagicMock(return_value=fake_gem_g2)
+    )
+    traces_obj.analyze_audio(
+        "c1",
+        metrics=["agent_cutoff"],
+        model_name="gemini-2.5-flash",
+        audio_files=["gs://b/p/conv-1/agent-turn-1.wav"],
+    )
+    assert (
+        fake_gem_g2.generate_with_parts.call_args.kwargs["thinking_level"]
+        is None
+    )
+
+
+def test_analyze_audio_isolates_per_check_exception(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    _patch_audio_files(traces_obj, monkeypatch)
+
+    def _flaky_generate(parts: list[typing.Any], **_kw: typing.Any) -> str:
+        if "same speaker" in parts[-1]:
+            raise RuntimeError("transient vertex error")
+        return "PASS — no long pauses"
+
+    fake_gem = MagicMock()
+    fake_gem.generate_with_parts.side_effect = _flaky_generate
+    monkeypatch.setattr(
+        traces_mod, "GeminiGenerate", MagicMock(return_value=fake_gem)
+    )
+
+    out = traces_obj.analyze_audio(
+        "c1", metrics=["agent_voice_consistency", "no_long_pauses"]
+    )
+
+    assert out["agent_voice_consistency"]["result"] == "ERROR"
+    assert (
+        "transient vertex error"
+        in out["agent_voice_consistency"]["justification"]
+    )
+    assert out["no_long_pauses"]["result"] == "PASS"
+
+
+def test_measure_audio_checks_optional_deps_before_listing_gcs(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    traces_obj.list_audio_files = MagicMock(
+        side_effect=AssertionError("should not list GCS when deps missing")
+    )
+    monkeypatch.setattr(
+        traces_mod,
+        "require_audio_metrics_deps",
+        MagicMock(side_effect=ImportError("missing optional deps")),
+    )
+
+    with pytest.raises(ImportError, match="missing optional deps"):
+        traces_obj.measure_audio("c1")
+
+    traces_obj.list_audio_files.assert_not_called()
+
+
+def test_traces_reuses_gcs_gemini_and_shared_audio_executor(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    gcs_ctor = MagicMock(side_effect=lambda **_kw: MagicMock())
+    monkeypatch.setattr(traces_mod, "GCSUtils", gcs_ctor)
+    first_gcs = traces_obj._get_gcs_utils()
+    second_gcs = traces_obj._get_gcs_utils()
+    assert first_gcs is second_gcs
+    assert gcs_ctor.call_count == 1
+
+    monkeypatch.setattr(
+        traces_mod.genai.types.Part, "from_uri", lambda **kw: kw["file_uri"]
+    )
+    fake_gem = MagicMock()
+    fake_gem.generate_with_parts.return_value = "PASS — ok"
+    gem_ctor = MagicMock(return_value=fake_gem)
+    monkeypatch.setattr(traces_mod, "GeminiGenerate", gem_ctor)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as shared_pool:
+        traces_obj._audio_executor = shared_pool
+        with patch.object(
+            shared_pool, "submit", wraps=shared_pool.submit
+        ) as spy_submit:
+            traces_obj.analyze_audio(
+                "c1",
+                metrics=["agent_voice_consistency", "no_long_pauses"],
+                model_name="gemini-3.5-flash-lite",
+                audio_files=[
+                    "gs://b/p/c1/agent-turn-1.wav",
+                    "gs://b/p/c1/full-session.wav",
+                ],
+            )
+            traces_obj.analyze_audio(
+                "c2",
+                metrics=["agent_voice_consistency", "no_long_pauses"],
+                model_name="gemini-3.5-flash-lite",
+                audio_files=[
+                    "gs://b/p/c2/agent-turn-1.wav",
+                    "gs://b/p/c2/full-session.wav",
+                ],
+            )
+    assert gem_ctor.call_count == 1
+    assert spy_submit.call_count == 4
+
+
+def test_remote_audio_buckets_transient_error_not_cached(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    app_resp = SimpleNamespace(
+        logging_settings=SimpleNamespace(
+            audio_recording_config=SimpleNamespace(gcs_bucket="gs://live-b"),
+            evaluation_audio_recording_config=SimpleNamespace(
+                gcs_bucket="gs://eval-b"
+            ),
+        )
+    )
+    fake_apps = MagicMock()
+    fake_apps.get_app.side_effect = [TimeoutError("transient"), app_resp]
+    monkeypatch.setattr(traces_mod, "Apps", MagicMock(return_value=fake_apps))
+
+    assert traces_obj._get_remote_audio_buckets() == (None, None)
+    assert traces_obj._remote_audio_buckets_cache is None
+
+    assert traces_obj._get_remote_audio_buckets() == (
+        "gs://live-b",
+        "gs://eval-b",
+    )
+    assert traces_obj._get_remote_audio_buckets() == (
+        "gs://live-b",
+        "gs://eval-b",
+    )
+    assert fake_apps.get_app.call_count == 2
+
+
+def test_traces_analyze_audio_falls_back_when_shared_executor_is_shutdown(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    monkeypatch.setattr(
+        traces_mod.genai.types.Part, "from_uri", lambda **kw: kw["file_uri"]
+    )
+    fake_gem = MagicMock()
+    fake_gem.generate_with_parts.return_value = "PASS — ok"
+    monkeypatch.setattr(
+        traces_mod, "GeminiGenerate", MagicMock(return_value=fake_gem)
+    )
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    pool.shutdown(wait=True)
+    traces_obj._audio_executor = pool
+
+    out = traces_obj.analyze_audio(
+        "c1",
+        metrics=["agent_voice_consistency", "no_long_pauses"],
+        model_name="gemini-3.5-flash-lite",
+        audio_files=[
+            "gs://b/p/c1/agent-turn-1.wav",
+            "gs://b/p/c1/full-session.wav",
+        ],
+    )
+    assert out["agent_voice_consistency"]["result"] == "PASS"
+    assert out["no_long_pauses"]["result"] == "PASS"
+
+
+def test_traces_cache_invalidates_on_creds_change(
+    traces_obj: typing.Any, monkeypatch: typing.Any
+) -> None:
+    gcs_ctor = MagicMock(side_effect=lambda **_kw: MagicMock())
+    gem_ctor = MagicMock(side_effect=lambda **_kw: MagicMock())
+    monkeypatch.setattr(traces_mod, "GCSUtils", gcs_ctor)
+    monkeypatch.setattr(traces_mod, "GeminiGenerate", gem_ctor)
+
+    traces_obj.creds = object()
+    g1 = traces_obj._get_gcs_utils()
+    m1 = traces_obj._get_gemini_client("gemini-3.5-flash-lite")
+
+    traces_obj.creds = object()
+    g2 = traces_obj._get_gcs_utils()
+    m2 = traces_obj._get_gemini_client("gemini-3.5-flash-lite")
+
+    assert g1 is not g2
+    assert m1 is not m2
+    assert gcs_ctor.call_count == 2
+    assert gem_ctor.call_count == 2

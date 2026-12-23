@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from cxas_scrapi.build.builder import BuildError
+from cxas_scrapi.build.builder import BuildError, build_all
 from cxas_scrapi.build.manifests import ManifestError
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
@@ -123,7 +123,7 @@ def test_cross_profile_leak_scan_skips_unshipped_notes_but_scans_referenced_sche
 
 @pytest.mark.parametrize(
     ("source", "owner"),
-    [("core", r"core/app\.json"), ("env", r"envs/prod\.yaml")],
+    [("core", r"core/app\.json"), ("env", r"envs/prod/config\.yaml")],
 )
 def test_snake_case_root_agent_rejected_with_camel_case_hint(
     tmp_path: Path, source: str, owner: str
@@ -194,3 +194,74 @@ def test_build_renders_github_workflow_in_dir_and_zip_with_lean_manifest(
             "environment": "prod",
         },
     }
+
+
+def test_build_all_distributions_prunes_stale_deployment_dirs(
+    tmp_path: Path,
+) -> None:
+    """build_all prunes stale hyphenated BuildChannel and custom deployment
+    dirs while preserving active outputs and unrelated custom directories."""
+    ws = make_build_workspace(tmp_path)
+    ws.w("global_instruction.txt", "Hello @@profile.display_name@@\n")
+    manifests = [
+        "manifests/profiles/profile_1/identity.yaml",
+        "manifests/profiles/profile_1/channel_policy.yaml",
+    ]
+    ws.env_prod(
+        namespace="acme",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-p1",
+                "manifests": manifests,
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-digital",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    },
+                    "voice_telephony": {
+                        "deployment_id": "dep-voice",
+                        "channel": "VOICE_TELEPHONY",
+                        "modality": "AUDIO",
+                    },
+                    "voice": {
+                        "deployment_id": "dep-voice-custom",
+                        "channel": "VOICE_TELEPHONY",
+                        "modality": "AUDIO",
+                    },
+                },
+            }
+        },
+    )
+    out = tmp_path / "dist"
+    build_all(ws.core, ws.manifests, out, "prod", package_zip=True)
+    stale_hyphenated = out / "profile_1" / "voice-telephony"
+    stale_custom = out / "profile_1" / "voice"
+    assert stale_hyphenated.is_dir()
+    assert stale_custom.is_dir()
+
+    unrelated = out / "profile_1" / "custom_notes"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+    ws.env_prod(
+        namespace="acme",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-p1",
+                "manifests": manifests,
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-digital",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    },
+                },
+            }
+        },
+    )
+    build_all(ws.core, ws.manifests, out, "prod", package_zip=True)
+    assert (out / "profile_1" / "digital-app").is_dir()
+    assert not stale_hyphenated.exists()
+    assert not stale_custom.exists()
+    assert (unrelated / "keep.txt").read_text(encoding="utf-8") == "keep\n"

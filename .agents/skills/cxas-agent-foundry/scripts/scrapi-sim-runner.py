@@ -35,7 +35,7 @@ from datetime import datetime
 from typing import Any
 
 import yaml
-from config import get_project_path, load_app_name
+from config import add_env_arg, clean_env_arg, get_project_path, load_app_name
 
 from cxas_scrapi.core.audio_transformer import parse_noise_snr
 from cxas_scrapi.evals.simulation_evals import (
@@ -94,8 +94,8 @@ def load_sim_templates() -> typing.Any:
     return res
 
 
-def get_app_name() -> typing.Any:
-    return load_app_name()
+def get_app_name(env: typing.Optional[str] = None) -> typing.Any:
+    return load_app_name(env=env)
 
 
 def build_test_case(ev: dict[str, Any]) -> dict[str, Any] | None:
@@ -240,7 +240,7 @@ def cmd_convert(args: typing.Any) -> typing.Any:
 def cmd_run(args: typing.Any) -> typing.Any:
     """Run sim evals against the live agent."""
     data = load_yaml()
-    app_name = get_app_name()
+    app_name = get_app_name(env=clean_env_arg(args))
 
     templates = load_sim_templates()
 
@@ -450,20 +450,24 @@ def main() -> typing.Any:
     parser = argparse.ArgumentParser(
         description="LLM-User Simulation eval runner (SCRAPI)"
     )
+    add_env_arg(parser)
     sub = parser.add_subparsers(dest="command")
 
     p_list = sub.add_parser("list", help="List available sim test cases")
+    add_env_arg(p_list, suppress_default=True)
     p_list.add_argument("--priority", default=None)
     p_list.add_argument(
         "--tag", default=None, help="Filter by tag (e.g. outage, escalation)"
     )
 
     p_convert = sub.add_parser("convert", help="Export sim test cases to JSON")
+    add_env_arg(p_convert, suppress_default=True)
     p_convert.add_argument("--priority", default=None)
     p_convert.add_argument("--tag", default=None, help="Filter by tag")
     p_convert.add_argument("--output", default=None)
 
     p_run = sub.add_parser("run", help="Run sim evals against live agent")
+    add_env_arg(p_run, suppress_default=True)
     p_run.add_argument("--priority", default=None)
     p_run.add_argument(
         "--tag", default=None, help="Filter by tag (e.g. outage, escalation)"

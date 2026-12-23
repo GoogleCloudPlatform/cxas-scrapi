@@ -2011,7 +2011,7 @@ def test_end_to_end_cli_with_real_arc_and_recorded_sse_fixtures(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fixtures_dir = Path(__file__).resolve().parents[2] / "testdata" / "arc"
+    fixtures_dir = Path(__file__).absolute().parents[2] / "testdata" / "arc"
     gate_bytes = (fixtures_dir / "card_gate.sse").read_bytes()
     confirm_bytes = (fixtures_dir / "card_confirm.sse").read_bytes()
 
