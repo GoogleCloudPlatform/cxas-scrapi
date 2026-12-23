@@ -91,7 +91,7 @@ def _optional_str(
     return val
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class MemberSpec:
     """Identifies a built workspace member (profile, environment, channel)."""
 

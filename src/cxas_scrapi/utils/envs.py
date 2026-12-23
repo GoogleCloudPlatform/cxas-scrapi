@@ -1126,6 +1126,7 @@ def _load_env_chain(
                     merged.get(map_key) or {},
                     raw[map_key],
                     warn_on_list_replace=False,
+                    preserve_nulls=True,
                 )
             )
 
@@ -1288,6 +1289,7 @@ def load_env(
     env_ref: str | None = None,
     *,
     start_dir: str | Path | None = None,
+    project_root: str | Path | None = None,
 ) -> ResolvedEnv | None:
     """Resolve and load an env from CLI arg or ``CXAS_ENV`` env var.
 
@@ -1302,10 +1304,14 @@ def load_env(
         effective_ref = env_var_ref
         source_kind = "env"
 
-    project_root, workspace_root = resolve_project_root(start_dir)
+    if project_root is not None:
+        pinned = Path(project_root).resolve()
+        resolved_root, workspace_root = pinned, pinned
+    else:
+        resolved_root, workspace_root = resolve_project_root(start_dir)
     return _load_env_with_roots(
         effective_ref,
-        project_root=project_root,
+        project_root=resolved_root,
         workspace_root=workspace_root,
         source_kind=source_kind,
     )

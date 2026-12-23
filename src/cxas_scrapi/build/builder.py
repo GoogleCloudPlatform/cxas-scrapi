@@ -39,10 +39,12 @@ from cxas_scrapi.build.distribution import (
     BuildTarget,
     StagedBuild,
     cleanup_staged_distribution_zips,
+    collect_prior_distribution_artifacts,
+    commit_distribution_zips,
     compute_sha256,
     find_matching_deployment,
     plan_build_targets,
-    publish_distribution_zips,
+    stage_distribution_zips,
 )
 from cxas_scrapi.build.manifest_writer import (
     write_build_manifest,
@@ -188,7 +190,8 @@ def _render_json_file(path: Path, ctx: StagingContext) -> None:
         )
     except (TypeError, ValueError) as exc:
         raise BuildError(f"{rel_path}: cannot serialize JSON: {exc}") from exc
-    path.write_text(payload + "\n", "utf-8")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(payload + "\n")
 
 
 def _read_utf8_text(path: Path) -> str:
@@ -239,9 +242,8 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> None:
     elif isinstance(data, dict):
         modified = apply_default_model_settings(data, rel, ctx)
     if token_changed or modified:
-        path.write_text(
-            yaml.safe_dump(data, sort_keys=False, allow_unicode=True), "utf-8"
-        )
+        with path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
 
 
 def _render_extensionless_openapi(path: Path, ctx: StagingContext) -> bool:
@@ -295,9 +297,16 @@ def _render_single_file(path: Path, ctx: StagingContext) -> None:
     _check_unrendered_tokens(path)
 
 
-def _load_build_env(environment: str, *, start_dir: Path) -> ResolvedEnv:
+def _load_build_env(
+    environment: str,
+    *,
+    start_dir: Path,
+    project_root: Path | None = None,
+) -> ResolvedEnv:
     try:
-        resolved = load_env(environment, start_dir=start_dir)
+        resolved = load_env(
+            environment, start_dir=start_dir, project_root=project_root
+        )
     except EnvError as exc:
         raise BuildError(str(exc)) from exc
     if resolved is None:
@@ -347,7 +356,10 @@ def _prepare_staging_context(
     config_vars = _merge_env_layers(resolved_env.env_vars, dist_vars)
     env_vars = _merge_env_layers(file_vars, resolved_env.env_vars, dist_vars)
     if env_vars and not (staging_dir / _ENV_JSON_FILE).exists():
-        (staging_dir / _ENV_JSON_FILE).write_text("{}\n", "utf-8")
+        with (staging_dir / _ENV_JSON_FILE).open(
+            "w", encoding="utf-8", newline="\n"
+        ) as fh:
+            fh.write("{}\n")
     env_lbl = str(resolved_env.source_path)
     # Only ``env_vars:`` strings are ``{placeholder}`` templates; sibling
     # ``environment.json`` values are literal and may contain braces.
@@ -394,7 +406,10 @@ def _run_staging_build(
         _render_single_file(fpath, ctx)
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
-    (ctx.staging_dir / BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
+    with (ctx.staging_dir / BUILD_MARKER_FILE).open(
+        "w", encoding="utf-8", newline="\n"
+    ) as fh:
+        fh.write("cxas-build\n")
     if not content_only_zip:
         write_build_manifest(ctx)
     staged_zip: Path | None = None
@@ -514,6 +529,7 @@ def _build_targets(
     staged_items: list[StagedBuild] = []
     swapped: list[tuple[Path, Path | None]] = []
     is_dedupe = package_zip and dedupe_out_root is not None
+    zip_stage_dir: Path | None = None
     try:
         for tgt in targets:
             # Stage as a sibling of out_dir so the final swap is a
@@ -531,16 +547,33 @@ def _build_targets(
                     content_only_zip=is_dedupe,
                 )
             )
-        if is_dedupe:
+        staged_zips: list[tuple[Path, Path]] = []
+        prior_artifacts: set[str] = set()
+        if is_dedupe and dedupe_out_root is not None:
+            prior_artifacts = collect_prior_distribution_artifacts(
+                dedupe_out_root
+            )
             cleanup_staged_distribution_zips(staged_items)
+            dedupe_out_root.mkdir(parents=True, exist_ok=True)
+            zip_stage_dir = Path(
+                tempfile.mkdtemp(dir=dedupe_out_root, prefix=".tmp-dist-zips-")
+            )
+            staged_zips = stage_distribution_zips(
+                staged_items, dedupe_out_root, zip_stage_dir
+            )
         for item in staged_items:
             backup = swap_staging_dir(item.ctx.staging_dir, item.report.out_dir)
             swapped.append((item.report.out_dir, backup))
         if is_dedupe and dedupe_out_root is not None:
-            publish_distribution_zips(staged_items, dedupe_out_root)
+            commit_distribution_zips(
+                staged_items, staged_zips, dedupe_out_root, prior_artifacts
+            )
     except BaseException:
         _cleanup_failed_build(swapped, staging_dirs, created)
         raise
+    finally:
+        if zip_stage_dir is not None:
+            shutil.rmtree(zip_stage_dir, ignore_errors=True)
     for _out_dir, backup in swapped:
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
@@ -557,13 +590,17 @@ def build_app(
     *,
     package_zip: bool = False,
     project_root: str | Path | None = None,
+    deployment: str | None = None,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
     out = validate_output_target(Path(out_dir), "output directory")
     validate_build_paths(core, mpath, out)
-    start_dir = Path(project_root) if project_root is not None else mpath.parent
-    resolved_env = _load_build_env(environment, start_dir=start_dir)
+    pinned_root = Path(project_root) if project_root is not None else None
+    start_dir = pinned_root if pinned_root is not None else mpath.parent
+    resolved_env = _load_build_env(
+        environment, start_dir=start_dir, project_root=pinned_root
+    )
     manifests = (
         load_manifests_for_env(
             resolved_env.project_root, resolved_env, manifests_root=mpath
@@ -572,7 +609,9 @@ def build_app(
         else load_manifests(mpath)
     )
     dist = resolved_env.distributions.get(profile_id)
-    dep, dep_slug = find_matching_deployment(dist, channel)
+    dep, dep_slug = find_matching_deployment(
+        dist, channel, brand=profile_id, deployment_key=deployment
+    )
     tgt = BuildTarget(
         profile_id=profile_id,
         channel=channel,
@@ -604,8 +643,11 @@ def build_all(
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
     out_root_path = validate_output_target(Path(out_root), "output root")
     validate_build_paths(core, mpath, out_root_path, require_marker=False)
-    start_dir = Path(project_root) if project_root is not None else mpath.parent
-    resolved_env = _load_build_env(environment, start_dir=start_dir)
+    pinned_root = Path(project_root) if project_root is not None else None
+    start_dir = pinned_root if pinned_root is not None else mpath.parent
+    resolved_env = _load_build_env(
+        environment, start_dir=start_dir, project_root=pinned_root
+    )
     manifests, targets, dedupe_root = plan_build_targets(
         mpath, out_root_path, environment, resolved_env
     )

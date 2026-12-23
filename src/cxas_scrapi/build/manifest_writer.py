@@ -60,7 +60,9 @@ def write_deployment_manifest(ctx: StagingContext) -> str:
     }
     if ctx.channel_caps.entry_agent:
         dep_data["entryAgent"] = ctx.channel_caps.entry_agent
-    with open(dep_dir / f"{slug}.yaml", "w", encoding="utf-8") as fh:
+    with open(
+        dep_dir / f"{slug}.yaml", "w", encoding="utf-8", newline="\n"
+    ) as fh:
         yaml.safe_dump(dep_data, fh, sort_keys=False, allow_unicode=True)
     return slug
 
