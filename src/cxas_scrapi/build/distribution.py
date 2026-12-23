@@ -230,6 +230,10 @@ def _record_expected(dest_zip: Path, expected: set[Path]) -> None:
     expected.add(artifact_descriptor_path(dest_zip).resolve())
 
 
+def _distribution_zip_name(brand: str, slug: str | None = None) -> str:
+    return f"{brand}.zip" if slug is None else f"{brand}-{slug}.zip"
+
+
 def planned_distribution_paths(
     staged_items: list[StagedBuild], out_root: Path
 ) -> list[Path]:
@@ -237,10 +241,11 @@ def planned_distribution_paths(
     paths: list[Path] = []
     for brand, items in _group_by_brand(staged_items).items():
         dest_zips = (
-            (out_root / f"{brand}.zip",)
+            (out_root / _distribution_zip_name(brand),)
             if items[0].report.deduped
             else tuple(
-                out_root / f"{brand}-{item.dep_slug}.zip" for item in items
+                out_root / _distribution_zip_name(brand, item.dep_slug)
+                for item in items
             )
         )
         for dest_zip in dest_zips:
@@ -287,7 +292,7 @@ def _publish_deduped_brand(
 ) -> None:
     first = items[0]
     all_slugs = tuple(item.dep_slug for item in items)
-    artifact_name = f"{brand}.zip"
+    artifact_name = _distribution_zip_name(brand)
     dest_zip = out_root / artifact_name
     # In-ZIP manifest cannot embed its own ZIP SHA-256; leave bundle_sha256
     # unset inside the archive and record the final SHA in out_dir manifests.
@@ -322,7 +327,7 @@ def _publish_split_brand(
     expected: set[Path],
 ) -> None:
     for item in items:
-        artifact_name = f"{brand}-{item.dep_slug}.zip"
+        artifact_name = _distribution_zip_name(brand, item.dep_slug)
         dest_zip = out_root / artifact_name
         write_build_manifest(
             item.ctx,

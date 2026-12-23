@@ -881,7 +881,7 @@ def _app_pull(
         sys.exit(1)
 
 
-def _resolve_push_target(
+def resolve_push_target(
     identifier: str | None,
     display_name_arg: str | None,
     args: argparse.Namespace,
@@ -903,7 +903,7 @@ def app_push(args: argparse.Namespace) -> str | None:
     if any(
         getattr(args, attr, None) is not None for attr in _ARCHIVE_OPTION_ATTRS
     ):
-        return _dispatch_archive_push(args, _resolve_push_target)
+        return _dispatch_archive_push(args)
 
     explicit_to = getattr(args, "to", None)
     explicit_app_name = getattr(args, "app_name", None)
@@ -1162,7 +1162,7 @@ def app_push(args: argparse.Namespace) -> str | None:
 
     print(f"Pushing app from {app_dir}...")
 
-    apps_client, app_name, display_name = _resolve_push_target(
+    apps_client, app_name, display_name = resolve_push_target(
         identifier, display_name_arg, args
     )
 

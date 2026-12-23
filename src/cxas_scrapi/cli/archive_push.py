@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import GoogleAuthError
 
-from cxas_scrapi.cli.app import upload_app_bytes
+from cxas_scrapi.cli.app import resolve_push_target, upload_app_bytes
 from cxas_scrapi.cli.archive_verify import (
     DEPLOYMENTS_SEGMENT,
     check_target_ownership,
@@ -42,7 +42,6 @@ from cxas_scrapi.utils.envs import ENV_NAME_VAR
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable
     from pathlib import Path
 
     from cxas_scrapi.cli.archive_verify import VerifiedArchive
@@ -423,13 +422,7 @@ def push_archive(
     return app_name
 
 
-def dispatch_archive_push(
-    args: argparse.Namespace,
-    resolve_target: Callable[
-        [str | None, str | None, argparse.Namespace],
-        tuple[Apps, str | None, str],
-    ],
-) -> str | None:
+def dispatch_archive_push(args: argparse.Namespace) -> str | None:
     """Validate flags, prepare, resolve target, and upload ``--archive``."""
     try:
         validate_push_flags(args)
@@ -445,7 +438,7 @@ def dispatch_archive_push(
         identifier = getattr(args, "to", None) or getattr(
             args, "app_name", None
         )
-        apps_client, app_name, display_name = resolve_target(
+        apps_client, app_name, display_name = resolve_push_target(
             identifier, getattr(args, "display_name", None), args
         )
         return push_archive(
