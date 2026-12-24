@@ -161,7 +161,7 @@ Each built app directory includes:
 
 - `agents/` and `tools/` copied from `core/` with tokens rendered
 - Channel-neutral `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to `entry_agent`, without `defaultChannelProfile`)
-- Merged `environment.json` (from `core/environment.json`, sibling `envs/<name>/environment.json`, `env_vars`, and `distribution.env_vars`)
+- Merged `environment.json` (merge order: `core/environment.json` -> sibling `envs/<name>/environment.json` -> `env_vars` -> `distribution.env_vars`; later layers win and explicit `null` deletes the key from earlier layers, including `core/environment.json`)
 - Generated `deployments/<channel-slug>.yaml` **build metadata** (`profileId`, `channelProfile`, countries, languages, modalities, `entryAgent`; local metadata excluded from ZIPs, **not** a live CES Deployment)
 - `.cxas-build-manifest.json` (member metadata and optional SHA-dedupe `deduped`, `bundle_sha256`, `artifact_path`, `deployments`)
 - `<out_root>/<brand>.zip` (deduplicated) or `<out_root>/<brand>-<ch>.zip` (per-deployment) when `package_zip=True`

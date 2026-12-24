@@ -154,7 +154,7 @@ def _prepare_env_json(data: Any, path: Path, ctx: StagingContext) -> Any:
             f"got {type(data).__name__}."
         )
     return (
-        merge_app_config(data, ctx.env_vars, delete_none=False)
+        merge_app_config(data, ctx.env_vars, delete_none=True)
         if ctx.env_vars
         else data
     )
@@ -325,11 +325,11 @@ def _read_env_file_layer(resolved_env: ResolvedEnv) -> dict[str, Any]:
 
 
 def _merge_env_layers(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Deep-merge env layers in order (later layers win; null deletes)."""
+    """Deep-merge env layers in order, preserving ``None`` tombstones."""
     merged: dict[str, Any] = {}
     for layer in layers:
         if layer:
-            merged = merge_app_config(merged, layer, delete_none=True)
+            merged = merge_app_config(merged, layer, delete_none=False)
     return merged
 
 
@@ -355,7 +355,10 @@ def _prepare_staging_context(
     dist_vars = target.distribution.env_vars if target.distribution else None
     config_vars = _merge_env_layers(resolved_env.env_vars, dist_vars)
     env_vars = _merge_env_layers(file_vars, resolved_env.env_vars, dist_vars)
-    if env_vars and not (staging_dir / _ENV_JSON_FILE).exists():
+    if (
+        merge_app_config({}, env_vars, delete_none=True)
+        and not (staging_dir / _ENV_JSON_FILE).exists()
+    ):
         write_utf8_lf(staging_dir / _ENV_JSON_FILE, "{}\n")
     env_lbl = str(resolved_env.source_path)
     # Only ``env_vars:`` strings are ``{placeholder}`` templates; sibling

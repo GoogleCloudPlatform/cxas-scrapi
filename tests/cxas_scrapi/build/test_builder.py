@@ -2169,6 +2169,58 @@ def test_build_reserialized_outputs_strip_crlf_passthrough(
         assert b"\r\n" not in (out / rel).read_bytes()
 
 
+def test_env_null_tombstones_delete_keys_from_core_environment_json(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("environment.json", {"a": 1, "b": 2, "c": 3, "keep": "core"})
+    _write(
+        tmp_path / "envs/base/config.yaml",
+        {
+            "namespace": "acme",
+            "env_vars": {"api": _API_TPL, "a": "base_a", "c": "base_c"},
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-p1",
+                    "env_vars": {"b": "base_b"},
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        "digital_app": {
+                            "deployment_id": "dep-dig",
+                            "channel": "DIGITAL_APP",
+                            "modality": "TEXT",
+                        }
+                    },
+                }
+            },
+        },
+    )
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "extends": "base",
+            "env_vars": {"a": None, "c": "prod_c"},
+            "distributions": {
+                "profile_1": {
+                    "env_vars": {"b": None},
+                }
+            },
+        },
+    )
+    reports = build_all(
+        ws.core, ws.manifests, tmp_path / "out_env_null", "prod"
+    )
+    env_data = _rj(reports[0].out_dir / "environment.json")
+    assert "a" not in env_data
+    assert "b" not in env_data
+    assert env_data["c"] == "prod_c"
+    assert env_data["keep"] == "core"
+    assert all(v is not None for v in env_data.values())
+
+
 def test_uppercase_json_and_py_suffixes_are_handled(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ws.w("tools/UPPER/UPPER.JSON", '{"name": "@@profile.display_name@@"}\n')
