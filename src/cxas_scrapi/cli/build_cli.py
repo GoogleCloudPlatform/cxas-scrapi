@@ -30,7 +30,6 @@ from cxas_scrapi.build.builder import (
     build_app,
 )
 from cxas_scrapi.build.manifests import ManifestError
-from cxas_scrapi.cli.build_parser import app_build, app_package, register
 from cxas_scrapi.core.contracts import artifact_descriptor_path
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import (
@@ -43,13 +42,7 @@ from cxas_scrapi.utils.envs import (
 if TYPE_CHECKING:
     import argparse
 
-__all__ = [
-    "app_build",
-    "app_package",
-    "register",
-    "run_app_build",
-    "run_app_package",
-]
+__all__ = ["app_build", "app_package"]
 
 
 def _print_build_report(report: BuildReport) -> None:
@@ -136,7 +129,7 @@ def _validate_build_target_flags(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
-def run_app_build(args: argparse.Namespace) -> None:
+def app_build(args: argparse.Namespace) -> None:
     """Build one target or the full profile/channel matrix and emit reports."""
     _require_non_empty_build_args(args)
     env_ref = _resolve_build_env(args)
@@ -179,7 +172,7 @@ def _resolve_package_paths(
     return raw_app_dir, zip_path, raw_env_file
 
 
-def run_app_package(args: argparse.Namespace) -> None:
+def app_package(args: argparse.Namespace) -> None:
     """Package a CES app directory into a deterministic ZIP archive."""
     try:
         raw_app_dir, zip_path, raw_env_file = _resolve_package_paths(args)

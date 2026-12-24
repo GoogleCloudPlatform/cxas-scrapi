@@ -37,7 +37,6 @@ from cxas_scrapi.build.output_fs import (
 )
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import (
-    ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
     BuildManifest,
     artifact_descriptor_path,
@@ -311,10 +310,14 @@ def _is_owned_distribution_file(
     if name in prior_artifacts:
         return True
     for brand, slugs in owned_slugs.items():
-        stems = {brand, *(f"{brand}-{slug}" for slug in slugs)}
-        for suffix in (".zip", ARTIFACT_DESCRIPTOR_SUFFIX):
-            if name.endswith(suffix) and name.removesuffix(suffix) in stems:
-                return True
+        zips = {
+            _distribution_zip_name(brand),
+            *(_distribution_zip_name(brand, slug) for slug in slugs),
+        }
+        if name in zips or name in {
+            artifact_descriptor_path(z).name for z in zips
+        }:
+            return True
     return False
 
 

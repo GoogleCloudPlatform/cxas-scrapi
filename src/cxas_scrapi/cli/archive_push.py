@@ -170,6 +170,8 @@ def _restore_archive_metadata(
         current.update(desired)
 
     try:
+        # Skip the lock check when stripping stale cxas.* metadata (including
+        # any foreign cxas.lock) imported from the archive itself.
         meta_store.update(_apply, check_lock=not force_sanitize)
     except ARCHIVE_PUSH_ERRORS as exc:
         raise ValueError(

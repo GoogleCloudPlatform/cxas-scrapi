@@ -40,6 +40,7 @@ from cxas_scrapi.core.app_tree import (
     parse_openapi_schema_file_ref,
     resolve_visible_manifest_ref,
 )
+from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     BUILD_MARKER_FILE,
@@ -488,8 +489,8 @@ def _prune_profile_dir(profile_dir: Path, active_targets: set[Path]) -> None:
     ]
     removed = False
     for member_dir in stale:
-        if _remove_stale_dir(member_dir, rmtree=True):
-            removed = True
+        with artifact_lock(member_dir):
+            removed |= _remove_stale_dir(member_dir, rmtree=True)
     if removed:
         try:
             is_empty = not any(profile_dir.iterdir())

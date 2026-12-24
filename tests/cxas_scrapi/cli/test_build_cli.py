@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from cxas_scrapi.cli import build_parser
 from cxas_scrapi.cli.build_cli import app_build, app_package
 from cxas_scrapi.cli.main import get_parser, main
 from cxas_scrapi.core import artifact_lock as artifact_lock_mod
@@ -147,10 +148,12 @@ def test_parser_registers_build_and_package(
             "core", "manifests", "dist", "--all", "--zip", "--json", prog=False
         )
     )
-    assert build_args.func is app_build
+    assert build_args.func is build_parser.app_build
+    assert build_args.func.func_name == app_build.__name__
     assert (build_args.all, build_args.zip, build_args.json) == (True,) * 3
     pkg_args = parser.parse_args(_pkg_argv("dist/profile_1/web", "out.zip"))
-    assert pkg_args.func is app_package
+    assert pkg_args.func is build_parser.app_package
+    assert pkg_args.func.func_name == app_package.__name__
     assert pkg_args.zip == "out.zip"
 
 

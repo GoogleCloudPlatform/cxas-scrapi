@@ -25,8 +25,8 @@ if TYPE_CHECKING:
 
 __all__ = ["app_build", "app_package", "register"]
 
-app_build = LazyCallable("cxas_scrapi.cli.build_cli", "run_app_build")
-app_package = LazyCallable("cxas_scrapi.cli.build_cli", "run_app_package")
+app_build = LazyCallable("cxas_scrapi.cli.build_cli", "app_build")
+app_package = LazyCallable("cxas_scrapi.cli.build_cli", "app_package")
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:

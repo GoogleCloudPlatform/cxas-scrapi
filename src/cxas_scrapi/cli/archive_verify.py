@@ -139,6 +139,8 @@ def _validate_archive_zip(zip_path: Path, app_content: bytes) -> bool:
             all_parts = [member.parts for member, _ in members]
             min_parts = min(all_parts, default=())
             max_parts = max(all_parts, default=())
+            # In lexicographic order, any prefix shared by both min and max
+            # member paths is shared by every member in the archive.
             root_configs = [
                 info
                 for member, info in members
