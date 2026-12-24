@@ -551,10 +551,11 @@ def _build_targets(
                 dedupe_out_root
             )
             cleanup_staged_distribution_zips(staged_items)
-            dedupe_out_root.mkdir(parents=True, exist_ok=True)
+            mkdirs_tracked(dedupe_out_root, created)
             zip_stage_dir = Path(
                 tempfile.mkdtemp(dir=dedupe_out_root, prefix=".tmp-dist-zips-")
             )
+            staging_dirs.append(zip_stage_dir)
             staged_zips = stage_distribution_zips(
                 staged_items, dedupe_out_root, zip_stage_dir
             )

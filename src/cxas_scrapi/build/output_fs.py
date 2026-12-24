@@ -51,6 +51,7 @@ __all__ = [
     "collect_manifest_referenced_files",
     "is_build_output",
     "is_in_archive_roots",
+    "iter_real_subdirs",
     "make_tree_writable",
     "mkdirs_tracked",
     "prune_stale_build_outputs",
@@ -410,7 +411,7 @@ def remove_empty_dirs(created: list[Path]) -> None:
             d.rmdir()
 
 
-def _iter_real_subdirs(root: Path) -> list[Path]:
+def iter_real_subdirs(root: Path) -> list[Path]:
     try:
         entries = sorted(root.iterdir())
     except OSError as exc:
@@ -473,7 +474,7 @@ def _remove_stale_dir(path: Path, *, rmtree: bool) -> bool:
 def _prune_profile_dir(profile_dir: Path, active_targets: set[Path]) -> None:
     stale = [
         d
-        for d in _iter_real_subdirs(profile_dir)
+        for d in iter_real_subdirs(profile_dir)
         if _is_stale_channel_dir(d, active_targets)
     ]
     removed = False
@@ -509,5 +510,5 @@ def prune_stale_build_outputs(
     """
     if not out_root.is_dir() or out_root.is_symlink():
         return
-    for profile_dir in _iter_real_subdirs(out_root):
+    for profile_dir in iter_real_subdirs(out_root):
         _prune_profile_dir(profile_dir, active_targets)

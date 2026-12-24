@@ -229,9 +229,9 @@ def _apply_modality_tag(
     line: str,
     match: re.Match[str],
     path: Path,
-) -> None:
+) -> bool:
     if match.group(2) != MODALITY_KIND:
-        return
+        return False
     tag = match.group(0)
     if tag != line.strip():
         raise BuildError(
@@ -240,12 +240,13 @@ def _apply_modality_tag(
         )
     if match.group(1) == "start":
         stack.append(match.group(3))
-        return
+        return True
     if not stack or stack[-1] != match.group(3):
         raise BuildError(
             f"{path}:{line_no}: Unbalanced or mismatched modality tag {tag}."
         )
     stack.pop()
+    return True
 
 
 def validate_modalities(content: str, path: Path) -> None:
@@ -253,6 +254,7 @@ def validate_modalities(content: str, path: Path) -> None:
     if MODALITY_KIND not in content:
         return
     stack: list[str] = []
+    found_modality_tag = False
     for line_no, line in enumerate(content.split("\n"), start=1):
         if MODALITY_KIND not in line:
             continue
@@ -262,15 +264,17 @@ def validate_modalities(content: str, path: Path) -> None:
                 f"{line.strip()!r}."
             )
         for match in TAG_RE.finditer(line):
-            _apply_modality_tag(stack, line_no, line, match, path)
+            if _apply_modality_tag(stack, line_no, line, match, path):
+                found_modality_tag = True
     if stack:
         raise BuildError(f"{path}: Unbalanced modality tags remain: {stack}")
-    # Syntax/balance checks run first for clearer error messages; balanced
-    # modality blocks still fail closed until #614 implements pruning.
-    raise BuildError(
-        f"{path}: '{{@startModality_*}}' modality blocks are not supported "
-        "yet; fail closed until modality pruning is implemented."
-    )
+    if found_modality_tag:
+        # Syntax/balance checks run first for clearer error messages; balanced
+        # modality blocks still fail closed until #614 implements pruning.
+        raise BuildError(
+            f"{path}: '{{@startModality_*}}' modality blocks are not supported "
+            "yet; fail closed until modality pruning is implemented."
+        )
 
 
 def build_identity_block(manifests: Manifests, profile_id: str) -> str:

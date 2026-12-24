@@ -295,6 +295,8 @@ def _apply_model_settings_default(
     if existing is not None and not isinstance(existing, Mapping):
         return False
     cleaned_defaults = merge_app_config({}, default_ms, delete_none=True)
+    if existing is None and not cleaned_defaults:
+        return False
     merged = merge_app_config(
         cleaned_defaults, existing or {}, delete_none=False
     )
@@ -407,6 +409,8 @@ def _apply_deployment_model_settings(
     existing = data.get(ms_key)
     base_ms = existing if isinstance(existing, Mapping) else {}
     merged = merge_app_config(base_ms, dep_ms)
+    if existing is None and not merged:
+        return False
     if merged == existing:
         return False
     data[ms_key] = merged

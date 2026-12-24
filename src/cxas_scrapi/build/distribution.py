@@ -32,7 +32,8 @@ from cxas_scrapi.build.manifests import (
     load_manifests_for_env,
 )
 from cxas_scrapi.build.output_fs import (
-    BUILD_MARKER_FILE,
+    is_build_output,
+    iter_real_subdirs,
     validate_output_target,
 )
 from cxas_scrapi.build.tokens import BuildError
@@ -274,20 +275,25 @@ def _record_expected(dest_zip: Path, expected: set[Path]) -> None:
 def collect_prior_distribution_artifacts(out_root: Path) -> set[str]:
     """Collect ``artifact_path`` filenames from prior built member dirs."""
     artifacts: set[str] = set()
-    if not out_root.is_dir():
+    if not out_root.is_dir() or out_root.is_symlink():
         return artifacts
-    for pdir in out_root.iterdir():
-        if pdir.is_symlink() or not pdir.is_dir():
-            continue
-        for mdir in pdir.iterdir():
-            if mdir.is_symlink() or not mdir.is_dir():
-                continue
+    for pdir in iter_real_subdirs(out_root):
+        for mdir in iter_real_subdirs(pdir):
             mpath = mdir / BUILD_MANIFEST_FILENAME
-            if not (mdir / BUILD_MARKER_FILE).is_file() or not mpath.is_file():
-                continue
             try:
+                if (
+                    not is_build_output(mdir)
+                    or mpath.is_symlink()
+                    or not mpath.is_file()
+                ):
+                    continue
                 bm = BuildManifest.load_json(mpath)
-            except (OSError, ValueError):
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                logger.warning(
+                    "Ignoring unreadable prior build manifest '%s': %s",
+                    mpath,
+                    exc,
+                )
                 continue
             ap = bm.artifact_path
             if ap and ap.endswith(".zip") and Path(ap).name == ap:
@@ -464,6 +470,30 @@ def _rollback_distribution_zips(
             )
 
 
+def _validate_dest_not_symlink_or_dir(dest: Path) -> None:
+    if dest.is_symlink():
+        raise BuildError(f"Refusing to overwrite symlink '{dest}'.")
+    if dest.is_dir():
+        raise BuildError(f"Refusing to overwrite directory '{dest}'.")
+
+
+def _cleanup_backups(backups: list[tuple[Path, Path]]) -> None:
+    for _dest, backup in backups:
+        if not (backup.exists() or backup.is_symlink()):
+            continue
+        try:
+            backup.unlink()
+        except OSError:
+            try:
+                if not backup.is_symlink():
+                    backup.chmod(0o644)
+                backup.unlink()
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove backup file '%s': %s", backup, exc
+                )
+
+
 def commit_distribution_zips(
     staged_items: list[StagedBuild],
     staged_zips: list[tuple[Path, Path]],
@@ -471,10 +501,14 @@ def commit_distribution_zips(
     prior_artifacts: set[str],
 ) -> None:
     """Atomically move staged ZIPs/descriptors into ``out_root`` and prune."""
-    for stage_zip, _dest_zip in staged_zips:
+    for stage_zip, dest_zip in staged_zips:
         stage_art = stage_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
         if not stage_art.exists():
             raise BuildError(f"Missing staged artifact descriptor: {stage_art}")
+        _validate_dest_not_symlink_or_dir(dest_zip)
+        _validate_dest_not_symlink_or_dir(
+            dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+        )
 
     token = uuid.uuid4().hex[:8]
     backups: list[tuple[Path, Path]] = []
@@ -494,9 +528,7 @@ def commit_distribution_zips(
     except BaseException:
         _rollback_distribution_zips(moved_dests, backups)
         raise
-    for _dest, backup in backups:
-        if backup.exists() or backup.is_symlink():
-            backup.unlink()
+    _cleanup_backups(backups)
     grouped = _group_by_brand(staged_items)
     owned_slugs = {
         brand: _BUILD_CHANNEL_SLUGS | {item.dep_slug for item in items}
