@@ -1,8 +1,16 @@
-# Profile-Based Build
+# Profile-Based Build and Packaging
+
+> **Experimental feature:** `cxas build`, `cxas package`, and
+> `cxas push --archive` are gated behind the `CXAS_EXPERIMENTAL_PROFILES`
+> environment variable (`1`, `true`, or `yes`):
+>
+> ```bash
+> export CXAS_EXPERIMENTAL_PROFILES=1
+> ```
 
 ## Overview
 
-`cxas_scrapi.build` builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory, profile manifests, and `envs/<name>/config.yaml` environment configs. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
+The `cxas build` command builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory, profile manifests, and `envs/<name>/config.yaml` environment configs. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
 
 ## Environment & Distribution Layout
 
@@ -118,6 +126,57 @@ blocks:
       en:
         greeting: "Hello from Profile One!"
 ```
+
+## Commands
+
+Build every `(profile, channel)` pair (or distribution) declared for an environment (`--env` falls back to `CXAS_ENV` when omitted; `cxas build` is local-only and does not require `--allow-protected` for `protected: true` environments):
+
+```bash
+cxas build --core-dir core/ --manifests-dir manifests/ --env prod --out dist/ --all
+```
+
+Build a single `(profile, channel)` target and package it to a deterministic ZIP:
+
+```bash
+cxas build \
+  --core-dir core/ \
+  --manifests-dir manifests/ \
+  --profile profile_1 \
+  --channel WEB \
+  --env prod \
+  --out dist/profile_1/web \
+  --zip
+```
+
+Package any CES app directory into a deterministic ZIP archive (ZIPs emitted by
+`cxas build --zip` and `cxas package` place app contents under a top-level
+`agent/` wrapper directory, matching `cxas push` and CES import archives):
+
+```bash
+cxas package --app-dir dist/profile_1/web --zip dist/profile_1_web.zip
+```
+
+Inject a custom `environment.json` while packaging:
+
+```bash
+cxas package \
+  --app-dir dist/profile_1/web \
+  --env-file envs/prod/environment.json \
+  --zip dist/profile_1_web.zip
+```
+
+Upload a packaged archive verbatim (the sibling `.artifact.json` descriptor is
+required and its SHA-256 is checked before any API call), optionally creating a
+version and/or pinning a deployment to the created version (`--create-version`),
+an explicit `--app-version`, or the `app_version` recorded in `.artifact.json`:
+
+```bash
+cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --deployment <id>]
+cxas push --archive dist/profile_1_web.zip --env prod --allow-protected --with-lock --on-console-diff=fail --create-version --deployment <id>
+cxas push --archive dist/profile_1_web.zip --to my-ces-app --deployment <id> --app-version <app>/versions/<version_id>
+```
+
+`cxas push --archive` supports `--env` / `CXAS_ENV` target resolution, `--allow-protected` / `CXAS_ALLOW_PROTECTED`, `--with-lock` (including `locked: true` environments), and `--on-console-diff`, while preserving server-side `App.metadata["cxas.*"]` collaboration/workspace metadata across `ImportApp` and updating the `cxas.last_push` drift baseline. Because the archive bytes are uploaded verbatim, auto-resolved `environment.json` and `app_dir` from `--env` are ignored. Local-source and incompatible push flags (`--app-dir`, `--env-file`, `--lint`, `--dry-run`, `--patch`, `--fail-if-version-exists`) are rejected with `--archive`.
 
 ## Python API & SHA-Dedupe Packaging
 

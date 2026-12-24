@@ -40,7 +40,12 @@ from cxas_scrapi.core.app_tree import (
     parse_openapi_schema_file_ref,
     resolve_visible_manifest_ref,
 )
-from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, BuildManifest
+from cxas_scrapi.core.artifact_lock import artifact_lock
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    BUILD_MARKER_FILE,
+    BuildManifest,
+)
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
@@ -69,7 +74,6 @@ logger = logging.getLogger(__name__)
 
 _STAGE_IGNORE_PATTERNS = ("__pycache__", "*.pyc", ".DS_Store")
 _CORE_MANIFESTS_DIRNAME = "manifests"
-BUILD_MARKER_FILE = ".cxas-build-output"
 _ARCHIVE_ROOT_PARTS: tuple[tuple[str, ...], ...] = tuple(
     PurePosixPath(r).parts for r in sorted(VALID_ARCHIVE_ROOTS)
 )
@@ -399,8 +403,13 @@ def mkdirs_tracked(path: Path, created: list[Path]) -> None:
     """``mkdir -p`` that records each newly created dir (outermost first)."""
     missing = [d for d in (path, *path.parents) if not d.exists()]
     for d in reversed(missing):
-        d.mkdir()
-        created.append(d)
+        try:
+            d.mkdir()
+        except FileExistsError:
+            if not d.is_dir():
+                raise
+        else:
+            created.append(d)
 
 
 def remove_empty_dirs(created: list[Path]) -> None:
@@ -418,6 +427,8 @@ def _iter_real_subdirs(root: Path) -> list[Path]:
         return []
     subdirs: list[Path] = []
     for entry in entries:
+        if entry.name.startswith("."):
+            continue
         try:
             if entry.is_dir() and not entry.is_symlink():
                 subdirs.append(entry)
@@ -478,8 +489,8 @@ def _prune_profile_dir(profile_dir: Path, active_targets: set[Path]) -> None:
     ]
     removed = False
     for member_dir in stale:
-        if _remove_stale_dir(member_dir, rmtree=True):
-            removed = True
+        with artifact_lock(member_dir):
+            removed |= _remove_stale_dir(member_dir, rmtree=True)
     if removed:
         try:
             is_empty = not any(profile_dir.iterdir())

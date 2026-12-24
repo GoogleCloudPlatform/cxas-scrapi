@@ -27,7 +27,7 @@ import subprocess
 import sys
 import time
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from cxas_scrapi.cli.arc_cli import register as register_arc_subparser
 from cxas_scrapi.cli.env_cli import (
@@ -55,8 +55,13 @@ from cxas_scrapi.utils.eval_utils import (
     COMBINED_REPORT_FILENAME,
     COMBINED_REPORT_JSON_FILENAME,
 )
+from cxas_scrapi.utils.feature_flags import (
+    ENV_EXPERIMENTAL_PROFILES,
+    is_profiles_enabled,
+)
 
 DEFAULT_MODEL = "gemini-3.1-flash-live"
+_EXPERIMENTAL_PROFILE_COMMANDS: tuple[str, ...] = ("build", "package")
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -71,6 +76,9 @@ if TYPE_CHECKING:
         app_push,
         apps_get,
         apps_list,
+    )
+    from cxas_scrapi.cli.build_parser import (
+        register as register_build_subparsers,
     )
     from cxas_scrapi.cli.create_local import handle_local_create
     from cxas_scrapi.cli.llm_lint import llm_lint
@@ -105,6 +113,9 @@ else:
     )
     app_versions_compare = LazyCallable(
         "cxas_scrapi.cli.versions_cli", "app_versions_compare"
+    )
+    register_build_subparsers = LazyCallable(
+        "cxas_scrapi.cli.build_parser", "register"
     )
     init_github_action = LazyCallable(
         "cxas_scrapi.core.github", "init_github_action"
@@ -2074,6 +2085,21 @@ def cmd_help(args: argparse.Namespace) -> None:
         parser.print_help()
 
 
+class _CxasArgumentParser(argparse.ArgumentParser):
+    """Root CLI parser that emits a one-line hint for flag-gated commands."""
+
+    def error(self, message: str) -> NoReturn:
+        if not is_profiles_enabled():
+            for cmd in _EXPERIMENTAL_PROFILE_COMMANDS:
+                if f"argument command: invalid choice: '{cmd}'" in message:
+                    sys.stderr.write(
+                        f"cxas: '{cmd}' is an experimental command. "
+                        f"Set {ENV_EXPERIMENTAL_PROFILES}=1 to enable it.\n"
+                    )
+                    self.exit(2)
+        super().error(message)
+
+
 def get_parser() -> argparse.ArgumentParser:
     """Sets up the argument parser."""
     description = (
@@ -2097,7 +2123,7 @@ def get_parser() -> argparse.ArgumentParser:
 
     from cxas_scrapi.collab.snapshot_testing import add_snapshot_args
 
-    parser = argparse.ArgumentParser(
+    parser = _CxasArgumentParser(
         description=description,
         formatter_class=argparse.RawTextHelpFormatter,
     )
@@ -2163,7 +2189,10 @@ def get_parser() -> argparse.ArgumentParser:
             )
 
     subparsers = parser.add_subparsers(
-        title="Commands", dest="command", required=True
+        title="Commands",
+        dest="command",
+        required=True,
+        parser_class=argparse.ArgumentParser,
     )
 
     # Parser for 'migrate'
@@ -3520,6 +3549,31 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_env_args(parser_push, include_allow_protected=True)
+    if is_profiles_enabled():
+        parser_push.add_argument(
+            "--archive",
+            help=(
+                "Path to a pre-packaged .zip archive (with sibling "
+                ".artifact.json descriptor) to upload verbatim."
+            ),
+        )
+        parser_push.add_argument(
+            "--deployment",
+            help=(
+                "Deployment resource name or ID to pin after uploading "
+                "--archive to the created version (--create-version), an "
+                "explicit --app-version, or the app_version recorded in "
+                ".artifact.json."
+            ),
+        )
+        parser_push.add_argument(
+            "--app-version",
+            help=(
+                "Explicit concrete AppVersion resource name "
+                "('<app>/versions/<id>') to pin with --deployment when "
+                "pushing --archive (avoids relying on descriptor state)."
+            ),
+        )
     parser_push.set_defaults(func=app_push)
 
     # Parser for 'lint'
@@ -4179,6 +4233,8 @@ def get_parser() -> argparse.ArgumentParser:
 
     # Subparsers for 'workspace' — ephemeral GitOps workspaces.
     register_workspace_subparser(subparsers)
+    if is_profiles_enabled():
+        register_build_subparsers(subparsers)
     return parser
 
 

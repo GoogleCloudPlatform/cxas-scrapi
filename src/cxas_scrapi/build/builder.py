@@ -81,7 +81,12 @@ from cxas_scrapi.build.template_engine import (
     BuildRenderer,
 )
 from cxas_scrapi.build.tokens import BuildError
-from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, write_utf8_lf
+from cxas_scrapi.core.artifact_lock import artifact_lock
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    artifact_descriptor_path,
+    write_utf8_lf,
+)
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import EnvError, load_env
 
@@ -360,12 +365,49 @@ def _validate_targets(
         validate_build_paths(core_dir, manifests.root, tgt.out_dir)
 
 
+def _commit_staged_targets(
+    staged_items: list[StagedBuild],
+    swapped: list[tuple[Path, Path | None]],
+    dedupe_root: Path | None,
+    staged_zips: list[tuple[Path, Path]],
+) -> None:
+    lock_paths = [item.report.out_dir for item in staged_items]
+    if dedupe_root is not None:
+        for _stage_zip, dest_zip in staged_zips:
+            lock_paths.extend((dest_zip, artifact_descriptor_path(dest_zip)))
+    with artifact_lock(*lock_paths):
+        prior_artifacts = (
+            collect_prior_distribution_artifacts(dedupe_root)
+            if dedupe_root is not None
+            else set()
+        )
+        try:
+            for item in staged_items:
+                backup = swap_staging_dir(
+                    item.ctx.staging_dir, item.report.out_dir
+                )
+                swapped.append((item.report.out_dir, backup))
+            if dedupe_root is not None:
+                commit_distribution_zips(
+                    staged_items,
+                    staged_zips,
+                    dedupe_root,
+                    prior_artifacts,
+                )
+        except BaseException:
+            rollback_swapped_targets(swapped)
+            swapped.clear()
+            raise
+
+
 def _cleanup_failed_build(
     swapped: list[tuple[Path, Path | None]],
     staging_dirs: list[Path],
     created: list[Path],
 ) -> None:
-    rollback_swapped_targets(swapped)
+    if swapped:
+        with artifact_lock(*(out_dir for out_dir, _ in swapped)):
+            rollback_swapped_targets(swapped)
     for staging_dir in staging_dirs:
         make_tree_writable(staging_dir)
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -388,11 +430,11 @@ def _build_targets(
     _validate_targets(core_dir, manifests, targets)
     if not targets:
         return []
+    dedupe_root = dedupe_out_root if package_zip else None
     created: list[Path] = []
     staging_dirs: list[Path] = []
     staged_items: list[StagedBuild] = []
     swapped: list[tuple[Path, Path | None]] = []
-    is_dedupe = package_zip and dedupe_out_root is not None
     zip_stage_dir: Path | None = None
     try:
         for tgt in targets:
@@ -408,30 +450,20 @@ def _build_targets(
                     tgt,
                     staging_dir,
                     package_zip=package_zip,
-                    content_only_zip=is_dedupe,
+                    content_only_zip=dedupe_root is not None,
                 )
             )
         staged_zips: list[tuple[Path, Path]] = []
-        prior_artifacts: set[str] = set()
-        if is_dedupe and dedupe_out_root is not None:
-            prior_artifacts = collect_prior_distribution_artifacts(
-                dedupe_out_root
-            )
+        if dedupe_root is not None:
             cleanup_staged_distribution_zips(staged_items)
-            dedupe_out_root.mkdir(parents=True, exist_ok=True)
+            dedupe_root.mkdir(parents=True, exist_ok=True)
             zip_stage_dir = Path(
-                tempfile.mkdtemp(dir=dedupe_out_root, prefix=".tmp-dist-zips-")
+                tempfile.mkdtemp(dir=dedupe_root, prefix=".tmp-dist-zips-")
             )
             staged_zips = stage_distribution_zips(
-                staged_items, dedupe_out_root, zip_stage_dir
+                staged_items, dedupe_root, zip_stage_dir
             )
-        for item in staged_items:
-            backup = swap_staging_dir(item.ctx.staging_dir, item.report.out_dir)
-            swapped.append((item.report.out_dir, backup))
-        if is_dedupe and dedupe_out_root is not None:
-            commit_distribution_zips(
-                staged_items, staged_zips, dedupe_out_root, prior_artifacts
-            )
+        _commit_staged_targets(staged_items, swapped, dedupe_root, staged_zips)
     except BaseException:
         _cleanup_failed_build(swapped, staging_dirs, created)
         raise
