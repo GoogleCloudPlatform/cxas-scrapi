@@ -2221,6 +2221,26 @@ def test_env_null_tombstones_delete_keys_from_core_environment_json(
     assert all(v is not None for v in env_data.values())
 
 
+def test_env_null_tombstones_remove_tokens_and_skip_empty_env_json(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    (ws.core / "environment.json").unlink()
+    _write(tmp_path / "envs/prod/environment.json", {"sib": "literal_val"})
+    ws.env_prod(templates={}, env_vars={"sib": None})
+    ws.w(_GI, "Token: @@env.sib@@\n")
+    _fail(ws, "Unresolved placeholders", "out_tombstone_token")
+
+    empty_root = tmp_path / "empty_case"
+    empty_root.mkdir()
+    ws_empty = _ws(empty_root)
+    (ws_empty.core / "environment.json").unlink()
+    ws_empty.w(_GI, "No env tokens.\n")
+    ws_empty.env_prod(templates={}, env_vars={"only_null": None})
+    out = ws_empty.build(tmp_path / "out_only_null").out_dir
+    assert not (out / "environment.json").exists()
+
+
 def test_uppercase_json_and_py_suffixes_are_handled(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     ws.w("tools/UPPER/UPPER.JSON", '{"name": "@@profile.display_name@@"}\n')

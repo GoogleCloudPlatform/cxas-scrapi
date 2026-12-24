@@ -113,7 +113,7 @@ def build_token_replacements(
     ``env_vars`` string values are parsed as ``{placeholder}`` templates;
     ``literal_env_vars`` string values (e.g. a sibling ``environment.json``)
     are exposed verbatim as ``@@env.<key>@@`` unless ``env_vars`` overrides
-    the same key.
+    the same key (including a ``null`` tombstone, which removes the token).
     """
     pv = p.profile_variables
     reps: dict[str, str] = {

@@ -152,7 +152,7 @@ greeting = f"Welcome to {brand_name}"
 - **Profile**: `@@profile.{profile_id,display_name,assistant_title,legal_entity,tone_guidelines}@@`, `@@profile.lexicon.<key>@@`, `@@profile.urls.<key>@@`
 - **Global identity block**: `@@profile.identity_block@@` in `global_instruction.txt` (prepended if omitted)
 - **Routing & build metadata**: `@@routing.<key>@@`, `@@build.channel@@`, `@@build.environment@@`
-- **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@` (from `env_vars:` string templates supporting `{profile}`, `{profile_slug}`, `{env}`, `{channel}`, `{service}`); string values from a sibling `envs/<name>/environment.json` are exposed verbatim as `@@env.<key>@@` (literal `{...}` braces allowed)
+- **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@` (from `env_vars:` string templates supporting `{profile}`, `{profile_slug}`, `{env}`, `{channel}`, `{service}`); string values from a sibling `envs/<name>/environment.json` are exposed verbatim as `@@env.<key>@@` (literal `{...}` braces allowed) unless `env_vars` overrides or tombstones the key (a tombstoned key makes `@@env.<key>@@` unresolved and fails the build)
 - `models.default.*` and `deployment.model_settings` values are token-rendered too. `models.default.agent` applies to `agents/<name>/<name>.{json,yaml,yml}` manifests, `guardrail` only to guardrail manifests with an `llmPolicy`, and `data_store` only to enabled `rewriterConfig` / `summarizationConfig` entries under `dataStoreTool.modalityConfigs` (since CES `DataStoreTool` has no top-level `modelSettings` field)
 
 ## Output Artifacts
