@@ -63,6 +63,7 @@ from cxas_scrapi.core.contracts import (
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import ENV_ALLOW_PROTECTED_VAR, ENV_NAME_VAR
 from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
+from tests.cxas_scrapi.build.dist_fixtures import make_distribution_workspace
 from tests.cxas_scrapi.build_fixtures import make_build_workspace
 from tests.cxas_scrapi.cli.cli_helpers import (
     RecordingAppsClient,
@@ -1763,49 +1764,10 @@ def test_rebuild_during_descriptor_save(
     )
 
 
-def _make_distribution_workspace(tmp_path: Path) -> Any:
-    ws = make_build_workspace(tmp_path)
-    ws.w("global_instruction.txt", "Release 1 for @@profile.display_name@@\n")
-    ws.m(
-        "profiles/profile_1/channel_policy.yaml",
-        "profile_id: profile_1\n"
-        "supported_countries: ['US']\n"
-        "api_routing:\n  core_api: https://core.profile1.example.com\n"
-        "channels:\n"
-        "  WEB:\n    supported_modalities: ['TEXT']\n"
-        "  API:\n    supported_modalities: ['TEXT']\n",
-    )
-    ws.env_prod(
-        namespace="acme-prod",
-        distributions={
-            "profile_1": {
-                "app_id": "${namespace}-profile-1",
-                "manifests": [
-                    "manifests/profiles/profile_1/identity.yaml",
-                    "manifests/profiles/profile_1/channel_policy.yaml",
-                ],
-                "deployments": {
-                    "web": {
-                        "deployment_id": "dep-web",
-                        "channel": "WEB",
-                        "modality": "TEXT",
-                    },
-                    "api": {
-                        "deployment_id": "dep-api",
-                        "channel": "API",
-                        "modality": "TEXT",
-                    },
-                },
-            }
-        },
-    )
-    return ws
-
-
 def test_concurrent_build_all_distributions_serializes_swap_and_publish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ws = _make_distribution_workspace(tmp_path)
+    ws = make_distribution_workspace(tmp_path)
     out_root = tmp_path / "dist"
     role, events = threading.local(), []
     in_publish, allow_publish = threading.Event(), threading.Event()
@@ -1875,7 +1837,7 @@ def test_concurrent_build_all_distributions_serializes_swap_and_publish(
 def test_build_all_distributions_rolls_back_swapped_dirs_on_publish_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ws = _make_distribution_workspace(tmp_path)
+    ws = make_distribution_workspace(tmp_path)
     out_root = tmp_path / "dist"
     builder.build_all(ws.core, ws.manifests, out_root, "prod", package_zip=True)
     web_instruction = out_root / "profile_1" / "web" / "global_instruction.txt"

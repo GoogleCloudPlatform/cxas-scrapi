@@ -31,56 +31,15 @@ from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     artifact_descriptor_path,
 )
-from tests.cxas_scrapi.build_fixtures import (
-    BuildWorkspace,
-    make_build_workspace,
-)
-
-
-def _make_distribution_workspace(tmp_path: Path) -> BuildWorkspace:
-    ws = make_build_workspace(tmp_path)
-    ws.w("global_instruction.txt", "Release 1 for @@profile.display_name@@\n")
-    ws.m(
-        "profiles/profile_1/channel_policy.yaml",
-        "profile_id: profile_1\n"
-        "supported_countries: ['US']\n"
-        "api_routing:\n  core_api: https://core.profile1.example.com\n"
-        "channels:\n"
-        "  WEB:\n    supported_modalities: ['TEXT']\n"
-        "  API:\n    supported_modalities: ['TEXT']\n",
-    )
-    ws.env_prod(
-        namespace="acme-prod",
-        distributions={
-            "profile_1": {
-                "app_id": "${namespace}-profile-1",
-                "manifests": [
-                    "manifests/profiles/profile_1/identity.yaml",
-                    "manifests/profiles/profile_1/channel_policy.yaml",
-                ],
-                "deployments": {
-                    "web": {
-                        "deployment_id": "dep-web",
-                        "channel": "WEB",
-                        "modality": "TEXT",
-                    },
-                    "api": {
-                        "deployment_id": "dep-api",
-                        "channel": "API",
-                        "modality": "TEXT",
-                    },
-                },
-            }
-        },
-    )
-    return ws
+from tests.cxas_scrapi.build.dist_fixtures import make_distribution_workspace
+from tests.cxas_scrapi.build_fixtures import make_build_workspace
 
 
 def test_build_all_distributions_prune_preserves_concurrent_temp_and_backup_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pruning stale build dirs must never delete live staging or backup dirs."""
-    ws = _make_distribution_workspace(tmp_path)
+    ws = make_distribution_workspace(tmp_path)
     out_root = tmp_path / "dist"
     builder.build_all(
         ws.core, ws.manifests, out_root, "prod", package_zip=False
@@ -172,7 +131,7 @@ def test_concurrent_build_all_on_fresh_out_root_handles_dir_creation_race(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Concurrent builds targeting an uncreated out_root must not fail with EEXIST."""
-    ws = _make_distribution_workspace(tmp_path)
+    ws = make_distribution_workspace(tmp_path)
     out_root = tmp_path / "fresh_dist"
     barrier = threading.Barrier(2)
     orig_mkdir = Path.mkdir
