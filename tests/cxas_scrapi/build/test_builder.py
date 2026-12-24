@@ -2377,10 +2377,20 @@ def test_commit_distribution_zips_rejects_symlink_or_dir_and_cleanup_best_effort
     out_sym.mkdir()
     target_file = _write(tmp_path / "outside.zip", b"outside")
     (out_sym / "profile_1.zip").symlink_to(target_file)
+    swap_calls: list[Path] = []
+    real_swap = builder_mod.swap_staging_dir
+
+    def _spy_swap(src: Path, dst: Path) -> Path | None:
+        swap_calls.append(dst)
+        return real_swap(src, dst)
+
+    monkeypatch.setattr(builder_mod, "swap_staging_dir", _spy_swap)
     with pytest.raises(BuildError, match="Refusing to overwrite symlink"):
         build_all(ws.core, ws.manifests, out_sym, "prod", package_zip=True)
+    assert not swap_calls
     assert target_file.read_bytes() == b"outside"
     assert (out_sym / "profile_1.zip").is_symlink()
+    monkeypatch.setattr(builder_mod, "swap_staging_dir", real_swap)
 
     out_dir_dest = tmp_path / "dist_dir"
     out_dir_dest.mkdir()
@@ -2564,3 +2574,55 @@ def test_all_tombstoned_model_settings_omits_empty_dict_and_dedupes(
         assert "modelSettings" not in _rj(
             rep.out_dir / "agents/default_agent/default_agent.json"
         )
+
+
+def test_inline_json_yaml_modality_tags_fail_closed_and_prose_passes(
+    tmp_path: Path,
+) -> None:
+    ws_prose = _ws(tmp_path)
+    ws_prose.w(
+        "agents/default_agent/default_agent.json",
+        {"displayName": "default_agent", "instruction": "Modality: Voice"},
+    )
+    out = ws_prose.build(tmp_path / "out_json_prose").out_dir
+    assert (
+        _rj(out / "agents/default_agent/default_agent.json")["instruction"]
+        == "Modality: Voice"
+    )
+
+    ws_agent = _ws(tmp_path)
+    ws_agent.w(
+        "agents/default_agent/default_agent.json",
+        {
+            "displayName": "default_agent",
+            "instruction": "{@startModality_Voice}\nHi\n{@endModality_Voice}",
+        },
+    )
+    _fail(ws_agent, "not supported", "out_inline_agent_modality")
+
+    ws_app_root = tmp_path / "inline_app"
+    ws_app_root.mkdir()
+    ws_app = _ws(ws_app_root)
+    ws_app.w(
+        "app.json",
+        {
+            "displayName": "App",
+            "rootAgent": "default_agent",
+            "globalInstruction": (
+                "{@startModality_Text}\nHi\n{@endModality_Text}"
+            ),
+        },
+    )
+    _fail(ws_app, "not supported", "out_inline_app_modality")
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ["{@ startModality_x}", "{@startmodality_x}", "{@STARTModality_x}"],
+)
+def test_modality_tag_case_and_whitespace_variants_fail_closed(
+    tmp_path: Path, tag: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_GI, f"{tag}\nSay hi.\n")
+    _fail(ws, "not supported")

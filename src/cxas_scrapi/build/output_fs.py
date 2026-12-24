@@ -412,6 +412,8 @@ def remove_empty_dirs(created: list[Path]) -> None:
 
 
 def iter_real_subdirs(root: Path) -> list[Path]:
+    """Return sorted non-symlink subdirectories under ``root``, skipping
+    unreadable entries."""
     try:
         entries = sorted(root.iterdir())
     except OSError as exc:

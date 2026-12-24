@@ -19,7 +19,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from cxas_scrapi.build.tokens import BuildError, substitute_tokens
+from cxas_scrapi.build.tokens import (
+    BuildError,
+    substitute_tokens,
+    validate_modalities,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -75,7 +79,9 @@ class StagingContext:
     def render_data(self, val: Any) -> Any:
         """Render every string (keys and values) inside nested config data."""
         if isinstance(val, str):
-            return self.substitute_tokens(val)
+            rendered_str = self.substitute_tokens(val)
+            validate_modalities(rendered_str, "<config>")
+            return rendered_str
         if isinstance(val, list):
             return [self.render_data(i) for i in val]
         if not isinstance(val, dict):

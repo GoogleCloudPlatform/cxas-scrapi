@@ -52,7 +52,10 @@ TAG_RE = re.compile(r"\{@(start|end)([A-Z][A-Za-z0-9]*)_([^}\r\n]+)\}")
 _TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
 _TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
 MODALITY_KIND = "Modality"
-_MODALITY_MARKER_RE = re.compile(rf"\{{@(?:start|end){MODALITY_KIND}")
+_MODALITY_MARKER_RE = re.compile(
+    r"\{@\s*(?:start|end)\s*modality", re.IGNORECASE
+)
+_CANONICAL_MODALITY_RE = re.compile(r"\{@(?:start|end)Modality")
 
 
 class BuildError(ValueError):
@@ -249,32 +252,29 @@ def _apply_modality_tag(
     return True
 
 
-def validate_modalities(content: str, path: Path) -> None:
+def validate_modalities(content: str, path: Path | str) -> None:
     """Validate that ``{@startModality_*}`` / ``{@endModality_*}`` balance."""
-    if MODALITY_KIND not in content:
+    if not _MODALITY_MARKER_RE.search(content):
         return
     stack: list[str] = []
-    found_modality_tag = False
     for line_no, line in enumerate(content.split("\n"), start=1):
         if MODALITY_KIND not in line:
             continue
-        if _MODALITY_MARKER_RE.search(TAG_RE.sub("", line)):
+        if _CANONICAL_MODALITY_RE.search(TAG_RE.sub("", line)):
             raise BuildError(
                 f"{path}:{line_no}: Malformed modality tag on line: "
                 f"{line.strip()!r}."
             )
         for match in TAG_RE.finditer(line):
-            if _apply_modality_tag(stack, line_no, line, match, path):
-                found_modality_tag = True
+            _apply_modality_tag(stack, line_no, line, match, path)
     if stack:
         raise BuildError(f"{path}: Unbalanced modality tags remain: {stack}")
-    if found_modality_tag:
-        # Syntax/balance checks run first for clearer error messages; balanced
-        # modality blocks still fail closed until #614 implements pruning.
-        raise BuildError(
-            f"{path}: '{{@startModality_*}}' modality blocks are not supported "
-            "yet; fail closed until modality pruning is implemented."
-        )
+    # Syntax/balance checks run first for clearer error messages; any
+    # modality tag (including case/spacing variants) fails closed until #614.
+    raise BuildError(
+        f"{path}: '{{@startModality_*}}' modality blocks are not supported "
+        "yet; fail closed until modality pruning is implemented."
+    )
 
 
 def build_identity_block(manifests: Manifests, profile_id: str) -> str:

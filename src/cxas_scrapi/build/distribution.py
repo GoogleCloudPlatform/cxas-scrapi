@@ -429,6 +429,11 @@ def stage_distribution_zips(
             _stage_split_brand(
                 brand, items, out_root, zip_stage_dir, staged_zips
             )
+    for _stage_zip, dest_zip in staged_zips:
+        _validate_dest_not_symlink_or_dir(dest_zip)
+        _validate_dest_not_symlink_or_dir(
+            dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+        )
     return staged_zips
 
 
