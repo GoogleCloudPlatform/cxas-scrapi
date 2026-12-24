@@ -265,12 +265,6 @@ def validate_modalities(content: str, path: Path) -> None:
             _apply_modality_tag(stack, line_no, line, match, path)
     if stack:
         raise BuildError(f"{path}: Unbalanced modality tags remain: {stack}")
-    # Syntax/balance checks run first for clearer error messages; balanced
-    # modality blocks still fail closed until #614 implements pruning.
-    raise BuildError(
-        f"{path}: '{{@startModality_*}}' modality blocks are not supported "
-        "yet; fail closed until modality pruning is implemented."
-    )
 
 
 def build_identity_block(manifests: Manifests, profile_id: str) -> str:

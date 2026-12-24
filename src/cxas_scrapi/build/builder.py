@@ -16,25 +16,22 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import yaml
 from pydantic import BaseModel, Field
 
 from cxas_scrapi.build.app_config import (
-    apply_default_model_settings,
-    finalize_app_config,
     merge_app_config,
     validate_final_app_configs,
 )
 from cxas_scrapi.build.brand_variables import compute_brand_variables
-from cxas_scrapi.build.config_io import read_json_strict, read_yaml_text
-from cxas_scrapi.build.context import StagingContext
+from cxas_scrapi.build.config_io import read_json_strict
+from cxas_scrapi.build.context import ENV_JSON_FILENAME, StagingContext
 from cxas_scrapi.build.distribution import (
     BuildTarget,
     StagedBuild,
@@ -45,6 +42,10 @@ from cxas_scrapi.build.distribution import (
     find_matching_deployment,
     plan_build_targets,
     stage_distribution_zips,
+)
+from cxas_scrapi.build.file_renderer import (
+    extract_app_resource_name,
+    render_single_file,
 )
 from cxas_scrapi.build.manifest_writer import (
     write_build_manifest,
@@ -70,23 +71,25 @@ from cxas_scrapi.build.output_fs import (
     validate_build_paths,
     validate_output_target,
 )
-from cxas_scrapi.build.tokens import (
-    BuildError,
-    build_identity_block,
-    build_token_replacements,
-    find_dangling_tokens,
-    validate_modalities,
+from cxas_scrapi.build.resource_pruning import (
+    prune_resource_dir,
+    validate_entry_agent,
 )
-from cxas_scrapi.core.app_tree import is_openapi_schema_document
+from cxas_scrapi.build.template_engine import (
+    AGENTS_DIR,
+    TOOLS_DIR,
+    BuildRenderer,
+)
+from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, write_utf8_lf
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import EnvError, load_env
-from cxas_scrapi.utils.yaml_utils import YAML_EXTENSIONS, load_yaml_12
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from cxas_scrapi.build.manifests import ChannelCapabilities, ChannelPolicy
+    from cxas_scrapi.build.resource_identity import IdentitySnapshot
     from cxas_scrapi.utils.envs import ResolvedEnv
 
 __all__ = [
@@ -95,14 +98,6 @@ __all__ = [
     "build_all",
     "build_app",
 ]
-
-_GLOBAL_INSTRUCTION_FILE = Path("global_instruction.txt")
-_IDENTITY_BLOCK_TOKEN = "@@profile.identity_block@@"
-_ENV_JSON_FILE = Path("environment.json")
-_APP_JSON_FILE = Path("app.json")
-_APP_YAML_FILES = (Path("app.yaml"), Path("app.yml"))
-_TEXT_EXTENSIONS = frozenset({".txt", ".md"})
-_PYTHON_EXTENSION = ".py"
 
 
 class BuildReport(BaseModel):
@@ -133,168 +128,12 @@ def _resolve_channel_caps(
         raise BuildError(
             f"Channel {channel} not permitted for profile {profile_id}."
         ) from exc
-    if caps.disabled_agents or caps.disabled_tools:
-        raise BuildError(
-            f"Channel '{channel}' for profile '{profile_id}' declares "
-            "disabled_agents/disabled_tools, which require pruning support "
-            "not enabled in this build."
-        )
     if modality is not None and modality not in caps.supported_modalities:
         raise BuildError(
             f"Modality '{modality}' not permitted for profile '{profile_id}' "
             f"channel '{channel}' (allowed: {caps.supported_modalities})."
         )
     return caps
-
-
-def _prepare_env_json(data: Any, path: Path, ctx: StagingContext) -> Any:
-    if not isinstance(data, dict):
-        raise BuildError(
-            f"{path}: expected a JSON object at the top level, "
-            f"got {type(data).__name__}."
-        )
-    return (
-        merge_app_config(data, ctx.env_vars, delete_none=True)
-        if ctx.env_vars
-        else data
-    )
-
-
-def _render_config_data(path: Path, data: Any, ctx: StagingContext) -> Any:
-    try:
-        return ctx.render_data(data)
-    except BuildError as exc:
-        raise BuildError(f"{path}: {exc}") from exc
-
-
-def _render_json_file(path: Path, ctx: StagingContext) -> None:
-    rel_path = path.relative_to(ctx.staging_dir)
-    is_env = rel_path == _ENV_JSON_FILE
-    data = read_json_strict(path)
-    env_changed = is_env and bool(ctx.env_vars)
-    if is_env:
-        data = _prepare_env_json(data, path, ctx)
-    rendered = _render_config_data(path, data, ctx)
-    app_modified = False
-    if rel_path == _APP_JSON_FILE and isinstance(rendered, dict):
-        rendered, app_modified = finalize_app_config(
-            rendered, rel_path.name, ctx
-        )
-    elif isinstance(rendered, dict):
-        app_modified = apply_default_model_settings(rendered, rel_path, ctx)
-    if not (env_changed or app_modified or rendered != data):
-        return
-    try:
-        payload = json.dumps(
-            rendered, indent=2, allow_nan=False, ensure_ascii=False
-        )
-    except (TypeError, ValueError) as exc:
-        raise BuildError(f"{rel_path}: cannot serialize JSON: {exc}") from exc
-    write_utf8_lf(path, payload + "\n")
-
-
-def _read_utf8_text(path: Path) -> str:
-    try:
-        return path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise BuildError(f"{path}: cannot read UTF-8 text: {exc}") from exc
-
-
-def _render_text_file(path: Path, ctx: StagingContext) -> None:
-    rel_path = path.relative_to(ctx.staging_dir)
-    text = _read_utf8_text(path)
-    is_global = rel_path == _GLOBAL_INSTRUCTION_FILE
-    # Split around the identity placeholder so the verbatim identity block
-    # is inserted after rendering and never parsed as template syntax.
-    try:
-        segments = text.split(_IDENTITY_BLOCK_TOKEN) if is_global else [text]
-        parts = [ctx.substitute_tokens(part) for part in segments]
-    except BuildError as exc:
-        raise BuildError(f"{path}: {exc}") from exc
-    template = _IDENTITY_BLOCK_TOKEN.join(parts)
-    validate_modalities(template, rel_path)
-    if is_global:
-        id_block = build_identity_block(ctx.manifests, ctx.profile.profile_id)
-        template = (
-            id_block.join(parts)
-            if len(parts) > 1
-            else f"{id_block}\n\n{template}"
-        )
-    elif template == text:
-        return
-    path.write_bytes(template.encode("utf-8"))
-
-
-def _render_yaml_file(path: Path, ctx: StagingContext) -> None:
-    text = _read_utf8_text(path)
-    data = read_yaml_text(path, text)
-    rel = path.relative_to(ctx.staging_dir)
-    is_app = rel in _APP_YAML_FILES
-    rendered = _render_config_data(path, data, ctx)
-    token_changed = rendered != data
-    data = rendered
-    modified = False
-    if is_app:
-        data = {} if data is None else data
-        if isinstance(data, dict):
-            data, modified = finalize_app_config(data, rel.name, ctx)
-    elif isinstance(data, dict):
-        modified = apply_default_model_settings(data, rel, ctx)
-    if token_changed or modified:
-        write_utf8_lf(
-            path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-        )
-
-
-def _render_extensionless_openapi(path: Path, ctx: StagingContext) -> bool:
-    try:
-        text = path.read_text("utf-8")
-        is_json = text.lstrip().startswith("{")
-        data = json.loads(text) if is_json else load_yaml_12(text)
-    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
-        return False
-    if not is_openapi_schema_document(data):
-        return False
-    (_render_json_file if is_json else _render_yaml_file)(path, ctx)
-    return True
-
-
-def _check_unrendered_tokens(path: Path) -> None:
-    try:
-        text = path.read_text("utf-8")
-    except (OSError, UnicodeDecodeError):
-        return
-    dangling = find_dangling_tokens(text)
-    if dangling:
-        hint = (
-            " (if this is an extensionless OpenAPI schema, verify YAML/JSON "
-            "syntax and quote @@...@@ scalars)"
-            if not path.suffix
-            else ""
-        )
-        raise BuildError(
-            f"{path}: Unresolved token(s) in unrendered file: "
-            + ", ".join(sorted(set(dangling)))
-            + hint
-        )
-
-
-def _render_single_file(path: Path, ctx: StagingContext) -> None:
-    suffix = path.suffix.lower()
-    if suffix == ".json":
-        _render_json_file(path, ctx)
-        return
-    if suffix in _TEXT_EXTENSIONS:
-        _render_text_file(path, ctx)
-        return
-    if suffix in YAML_EXTENSIONS:
-        _render_yaml_file(path, ctx)
-        return
-    if suffix == _PYTHON_EXTENSION or (
-        not suffix and _render_extensionless_openapi(path, ctx)
-    ):
-        return
-    _check_unrendered_tokens(path)
 
 
 def _load_build_env(
@@ -357,21 +196,45 @@ def _prepare_staging_context(
     env_vars = _merge_env_layers(file_vars, resolved_env.env_vars, dist_vars)
     if (
         merge_app_config({}, env_vars, delete_none=True)
-        and not (staging_dir / _ENV_JSON_FILE).exists()
+        and not (staging_dir / ENV_JSON_FILENAME).exists()
     ):
-        write_utf8_lf(staging_dir / _ENV_JSON_FILE, "{}\n")
-    env_lbl = str(resolved_env.source_path)
-    # Only ``env_vars:`` strings are ``{placeholder}`` templates; sibling
-    # ``environment.json`` values are literal and may contain braces.
-    replacements, env_templates = build_token_replacements(
-        p, pol, config_vars, ch, env, literal_env_vars=file_vars
+        write_utf8_lf(staging_dir / ENV_JSON_FILENAME, "{}\n")
+    prelim = BuildRenderer.from_context(
+        p,
+        pol,
+        config_vars,
+        ch,
+        env,
+        literal_env_vars=file_vars,
+        allow_resource_conditionals=False,
     )
+    app_name = extract_app_resource_name(staging_dir, prelim)
+    if app_name is not None:
+        prelim = replace(prelim, app_resource_name=app_name)
+    expected_ids: dict[Path, IdentitySnapshot] = {}
+    tools_res = prune_resource_dir(
+        staging_dir, set(caps.disabled_tools), TOOLS_DIR, prelim, expected_ids
+    )
+    agents_res = prune_resource_dir(
+        staging_dir, set(caps.disabled_agents), AGENTS_DIR, prelim, expected_ids
+    )
+    renderer = prelim.with_disabled(
+        agents_res.disabled_ids, tools_res.disabled_ids
+    )
+    if caps.disabled_agents:
+        validate_entry_agent(
+            caps.entry_agent,
+            ch,
+            agents_res.disabled_ids,
+            agents_res.surviving_ids,
+            app_resource_name=renderer.app_resource_name,
+        )
+    env_lbl = str(resolved_env.source_path)
     return StagingContext(
         core_dir=core_dir,
         staging_dir=staging_dir,
         manifests=manifests,
-        replacements=replacements,
-        env_templates=env_templates,
+        renderer=renderer,
         profile=p,
         policy=pol,
         resolved_env=resolved_env,
@@ -385,6 +248,8 @@ def _prepare_staging_context(
         brand_variables=compute_brand_variables(
             p, ch, env, include_channel=target.distribution is None
         ),
+        expected_resource_ids=expected_ids,
+        surviving_agents=agents_res.surviving_ids,
     )
 
 
@@ -393,17 +258,18 @@ def _run_staging_build(
     *,
     package_zip: bool,
     content_only_zip: bool = False,
-) -> tuple[str, Path | None]:
+) -> tuple[list[str], str, Path | None]:
+    warnings: list[str] = []
     for root, dirs, files in os.walk(ctx.staging_dir):
         dirs.sort()
         root_path = Path(root)
         for fname in sorted(files):
             fpath = root_path / fname
             if is_in_archive_roots(fpath.relative_to(ctx.staging_dir)):
-                _render_single_file(fpath, ctx)
+                warnings.extend(render_single_file(fpath, ctx))
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
-        _render_single_file(fpath, ctx)
+        warnings.extend(render_single_file(fpath, ctx))
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
     write_utf8_lf(ctx.staging_dir / BUILD_MARKER_FILE, "cxas-build\n")
@@ -418,7 +284,7 @@ def _run_staging_build(
             raise BuildError(
                 f"Failed to package {staged_zip.name}: {exc}"
             ) from exc
-    return slug, staged_zip
+    return warnings, slug, staged_zip
 
 
 def _stage_target(
@@ -435,14 +301,14 @@ def _stage_target(
         ctx = _prepare_staging_context(
             core_dir, staging, manifests, resolved_env, target
         )
-        slug, staged_zip = _run_staging_build(
+        warnings, slug, staged_zip = _run_staging_build(
             ctx,
             package_zip=package_zip,
             content_only_zip=content_only_zip,
         )
     except BuildError as exc:
         # Report source paths, never the temporary staging dir.
-        raise BuildError(str(exc).replace(str(staging), str(core_dir))) from exc
+        raise type(exc)(str(exc).replace(str(staging), str(core_dir))) from exc
     zip_sha = compute_sha256(staged_zip) if staged_zip is not None else None
     report = BuildReport(
         profile_id=target.profile_id,
@@ -456,6 +322,7 @@ def _stage_target(
         ),
         zip_sha256=zip_sha,
         manifest_path=target.out_dir / BUILD_MANIFEST_FILENAME,
+        warnings=warnings,
         brand_variables=dict(ctx.brand_variables),
     )
     return StagedBuild(
