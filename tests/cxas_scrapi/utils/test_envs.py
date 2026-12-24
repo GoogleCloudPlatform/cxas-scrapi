@@ -1871,3 +1871,266 @@ class TestReviewFixes:
         ) as mock_gen3:
             args_ok.func(args_ok)
         mock_gen3.assert_called_once()
+
+
+class TestBuildSchemaExtensions:
+    """Tests for namespace, env_vars, models, and distributions in envs.py."""
+
+    def test_child_env_vars_secret_warning_emitted_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(
+            tmp_path / "envs" / "base" / "config.yaml", {"namespace": "x"}
+        )
+        _write_yaml(
+            tmp_path / "envs" / "child" / "config.yaml",
+            {"extends": "base", "env_vars": {"api_key": "hardcoded-secret"}},
+        )
+        resolved = load_env("child")
+        assert resolved is not None
+        assert len(resolved.warnings) == 1
+        assert "env_vars.api_key" in resolved.warnings[0]
+
+    def test_namespace_env_vars_models_and_distributions_merge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(
+            tmp_path / "envs" / "base" / "config.yaml",
+            {
+                "namespace": "acme-base",
+                "gcp": {"project_id": "base-proj", "location": "us"},
+                "env_vars": {"region": "us-central1", "keep": "yes"},
+                "models": {
+                    "default": {
+                        "agent": {
+                            "model": "gemini-2.5-flash",
+                            "temperature": 0.2,
+                        },
+                        "guardrail": {"model": "gemini-2.5-flash-lite"},
+                        "data_store": {"model": "gemini-2.5-flash"},
+                    }
+                },
+                "distributions": {
+                    "brand_a": {
+                        "app_id": "${namespace}-brand-a",
+                        "gcp": {"project_id": "a-proj", "location": "us"},
+                        "env_vars": {"tier": "gold"},
+                        "manifests": [
+                            "manifests/profiles/brand_a/identity.yaml",
+                            "manifests/profiles/brand_a/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "web": {
+                                "deployment_id": "dep-web",
+                                "channel": "WEB",
+                                "modality": "TEXT",
+                            }
+                        },
+                    },
+                    "brand_b": {
+                        "app_id": "${namespace}-brand-b",
+                        "manifests": [
+                            "manifests/profiles/brand_b/identity.yaml",
+                            "manifests/profiles/brand_b/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "api": {
+                                "deployment_id": "dep-api",
+                                "channel": "API",
+                                "modality": "TEXT",
+                            }
+                        },
+                    },
+                },
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / "prod" / "config.yaml",
+            {
+                "extends": "base",
+                "namespace": "acme-prod",
+                "env_vars": {"region": "europe-west2"},
+                "models": {"default": {"agent": {"temperature": 0.5}}},
+                "distributions": {
+                    "brand_a": {
+                        "deployments": {
+                            "voice": {
+                                "deployment_id": "dep-voice",
+                                "channel": "VOICE_TELEPHONY",
+                                "modality": "AUDIO",
+                                "model_settings": {
+                                    "model": "gemini-live-2.5-flash"
+                                },
+                            }
+                        }
+                    },
+                    "brand_b": None,
+                },
+            },
+        )
+
+        resolved = load_env("prod")
+        assert resolved is not None
+        assert resolved.namespace == "acme-prod"
+        assert resolved.env_vars == {"region": "europe-west2", "keep": "yes"}
+        assert resolved.models["default"]["agent"] == {
+            "model": "gemini-2.5-flash",
+            "temperature": 0.5,
+        }
+        assert list(resolved.distributions) == ["brand_a"]
+        dist_a = resolved.distributions["brand_a"]
+        assert dist_a.app_id == "acme-prod-brand-a"
+        assert dist_a.gcp is not None
+        assert dist_a.gcp.project_id == "a-proj"
+        assert dist_a.env_vars == {"tier": "gold"}
+        assert set(dist_a.deployments) == {"web", "voice"}
+        assert dist_a.deployments["voice"].model_settings == {
+            "model": "gemini-live-2.5-flash"
+        }
+        assert resolved.to_dict()["namespace"] == "acme-prod"
+
+    @pytest.mark.parametrize(
+        ("cfg", "match"),
+        [
+            ({"namespace": "   "}, "namespace"),
+            ({"env_vars": "not-a-dict"}, "env_vars"),
+            ({"models": {"unknown": {}}}, "unsupported key.*models"),
+            (
+                {"models": {"default": {"bad_target": {}}}},
+                "unsupported key.*models.default",
+            ),
+            (
+                {
+                    "distributions": {
+                        "brand_a": {
+                            "app_id": "${namespace}-a",
+                            "manifests": ["m.yaml"],
+                            "deployments": {
+                                "web": {
+                                    "deployment_id": "d1",
+                                    "channel": "WEB",
+                                    "modality": "TEXT",
+                                }
+                            },
+                        }
+                    }
+                },
+                "namespace",
+            ),
+            (
+                {
+                    "distributions": {
+                        "brand_a": {
+                            "app_id": "app-a",
+                            "manifests": [],
+                            "deployments": {
+                                "web": {
+                                    "deployment_id": "d1",
+                                    "channel": "WEB",
+                                    "modality": "TEXT",
+                                }
+                            },
+                        }
+                    }
+                },
+                "manifests",
+            ),
+            (
+                {
+                    "distributions": {
+                        "brand_a": {
+                            "app_id": "app-a",
+                            "manifests": ["m.yaml"],
+                            "deployments": {
+                                "web": {
+                                    "deployment_id": "",
+                                    "channel": "WEB",
+                                    "modality": "TEXT",
+                                }
+                            },
+                        }
+                    }
+                },
+                "deployment_id",
+            ),
+        ],
+    )
+    def test_build_schema_validation_errors(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cfg: dict[str, Any],
+        match: str,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(tmp_path / "envs" / "bad" / "config.yaml", cfg)
+        with pytest.raises(EnvError, match=match):
+            load_env("bad")
+
+    def test_extends_preserves_null_tombstones_in_models_and_distributions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_yaml(
+            tmp_path / "envs" / "base" / "config.yaml",
+            {
+                "models": {
+                    "default": {
+                        "agent": {
+                            "model": "gemini-2.5-flash",
+                            "temperature": 0.2,
+                        }
+                    }
+                },
+                "distributions": {
+                    "brand_a": {
+                        "app_id": "app-a",
+                        "manifests": [
+                            "manifests/profiles/brand_a/identity.yaml"
+                        ],
+                        "deployments": {
+                            "web": {
+                                "deployment_id": "dep-web",
+                                "channel": "DIGITAL_APP",
+                                "modality": "TEXT",
+                                "model_settings": {
+                                    "model": "gemini-2.5-flash",
+                                    "temperature": 0.4,
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / "prod" / "config.yaml",
+            {
+                "extends": "base",
+                "models": {"default": {"agent": {"temperature": None}}},
+                "distributions": {
+                    "brand_a": {
+                        "deployments": {
+                            "web": {"model_settings": {"temperature": None}}
+                        }
+                    }
+                },
+            },
+        )
+        monkeypatch.chdir(tmp_path)
+        resolved = load_env("prod")
+        assert resolved is not None
+        assert resolved.models["default"]["agent"]["temperature"] is None
+        ms = resolved.distributions["brand_a"].deployments["web"].model_settings
+        assert ms is not None
+        assert ms["temperature"] is None
+
+    def test_pinned_nonexistent_project_root_raises_env_error(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(EnvError, match="Pinned project_root"):
+            load_env("prod", project_root=tmp_path / "does_not_exist")
