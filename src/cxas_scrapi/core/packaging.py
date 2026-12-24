@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import warnings
 import zipfile
@@ -80,6 +81,7 @@ _ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS) | {
 }
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 _ARCHIVE_WRAPPER_DIR = PurePosixPath("agent")
+_IS_WINDOWS = sys.platform == "win32"
 
 
 @dataclass
@@ -369,9 +371,16 @@ def _umask_file_mode(parent_dir: Path) -> int:
 
 def _cleanup_paths(*paths: Path | None) -> None:
     for path in paths:
-        if path is not None:
+        if path is None:
+            continue
+        try:
+            path.unlink()
+        except PermissionError:
             with contextlib.suppress(OSError):
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
                 path.unlink()
+        except OSError:
+            pass
 
 
 def _create_sibling_temp(target: Path, suffix: str = ".tmp") -> Path:
@@ -421,11 +430,17 @@ def _rollback_after_publish_error(
     tmp_zip: Path,
     tmp_desc: Path | None,
     backup_zip: Path | None,
+    zip_mode: int | None = None,
 ) -> None:
     backup = backup_zip if backup_zip and backup_zip.exists() else None
     try:
+        if _IS_WINDOWS and output_zip.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(output_zip, stat.S_IWRITE | stat.S_IREAD)
         if backup is not None:
             os.replace(backup, output_zip)
+            if _IS_WINDOWS and zip_mode is not None:
+                os.chmod(output_zip, zip_mode)
         else:
             output_zip.unlink(missing_ok=True)
     except OSError as rb_exc:
@@ -444,10 +459,22 @@ def _stage_zip_file(tmp_zip: Path, temp_dir: Path) -> str:
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arcname, fpath in entries:
             info = zipfile.ZipInfo(filename=arcname, date_time=_ZIP_EPOCH)
+            info.create_system = 3
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             zf.writestr(info, fpath.read_bytes())
     return hashlib.sha256(tmp_zip.read_bytes()).hexdigest()
+
+
+def _replace_published_file(src: Path, dst: Path, mode: int) -> None:
+    if _IS_WINDOWS:
+        if dst.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(dst, stat.S_IMODE(dst.stat().st_mode) | stat.S_IWRITE)
+        os.replace(src, dst)
+        os.chmod(dst, mode)
+    else:
+        os.replace(src, dst)
 
 
 def _resolve_publish_modes(
@@ -473,43 +500,73 @@ def _resolve_publish_modes(
     return zip_mode, desc_mode
 
 
+def _commit_staged_artifacts(
+    output_zip: Path,
+    desc_path: Path,
+    tmp_zip: Path,
+    tmp_desc: Path,
+) -> None:
+    backup_zip: Path | None = None
+    zip_replaced = False
+    zip_mode: int | None = None
+    try:
+        with artifact_lock(output_zip, desc_path):
+            try:
+                zip_mode, desc_mode = _resolve_publish_modes(
+                    output_zip, desc_path
+                )
+                if not _IS_WINDOWS:
+                    # Apply target mode pre-replace on POSIX (no mode window).
+                    os.chmod(tmp_zip, zip_mode)
+                    os.chmod(tmp_desc, desc_mode)
+                if output_zip.exists():
+                    backup_zip = _backup_existing_zip(output_zip)
+                _replace_published_file(tmp_zip, output_zip, zip_mode)
+                zip_replaced = True
+                _replace_published_file(tmp_desc, desc_path, desc_mode)
+            except BaseException as exc:
+                if zip_replaced:
+                    _rollback_after_publish_error(
+                        exc,
+                        output_zip,
+                        tmp_zip,
+                        tmp_desc,
+                        backup_zip,
+                        zip_mode,
+                    )
+                else:
+                    _cleanup_paths(tmp_zip, tmp_desc, backup_zip)
+                raise
+            _cleanup_paths(backup_zip)
+    except BaseException:
+        if not zip_replaced:
+            _cleanup_paths(tmp_zip, tmp_desc, backup_zip)
+        raise
+
+
 def _publish_zip_and_descriptor(
     output_zip: Path,
     desc_path: Path,
     temp_dir: Path,
     staged: _StagedInputs,
 ) -> None:
-    with artifact_lock(output_zip, desc_path):
-        zip_mode, desc_mode = _resolve_publish_modes(output_zip, desc_path)
-        tmp_zip = _create_sibling_temp(output_zip)
-        tmp_desc: Path | None = None
-        backup_zip: Path | None = None
-        zip_replaced = False
-        try:
-            zip_sha256 = _stage_zip_file(tmp_zip, temp_dir)
-            descriptor = ArtifactDescriptor(
-                member=staged.member,
-                zip_sha256=zip_sha256,
-            )
-            tmp_desc = _create_sibling_temp(desc_path)
-            tmp_desc.write_text(descriptor.to_json(), encoding="utf-8")
-            # Apply target mode post-write; POSIX os.replace preserves 0o444.
-            os.chmod(tmp_zip, zip_mode)
-            os.chmod(tmp_desc, desc_mode)
-            if output_zip.exists():
-                backup_zip = _backup_existing_zip(output_zip)
-            os.replace(tmp_zip, output_zip)
-            zip_replaced = True
-            os.replace(tmp_desc, desc_path)
-        except BaseException as exc:
-            if zip_replaced:
-                _rollback_after_publish_error(
-                    exc, output_zip, tmp_zip, tmp_desc, backup_zip
-                )
-            else:
-                _cleanup_paths(tmp_zip, tmp_desc, backup_zip)
-            raise
-        _cleanup_paths(backup_zip)
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = _create_sibling_temp(output_zip)
+    tmp_desc: Path | None = None
+    try:
+        zip_sha256 = _stage_zip_file(tmp_zip, temp_dir)
+        descriptor = ArtifactDescriptor(
+            member=staged.member,
+            zip_sha256=zip_sha256,
+        )
+        tmp_desc = _create_sibling_temp(desc_path)
+        tmp_desc.write_text(
+            descriptor.to_json(), encoding="utf-8", newline="\n"
+        )
+    except BaseException:
+        _cleanup_paths(tmp_zip, tmp_desc)
+        raise
+    _commit_staged_artifacts(output_zip, desc_path, tmp_zip, tmp_desc)
 
 
 def _stage_and_resolve(

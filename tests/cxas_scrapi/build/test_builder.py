@@ -28,11 +28,13 @@ import pytest
 import yaml
 
 from cxas_scrapi.build import builder as builder_mod
+from cxas_scrapi.build import distribution as distribution_mod
 from cxas_scrapi.build import output_fs as output_fs_mod
 from cxas_scrapi.build.app_config import merge_app_config
 from cxas_scrapi.build.builder import (
     BuildError,
     build_all,
+    build_app,
 )
 from cxas_scrapi.build.manifests import ManifestError
 from cxas_scrapi.build.output_fs import is_build_output
@@ -1872,3 +1874,532 @@ def test_sibling_environment_json_allows_literal_braces_in_strings(
         env_data["user_url_pattern"]
         == "https://api.example.com/users/{user_id}"
     )
+
+
+def test_balanced_modality_block_preserved(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    block = "{@startModality_Voice}\nSay hi.\n{@endModality_Voice}\n"
+    ws.w(_GI, block)
+    assert _rt(ws.build("out").out_dir / _GI).endswith(block)
+
+
+def test_distribution_zip_publication_atomic_across_brands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-1",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+            "profile_2": {
+                "app_id": "${namespace}-profile-2",
+                "manifests": [
+                    "manifests/profiles/profile_2/identity.yaml",
+                    "manifests/profiles/profile_2/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-2",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+        },
+    )
+    out_dist = tmp_path / "dist_atomic"
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    p1_zip = out_dist / "profile_1.zip"
+    p1_art = out_dist / "profile_1.artifact.json"
+    orig_zip_bytes = p1_zip.read_bytes()
+    orig_art_bytes = p1_art.read_bytes()
+
+    ws.w(_GI, "Updated instruction for @@profile.display_name@@.\n")
+    real_pkg = distribution_mod.package_app_archive
+
+    def _fail_second_brand(src_dir: Path, dest_zip: Path) -> Path:
+        if "profile_2" in dest_zip.name:
+            raise OSError("simulated disk full")
+        return real_pkg(src_dir, dest_zip)
+
+    monkeypatch.setattr(
+        distribution_mod, "package_app_archive", _fail_second_brand
+    )
+    with pytest.raises(BuildError, match="Failed to package"):
+        build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    assert p1_zip.read_bytes() == orig_zip_bytes
+    assert p1_art.read_bytes() == orig_art_bytes
+
+
+def test_project_root_is_pinned_without_walking_up_to_parent_git_or_envs(
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "parent_repo"
+    (parent / ".git").mkdir(parents=True)
+    _write(
+        parent / "envs/prod/config.yaml",
+        {"env_vars": {"api": _API_TPL, "from_parent": "WRONG"}},
+    )
+    sub = parent / "sub_project"
+    sub.mkdir()
+    ws = _ws(sub)
+    shutil.rmtree(sub / ".git")
+    ws.env_prod(env_vars={"from_sub": "RIGHT"})
+    reports = build_all(
+        ws.core,
+        ws.manifests,
+        sub / "out_pinned",
+        "prod",
+        project_root=sub,
+    )
+    env_data = _rj(reports[0].out_dir / "environment.json")
+    assert env_data["from_sub"] == "RIGHT"
+    assert "from_parent" not in env_data
+
+    single = build_app(
+        ws.core,
+        ws.manifests,
+        "profile_1",
+        "DIGITAL_APP",
+        "prod",
+        sub / "out_single",
+        project_root=sub,
+    )
+    single_env = _rj(single.out_dir / "environment.json")
+    assert single_env["from_sub"] == "RIGHT"
+    assert "from_parent" not in single_env
+
+
+def test_extends_null_tombstone_deletes_model_settings_and_env_vars(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(
+        "app.json",
+        {
+            "displayName": "App",
+            "rootAgent": "default_agent",
+            "modelSettings": {"model": "gemini-2.5-flash", "temperature": 0.9},
+        },
+    )
+    ws.w(
+        "agents/default_agent/default_agent.json",
+        {
+            "displayName": "default_agent",
+            "modelSettings": {"model": "gemini-2.5-flash", "temperature": 0.8},
+        },
+    )
+    ws.w(
+        "agents/other_agent/other_agent.json",
+        {"displayName": "other_agent"},
+    )
+    _write(
+        tmp_path / "envs/base/config.yaml",
+        {
+            "namespace": "acme",
+            "env_vars": {
+                "api": _API_TPL,
+                "remove_me": "base_val",
+                "keep": "ok",
+            },
+            "models": {
+                "default": {
+                    "agent": {
+                        "model": "gemini-2.5-flash",
+                        "temperature": 0.2,
+                        "topP": 0.9,
+                    }
+                }
+            },
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-p1",
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        "digital_app": {
+                            "deployment_id": "dep-dig",
+                            "channel": "DIGITAL_APP",
+                            "modality": "TEXT",
+                            "model_settings": {
+                                "model": "gemini-2.5-flash",
+                                "temperature": 0.2,
+                            },
+                        }
+                    },
+                }
+            },
+        },
+    )
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "extends": "base",
+            "env_vars": {"remove_me": None},
+            "models": {"default": {"agent": {"temperature": None}}},
+            "distributions": {
+                "profile_1": {
+                    "deployments": {
+                        "digital_app": {
+                            "model_settings": {"temperature": None},
+                        }
+                    }
+                }
+            },
+        },
+    )
+    out = ws.build(tmp_path / "out_null_ms", ch="DIGITAL_APP").out_dir
+    app_data = _rj(out / "app.json")
+    assert app_data["modelSettings"] == {"model": "gemini-2.5-flash"}
+    agent_data = _rj(out / "agents/default_agent/default_agent.json")
+    assert agent_data["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "temperature": 0.8,
+        "topP": 0.9,
+    }
+    other_data = _rj(out / "agents/other_agent/other_agent.json")
+    assert other_data["modelSettings"] == {
+        "model": "gemini-2.5-flash",
+        "topP": 0.9,
+    }
+    env_data = _rj(out / "environment.json")
+    assert "remove_me" not in env_data
+    assert env_data["keep"] == "ok"
+
+
+def test_commit_distribution_zips_rolls_back_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-1",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+            "profile_2": {
+                "app_id": "${namespace}-profile-2",
+                "manifests": [
+                    "manifests/profiles/profile_2/identity.yaml",
+                    "manifests/profiles/profile_2/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-2",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+        },
+    )
+    out_dist = tmp_path / "dist_commit_rb"
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    p1_zip = out_dist / "profile_1.zip"
+    p1_art = out_dist / "profile_1.artifact.json"
+    p2_zip = out_dist / "profile_2.zip"
+    p2_art = out_dist / "profile_2.artifact.json"
+    orig_p1_zip, orig_p1_art = p1_zip.read_bytes(), p1_art.read_bytes()
+    orig_p2_zip, orig_p2_art = p2_zip.read_bytes(), p2_art.read_bytes()
+
+    ws.w(_GI, "Updated instruction for @@profile.display_name@@.\n")
+    real_replace = distribution_mod.os.replace
+
+    def _fail_second_zip(src: Path, dst: Path) -> None:
+        if Path(dst) == p2_zip and ".bak-" not in Path(src).name:
+            raise OSError("simulated replace failure on 2nd ZIP")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(distribution_mod.os, "replace", _fail_second_zip)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    assert p1_zip.read_bytes() == orig_p1_zip
+    assert p1_art.read_bytes() == orig_p1_art
+    assert p2_zip.read_bytes() == orig_p2_zip
+    assert p2_art.read_bytes() == orig_p2_art
+    assert not list(out_dist.glob("*.bak-*"))
+
+
+def test_build_app_distribution_ambiguous_missing_and_selector(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "web_a": {
+                        "deployment_id": "dep-a",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    },
+                    "web_b": {
+                        "deployment_id": "dep-b",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    },
+                },
+            }
+        },
+    )
+    with pytest.raises(BuildError, match="multiple deployments"):
+        build_app(
+            ws.core,
+            ws.manifests,
+            "profile_1",
+            "DIGITAL_APP",
+            "prod",
+            tmp_path / "out_ambig",
+        )
+    with pytest.raises(BuildError, match="no deployment"):
+        build_app(
+            ws.core,
+            ws.manifests,
+            "profile_1",
+            "VOICE_TELEPHONY",
+            "prod",
+            tmp_path / "out_missing",
+        )
+    rep = build_app(
+        ws.core,
+        ws.manifests,
+        "profile_1",
+        "DIGITAL_APP",
+        "prod",
+        tmp_path / "out_selected",
+        deployment="web_b",
+    )
+    bm = BuildManifest.load_json(rep.out_dir / BUILD_MANIFEST_FILENAME)
+    assert bm.member.deployment_id == "dep-b"
+
+
+def test_build_reserialized_outputs_strip_crlf_passthrough(
+    tmp_path: Path,
+) -> None:
+    """Guard CRLF passthrough in re-serialized outputs; LF comes from
+    ``write_utf8_lf``."""
+    ws = _ws(tmp_path)
+    (ws.core / "app.json").write_bytes(
+        b'{\r\n  "displayName": "@@profile.display_name@@",\r\n  "rootAgent": "default_agent"\r\n}\r\n'
+    )
+    (ws.core / "agents/default_agent").mkdir(parents=True, exist_ok=True)
+    (ws.core / "agents/default_agent/default_agent.yaml").write_bytes(
+        b'displayName: default_agent\r\ndescription: "@@profile.display_name@@"\r\n'
+    )
+    reports = build_all(
+        ws.core, ws.manifests, tmp_path / "out_lf", "prod", package_zip=True
+    )
+    out = reports[0].out_dir
+    for rel in (
+        "app.json",
+        "agents/default_agent/default_agent.yaml",
+        "environment.json",
+        "deployments/digital-app.yaml",
+        ".cxas-build-output",
+        BUILD_MANIFEST_FILENAME,
+    ):
+        assert b"\r\n" not in (out / rel).read_bytes()
+
+
+def test_env_null_tombstones_delete_keys_from_core_environment_json(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w("environment.json", {"a": 1, "b": 2, "c": 3, "keep": "core"})
+    _write(
+        tmp_path / "envs/base/config.yaml",
+        {
+            "namespace": "acme",
+            "env_vars": {"api": _API_TPL, "a": "base_a", "c": "base_c"},
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-p1",
+                    "env_vars": {"b": "base_b"},
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        "digital_app": {
+                            "deployment_id": "dep-dig",
+                            "channel": "DIGITAL_APP",
+                            "modality": "TEXT",
+                        }
+                    },
+                }
+            },
+        },
+    )
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "extends": "base",
+            "env_vars": {"a": None, "c": "prod_c"},
+            "distributions": {
+                "profile_1": {
+                    "env_vars": {"b": None},
+                }
+            },
+        },
+    )
+    reports = build_all(
+        ws.core, ws.manifests, tmp_path / "out_env_null", "prod"
+    )
+    env_data = _rj(reports[0].out_dir / "environment.json")
+    assert "a" not in env_data
+    assert "b" not in env_data
+    assert env_data["c"] == "prod_c"
+    assert env_data["keep"] == "core"
+    assert all(v is not None for v in env_data.values())
+
+
+def test_env_null_tombstones_remove_tokens_and_skip_empty_env_json(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    (ws.core / "environment.json").unlink()
+    _write(tmp_path / "envs/prod/environment.json", {"sib": "literal_val"})
+    ws.env_prod(templates={}, env_vars={"sib": None})
+    ws.w(_GI, "Token: @@env.sib@@\n")
+    _fail(ws, "Unresolved placeholders", "out_tombstone_token")
+
+    empty_root = tmp_path / "empty_case"
+    empty_root.mkdir()
+    ws_empty = _ws(empty_root)
+    (ws_empty.core / "environment.json").unlink()
+    ws_empty.w(_GI, "No env tokens.\n")
+    ws_empty.env_prod(templates={}, env_vars={"only_null": None})
+    out = ws_empty.build(tmp_path / "out_only_null").out_dir
+    assert not (out / "environment.json").exists()
+
+
+def test_uppercase_json_and_py_suffixes_are_handled(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    ws.w("tools/UPPER/UPPER.JSON", '{"name": "@@profile.display_name@@"}\n')
+    out = ws.build(tmp_path / "out_upper_json").out_dir
+    assert _rj(out / "tools/UPPER/UPPER.JSON") == {"name": "Profile One"}
+
+    ws.w(
+        "tools/UPPER/code.PY",
+        'x = context.get_variable("profile_missing")\n',
+    )
+    _fail(ws, "undeclared profile variable 'profile_missing'", "out_upper_py")
+
+
+def test_distributions_prunes_removed_brand_and_deployment_zips_via_manifest(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_GI, "Instruction for @@profile.display_name@@.\n")
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "web_eu": {
+                        "deployment_id": "dep-eu",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                        "model_settings": {"model": "gemini-2.5-flash"},
+                    },
+                    "web_us": {
+                        "deployment_id": "dep-us",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                        "model_settings": {"model": "gemini-2.5-pro"},
+                    },
+                },
+            },
+            "profile_2": {
+                "app_id": "${namespace}-profile-2",
+                "manifests": [
+                    "manifests/profiles/profile_2/identity.yaml",
+                    "manifests/profiles/profile_2/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-p2",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+        },
+    )
+    out_dist = tmp_path / "dist_prune"
+    out_dist.mkdir()
+    user_zip = _write(out_dist / "user_backup.zip", b"keep-me")
+    user_art = _write(out_dist / "notes.artifact.json", '{"keep": true}\n')
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    assert (out_dist / "profile_1-web-eu.zip").is_file()
+    assert (out_dist / "profile_1-web-us.zip").is_file()
+    assert (out_dist / "profile_2.zip").is_file()
+
+    # Remove profile_2 and profile_1's web_us deployment.
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "web_eu": {
+                        "deployment_id": "dep-eu",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                        "model_settings": {"model": "gemini-2.5-flash"},
+                    },
+                },
+            },
+        },
+    )
+    build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    assert (out_dist / "profile_1.zip").is_file()
+    assert not (out_dist / "profile_1-web-eu.zip").exists()
+    assert not (out_dist / "profile_1-web-eu.artifact.json").exists()
+    assert not (out_dist / "profile_1-web-us.zip").exists()
+    assert not (out_dist / "profile_1-web-us.artifact.json").exists()
+    assert not (out_dist / "profile_2.zip").exists()
+    assert not (out_dist / "profile_2.artifact.json").exists()
+    assert user_zip.read_bytes() == b"keep-me"
+    assert user_art.is_file()

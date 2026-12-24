@@ -39,7 +39,6 @@ from cxas_scrapi.build.resource_identity import (
     read_config_with_conditionals,
     read_yaml_with_conditionals,
     record_expected_identity_if_dynamic,
-    render_string_for_path,
     resolve_identity_key,
 )
 from cxas_scrapi.build.resource_pruning import (
@@ -54,6 +53,7 @@ from cxas_scrapi.build.template_engine import (
     collect_pruned_mentions,
     find_unrendered_conditionals,
     has_conditional_markers,
+    iter_config_strings,
 )
 from cxas_scrapi.build.tokens import (
     MODALITY_KIND,
@@ -63,6 +63,7 @@ from cxas_scrapi.build.tokens import (
     validate_modalities,
 )
 from cxas_scrapi.core.app_tree import is_openapi_schema_document
+from cxas_scrapi.core.contracts import write_utf8_lf
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES, YAML_EXTENSIONS
 
 if TYPE_CHECKING:
@@ -82,13 +83,10 @@ def _extract_app_name_from_mapping(
     for raw_k, raw_v in data.items():
         val_str = raw_v if isinstance(raw_v, str) else ""
         try:
-            if (
-                resolve_identity_key(
-                    raw_k, app_path, renderer, target_keys=NAME_KEYS
-                )
-                is not None
+            if resolve_identity_key(
+                raw_k, app_path, renderer, target_keys=NAME_KEYS
             ):
-                app_name = render_string_for_path(renderer, val_str, app_path)
+                app_name = renderer.render_config(val_str, app_path)
         except ConditionalSyntaxError:
             raise
         except BuildError:
@@ -163,7 +161,7 @@ def _prune_env_sections(
         return
     for raw_k, raw_v in list(prepared.items()):
         rendered_k = (
-            render_string_for_path(renderer, raw_k, path)
+            renderer.render_config(raw_k, path)
             if isinstance(raw_k, str)
             else raw_k
         )
@@ -182,7 +180,7 @@ def _prepare_env_json(
             f"got {type(data).__name__}."
         )
     prepared: ConfigMap = (
-        merge_app_config(data, ctx.env_vars, delete_none=False)
+        merge_app_config(data, ctx.env_vars, delete_none=True)
         if ctx.env_vars
         else dict(data)
     )
@@ -196,25 +194,6 @@ def _read_utf8_text(path: Path) -> str:
         return path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise BuildError(f"{path}: cannot read UTF-8 text: {exc}") from exc
-
-
-def _validate_data_modalities(node: Any, rel_path: Path) -> None:
-    match node:
-        case str():
-            validate_modalities(node, rel_path)
-        case Mapping():
-            for val in node.values():
-                _validate_data_modalities(val, rel_path)
-        case list():
-            for item in node:
-                _validate_data_modalities(item, rel_path)
-
-
-def _render_data_for_path(path: Path, data: Any, ctx: StagingContext) -> Any:
-    try:
-        return ctx.renderer.render_data(data)
-    except BuildError as exc:
-        raise BuildError(f"{path}: {exc}") from exc
 
 
 def _apply_config_transforms(
@@ -239,6 +218,11 @@ def _apply_config_transforms(
         else False
     )
     return data, refs_pruned or model_updated
+
+
+def _validate_data_modalities(data: Any, rel_path: Path) -> None:
+    for value in iter_config_strings(data):
+        validate_modalities(value, rel_path)
 
 
 def _finalize_config_payload(
@@ -279,7 +263,7 @@ def _render_json_file(path: Path, ctx: StagingContext) -> list[str]:
         record_expected_identity_if_dynamic(
             path, rel_path, raw_text, ctx.renderer, ctx.expected_resource_ids
         )
-    rendered_data = _render_data_for_path(path, prepared, ctx)
+    rendered_data = ctx.renderer.render_config(prepared, path)
     rendered, warnings, post_modified = _finalize_config_payload(
         rendered_data, rel_path, ctx, is_env=is_env
     )
@@ -291,7 +275,7 @@ def _render_json_file(path: Path, ctx: StagingContext) -> list[str]:
         )
     except (TypeError, ValueError) as exc:
         raise BuildError(f"{rel_path}: cannot serialize JSON: {exc}") from exc
-    path.write_text(payload + "\n", "utf-8")
+    write_utf8_lf(path, payload + "\n")
     return warnings
 
 
@@ -308,7 +292,7 @@ def _render_text_file(path: Path, ctx: StagingContext) -> list[str]:
         )
         parts = [ctx.renderer.substitute_tokens(part) for part in segments]
     except BuildError as exc:
-        raise BuildError(f"{path}: {exc}") from exc
+        raise type(exc)(f"{path}: {exc}") from exc
     template = _IDENTITY_BLOCK_TOKEN.join(parts)
     warnings = collect_pruned_mentions(template, rel_path, ctx.renderer)
     validate_modalities(template, rel_path)
@@ -321,7 +305,7 @@ def _render_text_file(path: Path, ctx: StagingContext) -> list[str]:
         )
     elif template == raw_text:
         return warnings
-    path.write_bytes(template.encode("utf-8"))
+    write_utf8_lf(path, template)
     return warnings
 
 
@@ -344,17 +328,14 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
         path, rel, text, ctx.renderer, ctx.expected_resource_ids
     )
     data, cond_changed = read_yaml_with_conditionals(path, text, ctx.renderer)
-    data_changed = False
-    if needs_render:
-        rendered = _render_data_for_path(path, data, ctx)
-        data_changed = rendered != data
-        data = rendered
+    rendered = ctx.renderer.render_config(data, path) if needs_render else data
+    data_changed = rendered != data
     data, warnings, post_modified = _finalize_config_payload(
-        data, rel, ctx, allow_null_app=True
+        rendered, rel, ctx, allow_null_app=True
     )
     if cond_changed or data_changed or post_modified:
-        path.write_text(
-            yaml.safe_dump(data, sort_keys=False, allow_unicode=True), "utf-8"
+        write_utf8_lf(
+            path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
         )
     return warnings
 

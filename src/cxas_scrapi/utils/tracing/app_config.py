@@ -837,7 +837,9 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
                 app_mod |= t_mod
                 env_modified |= e_mod
                 if app_mod:
-                    with open(app_json_path, "w", encoding="utf-8") as f:
+                    with open(
+                        app_json_path, "w", encoding="utf-8", newline="\n"
+                    ) as f:
                         json.dump(app_data, f, indent=2)
                     any_modified = True
         except Exception as e:
@@ -875,7 +877,9 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
                 yaml_mod |= t_mod
                 env_modified |= e_mod
                 if yaml_mod:
-                    with open(app_yaml_path, "w", encoding="utf-8") as f:
+                    with open(
+                        app_yaml_path, "w", encoding="utf-8", newline="\n"
+                    ) as f:
                         yaml.safe_dump(app_yaml_data, f, sort_keys=False)
                     any_modified = True
         except Exception as e:
@@ -911,7 +915,7 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
                 )
                 env_modified |= e_mod
                 if t_mod:
-                    with open(fpath, "w", encoding="utf-8") as f:
+                    with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                         if is_yaml:
                             yaml.safe_dump(comp_data, f, sort_keys=False)
                         else:
@@ -923,7 +927,7 @@ def resolve_env_booleans_in_dir(agent_dir: str) -> bool:
     # Write back environment.json only if stringified/int booleans normalized
     if env_modified:
         try:
-            with open(env_path, "w", encoding="utf-8") as f:
+            with open(env_path, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(env_data, f, indent=2)
             any_modified = True
         except Exception as e:

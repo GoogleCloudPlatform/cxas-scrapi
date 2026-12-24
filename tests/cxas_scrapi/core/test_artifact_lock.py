@@ -37,6 +37,12 @@ from cxas_scrapi.core.artifact_lock import artifact_lock
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+_FALLBACK_ERRNO_PARAMS = [
+    pytest.param(code, id=name.lower())
+    for name in ("EBADF", "EOPNOTSUPP", "ENOTSUP", "EINVAL", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+]
+
 
 def _hold_lock(
     zip_path: Path, log_path: Path, tmpdir: Path, locked: Any, release: Any
@@ -318,11 +324,7 @@ def _try_nonblocking_file_flock(lock_file: Path, real_fcntl: Any) -> bool:
     os.name != "posix" or artifact_lock_mod._fcntl is None,
     reason="POSIX directory flock fallback test",
 )
-@pytest.mark.parametrize(
-    "fallback_errno",
-    [errno.EBADF, errno.EOPNOTSUPP],
-    ids=["ebadf", "eopnotsupp"],
-)
+@pytest.mark.parametrize("fallback_errno", _FALLBACK_ERRNO_PARAMS)
 def test_artifact_lock_posix_dir_flock_fallback_on_fallback_errnos(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback_errno: int
 ) -> None:

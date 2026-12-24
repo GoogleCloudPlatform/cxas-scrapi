@@ -356,3 +356,8 @@ def test_build_manifest_dedupe_fields_round_trip(tmp_path: Path) -> None:
     shared_dict = shared.to_dict()
     assert "channel" not in shared_dict["member"]
     assert BuildManifest.from_dict(shared_dict) == shared
+
+
+def test_member_spec_is_kw_only() -> None:
+    with pytest.raises(TypeError):
+        MemberSpec("brand_a", "prod")  # type: ignore[misc]

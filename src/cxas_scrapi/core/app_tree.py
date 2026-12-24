@@ -30,16 +30,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
-from google.cloud.ces_v1beta import types as ces_types
 
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
-from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
     TOOL_NAME_CONTAINERS,
+    TOOLSET_NAME_CONTAINERS,
+    is_escaping_path_ref,
     iter_category_manifests,
     load_config_text,
+    parse_openapi_schema_file_ref,
     resolve_confined_path,
 )
 
@@ -73,17 +74,12 @@ _OPENAPI_DOCUMENT_KEYS: tuple[str, ...] = ("openapi", "swagger")
 # plus every ``Tool.tool_type`` / ``Toolset.toolset_type`` oneof body
 # (snake_case and camelCase).
 _RESOURCE_MANIFEST_KEYS: frozenset[str] = frozenset(
-    {"displayName", "display_name"}
-    | {
-        name
-        for descriptor in (
-            ces_types.Tool.pb().DESCRIPTOR,
-            ces_types.Toolset.pb().DESCRIPTOR,
-        )
-        for oneof in descriptor.oneofs
-        for proto_field in oneof.fields
-        for name in (proto_field.name, proto_field.camelcase_name)
-    }
+    (
+        "displayName",
+        "display_name",
+        *TOOL_NAME_CONTAINERS,
+        *TOOLSET_NAME_CONTAINERS,
+    )
 )
 
 _OPENAPI_SECTIONS: tuple[str, ...] = (
@@ -144,16 +140,14 @@ _INLINE_PROSE_PATH_ANCHORS: tuple[str, ...] = (
 def _is_direct_confined_rel(ref: str) -> bool:
     norm = ref.replace("\\", "/")
     return bool(norm) and not (
-        Path(ref).is_absolute()
-        or norm.startswith("/")
-        or ".." in PurePosixPath(norm).parts
+        is_escaping_path_ref(ref) or ".." in PurePosixPath(norm).parts
     )
 
 
 def _normalize_manifest_rel(manifest_rel_dir: Path, ref: str) -> str | None:
     """Resolve relative ``ref`` against ``manifest_rel_dir`` if confined."""
     norm = ref.replace("\\", "/")
-    if not norm or Path(ref).is_absolute() or norm.startswith("/"):
+    if not norm or is_escaping_path_ref(ref):
         return None
     base = manifest_rel_dir.as_posix()
     joined = posixpath.normpath(f"{base}/{norm}" if base != "." else norm)
@@ -221,21 +215,6 @@ def resolve_confined_manifest_ref(
     return None
 
 
-def parse_openapi_schema_file_ref(val: Any) -> str | None:
-    """Return a cleaned OpenAPI schema file path ref, or ``None`` for
-    non-strings, inline specs, URLs, or ``$env_var`` placeholders."""
-    if not isinstance(val, str) or any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val
-    ):
-        return None
-    stripped = val.strip()
-    if not stripped or ENV_VAR_PLACEHOLDER in stripped:
-        return None
-    if ":" in stripped or stripped.startswith(("{", "[")):
-        return None
-    return stripped
-
-
 def _extract_openapi_from_section(oa: dict[str, Any]) -> str | None:
     for schema_key in _OPENAPI_SCHEMA_KEYS:
         if schema_key not in oa:
@@ -287,7 +266,9 @@ def _is_inline_python_statement(code: str) -> bool:
         return False
     match tree.body:
         case [ast.AsyncFunctionDef(body=[ast.Expr(value=expr)])]:
-            if "#" in code or (
+            # Whitespace with '#' marks an inline comment (e.g. 'x # a.py');
+            # compact 'callbacks/notify#v2.py' stays a required file ref.
+            if ("#" in code and any(ch.isspace() for ch in code)) or (
                 " - " in code and "/" not in code and "\\" not in code
             ):
                 return True
@@ -304,6 +285,11 @@ def _is_file_path_ref(value: Any, *, is_code: bool = False) -> bool:
         return False
     if is_code:
         return cleaned.lower().endswith(_PYTHON_REF_EXTENSIONS)
+    # Prose mentioning a relative path (e.g. 'Check docs/../../notes.txt') has
+    # whitespace before '..'; real escaping refs start with '..' or a dir.
+    norm = cleaned.replace("\\", "/")
+    if ".." in PurePosixPath(norm).parts and " " in norm.split("..", 1)[0]:
+        return False
     return cleaned.lower().endswith(_FILE_REF_EXTENSIONS)
 
 
@@ -313,7 +299,9 @@ def _callback_python_code(cb: Any) -> tuple[str, str, bool] | None:
     code = cb.get("pythonCode") or cb.get("python_code")
     if not _is_file_path_ref(code, is_code=True):
         return None
-    return (code, "pythonCode file", not _is_inline_python_statement(code))
+    if _is_inline_python_statement(code):
+        return None
+    return (code, "pythonCode file", True)
 
 
 def _extract_app_refs(data: dict[str, Any]) -> list[tuple[str, str, bool]]:
@@ -396,9 +384,7 @@ def is_openapi_schema_document(data: Any) -> bool:
     """
     return (
         isinstance(data, dict)
-        and not any(
-            k in data for k in (*_RESOURCE_MANIFEST_KEYS, *TOOL_NAME_CONTAINERS)
-        )
+        and not any(k in data for k in _RESOURCE_MANIFEST_KEYS)
         and any(k in data for k in _OPENAPI_DOCUMENT_KEYS)
     )
 
@@ -442,15 +428,16 @@ def resolve_visible_manifest_ref(
     required: bool,
 ) -> Path | None:
     """Resolve a confined, non-hidden manifest file reference."""
+    app_root = app_dir.resolve()
     rel_label = manifest_rel.as_posix()
     # Reject required dotfile refs upfront (before not-found); defer optional
     # refs until resolved so inline prose like "plain text/.txt" passes.
     if required:
         _reject_dot_segment(ref, kind, rel_label)
     resolved = resolve_confined_manifest_ref(
-        app_dir,
+        app_root,
         ref,
-        app_dir / manifest_rel.parent,
+        app_root / manifest_rel.parent,
         label=rel_label,
         kind=kind,
         required=required,
@@ -459,7 +446,7 @@ def resolve_visible_manifest_ref(
         return None
     if not required:
         _reject_dot_segment(ref, kind, rel_label)
-    rel_target = resolved.resolve().relative_to(app_dir)
+    rel_target = resolved.resolve().relative_to(app_root)
     if is_hidden_app_rel_path(rel_target):
         raise ValueError(
             f"Referenced {kind} '{ref}' in '{rel_label}' resolves to hidden "
@@ -472,15 +459,16 @@ def resolve_confined_app_entry(path: Path, app_dir: Path, label: str) -> Path:
     """Resolve ``path`` and verify any symlink stays confined in ``app_dir``."""
     if not path.is_symlink():
         return path
+    app_root = app_dir.resolve()
     try:
         target = path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise ValueError(
             f"Invalid symlink in {label} (broken or loop): {path}"
         ) from exc
-    if not target.is_relative_to(app_dir):
+    if not target.is_relative_to(app_root):
         raise ValueError(f"Symlink in {label} escapes app directory: {path}")
-    if is_hidden_app_rel_path(target.relative_to(app_dir)):
+    if is_hidden_app_rel_path(target.relative_to(app_root)):
         raise ValueError(f"Symlink in {label} targets hidden dot path: {path}")
     return target
 
@@ -489,14 +477,15 @@ def resolve_app_root_entry(
     app_dir: Path, root_name: str
 ) -> tuple[Path, Path] | None:
     """Resolve a top-level archive root path and its confined target."""
-    cur = app_dir
+    app_root = app_dir.resolve()
+    cur = app_root
     for part in PurePosixPath(root_name).parts:
         cur = cur / part
         if cur.is_symlink():
-            resolve_confined_app_entry(cur, app_dir, "archive source")
+            resolve_confined_app_entry(cur, app_root, "archive source")
         elif not cur.exists():
             return None
-    target = resolve_confined_app_entry(cur, app_dir, "archive source")
+    target = resolve_confined_app_entry(cur, app_root, "archive source")
     return cur, target
 
 

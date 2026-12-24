@@ -809,3 +809,51 @@ def test_cli_build_explicit_env_overrides_cxas_env(
     assert "Env=dev tier=dev-tier" in (
         out_dir / "global_instruction.txt"
     ).read_text(encoding="utf-8")
+
+
+def test_cli_build_all_resolves_parent_repo_env_from_nested_subdir(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    nested = repo / "agents" / "sub"
+    core = nested / "core"
+    write_file(
+        core / "app.json", {"displayName": "Nested App", "rootAgent": "root"}
+    )
+    write_file(core / "agents/root/root.json", {"displayName": "root"})
+    write_file(
+        core / "global_instruction.txt",
+        "Tier=@@env.tier@@ Profile=@@profile.display_name@@\n",
+    )
+    manifests = nested / "manifests"
+    write_file(
+        manifests / "profiles/profile_1/identity.yaml",
+        "profile_id: profile_1\ndisplay_name: Profile One\n",
+    )
+    write_file(
+        manifests / "profiles/profile_1/channel_policy.yaml",
+        "profile_id: profile_1\nchannels:\n"
+        "  WEB:\n    supported_modalities: ['TEXT']\n"
+        "  VOICE_TELEPHONY:\n    supported_modalities: ['AUDIO']\n",
+    )
+    write_file(
+        repo / "envs/prod/config.yaml",
+        {"env_vars": {"tier": "repo-prod"}},
+    )
+
+    out_all = nested / "dist"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _build_argv(core, manifests, out_all, "--all", "--json"),
+    )
+    main()
+    reports = json.loads(capsys.readouterr().out)
+    assert {r["channel"] for r in reports} == {"WEB", "VOICE_TELEPHONY"}
+    assert "Tier=repo-prod" in (
+        out_all / "profile_1" / "web" / "global_instruction.txt"
+    ).read_text(encoding="utf-8")

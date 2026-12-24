@@ -29,7 +29,6 @@ from cxas_scrapi.build.resource_identity import (
     IdentitySnapshot,
     collect_raw_identity_ids,
     read_entry_identities,
-    render_string_for_path,
     resolve_identity_key,
 )
 from cxas_scrapi.build.template_engine import (
@@ -481,7 +480,7 @@ def _env_key_disabled(
         key, disabled, col, app_resource_name=app_name
     )
     if not matched and isinstance(key, str):
-        rendered = render_string_for_path(renderer, key, path)
+        rendered = renderer.render_config(key, path)
         matched = matches_resource_ref(
             rendered, disabled, col, app_resource_name=app_name
         )

@@ -36,11 +36,12 @@ from cxas_scrapi.build.distribution import (
     BuildTarget,
     StagedBuild,
     cleanup_staged_distribution_zips,
+    collect_prior_distribution_artifacts,
+    commit_distribution_zips,
     compute_sha256,
     find_matching_deployment,
     plan_build_targets,
-    planned_distribution_paths,
-    publish_distribution_zips,
+    stage_distribution_zips,
 )
 from cxas_scrapi.build.file_renderer import (
     extract_app_resource_name,
@@ -81,7 +82,11 @@ from cxas_scrapi.build.template_engine import (
 )
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.artifact_lock import artifact_lock
-from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    artifact_descriptor_path,
+    write_utf8_lf,
+)
 from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import EnvError, load_env
 
@@ -136,9 +141,16 @@ def _resolve_channel_caps(
     return caps
 
 
-def _load_build_env(environment: str, *, start_dir: Path) -> ResolvedEnv:
+def _load_build_env(
+    environment: str,
+    *,
+    start_dir: Path,
+    project_root: Path | None = None,
+) -> ResolvedEnv:
     try:
-        resolved = load_env(environment, start_dir=start_dir)
+        resolved = load_env(
+            environment, start_dir=start_dir, project_root=project_root
+        )
     except EnvError as exc:
         raise BuildError(str(exc)) from exc
     if resolved is None:
@@ -157,7 +169,7 @@ def _read_env_file_layer(resolved_env: ResolvedEnv) -> dict[str, Any]:
 
 
 def _merge_env_layers(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Deep-merge env layers in order (later layers win)."""
+    """Deep-merge env layers in order, preserving ``None`` tombstones."""
     merged: dict[str, Any] = {}
     for layer in layers:
         if layer:
@@ -187,8 +199,11 @@ def _prepare_staging_context(
     dist_vars = target.distribution.env_vars if target.distribution else None
     config_vars = _merge_env_layers(resolved_env.env_vars, dist_vars)
     env_vars = _merge_env_layers(file_vars, resolved_env.env_vars, dist_vars)
-    if env_vars and not (staging_dir / ENV_JSON_FILENAME).exists():
-        (staging_dir / ENV_JSON_FILENAME).write_text("{}\n", "utf-8")
+    if (
+        merge_app_config({}, env_vars, delete_none=True)
+        and not (staging_dir / ENV_JSON_FILENAME).exists()
+    ):
+        write_utf8_lf(staging_dir / ENV_JSON_FILENAME, "{}\n")
     prelim = BuildRenderer.from_context(
         p,
         pol,
@@ -262,7 +277,7 @@ def _run_staging_build(
         warnings.extend(render_single_file(fpath, ctx))
     validate_final_app_configs(ctx, extra_files=extra_files)
     slug = write_deployment_manifest(ctx)
-    (ctx.staging_dir / BUILD_MARKER_FILE).write_text("cxas-build\n", "utf-8")
+    write_utf8_lf(ctx.staging_dir / BUILD_MARKER_FILE, "cxas-build\n")
     if not content_only_zip:
         write_build_manifest(ctx)
     staged_zip: Path | None = None
@@ -298,7 +313,7 @@ def _stage_target(
         )
     except BuildError as exc:
         # Report source paths, never the temporary staging dir.
-        raise BuildError(str(exc).replace(str(staging), str(core_dir))) from exc
+        raise type(exc)(str(exc).replace(str(staging), str(core_dir))) from exc
     zip_sha = compute_sha256(staged_zip) if staged_zip is not None else None
     report = BuildReport(
         profile_id=target.profile_id,
@@ -354,13 +369,18 @@ def _commit_staged_targets(
     staged_items: list[StagedBuild],
     swapped: list[tuple[Path, Path | None]],
     dedupe_root: Path | None,
+    staged_zips: list[tuple[Path, Path]],
 ) -> None:
-    if dedupe_root is not None:
-        cleanup_staged_distribution_zips(staged_items)
     lock_paths = [item.report.out_dir for item in staged_items]
     if dedupe_root is not None:
-        lock_paths.extend(planned_distribution_paths(staged_items, dedupe_root))
+        for _stage_zip, dest_zip in staged_zips:
+            lock_paths.extend((dest_zip, artifact_descriptor_path(dest_zip)))
     with artifact_lock(*lock_paths):
+        prior_artifacts = (
+            collect_prior_distribution_artifacts(dedupe_root)
+            if dedupe_root is not None
+            else set()
+        )
         try:
             for item in staged_items:
                 backup = swap_staging_dir(
@@ -368,7 +388,12 @@ def _commit_staged_targets(
                 )
                 swapped.append((item.report.out_dir, backup))
             if dedupe_root is not None:
-                publish_distribution_zips(staged_items, dedupe_root)
+                commit_distribution_zips(
+                    staged_items,
+                    staged_zips,
+                    dedupe_root,
+                    prior_artifacts,
+                )
         except BaseException:
             rollback_swapped_targets(swapped)
             swapped.clear()
@@ -410,6 +435,7 @@ def _build_targets(
     staging_dirs: list[Path] = []
     staged_items: list[StagedBuild] = []
     swapped: list[tuple[Path, Path | None]] = []
+    zip_stage_dir: Path | None = None
     try:
         for tgt in targets:
             # Stage as a sibling of out_dir so the final swap is a
@@ -427,10 +453,23 @@ def _build_targets(
                     content_only_zip=dedupe_root is not None,
                 )
             )
-        _commit_staged_targets(staged_items, swapped, dedupe_root)
+        staged_zips: list[tuple[Path, Path]] = []
+        if dedupe_root is not None:
+            cleanup_staged_distribution_zips(staged_items)
+            dedupe_root.mkdir(parents=True, exist_ok=True)
+            zip_stage_dir = Path(
+                tempfile.mkdtemp(dir=dedupe_root, prefix=".tmp-dist-zips-")
+            )
+            staged_zips = stage_distribution_zips(
+                staged_items, dedupe_root, zip_stage_dir
+            )
+        _commit_staged_targets(staged_items, swapped, dedupe_root, staged_zips)
     except BaseException:
         _cleanup_failed_build(swapped, staging_dirs, created)
         raise
+    finally:
+        if zip_stage_dir is not None:
+            shutil.rmtree(zip_stage_dir, ignore_errors=True)
     for _out_dir, backup in swapped:
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
@@ -447,13 +486,17 @@ def build_app(
     *,
     package_zip: bool = False,
     project_root: str | Path | None = None,
+    deployment: str | None = None,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
     out = validate_output_target(Path(out_dir), "output directory")
     validate_build_paths(core, mpath, out)
-    start_dir = Path(project_root) if project_root is not None else mpath.parent
-    resolved_env = _load_build_env(environment, start_dir=start_dir)
+    pinned_root = Path(project_root) if project_root is not None else None
+    start_dir = pinned_root if pinned_root is not None else mpath.parent
+    resolved_env = _load_build_env(
+        environment, start_dir=start_dir, project_root=pinned_root
+    )
     manifests = (
         load_manifests_for_env(
             resolved_env.project_root, resolved_env, manifests_root=mpath
@@ -462,7 +505,9 @@ def build_app(
         else load_manifests(mpath)
     )
     dist = resolved_env.distributions.get(profile_id)
-    dep, dep_slug = find_matching_deployment(dist, channel)
+    dep, dep_slug = find_matching_deployment(
+        dist, channel, brand=profile_id, deployment_key=deployment
+    )
     tgt = BuildTarget(
         profile_id=profile_id,
         channel=channel,
@@ -494,8 +539,11 @@ def build_all(
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
     out_root_path = validate_output_target(Path(out_root), "output root")
     validate_build_paths(core, mpath, out_root_path, require_marker=False)
-    start_dir = Path(project_root) if project_root is not None else mpath.parent
-    resolved_env = _load_build_env(environment, start_dir=start_dir)
+    pinned_root = Path(project_root) if project_root is not None else None
+    start_dir = pinned_root if pinned_root is not None else mpath.parent
+    resolved_env = _load_build_env(
+        environment, start_dir=start_dir, project_root=pinned_root
+    )
     manifests, targets, dedupe_root = plan_build_targets(
         mpath, out_root_path, environment, resolved_env
     )

@@ -58,16 +58,13 @@ def _print_build_report(report: BuildReport) -> None:
         print(f"  Warning: {warning}")
 
 
-def _run_all_builds(
-    args: argparse.Namespace, env_ref: str, project_root: Path
-) -> None:
+def _run_all_builds(args: argparse.Namespace, env_ref: str) -> None:
     reports = build_all(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
         out_root=args.out,
         environment=env_ref,
         package_zip=args.zip,
-        project_root=project_root,
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports]))
@@ -76,9 +73,7 @@ def _run_all_builds(
         _print_build_report(report)
 
 
-def _run_single_build(
-    args: argparse.Namespace, env_ref: str, project_root: Path
-) -> None:
+def _run_single_build(args: argparse.Namespace, env_ref: str) -> None:
     report = build_app(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
@@ -87,7 +82,6 @@ def _run_single_build(
         environment=env_ref,
         out_dir=args.out,
         package_zip=args.zip,
-        project_root=project_root,
     )
     if args.json:
         print(report.model_dump_json())
@@ -154,9 +148,9 @@ def run_app_build(args: argparse.Namespace) -> None:
         if not args.json and runtime.env is not None:
             print(runtime.env.format_banner())
         if args.all:
-            _run_all_builds(args, env_ref, start_dir)
+            _run_all_builds(args, env_ref)
         else:
-            _run_single_build(args, env_ref, start_dir)
+            _run_single_build(args, env_ref)
     except (BuildError, EnvError, ManifestError, OSError, shutil.Error) as exc:
         print(f"Build Error: {exc}", file=sys.stderr)
         sys.exit(1)

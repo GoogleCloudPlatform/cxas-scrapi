@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from bisect import bisect_left
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
@@ -64,9 +65,10 @@ __all__ = [
     "read_entry_identities",
     "read_yaml_with_conditionals",
     "record_expected_identity_if_dynamic",
-    "render_string_for_path",
     "resolve_identity_key",
 ]
+
+_YAML_COMMENT = re.compile(r"[ \t]+#")
 
 # Equality snapshot of canonical (name/displayName) fields and tool containers.
 IdentitySnapshot: TypeAlias = tuple[
@@ -108,38 +110,9 @@ def _build_identity_snapshot(
 
 
 def _prefix_error(path: Path, exc: Exception) -> BuildError:
-    err_cls = (
-        ConditionalSyntaxError
-        if isinstance(exc, ConditionalSyntaxError)
-        else BuildError
-    )
+    err_cls = type(exc) if isinstance(exc, BuildError) else BuildError
     msg = str(exc)
     return err_cls(msg if msg.startswith(f"{path}: ") else f"{path}: {msg}")
-
-
-def render_string_for_path(
-    renderer: BuildRenderer, text: str, path: Path
-) -> str:
-    """Render ``text`` with ``renderer``, prefixing errors with ``path``."""
-    try:
-        return renderer.render_string(text)
-    except BuildError as exc:
-        raise _prefix_error(path, exc) from exc
-
-
-def read_yaml_with_conditionals(
-    path: Path, text: str, renderer: BuildRenderer
-) -> tuple[Any, bool]:
-    """Parse YAML ``text`` after evaluating conditionals.
-
-    Returns ``(data, cond_changed)``.
-    """
-    try:
-        processed = _render_yaml(text, renderer)
-        data = load_yaml_12(processed, unique_keys=True)
-    except (yaml.YAMLError, BuildError) as exc:
-        raise _prefix_error(path, exc) from exc
-    return data, processed != text
 
 
 def read_config_with_conditionals(
@@ -155,23 +128,34 @@ def read_config_with_conditionals(
         text = path.read_text("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise BuildError(f"{path}: cannot read UTF-8 text: {exc}") from exc
-    if not renderer.allow_resource_conditionals and has_conditional_markers(
-        text
-    ):
-        try:
-            stripped = renderer.with_predicates(
-                lambda _: False, lambda _: False
-            ).eval_conditional_blocks(text)
-            base_data = load_yaml_12(stripped, unique_keys=True)
+    return read_yaml_with_conditionals(path, text, renderer, watched_keys)[0]
+
+
+def read_yaml_with_conditionals(
+    path: Path,
+    text: str,
+    renderer: BuildRenderer,
+    watched_keys: frozenset[str] = _IDENTITY_KEYS,
+) -> tuple[Any, bool]:
+    """Expand raw YAML directives; leave scalar templates for render_data."""
+    kind = None if renderer.allow_resource_conditionals else _dynamic_kind(text)
+    active = (
+        replace(
+            renderer, allow_resource_conditionals=True, resource_probe=False
+        )
+        if kind
+        else renderer
+    )
+    try:
+        processed = _render_yaml(text, active)
+        data = load_yaml_12(processed, unique_keys=True)
+        if kind:
             _verify_yaml_dynamic_blocks(
-                text, base_data, stripped, renderer, watched_keys
+                text, data, processed, active, watched_keys, kind
             )
-        except (yaml.YAMLError, BuildError) as exc:
-            raise _prefix_error(path, exc) from exc
-        else:
-            return base_data
-    data, _ = read_yaml_with_conditionals(path, text, renderer)
-    return data
+    except (yaml.YAMLError, BuildError) as exc:
+        raise _prefix_error(path, exc) from exc
+    return data, processed != text
 
 
 def _try_resolve_key_tokens(
@@ -289,10 +273,86 @@ def _yaml_key_spans(source: str) -> Iterator[tuple[int, int]]:
             stack.extend(value for _, value in node.value)
 
 
+def _defer_wrapped_pairs(token: yaml.Token, text: str, raw: set[int]) -> None:
+    """Only paired standalone lines should override YAML scalar folding."""
+    if not isinstance(token, yaml.ScalarToken):
+        return
+    stack: list[int] = []
+    i, pos = token.start_mark.line, token.start_mark.index
+    for tag in TAG_RE.finditer(text, pos, token.end_mark.index):
+        i += text.count("\n", pos, tag.start())
+        pos = tag.end()
+        if tag[1] == "start":
+            stack.append(i)
+            continue
+        if stack:
+            first = stack.pop()
+            if (first in raw) != (i in raw):
+                raw.difference_update((first, i))
+
+
+def _yaml_token_ends(lines: list[str]) -> list[int]:
+    probe = TAG_RE.sub(lambda m: " " * len(m[0]), "\n".join(lines))
+    ends = [0] * len(lines)
+    try:
+        for token in yaml.scan(probe, Loader=Yaml12SafeLoader):
+            start, end = token.start_mark, token.end_mark
+            for i in range(start.line, end.line):
+                ends[i] = len(lines[i])
+            if end.column and start.index != end.index:
+                ends[end.line] = end.column
+    except yaml.scanner.ScannerError:
+        return [len(line) for line in lines]
+    return ends
+
+
+def _raw_directive(line: str, end: int) -> str:
+    """Ignore tags in YAML comments, but preserve raw template pairs."""
+    if not (comment := _YAML_COMMENT.search(line, end)):
+        return line
+    prefix = line[: comment.start()]
+    if TAG_RE.fullmatch(prefix.strip()):
+        return prefix
+    depth = 0
+    for tag in TAG_RE.finditer(line):
+        if tag.start() > comment.start() and not depth:
+            return line[: tag.start()]
+        depth += 1 if tag[1] == "start" else -1
+    return line
+
+
+def _raw_yaml_lines(lines: list[str]) -> set[int]:
+    """Select standalone directives and inline tags that prevent scanning."""
+    probe = lines.copy()
+    raw = {i for i, line in enumerate(probe) if TAG_RE.fullmatch(line.strip())}
+    while True:
+        try:
+            source = "\n".join(probe)
+            tokens = list(yaml.scan(source, Loader=Yaml12SafeLoader))
+            break
+        except yaml.scanner.ScannerError as exc:
+            index = exc.problem_mark.line
+            if index >= len(probe) or not TAG_RE.search(probe[index]):
+                return raw
+            raw.add(index)
+            probe[index] = TAG_RE.sub(" ", probe[index])
+    for token in tokens:
+        _defer_wrapped_pairs(token, source, raw)
+    return raw
+
+
 def _render_yaml(text: str, renderer: BuildRenderer) -> str:
-    # Validate the actual YAML, not a masked approximation of its syntax.
+    lines = text.split("\n")
+    if not has_conditional_markers(text) or not (raw := _raw_yaml_lines(lines)):
+        return text
+    if "#" in text:
+        ends = _yaml_token_ends(lines)
+        for index in raw:
+            lines[index] = _raw_directive(lines[index], ends[index])
     marks: list[tuple[int, str]] = []
-    rendered = renderer.eval_conditional_blocks(text, dynamic_offsets=marks)
+    rendered = renderer.eval_conditional_blocks(
+        "\n".join(lines), dynamic_offsets=marks, raw_lines=raw
+    )
     if marks:
         for start, end in _yaml_key_spans(rendered):
             i = bisect_left(marks, (start, ""))
@@ -309,13 +369,9 @@ def _verify_yaml_dynamic_blocks(
     stripped: str,
     renderer: BuildRenderer,
     watched_keys: frozenset[str],
+    dyn_kind: str,
 ) -> None:
-    dyn_kind = _dynamic_kind(text)
-    if dyn_kind is None:
-        return
-    all_on = _render_yaml(
-        text, renderer.with_predicates(lambda _: True, lambda _: True)
-    )
+    all_on = _render_yaml(text, replace(renderer, resource_probe=True))
     if all_on == stripped:
         return
     base_ids = (
@@ -342,13 +398,6 @@ def _verify_yaml_dynamic_blocks(
         )
 
 
-def _check_inline_dynamic_key(raw_key: str, cfg_path: Path) -> None:
-    if kind := _dynamic_kind(raw_key):
-        raise ConditionalSyntaxError(
-            f"{cfg_path}: {IDENTITY_COND_ERROR_TEMPLATE.format(kind)}"
-        )
-
-
 def resolve_identity_key(
     raw_key: Any,
     cfg_path: Path,
@@ -363,9 +412,7 @@ def resolve_identity_key(
         "@@" not in raw_key and "{@" not in raw_key
     ):
         return None
-    if not renderer.allow_resource_conditionals:
-        _check_inline_dynamic_key(raw_key, cfg_path)
-    rendered_key = render_string_for_path(renderer, raw_key, cfg_path)
+    rendered_key = renderer.render_config(raw_key, cfg_path)
     return rendered_key if rendered_key in target_keys else None
 
 

@@ -1392,7 +1392,9 @@ def test_concurrent_push_and_packager_window_a_save_toctou(
     in_save, allow_save = threading.Event(), threading.Event()
     pkg_wait = _signal_on_lock(monkeypatch, packaging_mod, role, "pkg")
     rec = _make_recorder(monkeypatch, role, "pkg")
-    pkg_in_zip = rec(packaging_mod, "_stage_zip_file", "pkg_zip", events)
+    pkg_in_commit = rec(
+        packaging_mod, "_resolve_publish_modes", "pkg_commit", events
+    )
     orig_save = ArtifactDescriptor.save_json
 
     def _wrapped_save(self: ArtifactDescriptor, path: Path) -> None:
@@ -1410,7 +1412,7 @@ def test_concurrent_push_and_packager_window_a_save_toctou(
         first_paused=in_save,
         release_first=allow_save,
         second_waiting=pkg_wait,
-        second_entered=pkg_in_zip,
+        second_entered=pkg_in_commit,
         before_second=lambda: (app_dir / "app.yaml").write_text(
             "displayName: R2\n", encoding="utf-8"
         ),
@@ -1418,7 +1420,7 @@ def test_concurrent_push_and_packager_window_a_save_toctou(
     assert (r_push, r_pkg, events) == (
         _APP_NAME,
         zip_path.resolve(),
-        ["push_save", "pkg_zip"],
+        ["push_save", "pkg_commit"],
     )
     _assert_r2_final_state(zip_path, desc_path, r1.zip_sha256)
 
@@ -1811,18 +1813,27 @@ def test_concurrent_build_all_distributions_serializes_swap_and_publish(
     b_swapped = _make_recorder(monkeypatch, role, "build_b")(
         builder, "swap_staging_dir", "b_swap", events
     )
-    orig_publish = builder.publish_distribution_zips
+    orig_commit_zips = builder.commit_distribution_zips
 
-    def _wrapped_publish(staged_items: Any, dedupe_root: Path) -> None:
+    def _wrapped_commit(
+        staged_items: Any,
+        staged_zips: Any,
+        dedupe_root: Path,
+        prior_artifacts: set[str],
+    ) -> None:
         if getattr(role, "name", "") == "build_a":
             in_publish.set()
             assert allow_publish.wait(timeout=5.0)
-            orig_publish(staged_items, dedupe_root)
+            orig_commit_zips(
+                staged_items, staged_zips, dedupe_root, prior_artifacts
+            )
             events.append("a_publish")
             return
-        orig_publish(staged_items, dedupe_root)
+        orig_commit_zips(
+            staged_items, staged_zips, dedupe_root, prior_artifacts
+        )
 
-    monkeypatch.setattr(builder, "publish_distribution_zips", _wrapped_publish)
+    monkeypatch.setattr(builder, "commit_distribution_zips", _wrapped_commit)
     _run_serialized_pair(
         role,
         (
@@ -1875,10 +1886,15 @@ def test_build_all_distributions_rolls_back_swapped_dirs_on_publish_failure(
 
     ws.w("global_instruction.txt", "Broken R2 for @@profile.display_name@@\n")
 
-    def _fail_publish(_staged_items: Any, _dedupe_root: Path) -> None:
+    def _fail_commit(
+        _staged_items: Any,
+        _staged_zips: Any,
+        _dedupe_root: Path,
+        _prior_artifacts: set[str],
+    ) -> None:
         raise RuntimeError("publish boom")
 
-    monkeypatch.setattr(builder, "publish_distribution_zips", _fail_publish)
+    monkeypatch.setattr(builder, "commit_distribution_zips", _fail_commit)
     with pytest.raises(RuntimeError, match="publish boom"):
         builder.build_all(
             ws.core, ws.manifests, out_root, "prod", package_zip=True
@@ -2948,12 +2964,15 @@ def test_build_all_distributions_prune_preserves_concurrent_temp_and_backup_dirs
     orig_commit = builder._commit_staged_targets
 
     def _pause_commit(
-        staged_items: Any, swapped: Any, dedupe_root: Path | None
+        staged_items: Any,
+        swapped: Any,
+        dedupe_root: Path | None,
+        staged_zips: Any,
     ) -> None:
         if getattr(role, "name", "") == "staged_builder":
             staged_ready.set()
             assert allow_commit.wait(timeout=5.0)
-        orig_commit(staged_items, swapped, dedupe_root)
+        orig_commit(staged_items, swapped, dedupe_root, staged_zips)
 
     monkeypatch.setattr(builder, "_commit_staged_targets", _pause_commit)
 
@@ -2983,14 +3002,17 @@ def test_build_all_distributions_prune_preserves_concurrent_temp_and_backup_dirs
     bak_live, allow_fail = threading.Event(), threading.Event()
 
     def _pause_then_fail_publish(
-        _staged_items: Any, _dedupe_root: Path
+        _staged_items: Any,
+        _staged_zips: Any,
+        _dedupe_root: Path,
+        _prior_artifacts: set[str],
     ) -> None:
         bak_live.set()
         assert allow_fail.wait(timeout=5.0)
         raise RuntimeError("simulated publish failure")
 
     monkeypatch.setattr(
-        builder, "publish_distribution_zips", _pause_then_fail_publish
+        builder, "commit_distribution_zips", _pause_then_fail_publish
     )
 
     def _run_failing_publish() -> None:

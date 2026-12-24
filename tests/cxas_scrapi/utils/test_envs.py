@@ -2071,3 +2071,66 @@ class TestBuildSchemaExtensions:
         _write_yaml(tmp_path / "envs" / "bad" / "config.yaml", cfg)
         with pytest.raises(EnvError, match=match):
             load_env("bad")
+
+    def test_extends_preserves_null_tombstones_in_models_and_distributions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_yaml(
+            tmp_path / "envs" / "base" / "config.yaml",
+            {
+                "models": {
+                    "default": {
+                        "agent": {
+                            "model": "gemini-2.5-flash",
+                            "temperature": 0.2,
+                        }
+                    }
+                },
+                "distributions": {
+                    "brand_a": {
+                        "app_id": "app-a",
+                        "manifests": [
+                            "manifests/profiles/brand_a/identity.yaml"
+                        ],
+                        "deployments": {
+                            "web": {
+                                "deployment_id": "dep-web",
+                                "channel": "DIGITAL_APP",
+                                "modality": "TEXT",
+                                "model_settings": {
+                                    "model": "gemini-2.5-flash",
+                                    "temperature": 0.4,
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / "prod" / "config.yaml",
+            {
+                "extends": "base",
+                "models": {"default": {"agent": {"temperature": None}}},
+                "distributions": {
+                    "brand_a": {
+                        "deployments": {
+                            "web": {"model_settings": {"temperature": None}}
+                        }
+                    }
+                },
+            },
+        )
+        monkeypatch.chdir(tmp_path)
+        resolved = load_env("prod")
+        assert resolved is not None
+        assert resolved.models["default"]["agent"]["temperature"] is None
+        ms = resolved.distributions["brand_a"].deployments["web"].model_settings
+        assert ms is not None
+        assert ms["temperature"] is None
+
+    def test_pinned_nonexistent_project_root_raises_env_error(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(EnvError, match="Pinned project_root"):
+            load_env("prod", project_root=tmp_path / "does_not_exist")

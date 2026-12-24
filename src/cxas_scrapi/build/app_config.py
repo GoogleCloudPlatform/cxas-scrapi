@@ -273,10 +273,7 @@ def _apply_env_app_overlay(
     data: ConfigMap, layer: Mapping[str, Any], ctx: StagingContext
 ) -> tuple[ConfigMap, tuple[str, bool] | None]:
     source_label = ctx.env_source_label
-    try:
-        rendered_layer = ctx.renderer.render_data(layer)
-    except BuildError as exc:
-        raise BuildError(f"{source_label}: {exc}") from exc
+    rendered_layer = ctx.renderer.render_config(layer, source_label)
     try:
         validate_app_overlay_mapping(rendered_layer)
     except ValueError as exc:
@@ -303,7 +300,10 @@ def _apply_model_settings_default(
     existing = container.get(ms_key)
     if existing is not None and not isinstance(existing, Mapping):
         return False
-    merged = merge_app_config(default_ms, existing or {}, delete_none=False)
+    cleaned_defaults = merge_app_config({}, default_ms, delete_none=True)
+    merged = merge_app_config(
+        cleaned_defaults, existing or {}, delete_none=False
+    )
     if merged == existing:
         return False
     container[ms_key] = merged
@@ -382,12 +382,9 @@ def apply_default_model_settings(
     containers = _model_defaults_targets(data, rel_path.parts[0])
     if not containers:
         return False
-    try:
-        rendered_ms = ctx.renderer.render_data(default_ms)
-    except BuildError as exc:
-        raise BuildError(
-            f"{ctx.env_source_label}: models.default: {exc}"
-        ) from exc
+    rendered_ms = ctx.renderer.render_config(
+        default_ms, f"{ctx.env_source_label}: models.default"
+    )
     changed = False
     for container in containers:
         if _apply_model_settings_default(container, rendered_ms):
@@ -401,12 +398,10 @@ def _apply_deployment_model_settings(
     """Apply ``deployment.model_settings`` override onto ``app`` config."""
     if ctx.deployment is None or not ctx.deployment.model_settings:
         return False
-    try:
-        dep_ms = ctx.renderer.render_data(ctx.deployment.model_settings)
-    except BuildError as exc:
-        raise BuildError(
-            f"{ctx.env_source_label}: deployment model_settings: {exc}"
-        ) from exc
+    dep_ms = ctx.renderer.render_config(
+        ctx.deployment.model_settings,
+        f"{ctx.env_source_label}: deployment model_settings",
+    )
     ms_key = (
         _KEY_MODEL_SETTINGS_SNAKE
         if _KEY_MODEL_SETTINGS_SNAKE in data and _KEY_MODEL_SETTINGS not in data

@@ -43,7 +43,11 @@ _NO_LOCK_BACKEND_MSG = (
     "OS file locking requires POSIX fcntl or Windows msvcrt, which are "
     "unavailable on this platform."
 )
-_DIR_LOCK_FALLBACK_ERRNOS = (errno.EBADF, errno.EOPNOTSUPP)
+_DIR_LOCK_FALLBACK_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in ("EBADF", "EOPNOTSUPP", "ENOTSUP", "EINVAL", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 _THREAD_HELD = threading.local()
@@ -211,11 +215,11 @@ def artifact_lock(
     directory serializes against callers that replace it wholesale (such as
     build publish). Acquires ``fcntl.flock`` on each parent directory
     (``O_RDONLY | O_DIRECTORY``) without creating lock files or depending on
-    ``TMPDIR``; if directory locking fails with ``EBADF`` or ``EOPNOTSUPP``
-    (for example on NFS/SMB), falls back to locking sibling ``.<name>.lock``
-    files opened with ``O_NOFOLLOW`` and mode ``0o600``. Without ``fcntl``
-    (Windows), those sibling lock files are locked with ``msvcrt.locking``
-    instead.
+    ``TMPDIR``; if directory locking fails with ``EBADF``, ``EOPNOTSUPP``,
+    ``ENOTSUP``, ``EINVAL``, or ``ENOSYS`` (for example on NFS/SMB), falls
+    back to locking sibling ``.<name>.lock`` files opened with ``O_NOFOLLOW``
+    and mode ``0o600``. Without ``fcntl`` (Windows), those sibling lock files
+    are locked with ``msvcrt.locking`` instead.
 
     Symlink targets are resolved before lock acquisition, and locks are
     acquired in sorted canonical order. Subset-reentrant on the same thread:
