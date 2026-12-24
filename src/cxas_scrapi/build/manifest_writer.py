@@ -28,6 +28,7 @@ from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     BuildManifest,
     MemberSpec,
+    write_utf8_lf,
 )
 
 if TYPE_CHECKING:
@@ -60,8 +61,10 @@ def write_deployment_manifest(ctx: StagingContext) -> str:
     }
     if ctx.channel_caps.entry_agent:
         dep_data["entryAgent"] = ctx.channel_caps.entry_agent
-    with open(dep_dir / f"{slug}.yaml", "w", encoding="utf-8") as fh:
-        yaml.safe_dump(dep_data, fh, sort_keys=False, allow_unicode=True)
+    write_utf8_lf(
+        dep_dir / f"{slug}.yaml",
+        yaml.safe_dump(dep_data, sort_keys=False, allow_unicode=True),
+    )
     return slug
 
 

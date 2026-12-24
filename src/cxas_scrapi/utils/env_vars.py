@@ -17,18 +17,21 @@
 import json
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
 from cxas_scrapi.utils.yaml_utils import (
+    ENV_VAR_PLACEHOLDER,
     TOOL_NAME_CONTAINERS,
     YAML_EXTENSIONS,
+    is_escaping_path_ref,
     iter_category_manifests,
+    parse_openapi_schema_file_ref,
+    resolve_confined_path,
 )
 
-ENV_VAR_PLACEHOLDER = "$env_var"
 CONNECTION_NAME_RE = re.compile(
     r"^projects/[^/\s]+/locations/[^/\s]+/connections/[^/\s]+$"
 )
@@ -255,9 +258,17 @@ def _load_config_file(path: Path) -> Any:
 
 def _write_config_file(path: Path, data: dict[str, Any]) -> None:
     if path.suffix.lower() in YAML_EXTENSIONS:
-        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        path.write_text(
+            yaml.safe_dump(data, sort_keys=False),
+            encoding="utf-8",
+            newline="\n",
+        )
     else:
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        path.write_text(
+            json.dumps(data, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
 
 
 def _get_variable_declarations_list(
@@ -810,11 +821,55 @@ def _collect_placeholders_from_dict(
                         )
 
 
+def _is_confined_manifest_relative_ref(
+    resolved_root: Path, manifest_dir: Path | None, ref: str
+) -> bool:
+    if manifest_dir is None:
+        return False
+    norm = ref.replace("\\", "/")
+    if ".." not in PurePosixPath(norm).parts or is_escaping_path_ref(ref):
+        return False
+    try:
+        return (manifest_dir / norm).resolve().is_relative_to(resolved_root)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _resolve_openapi_schema_candidate(
+    root: Path,
+    schema_val: str,
+    schema_path: Path | None,
+    manifest_dir: Path | None,
+) -> Path | None:
+    resolved_root = root.resolve()
+    if schema_path is not None:
+        if not schema_path.resolve().is_relative_to(resolved_root):
+            raise ValueError(
+                f"Referenced OpenAPI schema '{schema_path}' escapes "
+                "app directory."
+            )
+        return schema_path
+    cleaned = parse_openapi_schema_file_ref(schema_val)
+    if cleaned is None:
+        return None
+    try:
+        return resolve_confined_path(
+            resolved_root, cleaned, label="openApiSchema"
+        )
+    except ValueError:
+        if _is_confined_manifest_relative_ref(
+            resolved_root, manifest_dir, cleaned
+        ):
+            return None
+        raise
+
+
 def _detect_openapi_schema_placeholder(
     root: Path,
     category: str,
     data: dict[str, Any],
     schema_path: Path | None = None,
+    manifest_dir: Path | None = None,
 ) -> tuple[tuple[str, str], Path | None, bool] | None:
     """Return ``((oa_key, 'url'), schema_path, is_inline)`` if OpenAPI schema
     contains ``$env_var``.
@@ -829,24 +884,23 @@ def _detect_openapi_schema_placeholder(
         if not isinstance(oa, dict):
             continue
         schema_key = _find_dict_key(oa, "openApiSchema")
-        if schema_key is None:
-            continue
-        schema_val = oa.get(schema_key)
+        schema_val = oa.get(schema_key) if schema_key else None
         if not isinstance(schema_val, str) or not schema_val.strip():
             continue
         if schema_val == ENV_VAR_PLACEHOLDER:
             return None
         if ENV_VAR_PLACEHOLDER in schema_val:
             return (oa_key, "url"), None, True
-        if "\n" not in schema_val:
-            candidate_path = schema_path or root / schema_val
-            if candidate_path.is_file():
-                try:
-                    raw = candidate_path.read_text(encoding="utf-8")
-                except OSError:
-                    return None
-                if ENV_VAR_PLACEHOLDER in raw:
-                    return (oa_key, "url"), candidate_path, False
+        candidate_path = _resolve_openapi_schema_candidate(
+            root, schema_val, schema_path, manifest_dir
+        )
+        if candidate_path is not None and candidate_path.is_file():
+            try:
+                raw = candidate_path.read_text(encoding="utf-8")
+            except OSError:
+                return None
+            if ENV_VAR_PLACEHOLDER in raw:
+                return (oa_key, "url"), candidate_path, False
     return None
 
 
@@ -900,6 +954,7 @@ def collect_tool_and_toolset_env_var_placeholders(
                 category,
                 data,
                 schema_paths.get(mpath) if schema_paths else None,
+                manifest_dir=mpath.parent,
             )
             if oa_hit is not None:
                 oa_url_path, schema_path, is_inline = oa_hit
@@ -1228,7 +1283,9 @@ def resolve_tool_and_toolset_env_vars_in_dir(
         if ph.openapi_schema_path is not None:
             raw = ph.openapi_schema_path.read_text(encoding="utf-8")
             ph.openapi_schema_path.write_text(
-                raw.replace(ENV_VAR_PLACEHOLDER, str(val)), encoding="utf-8"
+                raw.replace(ENV_VAR_PLACEHOLDER, str(val)),
+                encoding="utf-8",
+                newline="\n",
             )
         else:
             by_manifest.setdefault(ph.manifest_path, []).append((ph, val))

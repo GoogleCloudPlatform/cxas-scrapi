@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from cxas_scrapi.build.manifest_writer import write_build_manifest
@@ -28,14 +31,19 @@ from cxas_scrapi.build.manifests import (
     load_manifests,
     load_manifests_for_env,
 )
-from cxas_scrapi.build.output_fs import validate_output_target
+from cxas_scrapi.build.output_fs import (
+    BUILD_MARKER_FILE,
+    validate_output_target,
+)
 from cxas_scrapi.build.tokens import BuildError
-from cxas_scrapi.core.contracts import ARTIFACT_DESCRIPTOR_SUFFIX
+from cxas_scrapi.core.contracts import (
+    ARTIFACT_DESCRIPTOR_SUFFIX,
+    BUILD_MANIFEST_FILENAME,
+    BuildManifest,
+)
 from cxas_scrapi.core.packaging import package_app_archive
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from cxas_scrapi.build.builder import BuildReport
     from cxas_scrapi.build.context import StagingContext
     from cxas_scrapi.utils.env_distributions import (
@@ -49,10 +57,12 @@ __all__ = [
     "StagedBuild",
     "channel_slug",
     "cleanup_staged_distribution_zips",
+    "collect_prior_distribution_artifacts",
+    "commit_distribution_zips",
     "compute_sha256",
     "find_matching_deployment",
     "plan_build_targets",
-    "publish_distribution_zips",
+    "stage_distribution_zips",
 ]
 
 logger = logging.getLogger(__name__)
@@ -111,14 +121,49 @@ def compute_sha256(path: Path) -> str:
 
 
 def find_matching_deployment(
-    dist: DistributionConfig | None, channel: str
+    dist: DistributionConfig | None,
+    channel: str,
+    *,
+    brand: str = "",
+    deployment_key: str | None = None,
 ) -> tuple[DistributionDeploymentConfig | None, str]:
     """Return ``(deployment, dep_slug)`` matching ``channel`` in ``dist``."""
-    if dist is not None:
-        for dep_key, dep in sorted(dist.deployments.items()):
-            if dep.channel == channel:
-                return dep, channel_slug(dep_key)
-    return None, channel_slug(channel)
+    if dist is None:
+        if deployment_key is not None:
+            raise BuildError(
+                f"Cannot select deployment '{deployment_key}' because "
+                f"profile '{brand or 'unknown'}' has no 'distributions:' entry."
+            )
+        return None, channel_slug(channel)
+    if deployment_key is not None:
+        dep = dist.deployments.get(deployment_key)
+        if dep is None:
+            raise BuildError(
+                f"Distribution '{brand}' has no deployment '{deployment_key}'."
+            )
+        if dep.channel != channel:
+            raise BuildError(
+                f"Distribution '{brand}' deployment '{deployment_key}' "
+                f"targets channel '{dep.channel}', expected '{channel}'."
+            )
+        return dep, channel_slug(deployment_key)
+    matches = [
+        (k, dep)
+        for k, dep in sorted(dist.deployments.items())
+        if dep.channel == channel
+    ]
+    if not matches:
+        raise BuildError(
+            f"Distribution '{brand}' has no deployment for channel '{channel}'."
+        )
+    if len(matches) > 1:
+        keys = ", ".join(k for k, _ in matches)
+        raise BuildError(
+            f"Distribution '{brand}' has multiple deployments for channel "
+            f"'{channel}' ({keys}); pass deployment= to select one."
+        )
+    dep_key, dep = matches[0]
+    return dep, channel_slug(dep_key)
 
 
 def plan_build_targets(
@@ -226,9 +271,38 @@ def _record_expected(dest_zip: Path, expected: set[Path]) -> None:
     expected.add(dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).resolve())
 
 
+def collect_prior_distribution_artifacts(out_root: Path) -> set[str]:
+    """Collect ``artifact_path`` filenames from prior built member dirs."""
+    artifacts: set[str] = set()
+    if not out_root.is_dir():
+        return artifacts
+    for pdir in out_root.iterdir():
+        if pdir.is_symlink() or not pdir.is_dir():
+            continue
+        for mdir in pdir.iterdir():
+            if mdir.is_symlink() or not mdir.is_dir():
+                continue
+            mpath = mdir / BUILD_MANIFEST_FILENAME
+            if not (mdir / BUILD_MARKER_FILE).is_file() or not mpath.is_file():
+                continue
+            try:
+                bm = BuildManifest.load_json(mpath)
+            except (OSError, ValueError):
+                continue
+            ap = bm.artifact_path
+            if ap and ap.endswith(".zip") and Path(ap).name == ap:
+                artifacts.add(ap)
+                artifacts.add(
+                    Path(ap).with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).name
+                )
+    return artifacts
+
+
 def _is_owned_distribution_file(
-    name: str, owned_slugs: dict[str, set[str]]
+    name: str, owned_slugs: dict[str, set[str]], prior_artifacts: set[str]
 ) -> bool:
+    if name in prior_artifacts:
+        return True
     for brand, slugs in owned_slugs.items():
         stems = {brand, *(f"{brand}-{slug}" for slug in slugs)}
         for suffix in (".zip", ARTIFACT_DESCRIPTOR_SUFFIX):
@@ -238,12 +312,17 @@ def _is_owned_distribution_file(
 
 
 def _prune_stale_distribution_zips(
-    out_root: Path, owned_slugs: dict[str, set[str]], expected: set[Path]
+    out_root: Path,
+    owned_slugs: dict[str, set[str]],
+    prior_artifacts: set[str],
+    expected: set[Path],
 ) -> None:
     for entry in sorted(out_root.iterdir()):
         if entry.is_symlink() or not entry.is_file():
             continue
-        if not _is_owned_distribution_file(entry.name, owned_slugs):
+        if not _is_owned_distribution_file(
+            entry.name, owned_slugs, prior_artifacts
+        ):
             continue
         if entry.resolve() in expected:
             continue
@@ -257,32 +336,34 @@ def _prune_stale_distribution_zips(
             )
 
 
-def _publish_deduped_brand(
+def _stage_deduped_brand(
     brand: str,
     items: list[StagedBuild],
     out_root: Path,
-    expected: set[Path],
+    zip_stage_dir: Path,
+    staged_zips: list[tuple[Path, Path]],
 ) -> None:
     first = items[0]
     all_slugs = tuple(item.dep_slug for item in items)
     artifact_name = f"{brand}.zip"
+    stage_zip = zip_stage_dir / artifact_name
     dest_zip = out_root / artifact_name
     # In-ZIP manifest cannot embed its own ZIP SHA-256; leave bundle_sha256
-    # unset inside the archive and record the final SHA in out_dir manifests.
+    # unset inside the archive and record the final SHA in staging manifests.
     write_build_manifest(
         first.ctx,
-        dest_dir=first.report.out_dir,
+        dest_dir=first.ctx.staging_dir,
         brand_level=True,
         deduped=True,
         bundle_sha256=None,
         artifact_path=artifact_name,
         deployments=all_slugs,
     )
-    final_sha = _package_to_out_root(first.report.out_dir, dest_zip)
+    final_sha = _package_to_out_root(first.ctx.staging_dir, stage_zip)
     for item in items:
         write_build_manifest(
             item.ctx,
-            dest_dir=item.report.out_dir,
+            dest_dir=item.ctx.staging_dir,
             deduped=True,
             bundle_sha256=final_sha,
             artifact_path=artifact_name,
@@ -290,30 +371,32 @@ def _publish_deduped_brand(
         )
         item.report.zip_sha256 = final_sha
         item.report.zip_path = dest_zip
-    _record_expected(dest_zip, expected)
+    staged_zips.append((stage_zip, dest_zip))
 
 
-def _publish_split_brand(
+def _stage_split_brand(
     brand: str,
     items: list[StagedBuild],
     out_root: Path,
-    expected: set[Path],
+    zip_stage_dir: Path,
+    staged_zips: list[tuple[Path, Path]],
 ) -> None:
     for item in items:
         artifact_name = f"{brand}-{item.dep_slug}.zip"
+        stage_zip = zip_stage_dir / artifact_name
         dest_zip = out_root / artifact_name
         write_build_manifest(
             item.ctx,
-            dest_dir=item.report.out_dir,
+            dest_dir=item.ctx.staging_dir,
             deduped=False,
             bundle_sha256=None,
             artifact_path=artifact_name,
             deployments=(item.dep_slug,),
         )
-        final_sha = _package_to_out_root(item.report.out_dir, dest_zip)
+        final_sha = _package_to_out_root(item.ctx.staging_dir, stage_zip)
         write_build_manifest(
             item.ctx,
-            dest_dir=item.report.out_dir,
+            dest_dir=item.ctx.staging_dir,
             deduped=False,
             bundle_sha256=final_sha,
             artifact_path=artifact_name,
@@ -321,24 +404,104 @@ def _publish_split_brand(
         )
         item.report.zip_sha256 = final_sha
         item.report.zip_path = dest_zip
-        _record_expected(dest_zip, expected)
+        staged_zips.append((stage_zip, dest_zip))
 
 
-def publish_distribution_zips(
-    staged_items: list[StagedBuild], out_root: Path
-) -> None:
-    """Package and publish distribution ZIPs after all swaps succeed."""
-    expected: set[Path] = set()
-    grouped = _group_by_brand(staged_items)
-    for brand, items in grouped.items():
+def stage_distribution_zips(
+    staged_items: list[StagedBuild],
+    out_root: Path,
+    zip_stage_dir: Path,
+) -> list[tuple[Path, Path]]:
+    """Package all distribution ZIPs into ``zip_stage_dir`` before swaps."""
+    staged_zips: list[tuple[Path, Path]] = []
+    for brand, items in _group_by_brand(staged_items).items():
         if items[0].report.deduped:
-            _publish_deduped_brand(brand, items, out_root, expected)
+            _stage_deduped_brand(
+                brand, items, out_root, zip_stage_dir, staged_zips
+            )
         else:
-            _publish_split_brand(brand, items, out_root, expected)
-    # Only build-reserved names are pruned: ``<brand>.zip`` and
-    # ``<brand>-<slug>.zip`` for current deployment or BuildChannel slugs.
+            _stage_split_brand(
+                brand, items, out_root, zip_stage_dir, staged_zips
+            )
+    return staged_zips
+
+
+def _replace_with_backup(
+    src: Path,
+    dest: Path,
+    token: str,
+    backups: list[tuple[Path, Path]],
+    moved_dests: list[Path],
+) -> None:
+    if dest.exists() or dest.is_symlink():
+        backup = dest.with_name(f".{dest.name}.bak-{token}")
+        os.replace(dest, backup)
+        backups.append((dest, backup))
+    os.replace(src, dest)
+    moved_dests.append(dest)
+
+
+def _rollback_distribution_zips(
+    moved_dests: list[Path], backups: list[tuple[Path, Path]]
+) -> None:
+    for dest in reversed(moved_dests):
+        if dest.exists() or dest.is_symlink():
+            try:
+                dest.unlink()
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove partial destination '%s': %s", dest, exc
+                )
+    for dest, backup in reversed(backups):
+        try:
+            os.replace(backup, dest)
+        except OSError as rb_exc:
+            logger.warning(
+                "Failed to restore backup '%s' -> '%s': %s",
+                backup,
+                dest,
+                rb_exc,
+            )
+
+
+def commit_distribution_zips(
+    staged_items: list[StagedBuild],
+    staged_zips: list[tuple[Path, Path]],
+    out_root: Path,
+    prior_artifacts: set[str],
+) -> None:
+    """Atomically move staged ZIPs/descriptors into ``out_root`` and prune."""
+    for stage_zip, _dest_zip in staged_zips:
+        stage_art = stage_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+        if not stage_art.exists():
+            raise BuildError(f"Missing staged artifact descriptor: {stage_art}")
+
+    token = uuid.uuid4().hex[:8]
+    backups: list[tuple[Path, Path]] = []
+    moved_dests: list[Path] = []
+    expected: set[Path] = set()
+    try:
+        for stage_zip, dest_zip in staged_zips:
+            stage_art = stage_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+            dest_art = dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+            _replace_with_backup(
+                stage_zip, dest_zip, token, backups, moved_dests
+            )
+            _replace_with_backup(
+                stage_art, dest_art, token, backups, moved_dests
+            )
+            _record_expected(dest_zip, expected)
+    except BaseException:
+        _rollback_distribution_zips(moved_dests, backups)
+        raise
+    for _dest, backup in backups:
+        if backup.exists() or backup.is_symlink():
+            backup.unlink()
+    grouped = _group_by_brand(staged_items)
     owned_slugs = {
         brand: _BUILD_CHANNEL_SLUGS | {item.dep_slug for item in items}
         for brand, items in grouped.items()
     }
-    _prune_stale_distribution_zips(out_root, owned_slugs, expected)
+    _prune_stale_distribution_zips(
+        out_root, owned_slugs, prior_artifacts, expected
+    )

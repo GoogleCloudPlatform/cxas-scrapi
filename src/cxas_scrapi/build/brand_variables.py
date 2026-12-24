@@ -198,7 +198,7 @@ def check_python_brand_var_refs(
     extra_files: Iterable[Path] = (),
 ) -> None:
     for py_path, rel in _iter_shipped_files(staging_dir, extra_files):
-        if py_path.suffix != ".py":
+        if py_path.suffix.lower() != ".py":
             continue
         try:
             tree = ast.parse(py_path.read_text("utf-8"), filename=str(py_path))

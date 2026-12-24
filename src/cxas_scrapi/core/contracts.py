@@ -30,6 +30,11 @@ if TYPE_CHECKING:
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
 
 
+def write_utf8_lf(path: Path, text: str) -> None:
+    """Write ``text`` as UTF-8 bytes without OS newline translation."""
+    path.write_bytes(text.encode("utf-8"))
+
+
 class _JsonContract:
     """Shared JSON file persistence for top-level contract records."""
 
@@ -50,7 +55,7 @@ class _JsonContract:
 
     def save_json(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
+        write_utf8_lf(path, self.to_json())
 
 
 CONTRACT_SCHEMA_VERSION = "1.0"
@@ -91,7 +96,7 @@ def _optional_str(
     return val
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class MemberSpec:
     """Identifies a built workspace member (profile, environment, channel)."""
 

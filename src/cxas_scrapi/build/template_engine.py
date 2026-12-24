@@ -29,7 +29,7 @@ from cxas_scrapi.build.tokens import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Iterator, Mapping
     from pathlib import Path
 
     from cxas_scrapi.build.manifests import (
@@ -47,6 +47,7 @@ __all__ = [
     "collect_pruned_mentions",
     "find_unrendered_conditionals",
     "has_conditional_markers",
+    "iter_config_strings",
     "matches_resource_ref",
 ]
 
@@ -70,10 +71,6 @@ class ConditionalSyntaxError(BuildError):
     """Raised for malformed, unknown, or disallowed conditional tags."""
 
 
-def _always_true(_: str) -> bool:
-    return True
-
-
 def has_conditional_markers(text: str) -> bool:
     """Return True if ``text`` contains any conditional block delimiter."""
     return _COND_START in text or _COND_END in text
@@ -89,20 +86,12 @@ def matches_resource_ref(
     """Return True if ``ref`` identifies any entry in ``names``."""
     if not isinstance(ref, str) or not names:
         return False
-    rel_prefix = f"{collection}/"
-    full_prefix = (
-        f"{app_resource_name}/{collection}/" if app_resource_name else ""
-    )
-    return (
-        ref in names
-        or (
-            ref.startswith(rel_prefix) and ref.removeprefix(rel_prefix) in names
-        )
-        or (
-            bool(full_prefix)
-            and ref.startswith(full_prefix)
-            and ref.removeprefix(full_prefix) in names
-        )
+    prefixes = [f"{collection}/"]
+    if app_resource_name:
+        prefixes.append(f"{app_resource_name}/{collection}/")
+    return ref in names or any(
+        ref.startswith(prefix) and ref.removeprefix(prefix) in names
+        for prefix in prefixes
     )
 
 
@@ -128,8 +117,7 @@ class BuildRenderer:
     env_templates: dict[str, str]
     disabled_agents: frozenset[str] = frozenset()
     disabled_tools: frozenset[str] = frozenset()
-    agent_pred: Callable[[str], bool] = _always_true
-    tool_pred: Callable[[str], bool] = _always_true
+    resource_probe: bool | None = None
     allow_resource_conditionals: bool = True
     app_resource_name: str | None = None
 
@@ -158,42 +146,16 @@ class BuildRenderer:
             app_resource_name=app_resource_name,
         )
 
-    def with_predicates(
-        self,
-        agent_pred: Callable[[str], bool],
-        tool_pred: Callable[[str], bool],
-    ) -> BuildRenderer:
-        """Return a copy with custom ``AgentEnabled``/``ToolEnabled`` probes."""
-        return replace(
-            self,
-            agent_pred=agent_pred,
-            tool_pred=tool_pred,
-            allow_resource_conditionals=True,
-        )
-
     def with_disabled(
         self,
         disabled_agents: frozenset[str],
         disabled_tools: frozenset[str],
     ) -> BuildRenderer:
         """Return a copy with resource conditionals derived from pruned IDs."""
-        app_name = self.app_resource_name
         return replace(
-            self.with_predicates(
-                lambda a: (
-                    not matches_resource_ref(
-                        a,
-                        disabled_agents,
-                        AGENTS_DIR,
-                        app_resource_name=app_name,
-                    )
-                ),
-                lambda t: (
-                    not matches_resource_ref(
-                        t, disabled_tools, TOOLS_DIR, app_resource_name=app_name
-                    )
-                ),
-            ),
+            self,
+            allow_resource_conditionals=True,
+            resource_probe=None,
             disabled_agents=disabled_agents,
             disabled_tools=disabled_tools,
         )
@@ -213,13 +175,18 @@ class BuildRenderer:
             case "Profile":
                 return arg == self.profile_id
             case "AgentEnabled":
-                return self.agent_pred(arg)
+                disabled, collection = self.disabled_agents, AGENTS_DIR
             case "ToolEnabled":
-                return self.tool_pred(arg)
+                disabled, collection = self.disabled_tools, TOOLS_DIR
             case _:
                 raise ConditionalSyntaxError(
                     f"Unknown conditional tag kind: {kind}"
                 )
+        if self.resource_probe is not None:
+            return self.resource_probe
+        return not matches_resource_ref(
+            arg, disabled, collection, app_resource_name=self.app_resource_name
+        )
 
     def _apply_cond_tag(
         self,
@@ -270,9 +237,12 @@ class BuildRenderer:
         line: str,
         stack: list[_CondFrame],
         marks: list[tuple[int, str]],
+        raw_lines: set[int] | None,
     ) -> str | None:
         outer_active = all(item[2] for item in stack)
-        if not has_conditional_markers(line):
+        if (
+            raw_lines is not None and idx - 1 not in raw_lines
+        ) or not has_conditional_markers(line):
             return line if outer_active else None
         stripped = line.strip()
         match = TAG_RE.fullmatch(stripped)
@@ -295,6 +265,7 @@ class BuildRenderer:
         content: str,
         *,
         dynamic_offsets: list[tuple[int, str]] | None = None,
+        raw_lines: set[int] | None = None,
     ) -> str:
         """Evaluate blocks, optionally tracking inline resource tags."""
         if not has_conditional_markers(content):
@@ -304,7 +275,7 @@ class BuildRenderer:
         offset = 0
         for idx, line in enumerate(content.split("\n"), start=1):
             marks: list[tuple[int, str]] = []
-            rendered = self._eval_line(idx, line, stack, marks)
+            rendered = self._eval_line(idx, line, stack, marks, raw_lines)
             if rendered is not None:
                 out_lines.append(rendered)
                 if dynamic_offsets is not None:
@@ -346,6 +317,13 @@ class BuildRenderer:
             rendered[rk] = self.render_data(v)
         return rendered
 
+    def render_config(self, data: Any, source: str | Path) -> Any:
+        """Render a config or overlay with its source in diagnostics."""
+        try:
+            return self.render_data(data)
+        except BuildError as exc:
+            raise type(exc)(f"{source}: {exc}") from exc
+
     def render_data(self, val: Any) -> Any:
         """Render every string (keys and values) inside nested config data."""
         if isinstance(val, dict):
@@ -355,38 +333,13 @@ class BuildRenderer:
         return self.render_string(val) if isinstance(val, str) else val
 
 
-def _scan_mentions_in_text(
-    text: str, renderer: BuildRenderer, found: set[tuple[str, str]]
-) -> None:
-    if "{@" not in text:
-        return
-    disabled_by_tag = {
-        "AGENT": ("agent", AGENTS_DIR, renderer.disabled_agents),
-        "TOOL": ("tool", TOOLS_DIR, renderer.disabled_tools),
-    }
-    for match in _MENTION_RE.finditer(text):
-        label, collection, disabled = disabled_by_tag[match.group(1)]
-        if matches_resource_ref(
-            match.group(2),
-            disabled,
-            collection,
-            app_resource_name=renderer.app_resource_name,
-        ):
-            found.add((label, match.group(2)))
-
-
-def _walk_data_mentions(
-    val: Any, renderer: BuildRenderer, found: set[tuple[str, str]]
-) -> None:
-    match val:
-        case str():
-            _scan_mentions_in_text(val, renderer, found)
-        case dict():
-            for item in val.values():
-                _walk_data_mentions(item, renderer, found)
-        case list():
-            for item in val:
-                _walk_data_mentions(item, renderer, found)
+def iter_config_strings(node: Any) -> Iterator[str]:
+    """Yield string values, excluding mapping keys."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, (dict, list)):
+        for item in node.values() if isinstance(node, dict) else node:
+            yield from iter_config_strings(item)
 
 
 def collect_pruned_mentions(
@@ -396,7 +349,20 @@ def collect_pruned_mentions(
     if not (renderer.disabled_agents or renderer.disabled_tools):
         return []
     found: set[tuple[str, str]] = set()
-    _walk_data_mentions(target, renderer, found)
+    by_tag = {
+        "AGENT": ("agent", AGENTS_DIR, renderer.disabled_agents),
+        "TOOL": ("tool", TOOLS_DIR, renderer.disabled_tools),
+    }
+    for text in iter_config_strings(target):
+        for tag, ref in _MENTION_RE.findall(text):
+            label, collection, disabled = by_tag[tag]
+            if matches_resource_ref(
+                ref,
+                disabled,
+                collection,
+                app_resource_name=renderer.app_resource_name,
+            ):
+                found.add((label, ref))
     return [
         f"{rel_path} mentions pruned {label} {name}"
         for label, name in sorted(found)
