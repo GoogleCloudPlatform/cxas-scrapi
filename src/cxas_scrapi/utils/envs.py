@@ -41,13 +41,29 @@ import difflib
 import json
 import logging
 import os
-import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
+
+from cxas_scrapi.utils import env_types
+from cxas_scrapi.utils.env_distributions import (
+    build_distribution_configs,
+    validate_distributions_raw,
+    validate_env_vars_mapping,
+    validate_models_raw,
+)
+from cxas_scrapi.utils.env_types import (
+    EnvError,
+    GcpConfig,
+    scan_secret_like_keys,
+    validate_gcp_mapping,
+)
+
+if TYPE_CHECKING:
+    from cxas_scrapi.utils.env_distributions import DistributionConfig
 
 logger = logging.getLogger(__name__)
 
@@ -66,21 +82,21 @@ ALLOWED_TOP_LEVEL_KEYS = frozenset(
         "description",
         "protected",
         "locked",
+        "namespace",
         "gcp",
         "app_id",
         "display_name",
         "deployment_id",
         "app_dir",
         "env_file",
+        "env_vars",
+        "models",
+        "distributions",
         "overrides",
     }
 )
-ALLOWED_GCP_KEYS = frozenset(
-    {
-        "project_id",
-        "location",
-    }
-)
+ALLOWED_GCP_KEYS = env_types.ALLOWED_GCP_KEYS
+SECRET_KEY_SUBSTRINGS = env_types.SECRET_KEY_SUBSTRINGS
 ALLOWED_OVERRIDE_FILES = frozenset(
     {
         "app.json",
@@ -103,41 +119,6 @@ REQUIRED_APP_CONFIG_KEYS = frozenset(
         "rootAgent",
     }
 )
-SECRET_KEY_SUBSTRINGS = (
-    "api_key",
-    "api-key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "private_key",
-    "privatekey",
-    "credential",
-    "authorization",
-)
-# Keys that are safe despite containing a secret-like substring.
-_SAFE_KEY_ALLOWLIST = frozenset(
-    {
-        "max_tokens",
-        "max_output_tokens",
-        "maxOutputTokens",
-        "token_limit",
-        "tokenLimit",
-    }
-)
-_SAFE_KEY_SUFFIXES = (
-    "secretversion",
-    "secret_version",
-    "secret-version",
-)
-_ENV_PLACEHOLDER_RE = re.compile(
-    r"^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$"
-)
-
-
-class EnvError(ValueError):
-    """Base error raised when loading or validating a CXAS env."""
 
 
 class EnvNotFoundError(EnvError):
@@ -153,23 +134,6 @@ class ProtectedEnvError(EnvError):
 
 
 @dataclass
-class GcpConfig:
-    """Canonical GCP project and location fields declared in an env."""
-
-    project_id: str | None = None
-    location: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize non-None GCP fields to a plain dict."""
-        data: dict[str, Any] = {}
-        if self.project_id is not None:
-            data["project_id"] = self.project_id
-        if self.location is not None:
-            data["location"] = self.location
-        return data
-
-
-@dataclass
 class ResolvedEnv:
     """Fully resolved, inheritance-merged runtime environment."""
 
@@ -181,6 +145,7 @@ class ResolvedEnv:
     chain: list[Path] = field(default_factory=list)
     protected: bool = False
     locked: bool = False
+    namespace: str | None = None
     gcp: GcpConfig = field(default_factory=GcpConfig)
     app_id: str | None = None
     app_id_explicitly_null: bool = False
@@ -189,6 +154,9 @@ class ResolvedEnv:
     app_dir: Path | None = None
     env_file: Path | None = None
     env_file_source: str | None = None  # "explicit", "auto", or None
+    env_vars: dict[str, Any] = field(default_factory=dict)
+    models: dict[str, Any] = field(default_factory=dict)
+    distributions: dict[str, DistributionConfig] = field(default_factory=dict)
     overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     description: str | None = None
@@ -316,7 +284,7 @@ class ResolvedEnv:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize resolved env for ``cxas env show --json``."""
-        return {
+        data: dict[str, Any] = {
             "name": self.name,
             "source_path": str(self.source_path),
             "source_kind": self.source_kind,
@@ -336,6 +304,17 @@ class ResolvedEnv:
             "overrides": copy.deepcopy(self.overrides),
             "warnings": list(self.warnings),
         }
+        if self.namespace is not None:
+            data["namespace"] = self.namespace
+        if self.env_vars:
+            data["env_vars"] = copy.deepcopy(self.env_vars)
+        if self.models:
+            data["models"] = copy.deepcopy(self.models)
+        if self.distributions:
+            data["distributions"] = {
+                k: v.to_dict() for k, v in self.distributions.items()
+            }
+        return data
 
 
 @dataclass
@@ -775,54 +754,6 @@ def _write_structured_file(path: Path, data: dict[str, Any]) -> None:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def _is_env_placeholder(value: Any) -> bool:
-    """Return True if ``value`` is a ``$VAR`` / ``${VAR}`` placeholder."""
-    return isinstance(value, str) and bool(
-        _ENV_PLACEHOLDER_RE.match(value.strip())
-    )
-
-
-def _scan_secret_like_keys(
-    data: Any,
-    *,
-    prefix: str,
-    warnings_out: list[str],
-) -> None:
-    """Recursively warn on secret-like keys inside env overrides."""
-    if isinstance(data, dict):
-        for key, value in data.items():
-            key_str = str(key)
-            key_path = f"{prefix}.{key_str}" if prefix else key_str
-            lower = key_str.lower()
-            is_safe_key = (
-                key_str in _SAFE_KEY_ALLOWLIST
-                or lower in _SAFE_KEY_ALLOWLIST
-                or lower.endswith(_SAFE_KEY_SUFFIXES)
-            )
-            if (
-                not is_safe_key
-                and any(tok in lower for tok in SECRET_KEY_SUBSTRINGS)
-                and value is not None
-                and not isinstance(value, (dict, list))
-                and not _is_env_placeholder(value)
-            ):
-                msg = (
-                    f"Potential secret key '{key_path}' found in env "
-                    "overrides. Prefer 'env_file' or Secret Manager instead "
-                    "of committing secrets to env files."
-                )
-                warnings_out.append(msg)
-                logger.warning(msg)
-            _scan_secret_like_keys(
-                value, prefix=key_path, warnings_out=warnings_out
-            )
-    elif isinstance(data, list):
-        for idx, item in enumerate(data):
-            _scan_secret_like_keys(
-                item, prefix=f"{prefix}[{idx}]", warnings_out=warnings_out
-            )
-
-
 def deep_merge(
     base: dict[str, Any],
     overlay: dict[str, Any],
@@ -932,21 +863,20 @@ def _validate_raw_env(
                 f"Env '{path}': '{bool_field}' must be a boolean (true/false)."
             )
 
+    if (
+        "namespace" in raw
+        and raw["namespace"] is not None
+        and (
+            not isinstance(raw["namespace"], str)
+            or not raw["namespace"].strip()
+        )
+    ):
+        raise EnvError(
+            f"Env '{path}': 'namespace' must be a non-empty string or null."
+        )
+
     if "gcp" in raw and raw["gcp"] is not None:
-        if not isinstance(raw["gcp"], dict):
-            raise EnvError(f"Env '{path}': 'gcp' must be a mapping.")
-        unknown_gcp = sorted(set(raw["gcp"].keys()) - ALLOWED_GCP_KEYS)
-        if unknown_gcp:
-            raise EnvError(
-                f"Env '{path}': unsupported key(s) in 'gcp': "
-                f"{', '.join(unknown_gcp)}. Allowed: "
-                f"{', '.join(sorted(ALLOWED_GCP_KEYS))}."
-            )
-        for gk, gv in raw["gcp"].items():
-            if gv is not None and not isinstance(gv, str):
-                raise EnvError(
-                    f"Env '{path}': 'gcp.{gk}' must be a string or null."
-                )
+        validate_gcp_mapping(raw["gcp"], path)
 
     for str_field in ("app_id", "display_name", "deployment_id"):
         if (
@@ -971,6 +901,20 @@ def _validate_raw_env(
                 f"Env '{path}': '{path_field}' must be a non-empty "
                 "string or null."
             )
+
+    if "env_vars" in raw and raw["env_vars"] is not None:
+        validate_env_vars_mapping(
+            raw["env_vars"],
+            path,
+            prefix="env_vars",
+            warnings_out=warnings_out,
+        )
+
+    if "models" in raw and raw["models"] is not None:
+        validate_models_raw(raw["models"], path)
+
+    if "distributions" in raw and raw["distributions"] is not None:
+        validate_distributions_raw(raw["distributions"], path, warnings_out)
 
     if "overrides" in raw and raw["overrides"] is not None:
         if not isinstance(raw["overrides"], dict):
@@ -999,7 +943,7 @@ def _validate_raw_env(
                         "'app_id:', 'deployment_id:', 'app_dir:' instead."
                     )
             if isinstance(file_overlay, dict):
-                _scan_secret_like_keys(
+                scan_secret_like_keys(
                     file_overlay,
                     prefix=f"overrides.{filename}",
                     warnings_out=warnings_out,
@@ -1150,6 +1094,7 @@ def _load_env_chain(
         "protected",
         "locked",
         "description",
+        "namespace",
         "app_id",
         "display_name",
         "deployment_id",
@@ -1172,14 +1117,17 @@ def _load_env_chain(
         env_file_state = parent_env_file_state
         env_file_declaring_dir = parent_env_file_dir
 
-    if "gcp" in raw:
-        if raw["gcp"] is None:
-            merged["gcp"] = {}
-        else:
-            merged["gcp"] = deep_merge(
-                merged.get("gcp") or {},
-                raw["gcp"],
-                warn_on_list_replace=False,
+    for map_key in ("gcp", "env_vars", "models", "distributions"):
+        if map_key in raw:
+            merged[map_key] = (
+                {}
+                if raw[map_key] is None
+                else deep_merge(
+                    merged.get(map_key) or {},
+                    raw[map_key],
+                    warn_on_list_replace=False,
+                    preserve_nulls=True,
+                )
             )
 
     app_layers = copy.deepcopy(parent_app_layers)
@@ -1296,6 +1244,18 @@ def _load_env_with_roots(
         if isinstance(fdata, dict):
             overrides[fname] = fdata
 
+    raw_ns = merged.get("namespace")
+    namespace = (
+        raw_ns.strip() if isinstance(raw_ns, str) and raw_ns.strip() else None
+    )
+    env_vars = copy.deepcopy(merged.get("env_vars") or {})
+    models = copy.deepcopy(merged.get("models") or {})
+    distributions = build_distribution_configs(
+        merged,
+        namespace=namespace,
+        leaf_path=leaf_path,
+    )
+
     return ResolvedEnv(
         name=_env_name_from_path(leaf_path),
         source_path=leaf_path,
@@ -1305,6 +1265,7 @@ def _load_env_with_roots(
         chain=chain,
         protected=bool(merged.get("protected", False)),
         locked=bool(merged.get("locked", False)),
+        namespace=namespace,
         gcp=gcp,
         app_id=merged.get("app_id"),
         app_id_explicitly_null=app_id_explicitly_null,
@@ -1313,6 +1274,9 @@ def _load_env_with_roots(
         app_dir=app_dir,
         env_file=env_file,
         env_file_source=env_file_source,
+        env_vars=env_vars,
+        models=models,
+        distributions=distributions,
         overrides=overrides,
         warnings=warnings_out,
         description=merged.get("description"),
@@ -1325,6 +1289,7 @@ def load_env(
     env_ref: str | None = None,
     *,
     start_dir: str | Path | None = None,
+    project_root: str | Path | None = None,
 ) -> ResolvedEnv | None:
     """Resolve and load an env from CLI arg or ``CXAS_ENV`` env var.
 
@@ -1339,10 +1304,20 @@ def load_env(
         effective_ref = env_var_ref
         source_kind = "env"
 
-    project_root, workspace_root = resolve_project_root(start_dir)
+    if project_root is not None:
+        pinned = Path(project_root)
+        if not pinned.is_dir():
+            raise EnvError(
+                "Pinned project_root does not exist or is not a directory: "
+                f"{pinned}"
+            )
+        pinned = pinned.resolve()
+        resolved_root, workspace_root = pinned, pinned
+    else:
+        resolved_root, workspace_root = resolve_project_root(start_dir)
     return _load_env_with_roots(
         effective_ref,
-        project_root=project_root,
+        project_root=resolved_root,
         workspace_root=workspace_root,
         source_kind=source_kind,
     )
