@@ -973,9 +973,13 @@ def test_conversation_shown_in_the_report_is_not_exported(
         tmp_path, output_path=str(report_path), bq_dataset="p.d"
     )
 
-    assert "4111" in report_path.read_text(encoding="utf-8")
+    report_html = report_path.read_text(encoding="utf-8")
+    assert "my card number is 4111" in report_html
+    assert "thanks Jane" in report_html
     (row,) = loaded["eval_results"]
-    assert "4111" not in json.dumps(loaded)
+    exported = json.dumps(loaded)
+    assert "my card number is 4111" not in exported
+    assert "thanks Jane" not in exported
     assert row["details"] == {
         "expectation_details": [
             {"expectation": "Greets the user", "status": "Met"}
