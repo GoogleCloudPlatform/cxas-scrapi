@@ -52,7 +52,10 @@ TAG_RE = re.compile(r"\{@(start|end)([A-Z][A-Za-z0-9]*)_([^}\r\n]+)\}")
 _TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
 _TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
 MODALITY_KIND = "Modality"
-_MODALITY_MARKER_RE = re.compile(rf"\{{@(?:start|end){MODALITY_KIND}")
+_MODALITY_MARKER_RE = re.compile(
+    r"\{@\s*(?:start|end)\s*modality", re.IGNORECASE
+)
+_CANONICAL_MODALITY_RE = re.compile(r"\{@(?:start|end)Modality")
 
 
 class BuildError(ValueError):
@@ -228,7 +231,7 @@ def _apply_modality_tag(
     line_no: int,
     line: str,
     match: re.Match[str],
-    path: Path,
+    path: Path | str,
 ) -> None:
     if match.group(2) != MODALITY_KIND:
         return
@@ -248,15 +251,17 @@ def _apply_modality_tag(
     stack.pop()
 
 
-def validate_modalities(content: str, path: Path) -> None:
+def validate_modalities(content: str, path: Path | str) -> None:
     """Validate that ``{@startModality_*}`` / ``{@endModality_*}`` balance."""
-    if MODALITY_KIND not in content:
+    if not _MODALITY_MARKER_RE.search(content):
         return
+    if _MODALITY_MARKER_RE.search(_CANONICAL_MODALITY_RE.sub(" ", content)):
+        raise BuildError(f"{path}: Malformed modality tag casing or spacing.")
     stack: list[str] = []
     for line_no, line in enumerate(content.split("\n"), start=1):
         if MODALITY_KIND not in line:
             continue
-        if _MODALITY_MARKER_RE.search(TAG_RE.sub("", line)):
+        if _CANONICAL_MODALITY_RE.search(TAG_RE.sub("", line)):
             raise BuildError(
                 f"{path}:{line_no}: Malformed modality tag on line: "
                 f"{line.strip()!r}."

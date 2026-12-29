@@ -56,7 +56,6 @@ from cxas_scrapi.build.template_engine import (
     iter_config_strings,
 )
 from cxas_scrapi.build.tokens import (
-    MODALITY_KIND,
     BuildError,
     build_identity_block,
     find_dangling_tokens,
@@ -219,8 +218,9 @@ def _apply_config_transforms(
 
 
 def _validate_data_modalities(data: Any, rel_path: Path) -> None:
-    for value in iter_config_strings(data):
-        validate_modalities(value, rel_path)
+    for keys_only in (False, True):
+        for value in iter_config_strings(data, keys_only=keys_only):
+            validate_modalities(value, rel_path)
 
 
 def _finalize_config_payload(
@@ -319,8 +319,7 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     needs_render = has_conditional_markers(text) or "@@" in text or "\\" in text
     if not any((needs_render, is_app, has_pruning, has_model_defaults)):
         parsed = read_yaml_text(path, text)
-        if MODALITY_KIND in text:
-            _validate_data_modalities(parsed, rel)
+        _validate_data_modalities(parsed, rel)
         return []
     record_expected_identity_if_dynamic(
         path, rel, text, ctx.renderer, ctx.expected_resource_ids
