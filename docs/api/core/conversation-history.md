@@ -27,6 +27,7 @@ print(full_conv)
 
 # Replay a past conversation as historical context in a new session
 from cxas_scrapi import Sessions
+
 sessions = Sessions(app_name=app_name)
 session_id = sessions.create_session_id()
 
@@ -34,6 +35,49 @@ response = sessions.run(
     session_id=session_id,
     text="Continue from where we left off",
     historical_contexts=conversations[0].name,  # Pass the conversation ID
+)
+```
+
+## Filtered and Bounded Listing
+
+Use `iter_conversations` or `max_items` to bound results without fetching extra
+pages from the API:
+
+```python
+# Stream up to 25 recent LIVE or SIMULATOR conversations lazily
+for conv in history.iter_conversations(
+    time_filter="7d",
+    sources=["LIVE", "SIMULATOR"],
+    page_size=25,
+    max_items=25,
+):
+    print(conv.name, conv.start_time)
+
+# Or materialize a bounded list directly
+recent_evals = history.list_conversations(
+    time_filter="24h",
+    source_filter="EVAL",
+    max_items=10,
+)
+```
+
+## Source-Aware Get and Delete
+
+Both `get_conversation` and `delete_conversation` accept either a bare
+conversation ID or a full resource name, plus an optional `source` (`"LIVE"`,
+`"SIMULATOR"`, `"EVAL"`, `"AGENT_TOOL"`, or `types.Conversation.Source`).
+When `source` is omitted, `get_conversation` searches across all sources, while
+`delete_conversation` defaults to `LIVE` server-side; pass `source` explicitly
+when deleting `SIMULATOR`, `EVAL`, or `AGENT_TOOL` conversations:
+
+```python
+from google.cloud.ces_v1beta import types
+
+conv = history.get_conversation("conv-123", source=types.Conversation.Source.EVAL)
+
+history.delete_conversation(
+    f"{app_name}/conversations/conv-123",
+    source="EVAL",
 )
 ```
 

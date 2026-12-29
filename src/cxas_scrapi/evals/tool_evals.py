@@ -418,7 +418,7 @@ class ToolEvals:
                 creds=self.creds,
                 user_agent_extension=self.user_agent_extension,
             )
-            convs = list(history_client.list_conversations())[:limit]
+            convs = history_client.list_conversations(max_items=max(limit, 0))
             for c in convs:
                 full_c = history_client.get_conversation(c.name)
                 try:
