@@ -2121,19 +2121,20 @@ def _run_single_resource_rules(
 
 def _configure_lint_profile_context(
     context: Any,
-    args: argparse.Namespace,
     *,
-    json_output: bool,
+    manifests_dir: str | None = None,
+    profile: str | None = None,
+    channel: str | None = None,
+    json_output: bool = False,
 ) -> None:
     """Populate and pre-validate profile/channel lint context once."""
     if not is_profiles_enabled():
         return
-    manifests_arg = getattr(args, "manifests_dir", None)
     context.manifests_dir = (
-        Path(manifests_arg).resolve() if manifests_arg else None
+        Path(manifests_dir).resolve() if manifests_dir else None
     )
-    context.profile_id = getattr(args, "profile", None)
-    context.channel = getattr(args, "channel", None)
+    context.profile_id = profile
+    context.channel = channel
     if (
         context.manifests_dir is None
         and context.profile_id is None
@@ -2273,6 +2274,9 @@ def app_lint(args: argparse.Namespace) -> None:
         specific_rules=specific_rules,
         validate_only=getattr(args, "validate_only", False),
         registry=registry,
+        manifests_dir=getattr(args, "manifests_dir", None),
+        profile=getattr(args, "profile", None),
+        channel=getattr(args, "channel", None),
     )
     report.print_and_exit(json_output, show_fixes)
 
@@ -2296,6 +2300,9 @@ def _lint_app_dir(
     specific_rules: set[str] | None = None,
     validate_only: bool = False,
     registry: "RuleRegistry | None" = None,
+    manifests_dir: str | None = None,
+    profile: str | None = None,
+    channel: str | None = None,
 ) -> "LintReport":
     """Run offline lint discovery and rule execution against `target_dir`."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
@@ -2397,7 +2404,13 @@ def _lint_app_dir(
         model_override=model_override,
         env_file=resolved_env_file,
     )
-    _configure_lint_profile_context(context, args, json_output=json_output)
+    _configure_lint_profile_context(
+        context,
+        manifests_dir=manifests_dir,
+        profile=profile,
+        channel=channel,
+        json_output=json_output,
+    )
 
     if not json_output:
         print(f"Linting app: {discovery.app_root.name}")

@@ -162,10 +162,10 @@ def _write_manifests(
         encoding="utf-8",
     )
 
-    envs_dir = manifests_dir / "envs"
-    envs_dir.mkdir(parents=True)
-    (envs_dir / "prod.yaml").write_text(
-        yaml.safe_dump({"environment": "prod"}, sort_keys=False),
+    envs_dir = manifests_dir.parent / "envs" / "prod"
+    envs_dir.mkdir(parents=True, exist_ok=True)
+    (envs_dir / "config.yaml").write_text(
+        yaml.safe_dump({"description": "prod"}, sort_keys=False),
         encoding="utf-8",
     )
 
@@ -458,7 +458,7 @@ def test_p005_pinned_ga_models_flags_aliases_and_deprecated(
     assert "deprecated" in msgs
 
 
-def test_cli_lint_flags_and_no_push_lint_flag() -> None:
+def test_cli_lint_flags() -> None:
     parser = get_parser()
     lint_args = parser.parse_args(
         [
@@ -477,9 +477,9 @@ def test_cli_lint_flags_and_no_push_lint_flag() -> None:
     assert lint_args.profile == "brand_1"
     assert lint_args.channel == "WEB"
 
-    # `cxas push` must NOT add --lint (#593 collision guard).
-    with pytest.raises(SystemExit):
-        parser.parse_args(["push", "--app-dir", ".", "--lint"])
+    # `cxas push --lint` from #588 remains available alongside profile lint flags.
+    push_args = parser.parse_args(["push", "--app-dir", ".", "--lint"])
+    assert push_args.lint is True
 
 
 def _run_cli(
@@ -1526,7 +1526,7 @@ def test_p006_reachable_tree_camel_snake_display_and_resource_paths(
 
     rep = collect_lint_report(app_dir)
     p006 = [r for r in rep.results if r.rule_id == "P006"]
-    assert p006 == [], p006
+    assert p006 == []
 
 
 def test_p006_pruning_orphans_grandchild_after_build(tmp_path: Path) -> None:
@@ -1648,3 +1648,128 @@ def test_p006_missing_or_dangling_root_agent_returns_no_findings(
     rep = collect_lint_report(app_dir)
     p006 = [r for r in rep.results if r.rule_id == "P006"]
     assert p006 == []
+
+
+def test_p001_and_p004_resolve_from_env_distributions_without_manifests_dir(
+    tmp_path: Path,
+) -> None:
+    """P001/P004 fall back to envs/<env>/config.yaml distributions when no manifests/ dir exists."""
+    core_dir, manifests_dir = _make_profile_workspace(tmp_path)
+    brands_dir = tmp_path / "brands"
+    (manifests_dir / "profiles").rename(brands_dir)
+    manifests_dir.rmdir()
+
+    env_cfg = tmp_path / "envs" / "prod" / "config.yaml"
+    env_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "distributions": {
+                    "brand_1": {
+                        "app_id": "app-brand-1",
+                        "manifests": [
+                            "brands/brand_1/identity.yaml",
+                            "brands/brand_1/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "voice": {
+                                "deployment_id": "dep-voice",
+                                "channel": "VOICE_TELEPHONY",
+                                "modality": "AUDIO",
+                            }
+                        },
+                    },
+                    "brand_2": {
+                        "app_id": "app-brand-2",
+                        "manifests": [
+                            "brands/brand_2/identity.yaml",
+                            "brands/brand_2/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "web": {
+                                "deployment_id": "dep-web",
+                                "channel": "WEB",
+                                "modality": "TEXT",
+                            }
+                        },
+                    },
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dist" / "prod" / "brand_1" / "voice"
+    build_app(
+        core_dir,
+        brands_dir,
+        "brand_1",
+        "VOICE_TELEPHONY",
+        "prod",
+        out_dir,
+        project_root=tmp_path,
+    )
+
+    instr = out_dir / "agents" / "root_agent" / "instruction.txt"
+    instr.write_text(
+        "Welcome to Beta Bank. Call {@TOOL: disabled_tool}.\n",
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(out_dir)
+    p001 = [r for r in rep.results if r.rule_id == "P001"]
+    p004 = [r for r in rep.results if r.rule_id == "P004"]
+    assert any("Beta Bank" in r.message for r in p001)
+    assert any("disabled_tool" in r.message for r in p004)
+
+
+def test_p005_validates_models_injected_from_env_config_yaml(
+    tmp_path: Path,
+) -> None:
+    """P005 flags deprecated models from envs/<name>/config.yaml and passes GA models."""
+    core_dir, manifests_dir = _make_profile_workspace(tmp_path, models=None)
+    env_cfg = tmp_path / "envs" / "prod" / "config.yaml"
+
+    env_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "models": {
+                    "default": {
+                        "agent": {"model": "gemini-2.5-flash"},
+                        "guardrail": {"model": "gemini-2.5-flash-lite"},
+                        "data_store": {"model": "gemini-2.5-flash-lite"},
+                    }
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_bad = tmp_path / "built_bad"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_bad)
+    p005_bad = [
+        r for r in collect_lint_report(out_bad).results if r.rule_id == "P005"
+    ]
+    assert p005_bad
+    assert any("gemini-2.5-flash" in r.message for r in p005_bad)
+
+    env_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "models": {
+                    "default": {
+                        "agent": {"model": _GA_MODELS[_SLOT_AGENT]},
+                        "guardrail": {"model": _GA_MODELS[_SLOT_GUARDRAIL]},
+                        "data_store": {"model": _GA_MODELS[_SLOT_DATA_STORE]},
+                    }
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_good = tmp_path / "built_good"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_good)
+    p005_good = [
+        r for r in collect_lint_report(out_good).results if r.rule_id == "P005"
+    ]
+    assert p005_good == []

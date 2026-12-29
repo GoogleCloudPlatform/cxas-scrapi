@@ -40,6 +40,7 @@ from cxas_scrapi.build.manifests import (
     ManifestError,
     Manifests,
     load_manifests,
+    load_manifests_for_env,
 )
 from cxas_scrapi.build.template_engine import matches_resource_ref
 from cxas_scrapi.build.tokens import (
@@ -47,6 +48,7 @@ from cxas_scrapi.build.tokens import (
     TAG_RE,
     find_dangling_tokens,
 )
+from cxas_scrapi.utils.envs import ENVS_REL_DIR, EnvError, load_env
 from cxas_scrapi.utils.linter import (
     CES_PLATFORM_SYSTEM_TOOLS,
     LintContext,
@@ -202,7 +204,15 @@ def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
-def read_deployment_metadata(app_root: Path) -> tuple[str | None, str | None]:
+def _non_empty_str(raw: Any) -> str | None:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _read_deployment_metadata_full(
+    app_root: Path,
+) -> tuple[str | None, str | None, str | None]:
     for dep in sorted(app_root.glob("deployments/*.yaml")):
         try:
             data = load_yaml_12(dep.read_text(encoding="utf-8")) or {}
@@ -210,16 +220,59 @@ def read_deployment_metadata(app_root: Path) -> tuple[str | None, str | None]:
             continue
         if not isinstance(data, dict):
             continue
-        raw_profile = data.get("profileId")
-        raw_channel = data.get("channel")
-        if isinstance(raw_profile, str) and raw_profile.strip():
-            channel = (
-                raw_channel.strip()
-                if isinstance(raw_channel, str) and raw_channel.strip()
-                else None
+        profile = _non_empty_str(data.get("profileId"))
+        if profile is not None:
+            return (
+                profile,
+                _non_empty_str(data.get("channel")),
+                _non_empty_str(data.get("environment")),
             )
-            return raw_profile.strip(), channel
-    return None, None
+    return None, None, None
+
+
+def _find_env_project_root(
+    app_root: Path,
+    project_root: Path,
+    env_name: str,
+    *,
+    search_ancestors: bool,
+) -> Path | None:
+    candidates = [app_root, project_root]
+    if search_ancestors:
+        candidates.extend(app_root.resolve().parents)
+    for cand in candidates:
+        if (cand / ENVS_REL_DIR / env_name).is_dir():
+            return cand
+    return None
+
+
+def _load_env_distribution_manifests(
+    app_root: Path,
+    project_root: Path,
+    env_name: str | None,
+    *,
+    has_explicit_target: bool,
+    search_ancestors: bool,
+) -> tuple[Manifests | None, str | None]:
+    if not env_name:
+        return None, None
+    env_root = _find_env_project_root(
+        app_root, project_root, env_name, search_ancestors=search_ancestors
+    )
+    if env_root is None:
+        return None, None
+    try:
+        resolved = load_env(env_name, project_root=env_root)
+        if resolved is None or not resolved.distributions:
+            return None, None
+        return load_manifests_for_env(resolved.project_root, resolved), None
+    except (EnvError, ManifestError) as exc:
+        err = (
+            f"Failed to load manifests for env '{env_name}': {exc}"
+            if has_explicit_target
+            else None
+        )
+        return None, err
 
 
 def _load_context_manifests(
@@ -228,6 +281,7 @@ def _load_context_manifests(
     *,
     has_explicit_target: bool,
     search_ancestors: bool = False,
+    dep_env: str | None = None,
 ) -> tuple[Manifests | None, str | None]:
     if context.manifests_dir is not None:
         manifests_dir = Path(context.manifests_dir)
@@ -255,6 +309,15 @@ def _load_context_manifests(
         )
     manifests_dir = next((c for c in auto_candidates if c.is_dir()), None)
     if manifests_dir is None:
+        env_manifests, env_err = _load_env_distribution_manifests(
+            app_root,
+            context.project_root,
+            dep_env,
+            has_explicit_target=has_explicit_target,
+            search_ancestors=search_ancestors,
+        )
+        if env_manifests is not None or env_err is not None:
+            return env_manifests, env_err
         err = (
             "--profile/--channel specified but no manifests directory was "
             "found (pass --manifests-dir)."
@@ -296,7 +359,7 @@ def _resolve_profile_context_uncached(
         return None, explicit_profile, None, chan_err
 
     app_root = context.app_root or context.project_root
-    dep_profile, dep_channel = read_deployment_metadata(app_root)
+    dep_profile, dep_channel, dep_env = _read_deployment_metadata_full(app_root)
     profile = explicit_profile or dep_profile
     channel = explicit_channel or dep_channel
 
@@ -305,6 +368,7 @@ def _resolve_profile_context_uncached(
         app_root,
         has_explicit_target=bool(explicit_profile or explicit_channel),
         search_ancestors=dep_profile is not None,
+        dep_env=dep_env,
     )
     if manifests is None:
         return None, profile, channel, load_err
