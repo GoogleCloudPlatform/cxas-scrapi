@@ -456,10 +456,11 @@ def _build_targets(
         staged_zips: list[tuple[Path, Path]] = []
         if dedupe_root is not None:
             cleanup_staged_distribution_zips(staged_items)
-            dedupe_root.mkdir(parents=True, exist_ok=True)
+            mkdirs_tracked(dedupe_root, created)
             zip_stage_dir = Path(
                 tempfile.mkdtemp(dir=dedupe_root, prefix=".tmp-dist-zips-")
             )
+            staging_dirs.append(zip_stage_dir)
             staged_zips = stage_distribution_zips(
                 staged_items, dedupe_root, zip_stage_dir
             )

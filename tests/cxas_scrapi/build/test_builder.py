@@ -1018,17 +1018,15 @@ def test_undeclared_brand_variable_in_python_raises_build_error(
     _fail(ws, expected_var, "out_undeclared_brand")
 
 
-_UNMATCHED_PATCHES = [
-    {"disabled_agents": ["nonexistent_agent"]},
-    {"disabled_tools": ["nonexistent_tool"]},
-    {
-        "disabled_agents": ["nonexistent_agent"],
-        "disabled_tools": ["nonexistent_tool"],
-    },
+_A_PRUNE, _T_PRUNE = ["nonexistent_agent"], ["nonexistent_tool"]
+_PRUNE_PATCHES = [
+    {"disabled_agents": _A_PRUNE},
+    {"disabled_tools": _T_PRUNE},
+    {"disabled_agents": _A_PRUNE, "disabled_tools": _T_PRUNE},
 ]
 
 
-@pytest.mark.parametrize("patch", _UNMATCHED_PATCHES)
+@pytest.mark.parametrize("patch", _PRUNE_PATCHES)
 def test_unmatched_disabled_agents_or_tools_fail_closed_atomically(
     tmp_path: Path, patch: dict[str, list[str]]
 ) -> None:
@@ -1640,36 +1638,25 @@ def _assert_deduped_member(rep: Any, shared_zip: Path) -> str | None:
     return bm.member.deployment_id
 
 
-@pytest.fixture
-def deduped_reports(tmp_path: Path) -> list[Any]:
+def test_distributions_sha_dedupe_and_channel_neutral_app_json(
+    tmp_path: Path,
+) -> None:
     ws = _setup_deduped_distribution_ws(tmp_path)
     out_dist = tmp_path / "dist_out"
     out_dist.mkdir()
-    _write(out_dist / "user_backup.zip", b"keep-me")
-    _write(out_dist / "notes.artifact.json", '{"keep": true}\n')
-    return build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
-
-
-def test_distribution_files(tmp_path: Path, deduped_reports: list[Any]) -> None:
-    out_dist = tmp_path / "dist_out"
-    reps = deduped_reports
+    user_zip = _write(out_dist / "user_backup.zip", b"keep-me")
+    user_art = _write(out_dist / "notes.artifact.json", '{"keep": true}\n')
+    reps = build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
     assert len(reps) == 2
     assert reps[0].deduped
     assert reps[1].deduped
-    assert (out_dist / "user_backup.zip").read_bytes() == b"keep-me"
-    assert (out_dist / "notes.artifact.json").is_file()
+    assert user_zip.read_bytes() == b"keep-me"
+    assert user_art.is_file()
     shared_zip = out_dist / "profile_1.zip"
     assert shared_zip.is_file()
     assert (out_dist / "profile_1.artifact.json").is_file()
     assert not (out_dist / "profile_1-digital-app.zip").exists()
     assert not (out_dist / "profile_1-voice-telephony.zip").exists()
-
-
-def test_distribution_manifests(
-    tmp_path: Path, deduped_reports: list[Any]
-) -> None:
-    shared_zip = tmp_path / "dist_out/profile_1.zip"
-    reps = deduped_reports
     with zipfile.ZipFile(shared_zip) as zf:
         zip_bm = BuildManifest.from_dict(
             json.loads(zf.read(f"agent/{BUILD_MANIFEST_FILENAME}"))
@@ -1684,12 +1671,14 @@ def test_distribution_manifests(
     assert dep_ids == {"dep-dig", "dep-voice"}
 
 
-@pytest.fixture
-def split_reports(tmp_path: Path) -> list[Any]:
+def test_distributions_split_rebuild_prunes_stale_zips(
+    tmp_path: Path,
+) -> None:
     ws = _setup_deduped_distribution_ws(tmp_path)
     out_dist = tmp_path / "dist_out"
     build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
     shared_zip = out_dist / "profile_1.zip"
+    shared_art = out_dist / "profile_1.artifact.json"
     assert shared_zip.is_file()
     ws.env_prod(
         namespace="acme-prod",
@@ -1717,28 +1706,19 @@ def split_reports(tmp_path: Path) -> list[Any]:
             }
         },
     )
-    return build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
-
-
-def test_rebuilt_distributions_split(split_reports: list[Any]) -> None:
-    reps_split = split_reports
+    reps_split = build_all(
+        ws.core, ws.manifests, out_dist, "prod", package_zip=True
+    )
     assert len(reps_split) == 2
     assert not reps_split[0].deduped
     assert not reps_split[1].deduped
-    assert reps_split[0].zip_sha256 != reps_split[1].zip_sha256
-
-
-@pytest.mark.usefixtures("split_reports")
-def test_split_rebuild_replaces_shared_artifacts(tmp_path: Path) -> None:
-    out_dist = tmp_path / "dist_out"
-    shared_zip = out_dist / "profile_1.zip"
-    shared_art = out_dist / "profile_1.artifact.json"
     assert not shared_zip.exists()
     assert not shared_art.exists()
     assert (out_dist / "profile_1-digital-app.zip").is_file()
     assert (out_dist / "profile_1-digital-app.artifact.json").is_file()
     assert (out_dist / "profile_1-voice-telephony.zip").is_file()
     assert (out_dist / "profile_1-voice-telephony.artifact.json").is_file()
+    assert reps_split[0].zip_sha256 != reps_split[1].zip_sha256
 
 
 def test_distributions_disallowed_modality_fails_closed(
@@ -2403,3 +2383,312 @@ def test_distributions_prunes_removed_brand_and_deployment_zips_via_manifest(
     assert not (out_dist / "profile_2.artifact.json").exists()
     assert user_zip.read_bytes() == b"keep-me"
     assert user_art.is_file()
+
+
+def test_plain_modality_prose_in_txt_and_md_passes(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_GI, "## Modality Guidelines\nModality: Voice\n")
+    ws.w("agents/default_agent/notes.md", "Modality: Text\n")
+    out = ws.build(tmp_path / "out_prose").out_dir
+    assert "## Modality Guidelines" in _rt(out / _GI)
+    assert "Modality: Text" in _rt(out / "agents/default_agent/notes.md")
+
+
+def test_commit_distribution_zips_rejects_symlink_or_dir_and_cleanup_best_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-1",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            }
+        },
+    )
+    out_sym = tmp_path / "dist_sym"
+    out_sym.mkdir()
+    target_file = _write(tmp_path / "outside.zip", b"outside")
+    (out_sym / "profile_1.zip").symlink_to(target_file)
+    swap_calls: list[Path] = []
+    real_swap = builder_mod.swap_staging_dir
+
+    def _spy_swap(src: Path, dst: Path) -> Path | None:
+        swap_calls.append(dst)
+        return real_swap(src, dst)
+
+    monkeypatch.setattr(builder_mod, "swap_staging_dir", _spy_swap)
+    with pytest.raises(BuildError, match="Refusing to overwrite symlink"):
+        build_all(ws.core, ws.manifests, out_sym, "prod", package_zip=True)
+    assert not swap_calls
+    assert target_file.read_bytes() == b"outside"
+    assert (out_sym / "profile_1.zip").is_symlink()
+    monkeypatch.setattr(builder_mod, "swap_staging_dir", real_swap)
+
+    out_dir_dest = tmp_path / "dist_dir"
+    out_dir_dest.mkdir()
+    (out_dir_dest / "profile_1.artifact.json").mkdir()
+    with pytest.raises(BuildError, match="Refusing to overwrite directory"):
+        build_all(ws.core, ws.manifests, out_dir_dest, "prod", package_zip=True)
+    assert (out_dir_dest / "profile_1.artifact.json").is_dir()
+
+    out_ro = tmp_path / "dist_cleanup_warn"
+    build_all(ws.core, ws.manifests, out_ro, "prod", package_zip=True)
+    ws.w(_GI, "Updated for @@profile.display_name@@.\n")
+    real_unlink = Path.unlink
+
+    def _fail_bak_unlink(self: Path, missing_ok: bool = False) -> None:
+        if ".bak-" in self.name:
+            raise OSError("simulated permission denied on backup unlink")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _fail_bak_unlink)
+    reps = build_all(ws.core, ws.manifests, out_ro, "prod", package_zip=True)
+    assert reps[0].zip_path == out_ro / "profile_1.zip"
+    assert (out_ro / "profile_1.zip").is_file()
+
+
+def test_collect_prior_distribution_artifacts_skips_unreadable_and_symlinks(
+    tmp_path: Path,
+) -> None:
+    out_root = tmp_path / "dist_prior"
+    out_root.mkdir()
+    unreadable = out_root / "unreadable_dir"
+    unreadable.mkdir()
+    unreadable.chmod(0o000)
+
+    sym_marker_dir = out_root / "profile_sym" / "digital_app"
+    sym_marker_dir.mkdir(parents=True)
+    real_marker = _write(tmp_path / "real_marker", "cxas-build\n")
+    (sym_marker_dir / ".cxas-build-output").symlink_to(real_marker)
+    _write(
+        sym_marker_dir / BUILD_MANIFEST_FILENAME,
+        json.dumps(
+            {
+                "schema_version": CONTRACT_SCHEMA_VERSION,
+                "member": {
+                    "profile_id": "profile_sym",
+                    "environment": "prod",
+                    "channel": "DIGITAL_APP",
+                },
+                "artifact_path": "should_ignore_marker.zip",
+            }
+        ),
+    )
+
+    sym_manifest_dir = out_root / "profile_sym2" / "digital_app"
+    sym_manifest_dir.mkdir(parents=True)
+    _write(sym_manifest_dir / ".cxas-build-output", "cxas-build\n")
+    real_manifest = _write(
+        tmp_path / "real_manifest.json",
+        json.dumps(
+            {
+                "schema_version": CONTRACT_SCHEMA_VERSION,
+                "member": {
+                    "profile_id": "profile_sym2",
+                    "environment": "prod",
+                    "channel": "DIGITAL_APP",
+                },
+                "artifact_path": "should_ignore_manifest.zip",
+            }
+        ),
+    )
+    (sym_manifest_dir / BUILD_MANIFEST_FILENAME).symlink_to(real_manifest)
+
+    try:
+        artifacts = distribution_mod.collect_prior_distribution_artifacts(
+            out_root
+        )
+        assert artifacts == set()
+    finally:
+        unreadable.chmod(0o755)
+
+
+def test_failed_build_in_fresh_nested_out_root_cleans_up_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _ws(tmp_path)
+    ws.env_prod(
+        namespace="acme-prod",
+        distributions={
+            "profile_1": {
+                "app_id": "${namespace}-profile-1",
+                "manifests": [
+                    "manifests/profiles/profile_1/identity.yaml",
+                    "manifests/profiles/profile_1/channel_policy.yaml",
+                ],
+                "deployments": {
+                    "digital_app": {
+                        "deployment_id": "dep-1",
+                        "channel": "DIGITAL_APP",
+                        "modality": "TEXT",
+                    }
+                },
+            }
+        },
+    )
+    nested_root = tmp_path / "fresh_nested/a/b/dist_out"
+    real_pkg = distribution_mod.package_app_archive
+
+    def _fail_zip_stage(src_dir: Path, dest_zip: Path) -> Path:
+        if ".tmp-dist-zips-" in dest_zip.parent.name:
+            raise OSError("simulated zip stage failure")
+        return real_pkg(src_dir, dest_zip)
+
+    monkeypatch.setattr(
+        distribution_mod, "package_app_archive", _fail_zip_stage
+    )
+    with pytest.raises(BuildError, match="Failed to package"):
+        build_all(ws.core, ws.manifests, nested_root, "prod", package_zip=True)
+    assert not (tmp_path / "fresh_nested").exists()
+
+
+def test_all_tombstoned_model_settings_omits_empty_dict_and_dedupes(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_GI, "Instruction for @@profile.display_name@@.\n")
+    ws.edit_m(
+        _POL1,
+        lambda d: d["channels"]["VOICE_TELEPHONY"].pop("entry_agent", None),
+    )
+    _write(
+        tmp_path / "envs/base/config.yaml",
+        {
+            "namespace": "acme",
+            "env_vars": {"api": _API_TPL},
+            "models": {"default": {"agent": {"temperature": 0.2}}},
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-p1",
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        "digital_app": {
+                            "deployment_id": "dep-dig",
+                            "channel": "DIGITAL_APP",
+                            "modality": "TEXT",
+                            "model_settings": {"temperature": 0.2},
+                        },
+                        "voice_telephony": {
+                            "deployment_id": "dep-voice",
+                            "channel": "VOICE_TELEPHONY",
+                            "modality": "AUDIO",
+                        },
+                    },
+                }
+            },
+        },
+    )
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        {
+            "extends": "base",
+            "models": {"default": {"agent": {"temperature": None}}},
+            "distributions": {
+                "profile_1": {
+                    "deployments": {
+                        "digital_app": {"model_settings": {"temperature": None}}
+                    }
+                }
+            },
+        },
+    )
+    out_dist = tmp_path / "dist_tombstone_dedupe"
+    reps = build_all(ws.core, ws.manifests, out_dist, "prod", package_zip=True)
+    assert len(reps) == 2
+    assert reps[0].deduped
+    assert reps[1].deduped
+    assert (out_dist / "profile_1.zip").is_file()
+    for rep in reps:
+        assert "modelSettings" not in _rj(rep.out_dir / "app.json")
+        assert "modelSettings" not in _rj(
+            rep.out_dir / "agents/default_agent/default_agent.json"
+        )
+
+
+def test_json_modality_tags_and_prose_pass_through(
+    tmp_path: Path,
+) -> None:
+    ws_prose = _ws(tmp_path)
+    ws_prose.w(
+        "agents/default_agent/default_agent.json",
+        {"displayName": "default_agent", "instruction": "Modality: Voice"},
+    )
+    out = ws_prose.build(tmp_path / "out_json_prose").out_dir
+    assert (
+        _rj(out / "agents/default_agent/default_agent.json")["instruction"]
+        == "Modality: Voice"
+    )
+
+    ws_agent = _ws(tmp_path)
+    ws_agent.w(
+        "agents/default_agent/default_agent.json",
+        {
+            "displayName": "default_agent",
+            "instruction": "{@startModality_Voice}\nHi\n{@endModality_Voice}",
+        },
+    )
+    out = ws_agent.build(tmp_path / "out_inline_agent_modality").out_dir
+    agent = _rj(out / "agents/default_agent/default_agent.json")
+    assert (
+        agent["instruction"]
+        == "{@startModality_Voice}\nHi\n{@endModality_Voice}"
+    )
+
+    ws_app_root = tmp_path / "inline_app"
+    ws_app_root.mkdir()
+    ws_app = _ws(ws_app_root)
+    ws_app.w(
+        "app.json",
+        {
+            "displayName": "App",
+            "rootAgent": "default_agent",
+            "globalInstruction": (
+                "{@startModality_Text}\nHi\n{@endModality_Text}"
+            ),
+        },
+    )
+    out = ws_app.build(tmp_path / "out_inline_app_modality").out_dir
+    app = _rj(out / "app.json")
+    assert (
+        app["globalInstruction"]
+        == "{@startModality_Text}\nHi\n{@endModality_Text}"
+    )
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "{@ startModality_x}",
+        "{@startmodality_x}",
+        "{@STARTModality_x}",
+        "{@STARTMODALITY_x}",
+        "{@\nstartModality_x}",
+    ],
+)
+@pytest.mark.parametrize("path", [_GI, "notes.yaml", "notes.json", "key.json"])
+def test_modality_tag_case_and_whitespace_variants_fail_closed(
+    tmp_path: Path, tag: str, path: str
+) -> None:
+    ws = _ws(tmp_path)
+    if path == _GI:
+        ws.w(path, f"{tag}\nSay hi.\n")
+    elif path == "key.json":
+        ws.w(f"agents/default_agent/{path}", {tag: "note"})
+    else:
+        ws.w(f"agents/default_agent/{path}", {"note": tag})
+    _fail(ws, "Malformed modality")

@@ -56,7 +56,6 @@ from cxas_scrapi.build.template_engine import (
     iter_config_strings,
 )
 from cxas_scrapi.build.tokens import (
-    MODALITY_KIND,
     BuildError,
     build_identity_block,
     find_dangling_tokens,
@@ -149,23 +148,21 @@ def _assert_app_name_invariant(
 def _prune_env_sections(
     prepared: ConfigMap, path: Path, renderer: BuildRenderer
 ) -> None:
-    disabled_sections = {
-        col
-        for col, disabled in (
-            (AGENTS_DIR, renderer.disabled_agents),
-            (TOOLS_DIR, renderer.disabled_tools),
-        )
-        if disabled
+    disabled = {
+        AGENTS_DIR: renderer.disabled_agents,
+        TOOLS_DIR: renderer.disabled_tools,
     }
-    if not disabled_sections:
+    if not any(disabled.values()):
         return
-    for raw_k, raw_v in list(prepared.items()):
-        rendered_k = (
-            renderer.render_config(raw_k, path)
-            if isinstance(raw_k, str)
-            else raw_k
-        )
-        if isinstance(rendered_k, str) and rendered_k in disabled_sections:
+    # Validate keys before pruning can hide them, without resolving dead tokens.
+    try:
+        for key in iter_config_strings(prepared, keys_only=True):
+            renderer.eval_key_conditionals(key)
+    except ConditionalSyntaxError as exc:
+        raise ConditionalSyntaxError(f"{path}: {exc}") from exc
+    for raw_k, raw_v in prepared.items():
+        rendered_k = renderer.render_config(raw_k, path)
+        if disabled.get(rendered_k):
             prepared[raw_k] = prune_env_section(
                 raw_v, rendered_k, path, renderer
             )
@@ -221,8 +218,9 @@ def _apply_config_transforms(
 
 
 def _validate_data_modalities(data: Any, rel_path: Path) -> None:
-    for value in iter_config_strings(data):
-        validate_modalities(value, rel_path)
+    for keys_only in (False, True):
+        for value in iter_config_strings(data, keys_only=keys_only):
+            validate_modalities(value, rel_path)
 
 
 def _finalize_config_payload(
@@ -321,8 +319,7 @@ def _render_yaml_file(path: Path, ctx: StagingContext) -> list[str]:
     needs_render = has_conditional_markers(text) or "@@" in text or "\\" in text
     if not any((needs_render, is_app, has_pruning, has_model_defaults)):
         parsed = read_yaml_text(path, text)
-        if MODALITY_KIND in text:
-            _validate_data_modalities(parsed, rel)
+        _validate_data_modalities(parsed, rel)
         return []
     record_expected_identity_if_dynamic(
         path, rel, text, ctx.renderer, ctx.expected_resource_ids

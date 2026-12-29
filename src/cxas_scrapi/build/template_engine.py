@@ -294,22 +294,22 @@ class BuildRenderer:
         """Evaluate conditional blocks, then substitute ``@@...@@`` tokens."""
         return self.substitute_tokens(self.eval_conditional_blocks(text))
 
-    def _render_key(self, key: Any) -> Any:
-        if not isinstance(key, str):
-            return key
+    def eval_key_conditionals(self, key: str) -> str:
+        """Check key syntax independently of value and token resolution."""
         if not has_conditional_markers(key):
-            return self.render_string(key)
-        # AgentEnabled/ToolEnabled are never allowed inside mapping keys.
+            return key
         key_renderer = replace(self, allow_resource_conditionals=False)
         try:
-            return key_renderer.render_string(key)
+            return key_renderer.eval_conditional_blocks(key)
         except ConditionalSyntaxError as exc:
             raise ConditionalSyntaxError(f"Mapping key {key!r}: {exc}") from exc
 
     def _render_mapping(self, mapping: dict[Any, Any]) -> dict[Any, Any]:
         rendered: dict[Any, Any] = {}
         for k, v in mapping.items():
-            rk = self._render_key(k)
+            rk = k
+            if isinstance(k, str):
+                rk = self.substitute_tokens(self.eval_key_conditionals(k))
             if rk in rendered:
                 raise BuildError(
                     f"Duplicate key '{rk}' after placeholder substitution."
@@ -333,13 +333,16 @@ class BuildRenderer:
         return self.render_string(val) if isinstance(val, str) else val
 
 
-def iter_config_strings(node: Any) -> Iterator[str]:
-    """Yield string values, excluding mapping keys."""
-    if isinstance(node, str):
+def iter_config_strings(node: Any, *, keys_only: bool = False) -> Iterator[str]:
+    """Yield string values or mapping keys throughout a config."""
+    if isinstance(node, str) and not keys_only:
         yield node
-    elif isinstance(node, (dict, list)):
-        for item in node.values() if isinstance(node, dict) else node:
-            yield from iter_config_strings(item)
+    if isinstance(node, dict) and keys_only:
+        yield from (k for k in node if isinstance(k, str))
+    if isinstance(node, (dict, list)):
+        values = node.values() if isinstance(node, dict) else node
+        for value in values:
+            yield from iter_config_strings(value, keys_only=keys_only)
 
 
 def collect_pruned_mentions(

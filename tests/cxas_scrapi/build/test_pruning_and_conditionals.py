@@ -1626,6 +1626,20 @@ _INLINE = f"Say {_CH_V}hello world{_CH_VE}"
 _BLOCK = f"Say\n{_CH_V}\nhello\n{_CH_VE}\nworld"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"k: |-\n  a\n{_CH_V} # note\nv: x\n{_CH_VE}",
+        f"k: a\nv: {_CH_V}x{_CH_VE} # see {{@start...}}",
+        f"k: a\n{_CH_V}v: x{_CH_VE}\n{_CH_DIG}v: y{_CH_DIG_E}",
+    ],
+    ids=["block", "shorthand", "branches"],
+)
+def test_yaml_raw_directives(ws: _WS, body: str) -> None:
+    ws.w(_MIX, body)
+    assert _ry(ws.build(ch=_VOICE).out_dir / _MIX) == {"k": "a", "v": "x"}
+
+
 @pytest.mark.parametrize("sibling", ["", _EXTRA])
 def test_yaml_standalone_tags_in_plain_scalar(ws: _WS, sibling: str) -> None:
     scalar = _BLOCK.replace("\n", "\n  ")
@@ -1886,15 +1900,27 @@ def test_yaml_block_tag_with_inline_dynamic_key_rejected(
         ),
         ("evaluations/e1.json", {f"{_AS}k{_AE}x": "v"}),
         ("environment.json", {f"{_TS}k{_TE}x": "v"}),
+        ("environment.json", {"tools": {f"{_TS}{_DIS_T}{_TE}": {}}}),
+        ("environment.json", {"tools": [{f"{_AS}name{_AE}": _DIS_T}]}),
+        ("environment.json", {"tools": [{"name": _DIS_T, f"{_AS}x{_AE}": 1}]}),
         (None, {f"{_AS}k{_AE}x": "v"}),
     ],
-    ids=["nested_agent", "evaluation", "env_json", "app_override"],
+    ids=[
+        "nested_agent",
+        "evaluation",
+        "env_json",
+        "map",
+        "list",
+        "disabled_sibling",
+        "app_override",
+    ],
 )
+@pytest.mark.parametrize("ch", [_VOICE, _DIGITAL])
 def test_dynamic_conditional_in_mapping_keys_rejected(
-    ws: _WS, rel: str | None, payload: dict[str, Any]
+    ws: _WS, rel: str | None, payload: dict[str, Any], ch: str
 ) -> None:
     if rel is None:
         ws.env_prod(app=payload)
     else:
         ws.w(rel, payload)
-    _fail(ws, _MAPPING_KEY_ERROR)
+    _fail(ws, _MAPPING_KEY_ERROR, ch=ch)
