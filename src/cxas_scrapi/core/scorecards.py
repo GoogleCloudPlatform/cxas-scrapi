@@ -26,7 +26,7 @@ QaQuestion = dict[str, Any]
 
 
 class Scorecards(Insights):
-    """Core Class for managing CCAI Insights Scorecards."""
+    """Core Class for managing CX Insights Scorecards."""
 
     def __init__(
         self,
@@ -79,7 +79,7 @@ class Scorecards(Insights):
         )
 
     def _sanitize_question(self, question: QaQuestion) -> QaQuestion:
-        """Sanitizes question dictionary for the CCAI Insights REST API."""
+        """Sanitizes question dictionary for the CX Insights REST API."""
         q = dict(question)
         for k in [
             "name",

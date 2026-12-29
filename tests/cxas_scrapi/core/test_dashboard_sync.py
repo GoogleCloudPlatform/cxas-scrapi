@@ -917,7 +917,7 @@ def test_diff_dashboards_root_date_range_roundtrip_and_change() -> None:
             }
         ]
     }
-    # Simulate real CCAI Insights GET/LIST response where top-level filter and
+    # Simulate real CX Insights GET/LIST response where top-level filter and
     # dateRangeConfig are omitted on read and stored on tab containers.
     remote = [
         {

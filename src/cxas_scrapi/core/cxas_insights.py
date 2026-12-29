@@ -25,7 +25,7 @@ from cxas_scrapi.utils.metrics_extractor import MetricsExtractor
 
 
 class CXASInsights:
-    """App-centric facade for CCAI / CXAS Insights.
+    """App-centric facade for CX Insights / CXAS Insights.
 
     This class allows developers to manage metrics, scorecards, and analysis
     rules directly linked to a CX Agent Studio App ID, abstracting away

@@ -82,7 +82,8 @@ ALLOWED_BRANDS: tuple[str, ...] = (
     "Google Cloud",
     "Apigee",
     "Looker",
-    "CCAI",
+    "CCAI",  # kept for legacy URLs, config keys, and identifiers
+    "CX Insights",
     "CES",
     "Conversational Agents",
     "Cloud Functions",

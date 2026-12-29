@@ -42,7 +42,7 @@ Every core class ultimately inherits from `Common`, which takes care of authenti
 | [`Callbacks`](core/callbacks.md) | Manage before/after model, agent, and tool Python callbacks. |
 | [`ConversationHistory`](core/conversation-history.md) | Browse and retrieve recorded conversation logs. |
 | [`Traces`](core/traces.md) | Trace observability, audio transcription with Gemini, WER metrics, and BigQuery reprocessing. |
-| [`Insights`](core/insights.md) | CCAI Insights API operations including scorecard management. |
+| [`Insights`](core/insights.md) | CX Insights API operations including scorecard management. |
 | [`Arc`](core/arc.md) | Streamed turns, confirmation cards, LRO resumption, and session management for the CX Agent Studio AI assistant. |
 
 ### Evals

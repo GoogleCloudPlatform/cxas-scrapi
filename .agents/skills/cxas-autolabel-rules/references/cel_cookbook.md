@@ -1,6 +1,6 @@
-# Contact Center AI Insights CEL Cookbook & Reference Guide
+# CX Insights CEL Cookbook & Reference Guide
 
-This document is a comprehensive reference for authoring Common Expression Language (CEL) rules for Google Cloud Contact Center AI (CCAI) Insights Autolabeling Rules.
+This document is a comprehensive reference for authoring Common Expression Language (CEL) rules for Google Cloud CX Insights Autolabeling Rules.
 
 ______________________________________________________________________
 
@@ -61,7 +61,7 @@ ______________________________________________________________________
 
 ### 2.3 Runtime Session Parameters & Sub-Agent Metadata
 
-In CCAI Insights, dynamic session parameters and sub-agent routing are exposed in CEL via **built-in CEL functions** that inspect `runtimeAnnotations` (Dialogflow intent parameters and CES/GECX `updated_variables`):
+In CX Insights, dynamic session parameters and sub-agent routing are exposed in CEL via **built-in CEL functions** that inspect `runtimeAnnotations` (Dialogflow intent parameters and CES/GECX `updated_variables`):
 
 | Expression / Function                                       | Return Type | Description                                                                        | CEL Example                                                    |
 | ----------------------------------------------------------- | ----------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -93,7 +93,7 @@ ______________________________________________________________________
 
 ### 2.5 Runtime Annotations & CES Execution Traces (`runtimeAnnotations`)
 
-CCAI Insights captures deep diagnostic traces of agent execution within `conversation.runtimeAnnotations`. Each entry contains `cesTurnAnnotation` detailing the exact message payloads, agent chunk emissions, tool executions, and state transfers:
+CX Insights captures deep diagnostic traces of agent execution within `conversation.runtimeAnnotations`. Each entry contains `cesTurnAnnotation` detailing the exact message payloads, agent chunk emissions, tool executions, and state transfers:
 
 - **`runtimeAnnotations`**: List of turn annotations.
 - **`cesTurnAnnotation.messages`**: List of messages exchanged during the turn.
@@ -133,9 +133,9 @@ Defined by `message Analysis`, `message AnalysisResult`, and `message CallAnalys
 
 ______________________________________________________________________
 
-## 3. Built-in CCAI Helper Functions
+## 3. Built-in CX Insights Helper Functions
 
-CCAI Insights provides specialized helper functions that simplify inspecting transcripts, session parameters, and annotators:
+CX Insights provides specialized helper functions that simplify inspecting transcripts, session parameters, and annotators:
 
 ### 3.1 Sub-Agent / Flow Traversal
 

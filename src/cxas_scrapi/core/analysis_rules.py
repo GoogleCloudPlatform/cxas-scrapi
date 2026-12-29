@@ -23,7 +23,7 @@ AnalysisRule = dict[str, Any]
 
 
 class AnalysisRules(Insights):
-    """Core Class for managing CCAI Insights Analysis Rules."""
+    """Core Class for managing CX Insights Analysis Rules."""
 
     def __init__(
         self,

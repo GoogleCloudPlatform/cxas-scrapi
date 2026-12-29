@@ -1,11 +1,11 @@
 ---
 title: Scorecards
-description: Listing, exporting, importing, and copying CCAI Insights QA scorecards.
+description: Listing, exporting, importing, and copying CX Insights QA scorecards.
 ---
 
 # Scorecards
 
-QA Scorecards in CCAI Insights are structured rubrics for evaluating conversation quality. Each scorecard contains questions that an AI system answers (Met / Not Met) for each conversation it reviews. SCRAPI's `Scorecards` class and `cxas insights` CLI commands let you manage scorecards programmatically.
+QA Scorecards in CX Insights are structured rubrics for evaluating conversation quality. Each scorecard contains questions that an AI system answers (Met / Not Met) for each conversation it reviews. SCRAPI's `Scorecards` class and `cxas insights` CLI commands let you manage scorecards programmatically.
 
 ---
 

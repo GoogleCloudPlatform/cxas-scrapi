@@ -50,7 +50,7 @@ def calculate_start_time_iso(time_window: str) -> str | None:
 
 
 class InsightsAnalytics:
-    """Aggregates metrics and generates dashboards from CCAI Insights conversation data."""
+    """Aggregates metrics and generates dashboards from CX Insights conversation data."""
 
     def __init__(
         self,

@@ -33,7 +33,7 @@ USER_AGENT_EXTENSION = "skill/cxas-loss-analysis/fetch-losses"
 
 
 def ccai_to_cxas_dict(ccai_conv: dict[str, Any]) -> dict[str, Any]:
-    """Converts a CCAI Insights conversation dict to CXAS-like format."""
+    """Converts a CX Insights conversation dict to CXAS-like format."""
     segments = ccai_conv.get("transcript", {}).get("transcriptSegments", [])
     turns = []
     for seg in segments:
@@ -75,7 +75,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Fetch non-contained (loss) transcripts from "
-            "CCAI Insights for agent analysis."
+            "CX Insights for agent analysis."
         )
     )
     parser.add_argument("--project-id", required=True, help="GCP Project ID")

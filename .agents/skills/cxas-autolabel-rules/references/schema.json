@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "CCAI Insights AutoLabeling Rules Configuration",
-  "description": "Declarative YAML/JSON schema for configuring CCAI Insights AutoLabeling Rules.",
+  "title": "CX Insights AutoLabeling Rules Configuration",
+  "description": "Declarative YAML/JSON schema for configuring CX Insights AutoLabeling Rules.",
   "type": "object",
   "required": [
     "version",
@@ -16,7 +16,7 @@
     },
     "project_id": {
       "type": "string",
-      "description": "Google Cloud Project ID hosting CCAI Insights."
+      "description": "Google Cloud Project ID hosting CX Insights."
     },
     "location": {
       "type": "string",

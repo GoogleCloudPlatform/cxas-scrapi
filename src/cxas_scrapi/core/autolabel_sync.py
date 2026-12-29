@@ -1,4 +1,4 @@
-"""Declarative YAML sync and diff engine for CCAI Insights rules."""
+"""Declarative YAML sync and diff engine for CX Insights rules."""
 
 # Copyright 2026 Google LLC
 #
@@ -106,7 +106,7 @@ def validate_autolabel_rules_dict(data: dict[str, Any]) -> list[str]:
 def yaml_rule_to_api_payload(
     rule_dict: dict[str, Any],
 ) -> tuple[str, dict[str, Any]]:
-    """Converts a declarative YAML rule dictionary to a CCAI API payload.
+    """Converts a declarative YAML rule dictionary to a CX Insights API payload.
 
     Args:
         rule_dict: The dictionary representation of a single rule from YAML.
@@ -163,7 +163,7 @@ def api_rule_to_yaml_rule(api_rule: dict[str, Any]) -> dict[str, Any]:
     """Converts an API response dictionary to a clean YAML dictionary.
 
     Args:
-        api_rule: The dictionary response from the CCAI Insights API.
+        api_rule: The dictionary response from the CX Insights API.
 
     Returns:
         A formatted YAML rule dictionary.
@@ -281,7 +281,7 @@ def diff_autolabel_rules(
 
     Args:
         local_data: Parsed local YAML dictionary.
-        remote_rules: List of active rules from CCAI Insights API.
+        remote_rules: List of active rules from CX Insights API.
 
     Returns:
         A diff dictionary with keys:

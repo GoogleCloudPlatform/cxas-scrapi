@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ConfigurableDashboards",
-  "description": "Schema for CCAI Insights Configurable Dashboards as Code in cxas-scrapi",
+  "description": "Schema for CX Insights Configurable Dashboards as Code in cxas-scrapi",
   "type": "object",
   "properties": {
     "version": {

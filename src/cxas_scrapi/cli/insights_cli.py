@@ -485,7 +485,7 @@ def handle_create_analysis_rule(args: argparse.Namespace) -> None:
                     print(
                         f"[WARNING] Scorecard revision '{rev}' is in state 'EDITABLE' "
                         f"(Draft/Inactive). Triggering automatic tuning/activation so it "
-                        f"can be evaluated by CCAI Insights..."
+                        f"can be evaluated by CX Insights..."
                     )
                     sc_client.tune_revision(rev)
                 elif state != "READY":

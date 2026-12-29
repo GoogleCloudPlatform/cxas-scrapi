@@ -4,7 +4,7 @@ title: Insights
 
 # Insights
 
-`Insights` connects CXAS Scrapi to the **CCAI Insights** API — Google Cloud's contact center analytics platform. Through this class you can access conversation analytics, manage scorecards, and pull quality AI data that helps you understand how well your agent is performing at scale.
+`Insights` connects CXAS Scrapi to the **CX Insights** API — Google Cloud's contact center analytics platform. Through this class you can access conversation analytics, manage scorecards, and pull quality AI data that helps you understand how well your agent is performing at scale.
 
 The class uses a REST-based client (rather than a gRPC SDK) because the Insights API has a different endpoint pattern from the CES API used by other CXAS classes. The authentication flow is the same — your credentials from `Common` are reused automatically.
 

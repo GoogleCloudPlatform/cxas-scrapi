@@ -15,7 +15,7 @@
 """Registry and scorecard-question loader for `cxas trace audio analyze`.
 
 Built-in audio analyses are stored in `audio_analysis_questions.json` using the
-same `qaScorecard` / `qaQuestions` schema as CCAI Insights Scorecard templates
+same `qaScorecard` / `qaQuestions` schema as CX Insights Scorecard templates
 (`questionBody`, `answerInstructions`, `answerChoices`, `abbreviation`), plus a
 `fileFilter` field indicating which conversation audio files to pass to Gemini
 (e.g. `"agent-turn"` vs `"full-session"`).
