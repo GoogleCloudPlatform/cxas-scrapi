@@ -319,6 +319,22 @@ def _strip_v1main_only_fields(data: typing.Any, target: str) -> None:
                         types.DataStoreTool.ModalityConfig,
                         ("snippetsConfig", "snippets_config"),
                     )
+            engine_source = ds_tool.get("engineSource") or ds_tool.get(
+                "engine_source"
+            )
+            if isinstance(engine_source, dict):
+                ds_sources = engine_source.get(
+                    "dataStoreSources"
+                ) or engine_source.get("data_store_sources")
+                if isinstance(ds_sources, list):
+                    for source in ds_sources:
+                        if isinstance(source, dict):
+                            _pop_missing_descriptor_fields(
+                                source.get("dataStore")
+                                or source.get("data_store"),
+                                types.DataStore,
+                                ("engineType", "engine_type"),
+                            )
         if getattr(types, "RemoteAgentTool", None) is None:
             if _validate_legacy_remote_agent_tool(data) is None:
                 data.pop("remoteAgentTool", None)

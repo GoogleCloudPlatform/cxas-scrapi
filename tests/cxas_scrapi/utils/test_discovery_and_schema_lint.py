@@ -153,6 +153,7 @@ def test_v003_accepts_datastore_sources_and_snippets_config(
                                         "default_collection/dataStores/ds1"
                                     ),
                                     "type": "UNSTRUCTURED",
+                                    "engineType": "SEARCH_ENGINE",
                                 }
                             }
                         ]
