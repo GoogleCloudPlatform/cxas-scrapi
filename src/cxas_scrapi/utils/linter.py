@@ -890,7 +890,10 @@ def get_toolset_tools(
                     if op_id:
                         if allowed_tool_ids and op_id not in allowed_tool_ids:
                             continue
-                        tools.append(f"{toolset_name}_{op_id}")
+                        # The platform exposes hyphens in the toolset name as
+                        # underscores (my-api -> my_api_<operationId>).
+                        prefix = toolset_name.replace("-", "_")
+                        tools.append(f"{prefix}_{op_id}")
         except Exception:
             pass
         return ToolsetResolution(

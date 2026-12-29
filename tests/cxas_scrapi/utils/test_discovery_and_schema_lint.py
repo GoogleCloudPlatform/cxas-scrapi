@@ -125,6 +125,33 @@ def test_get_toolset_tools_synthesizes_method_path_when_operation_id_omitted(
     }
 
 
+def test_get_toolset_tools_replaces_hyphens_in_toolset_name(
+    tmp_path: Path,
+) -> None:
+    ts_dir = tmp_path / "toolsets" / "orders-api"
+    (ts_dir / "open_api_toolset").mkdir(parents=True)
+    (ts_dir / "orders-api.json").write_text(
+        json.dumps(
+            {
+                "displayName": "orders-api",
+                "openApiToolset": {
+                    "openApiSchema": "open_api_toolset/open_api_schema.yaml"
+                },
+            }
+        )
+    )
+    (ts_dir / "open_api_toolset" / "open_api_schema.yaml").write_text(
+        "openapi: 3.0.0\n"
+        "paths:\n"
+        "  /v1/orders:\n"
+        "    get:\n"
+        "      operationId: listOrders\n"
+    )
+
+    res = get_toolset_tools(tmp_path, "orders-api")
+    assert res.tools == ["orders_api_listOrders"]
+
+
 def test_v003_accepts_datastore_sources_and_snippets_config(
     tmp_path: Path,
 ) -> None:
