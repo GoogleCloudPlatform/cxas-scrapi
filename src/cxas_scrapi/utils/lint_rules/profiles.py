@@ -68,6 +68,10 @@ from cxas_scrapi.utils.linter import (
 )
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
+    DATA_STORE_SUBCONFIG_KEYS,
+    DATA_STORE_TOOL_KEYS,
+    LLM_POLICY_KEYS,
+    MODALITY_CONFIGS_KEYS,
     MODEL_SETTINGS_KEYS,
     get_field,
     iter_category_manifests,
@@ -88,23 +92,12 @@ __all__ = [
     "resolve_profile_context_checked",
 ]
 
-_LLM_POLICY_KEYS: tuple[str, str] = ("llmPolicy", "llm_policy")
 _LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
     "llmPromptSecurity",
     "llm_prompt_security",
 )
 _CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
-_DATA_STORE_TOOL_KEYS: tuple[str, str] = ("dataStoreTool", "data_store_tool")
-_MODALITY_CONFIGS_KEYS: tuple[str, str] = (
-    "modalityConfigs",
-    "modality_configs",
-)
 _MODALITY_TYPE_KEYS: tuple[str, str] = ("modalityType", "modality_type")
-_REWRITER_CONFIG_KEYS: tuple[str, str] = ("rewriterConfig", "rewriter_config")
-_SUMMARIZATION_CONFIG_KEYS: tuple[str, str] = (
-    "summarizationConfig",
-    "summarization_config",
-)
 
 # Model values CES does not treat as a pinned GA model.
 _MODEL_ALIASES: frozenset[str] = frozenset({"default", "latest", "auto"})
@@ -357,7 +350,7 @@ def _iter_guardrail_model_slots(
             else None
         )
         for label, policy in (
-            ("guardrail llmPolicy", get_field(data, _LLM_POLICY_KEYS)),
+            ("guardrail llmPolicy", get_field(data, LLM_POLICY_KEYS)),
             ("guardrail llmPromptSecurity.customPolicy", custom),
         ):
             if isinstance(policy, dict):
@@ -370,7 +363,7 @@ def _iter_modality_config_slots(
     if not isinstance(cfg, dict):
         return
     modality = get_field(cfg, _MODALITY_TYPE_KEYS) or "?"
-    for key_pair in (_REWRITER_CONFIG_KEYS, _SUMMARIZATION_CONFIG_KEYS):
+    for key_pair in DATA_STORE_SUBCONFIG_KEYS:
         sub = get_field(cfg, key_pair)
         if isinstance(sub, dict) and sub.get(FIELD_DISABLED) is not True:
             yield (
@@ -384,10 +377,10 @@ def _iter_data_store_model_slots(
     app_root: Path,
 ) -> Iterator[tuple[Path, str, Any]]:
     for _, tool_cfg in iter_category_manifests(app_root, FIELD_TOOLS):
-        ds = get_field(load_config_dict(tool_cfg) or {}, _DATA_STORE_TOOL_KEYS)
+        ds = get_field(load_config_dict(tool_cfg) or {}, DATA_STORE_TOOL_KEYS)
         if not isinstance(ds, dict):
             continue
-        modality_configs = get_field(ds, _MODALITY_CONFIGS_KEYS)
+        modality_configs = get_field(ds, MODALITY_CONFIGS_KEYS)
         if not isinstance(modality_configs, list):
             continue
         for cfg in modality_configs:

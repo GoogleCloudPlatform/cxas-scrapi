@@ -40,6 +40,25 @@ TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
 CHILD_AGENTS_KEYS: tuple[str, str] = ("childAgents", "child_agents")
 DISPLAY_NAME_KEYS: tuple[str, str] = ("displayName", "display_name")
 MODEL_SETTINGS_KEYS: tuple[str, str] = ("modelSettings", "model_settings")
+ROOT_AGENT_KEYS: tuple[str, str] = ("rootAgent", "root_agent")
+CHILD_AGENT_KEYS: tuple[str, str] = ("childAgent", "child_agent")
+CHILD_AGENT_LIST_KEYS: tuple[str, str] = ("childAgents", "child_agents")
+TRANSFER_RULE_KEYS: tuple[tuple[str, str], ...] = (
+    ("transferRules", "childAgent"),
+    ("transfer_rules", "child_agent"),
+)
+LLM_POLICY_KEYS: tuple[str, str] = ("llmPolicy", "llm_policy")
+DATA_STORE_TOOL_KEYS: tuple[str, str] = ("dataStoreTool", "data_store_tool")
+MODALITY_CONFIGS_KEYS: tuple[str, str] = ("modalityConfigs", "modality_configs")
+REWRITER_CONFIG_KEYS: tuple[str, str] = ("rewriterConfig", "rewriter_config")
+SUMMARIZATION_CONFIG_KEYS: tuple[str, str] = (
+    "summarizationConfig",
+    "summarization_config",
+)
+DATA_STORE_SUBCONFIG_KEYS: tuple[tuple[str, str], ...] = (
+    REWRITER_CONFIG_KEYS,
+    SUMMARIZATION_CONFIG_KEYS,
+)
 TOOL_NAME_CONTAINERS: tuple[str, ...] = (
     "openApiTool",
     "open_api_tool",

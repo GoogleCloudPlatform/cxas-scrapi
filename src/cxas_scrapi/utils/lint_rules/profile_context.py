@@ -38,6 +38,7 @@ from cxas_scrapi.build.manifests import (
     load_manifests_for_env,
 )
 from cxas_scrapi.utils.envs import (
+    ENVS_REL_DIR,
     EnvError,
     EnvNotFoundError,
     find_env_file,
@@ -62,13 +63,6 @@ FIELD_AGENTS: str = "agents"
 FIELD_TOOLS: str = "tools"
 FIELD_MODEL: str = "model"
 FIELD_DISABLED: str = "disabled"
-
-ROOT_AGENT_KEYS: tuple[str, str] = ("rootAgent", "root_agent")
-CHILD_AGENT_KEYS: tuple[str, str] = ("childAgents", "child_agents")
-TRANSFER_RULE_KEYS: tuple[tuple[str, str], ...] = (
-    ("transferRules", "childAgent"),
-    ("transfer_rules", "child_agent"),
-)
 
 ProfileContextResult = tuple[
     Manifests | None, str | None, str | None, str | None
@@ -196,12 +190,15 @@ def _find_env_project_root(
             continue
         seen.add(resolved)
         try:
-            find_env_file(
+            env_file = find_env_file(
                 env_name, project_root=resolved, workspace_root=resolved
             )
         except EnvNotFoundError:
             continue
-        return resolved
+        if env_file.resolve().is_relative_to(
+            (resolved / ENVS_REL_DIR).resolve()
+        ):
+            return resolved
     return None
 
 
@@ -352,16 +349,16 @@ def _resolve_profile_context_uncached(
             ),
         )
 
-    if explicit_channel is not None:
+    if channel is not None:
         policy = manifests.policies.get(profile)
-        if policy is None or explicit_channel not in policy.channels:
+        if policy is None or channel not in policy.channels:
             known = sorted(policy.channels) if policy else []
             return (
                 None,
                 profile,
-                explicit_channel,
+                channel,
                 (
-                    f"Unknown channel '{explicit_channel}' for profile "
+                    f"Unknown channel '{channel}' for profile "
                     f"'{profile}'. Known channels: {known}"
                 ),
             )

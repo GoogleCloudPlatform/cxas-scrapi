@@ -42,7 +42,12 @@ from cxas_scrapi.core.app_tree import (
     is_flat_openapi_schema,
     iter_category_manifests,
 )
-from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS
+from cxas_scrapi.utils.yaml_utils import (
+    CHILD_AGENT_KEYS,
+    CHILD_AGENT_LIST_KEYS,
+    CONFIG_EXTENSIONS,
+    TRANSFER_RULE_KEYS,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -61,11 +66,6 @@ __all__ = [
     "validate_entry_agent",
 ]
 
-CHILD_AGENT_KEYS = ("childAgent", "child_agent")
-CHILD_AGENT_LIST_KEYS = ("childAgents", "child_agents")
-_TRANSFER_RULE_KEYS = tuple(
-    zip(("transferRules", "transfer_rules"), CHILD_AGENT_KEYS, strict=True)
-)
 _TOOLSETS_DIRNAME = "toolsets"
 
 
@@ -460,7 +460,7 @@ def prune_agent_config_refs(data: Any, renderer: BuildRenderer) -> bool:
             ),
             *(
                 _prune_transfer_rules(data, k, child_k, dis_a, app_name)
-                for k, child_k in _TRANSFER_RULE_KEYS
+                for k, child_k in TRANSFER_RULE_KEYS
             ),
             _prune_tool_refs(data, renderer.disabled_tools, app_name),
         ]

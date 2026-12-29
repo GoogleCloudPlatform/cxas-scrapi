@@ -24,11 +24,8 @@ from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.build.template_engine import matches_resource_ref
 from cxas_scrapi.utils.lint_rules.profile_context import (
-    CHILD_AGENT_KEYS,
     FIELD_AGENTS,
     FIELD_TOOLS,
-    ROOT_AGENT_KEYS,
-    TRANSFER_RULE_KEYS,
     find_app_config,
     find_resource_config,
     is_flat_config,
@@ -47,8 +44,11 @@ from cxas_scrapi.utils.linter import (
     rule,
 )
 from cxas_scrapi.utils.yaml_utils import (
+    CHILD_AGENT_LIST_KEYS,
     DISPLAY_NAME_KEYS,
+    ROOT_AGENT_KEYS,
     TOOL_NAME_CONTAINERS,
+    TRANSFER_RULE_KEYS,
     get_field,
     iter_category_manifests,
     load_config_dict,
@@ -279,7 +279,7 @@ def _check_pruned_config_refs(
         )
         _check_pruned_ref_collection(
             agent_cfg,
-            get_field(data, CHILD_AGENT_KEYS),
+            get_field(data, CHILD_AGENT_LIST_KEYS),
             "agent",
             FIELD_AGENTS,
             disabled["agent"],
@@ -440,7 +440,7 @@ def _collect_transfer_rule_refs(cfg: Mapping[str, Any]) -> list[str]:
 
 def _collect_agent_outgoing_refs(cfg: Mapping[str, Any]) -> list[str]:
     refs: list[str] = []
-    children = get_field(cfg, CHILD_AGENT_KEYS)
+    children = get_field(cfg, CHILD_AGENT_LIST_KEYS)
     if isinstance(children, list):
         refs.extend(
             item.strip()

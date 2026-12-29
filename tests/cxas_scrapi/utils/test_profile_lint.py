@@ -1991,3 +1991,105 @@ def test_push_lint_aborts_on_brand_token_leak_with_profiles_enabled(
     assert exc.value.code != 0
     captured = capsys.readouterr()
     assert "P001" in captured.out or "Beta Bank" in captured.out
+
+
+def test_path_style_env_ref_in_deployment_resolves_project_root(
+    tmp_path: Path,
+) -> None:
+    """Absolute path-style env ref in deployments/*.yaml resolves distributions cleanly."""
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
+    brands_dir = tmp_path / "brands"
+    (manifests_dir / "profiles").rename(brands_dir)
+    manifests_dir.rmdir()
+
+    env_cfg = tmp_path / "envs" / "prod" / "config.yaml"
+    env_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "distributions": {
+                    "brand_1": {
+                        "app_id": "app-b1",
+                        "manifests": [
+                            "brands/brand_1/identity.yaml",
+                            "brands/brand_1/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "voice": {
+                                "deployment_id": "dep-voice",
+                                "channel": "VOICE_TELEPHONY",
+                                "modality": "AUDIO",
+                            }
+                        },
+                    },
+                    "brand_2": {
+                        "app_id": "app-b2",
+                        "manifests": [
+                            "brands/brand_2/identity.yaml",
+                            "brands/brand_2/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "web": {
+                                "deployment_id": "dep-web",
+                                "channel": "WEB",
+                                "modality": "TEXT",
+                            }
+                        },
+                    },
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dist" / "prod" / "brand_1" / "voice"
+    build_app(
+        core_dir,
+        brands_dir,
+        "brand_1",
+        "VOICE_TELEPHONY",
+        str(env_cfg),
+        out_dir,
+        project_root=tmp_path,
+    )
+    rep = collect_lint_report(out_dir)
+    assert [r for r in rep.results if r.rule_id in ("P001", "P004")] == []
+
+    instr = out_dir / "agents" / "root_agent" / "instruction.txt"
+    instr.write_text(
+        "Welcome to Beta Bank. Call {@TOOL: disabled_tool}.\n",
+        encoding="utf-8",
+    )
+    rep_bad = collect_lint_report(out_dir)
+    assert any(
+        r.rule_id == "P001" and "Beta Bank" in r.message
+        for r in rep_bad.results
+    )
+    assert any(
+        r.rule_id == "P004" and "disabled_tool" in r.message
+        for r in rep_bad.results
+    )
+
+
+def test_stale_unknown_bundle_channel_surfaces_p004_error_without_cli_flags(
+    tmp_path: Path,
+) -> None:
+    """An unknown/stale channel in deployments/*.yaml surfaces an error instead of skipping."""
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
+    out_dir = tmp_path / "dist" / "prod" / "brand_1" / "web"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
+
+    dep_file = next((out_dir / "deployments").glob("*.yaml"))
+    dep_doc = yaml.safe_load(dep_file.read_text(encoding="utf-8"))
+    dep_doc["channel"] = "STALE_REMOVED_CHANNEL"
+    dep_file.write_text(
+        yaml.safe_dump(dep_doc, sort_keys=False), encoding="utf-8"
+    )
+
+    rep = collect_lint_report(out_dir)
+    p004 = [r for r in rep.results if r.rule_id == "P004"]
+    assert p004
+    assert "Unknown channel 'STALE_REMOVED_CHANNEL'" in p004[0].message
