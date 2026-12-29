@@ -150,6 +150,14 @@ def main() -> typing.Any:
         "--allow-protected", action="store_true", default=False,
         help="Allow mutating an env marked protected: true (or set CXAS_ALLOW_PROTECTED=1)."
     )
+    parser.add_argument(
+        "--gemini-location",
+        default=None,
+        help=(
+            "Google Cloud location for Gemini models forwarded to "
+            "run-evals.py (e.g. europe-west4)."
+        ),
+    )
 
     args = parser.parse_args()
     python = sys.executable
@@ -216,6 +224,8 @@ def main() -> typing.Any:
         eval_cmd.append("--skip-playback-wait")
     if args.single_bidi_stream:
         eval_cmd.append("--single-bidi-stream")
+    if args.gemini_location:
+        eval_cmd.extend(["--gemini-location", args.gemini_location])
     result = _run(eval_cmd, "Step 3/5: Run all evals", dry_run=args.dry_run)
     if result.returncode != 0:
         print("\nEval run failed. Continuing to triage and report with available results...")
