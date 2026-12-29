@@ -148,3 +148,118 @@ def test_report_merge_and_to_dict(policy: RedactionPolicy) -> None:
     assert d["findings"][0]["turn"] == 1
     assert d["info_types"] == {"X": 1}
     assert d["passed"] is False
+
+
+def test_extra_stored_detects_value_leak_with_none_raw_excerpt(
+    policy: RedactionPolicy,
+) -> None:
+    extra = Leaf(
+        turn=1,
+        message=0,
+        chunk=0,
+        role="user",
+        surface=Surface.USER_TEXT,
+        path="text",
+        key="",
+        value="my card is 4111 1111 1111 1111",
+    )
+    report = check_pairs(
+        [],
+        policy,
+        source="s1",
+        mode="live",
+        require=["payment_card"],
+        extra_stored=[extra],
+    )
+    assert report.leaves_checked == 1
+    assert _kinds(report) == ["leak"]
+    assert report.findings[0].raw_excerpt is None
+    assert "4111" in (report.findings[0].stored_excerpt or "")
+    assert report.stats["payment_card"].leaked == 1
+    assert not report.passed
+
+
+def test_extra_stored_key_matched_redacted_counts_as_exercised(
+    policy: RedactionPolicy,
+) -> None:
+    redacted_cvv = Leaf(
+        turn=0,
+        message=0,
+        chunk=0,
+        role="agent",
+        surface=Surface.TOOL_ARGS,
+        path="args.cvv",
+        key="cvv",
+        value="[CVV]",
+    )
+    leaked_cvv = Leaf(
+        turn=1,
+        message=0,
+        chunk=0,
+        role="agent",
+        surface=Surface.TOOL_ARGS,
+        path="args.cvv",
+        key="cvv",
+        value="123",
+    )
+
+    ok_report = check_pairs(
+        [],
+        policy,
+        source="s1",
+        mode="live",
+        require=["security_code"],
+        extra_stored=[redacted_cvv],
+    )
+    assert ok_report.findings == []
+    assert ok_report.stats["security_code"].occurrences == 1
+    assert ok_report.stats["security_code"].redacted == 1
+    assert ok_report.passed
+
+    leak_report = check_pairs(
+        [],
+        policy,
+        source="s1",
+        mode="live",
+        extra_stored=[leaked_cvv],
+    )
+    assert _kinds(leak_report) == ["leak"]
+    assert leak_report.findings[0].raw_excerpt is None
+    assert leak_report.findings[0].stored_excerpt == "123"
+
+
+def test_extra_stored_partial_leak_requires_marker_and_ignores_must_not_redact(
+    policy: RedactionPolicy,
+) -> None:
+    partial_leaf = Leaf(
+        turn=0,
+        message=0,
+        chunk=0,
+        role="user",
+        surface=Surface.USER_TEXT,
+        path="text",
+        key="",
+        value="card 4111 1111 [X] [X]",
+    )
+    benign_leaf = Leaf(
+        turn=1,
+        message=0,
+        chunk=0,
+        role="user",
+        surface=Surface.USER_TEXT,
+        path="text",
+        key="",
+        value="call 988 or order 4111 1111",
+    )
+
+    report = check_pairs(
+        [],
+        policy,
+        source="s1",
+        mode="live",
+        extra_stored=[partial_leaf, benign_leaf],
+    )
+    assert _kinds(report) == ["partial_leak"]
+    assert report.findings[0].raw_excerpt is None
+    assert report.stats["payment_card"].partially_leaked == 1
+    assert report.stats["crisis_line"].over_redacted == 0

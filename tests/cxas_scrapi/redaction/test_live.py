@@ -146,3 +146,45 @@ def test_response_helpers() -> None:
     wrapped = MagicMock()
     wrapped.original_response._pb = {"outputs": [{"text": "hi"}]}
     assert response_to_outputs(wrapped) == [{"text": "hi"}]
+
+
+def test_check_capture_scans_persisted_only_leaves(
+    policy: typing.Any,
+) -> None:
+    persisted = {
+        "turns": [
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "chunks": [{"text": "hello"}],
+                    }
+                ]
+            },
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "chunks": [{"text": "my card is 4111 1111 1111 1111"}],
+                    }
+                ]
+            },
+        ]
+    }
+    check = _check(policy, persisted)
+    capture = LiveSessionCapture(
+        "s-extra",
+        turn_messages=[[{"role": "user", "chunks": [{"text": "hello"}]}]],
+    )
+
+    report = check.check_capture(capture, require=["payment_card"])
+
+    assert report.count(FindingKind.LEAK) == 1
+    assert report.count(FindingKind.NOT_EXERCISED) == 0
+    assert report.findings[0].raw_excerpt is None
+    assert "4111" in (report.findings[0].stored_excerpt or "")
+    assert report.metadata == {
+        "session_id": "s-extra",
+        "turns": 1,
+        "unmatched_leaves": 0,
+    }
