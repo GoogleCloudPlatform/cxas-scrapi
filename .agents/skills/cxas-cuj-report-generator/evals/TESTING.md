@@ -15,19 +15,17 @@ duplication on the filesystem:
 
 *   **Cyara Tabular Ingestion Unique Cases (`0001_framework_verification` to
     `0007_support_wrong_item`)**:
-    *   *Location*:
-        [ingestors/frameworks/cyara/evals/cases/](ingestors/frameworks/cyara/evals/cases/)
+    *   *Location*: `ingestors/frameworks/cyara/evals/cases/`
     *   *Scope*: Standard state transition matrix validations (Happy paths,
         catering, pickups, delayed drivers, loyalty checks).
 *   **Draw.io Flowchart Ingestion Unique Cases (`0008_flowchart_verification` to
     `0012_full_journey_flowchart`)**:
-    *   *Location*:
-        [ingestors/files/drawio/evals/cases/](ingestors/files/drawio/evals/cases/)
+    *   *Location*: `ingestors/files/drawio/evals/cases/`
     *   *Scope*: Complex visual flowchart traversals (isolated booking, loyalty,
         delivery, and complete combined full journey flowcharts).
 *   **General CUJ Checks (`0013_cuj_json_hierarchy`,
     `0014_cuj_voice_realism`)**:
-    *   *Location*: [evals/cases/](evals/cases/)
+    *   *Location*: `evals/cases/`
     *   *Scope*: Core CUJ outputs (hierarchical JSON outputs and agent
         voice-realism).
 
@@ -103,8 +101,7 @@ evaluators dynamically, and grading each of them independently under
 ## 4. Accessing Results & History
 
 *   All results are safely isolated inside a dot-prefixed hidden directory
-    [evals/.eval_results/](evals/.eval_results/) to prevent VCS changelist
-    pollution.
+    `evals/.eval_results/` to prevent VCS changelist pollution.
 *   **`evals/.eval_results/iteration_XXX/manual_evals_progress.yaml`**: Holds
     the active batch pass/fail progress snapshots for that iteration.
 *   **`evals/.eval_results/hill_climb_progress.json`**: Holds the permanent
