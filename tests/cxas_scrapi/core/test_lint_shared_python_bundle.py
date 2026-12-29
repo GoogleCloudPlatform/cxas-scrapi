@@ -383,9 +383,9 @@ def test_cli_e2e_build_then_lint(tmp_path: Path) -> None:
                 "profile_id: brand_x\nchannels:\n  WEB:\n"
                 "    supported_modalities: [TEXT]\n"
             ),
-            "envs/prod.yaml": "environment: prod\n",
         },
     )
+    _write(tmp_path, {"envs/prod/config.yaml": "description: prod\n"})
     build_args = ["build", "--core-dir", str(core), "--manifests-dir"]
     build_args += [str(manifests), "--profile", "brand_x", "--channel", "WEB"]
     build_args += ["--env", "prod", "--out"]

@@ -598,9 +598,7 @@ def test_discovery_filtering(tmp_path: typing.Any) -> None:
 def test_build_registry_all_rules() -> None:
     registry = build_registry()
     all_rules = registry.all_rules()
-    assert {"V008", "S014", "A019", "S020", "C025"} <= {
-        r.id for r in all_rules
-    }
+    assert {"V008", "S014", "A019", "S020", "C025"} <= {r.id for r in all_rules}
     assert len(all_rules) == 112  # noqa: PLR2004
 
 

@@ -28,6 +28,7 @@ Configuration lives in ``cxaslint.yaml``.
 import fnmatch
 import json
 import sys
+import tempfile
 import typing
 from abc import ABC, abstractmethod
 from collections import defaultdict
