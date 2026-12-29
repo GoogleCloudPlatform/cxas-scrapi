@@ -1018,17 +1018,15 @@ def test_undeclared_brand_variable_in_python_raises_build_error(
     _fail(ws, expected_var, "out_undeclared_brand")
 
 
-_UNMATCHED_PATCHES = [
-    {"disabled_agents": ["nonexistent_agent"]},
-    {"disabled_tools": ["nonexistent_tool"]},
-    {
-        "disabled_agents": ["nonexistent_agent"],
-        "disabled_tools": ["nonexistent_tool"],
-    },
+_A_PRUNE, _T_PRUNE = ["nonexistent_agent"], ["nonexistent_tool"]
+_PRUNE_PATCHES = [
+    {"disabled_agents": _A_PRUNE},
+    {"disabled_tools": _T_PRUNE},
+    {"disabled_agents": _A_PRUNE, "disabled_tools": _T_PRUNE},
 ]
 
 
-@pytest.mark.parametrize("patch", _UNMATCHED_PATCHES)
+@pytest.mark.parametrize("patch", _PRUNE_PATCHES)
 def test_unmatched_disabled_agents_or_tools_fail_closed_atomically(
     tmp_path: Path, patch: dict[str, list[str]]
 ) -> None:
@@ -2679,15 +2677,18 @@ def test_json_modality_tags_and_prose_pass_through(
         "{@startmodality_x}",
         "{@STARTModality_x}",
         "{@STARTMODALITY_x}",
+        "{@\nstartModality_x}",
     ],
 )
-@pytest.mark.parametrize("path", [_GI, "notes.yaml", "notes.json"])
+@pytest.mark.parametrize("path", [_GI, "notes.yaml", "notes.json", "key.json"])
 def test_modality_tag_case_and_whitespace_variants_fail_closed(
     tmp_path: Path, tag: str, path: str
 ) -> None:
     ws = _ws(tmp_path)
     if path == _GI:
         ws.w(path, f"{tag}\nSay hi.\n")
+    elif path == "key.json":
+        ws.w(f"agents/default_agent/{path}", {tag: "note"})
     else:
         ws.w(f"agents/default_agent/{path}", {"note": tag})
     _fail(ws, "Malformed modality")
