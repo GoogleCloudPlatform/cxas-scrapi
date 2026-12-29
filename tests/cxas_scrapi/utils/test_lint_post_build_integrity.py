@@ -895,7 +895,7 @@ def test_s018_self_transfer_and_orphaned_agent_target(tmp_path: Path) -> None:
 
 
 def test_sample_support_agent_clean_with_all_rules() -> None:
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = Path(__file__).absolute().parents[3]
     template_root = (
         repo_root
         / ".agents"
@@ -904,6 +904,8 @@ def test_sample_support_agent_clean_with_all_rules() -> None:
         / "assets"
         / "project-template"
     )
+    if not template_root.is_dir():
+        pytest.skip("non-packaged .agents/ template not present in runfiles")
     cfg = LintConfig()
     discovery = Discovery(template_root / "cxas_app", template_root / "evals")
     ctx = build_context(template_root, cfg, discovery)
@@ -916,7 +918,7 @@ def test_sample_support_agent_clean_with_all_rules() -> None:
 
 
 def test_self_steering_sample_agent_zero_new_rule_findings() -> None:
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = Path(__file__).absolute().parents[3]
     sample_root = (
         repo_root
         / ".agents"
@@ -925,6 +927,8 @@ def test_self_steering_sample_agent_zero_new_rule_findings() -> None:
         / "resources"
         / "sample-agent"
     )
+    if not sample_root.is_dir():
+        pytest.skip("non-packaged .agents/ sample not present in runfiles")
     cfg = LintConfig()
     discovery = Discovery(sample_root, sample_root / "evals")
     ctx = build_context(sample_root, cfg, discovery)
@@ -1209,10 +1213,12 @@ def test_a021_default_language_case_insensitive_bcp47(tmp_path: Path) -> None:
 
 
 def _run_cli_lint(*args: str) -> subprocess.CompletedProcess[str]:
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = Path(__file__).absolute().parents[3]
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = str(repo_root / "src")
+    src_dir = repo_root / "src"
+    if src_dir.is_dir():
+        env["PYTHONPATH"] = str(src_dir)
     return subprocess.run(
         [sys.executable, "-m", "cxas_scrapi.cli.main", "lint", *args],
         capture_output=True,
@@ -1285,8 +1291,9 @@ def test_cli_list_rules_exit_codes_and_sample_template(tmp_path: Path) -> None:
     assert res_orph.returncode == 0
     assert "S015" in res_orph.stdout
 
-    # Sample_Support_Agent CLI exits 0 cleanly
-    repo_root = Path(__file__).resolve().parents[3]
+    # Sample_Support_Agent CLI exits 0 cleanly (non-packaged .agents/ assets
+    # are absent in CAS symlink-farm runfiles).
+    repo_root = Path(__file__).absolute().parents[3]
     sample_dir = (
         repo_root
         / ".agents"
@@ -1296,8 +1303,9 @@ def test_cli_list_rules_exit_codes_and_sample_template(tmp_path: Path) -> None:
         / "project-template"
         / "cxas_app"
     )
-    res_sample = _run_cli_lint("--app-dir", str(sample_dir))
-    assert res_sample.returncode == 0, res_sample.stdout + res_sample.stderr
+    if sample_dir.is_dir():
+        res_sample = _run_cli_lint("--app-dir", str(sample_dir))
+        assert res_sample.returncode == 0, res_sample.stdout + res_sample.stderr
 
 
 def test_t021_shared_openapi_schema_across_multiple_tools(
