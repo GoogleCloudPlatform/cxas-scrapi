@@ -34,6 +34,7 @@ Requires Python 3.10+ and [astral-uv](https://docs.astral.sh/uv/getting-started/
 
 This workspace provides several specialized AI skills to assist with development.
 
+- **`cxas-a2a-agent`**: Architects, builds, validates, and debugs multi-app CXAS Agent-to-Agent (A2A) orchestrator-plus-specialist systems using `remoteAgentTool`, explicit `inputVariableMapping` / `outputVariableMapping` envelopes (`a2a_in` / `a2a_out`), nonce correlation, resume blobs, warm-up calls, and voice-safe delegation. Bundles `scripts/check_a2a_contract.py` for offline cross-app contract validation.
 - **`cxas-agent-foundry`**: The primary skill for the end-to-end GECX agent lifecycle. Use this for building agents from PRDs, generating and running evals, debugging failures, and syncing code.
 - **`cxas-arc`**: Talk to Arc, the AI assistant built into the CX Agent Studio console, via `cxas arc`. Use this to ask Arc about an app, design an agent contract, build an agent from a PRD, attach local app/eval files, answer confirmation cards and clarification options, and run or hillclimb evaluations on a sticky session.
 - **`cxas-autolabel-rules`**: Author, validate, and manage Contact Center AI (CCAI) Insights Autolabeling Rules declaratively via YAML and CEL.
