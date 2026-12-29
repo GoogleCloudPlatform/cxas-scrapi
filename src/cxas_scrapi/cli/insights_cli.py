@@ -793,6 +793,18 @@ def handle_eval(args: argparse.Namespace) -> None:
             location=getattr(args, "location", "global") or "global",
             model_name=getattr(args, "model", "gemini-2.5-flash")
             or "gemini-2.5-flash",
+            use_decisions_api=bool(getattr(args, "use_decisions_api", False)),
+            decisions_model=getattr(
+                args, "decisions_model", "gemini-decision-exp"
+            )
+            or "gemini-decision-exp",
+            decisions_confidence_threshold=float(
+                getattr(args, "decisions_confidence_threshold", 0.80)
+            ),
+            decisions_rationale_mode=getattr(
+                args, "decisions_rationale_mode", "discrepancies"
+            )
+            or "discrepancies",
         )
 
         report = runner.evaluate_scorecard_on_calibration_set(
@@ -1699,6 +1711,29 @@ def populate_insights_parser(parser_insights: argparse.ArgumentParser) -> None:
     parser_eval.add_argument(
         "--output",
         help="Optional path to save JSON evaluation report.",
+    )
+    parser_eval.add_argument(
+        "--use-decisions-api",
+        action="store_true",
+        default=False,
+        help="Use Vertex AI Decisions API to evaluate all scorecard questions in a single pass per conversation.",
+    )
+    parser_eval.add_argument(
+        "--decisions-model",
+        default="gemini-decision-exp",
+        help="Vertex AI Decisions model ID (default: gemini-decision-exp).",
+    )
+    parser_eval.add_argument(
+        "--decisions-confidence-threshold",
+        type=float,
+        default=0.80,
+        help="Confidence threshold below which Stage-2 Gemini adjudication is triggered (default: 0.80).",
+    )
+    parser_eval.add_argument(
+        "--decisions-rationale-mode",
+        choices=["discrepancies", "uncertain_only", "none", "all"],
+        default="discrepancies",
+        help="When to generate Stage-2 Gemini rationales (default: discrepancies).",
     )
     parser_eval.set_defaults(func=handle_eval)
 

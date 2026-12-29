@@ -23,7 +23,17 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 import cxas_scrapi.utils.scorecard_template_manager as template_manager
-from cxas_scrapi.utils.gemini import GeminiGenerate
+from cxas_scrapi.utils.gemini import DEFAULT_DECISIONS_MODEL, GeminiGenerate
+
+_NA_CHOICE_KEYS = frozenset({"n/a", "na", "not applicable", "not_applicable"})
+_VALID_RATIONALE_MODES = frozenset(
+    {"discrepancies", "uncertain_only", "none", "all"}
+)
+
+
+def _is_na_choice(choice: dict[str, Any]) -> bool:
+    key = str(choice.get("key") or choice.get("value", "")).strip().lower()
+    return key in _NA_CHOICE_KEYS
 
 
 class QuestionEvalOutput(BaseModel):
@@ -101,11 +111,33 @@ class ScorecardEvalRunner:
         location: str = "global",
         model_name: str = "gemini-2.5-flash",
         gemini_client: GeminiGenerate | None = None,
+        use_decisions_api: bool = False,
+        decisions_model: str = DEFAULT_DECISIONS_MODEL,
+        decisions_confidence_threshold: float = 0.80,
+        decisions_rationale_mode: str = "discrepancies",
+        decisions_na_threshold: float = 0.50,
         **kwargs: Any,
     ) -> None:
+        if not 0.0 <= decisions_confidence_threshold <= 1.0:
+            raise ValueError(
+                "decisions_confidence_threshold must be between 0.0 and 1.0."
+            )
+        if not 0.0 <= decisions_na_threshold <= 1.0:
+            raise ValueError(
+                "decisions_na_threshold must be between 0.0 and 1.0."
+            )
+        if decisions_rationale_mode not in _VALID_RATIONALE_MODES:
+            raise ValueError(
+                f"decisions_rationale_mode must be one of {sorted(_VALID_RATIONALE_MODES)}."
+            )
         self.project_id = project_id
         self.location = location
         self.model_name = model_name
+        self.use_decisions_api = use_decisions_api
+        self.decisions_model = decisions_model
+        self.decisions_confidence_threshold = decisions_confidence_threshold
+        self.decisions_rationale_mode = decisions_rationale_mode
+        self.decisions_na_threshold = decisions_na_threshold
         self.gemini_client = gemini_client or GeminiGenerate(
             project_id=project_id,
             location=location,
@@ -304,6 +336,349 @@ Return a valid JSON object matching the following structure:
             confidence=confidence,
         )
 
+    def _resolve_choice_scores(
+        self,
+        question: dict[str, Any],
+        predicted_answer: str,
+        expected_answer: str | None,
+    ) -> tuple[float | None, float | None]:
+        """Looks up weighted scores for predicted and expected answer choices."""
+        predicted_score = None
+        expected_score = None
+        for choice in question.get("answerChoices") or question.get(
+            "choices", []
+        ):
+            choice_key = str(
+                choice.get("key") or choice.get("value", "")
+            ).lower()
+            choice_body = str(
+                choice.get("body") or choice.get("description", "")
+            ).lower()
+            if predicted_answer.lower() in (choice_key, choice_body):
+                predicted_score = choice.get("score")
+            if expected_answer and str(expected_answer).lower() in (
+                choice_key,
+                choice_body,
+            ):
+                expected_score = choice.get("score")
+        return predicted_score, expected_score
+
+    def _build_decision_questions(
+        self, questions: list[dict[str, Any]]
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Maps CCAI Insights QA scorecard questions onto Decisions API specs."""
+        decision_questions: dict[str, dict[str, Any]] = {}
+        question_specs: dict[str, dict[str, Any]] = {}
+
+        for idx, question in enumerate(questions):
+            q_body = question.get("questionBody") or question.get("body", "")
+            q_instructions = question.get("answerInstructions") or question.get(
+                "instructions", ""
+            )
+            choices = (
+                question.get("answerChoices") or question.get("choices") or []
+            )
+            slot_key = f"q_{idx}"
+            instr_text = (
+                f"{q_body}\nGuidelines: {q_instructions}"
+                if q_instructions
+                else q_body
+            )
+
+            if not choices:
+                decision_questions[slot_key] = {
+                    "instructions": {"text": {"text": instr_text}},
+                    "noul": {},
+                }
+                question_specs[slot_key] = {
+                    "type": "noul",
+                    "yes_key": "Yes",
+                    "no_key": "No",
+                    "include_na": False,
+                    "na_key": None,
+                }
+                continue
+
+            keys_by_lower = {
+                str(c.get("key") or c.get("value", "")).strip().lower(): str(
+                    c.get("key") or c.get("value", "")
+                ).strip()
+                for c in choices
+            }
+            na_choice = next((c for c in choices if _is_na_choice(c)), None)
+
+            if set(keys_by_lower.keys()) == {"yes", "no"} and na_choice is None:
+                decision_questions[slot_key] = {
+                    "instructions": {"text": {"text": instr_text}},
+                    "noul": {},
+                }
+                question_specs[slot_key] = {
+                    "type": "noul",
+                    "yes_key": keys_by_lower["yes"],
+                    "no_key": keys_by_lower["no"],
+                    "include_na": False,
+                    "na_key": None,
+                }
+                continue
+
+            # Explicit N/A criterion when N/A carries a descriptive body;
+            # open-set include_none_of_above when N/A has no description.
+            na_body = (
+                str(
+                    na_choice.get("body") or na_choice.get("description") or ""
+                ).strip()
+                if na_choice
+                else ""
+            )
+            use_open_set_na = na_choice is not None and not na_body
+            active_choices = (
+                [c for c in choices if not _is_na_choice(c)]
+                if use_open_set_na
+                else choices
+            )
+            criteria: dict[str, str] = {}
+            for choice in active_choices:
+                ckey = str(
+                    choice.get("key") or choice.get("value", "")
+                ).strip()
+                cbody = str(
+                    choice.get("body") or choice.get("description") or ckey
+                ).strip()
+                criteria[ckey] = f"{ckey}: {cbody}" if cbody != ckey else ckey
+
+            choice_spec: dict[str, Any] = {"criteria": criteria}
+            if use_open_set_na:
+                choice_spec["include_none_of_above"] = True
+
+            decision_questions[slot_key] = {
+                "instructions": {"text": {"text": instr_text}},
+                "choice": choice_spec,
+            }
+            question_specs[slot_key] = {
+                "type": "choice",
+                "include_na": use_open_set_na,
+                "na_key": (
+                    str(
+                        na_choice.get("key") or na_choice.get("value", "N/A")
+                    ).strip()
+                    if na_choice
+                    else None
+                ),
+            }
+
+        return decision_questions, question_specs
+
+    def _generate_discrepancy_rationale(
+        self,
+        question: dict[str, Any],
+        transcript: str,
+        predicted_answer: str,
+        expected_answer: str | None,
+    ) -> str:
+        """Generates a concise turn-citing rationale explaining a Stage-1 answer."""
+        q_body = question.get("questionBody") or question.get("body", "")
+        exp_clause = (
+            f" The expected calibration label was '{expected_answer}'."
+            if expected_answer is not None
+            else ""
+        )
+        prompt = (
+            "You are a QA calibration analyst. Explain in 2-3 concise sentences, "
+            "citing specific turn numbers from the transcript, why the conversation "
+            f"supports or conflicts with answer '{predicted_answer}' for the scorecard "
+            f"question below.{exp_clause}\n\n"
+            f"Question: {q_body}\n\n"
+            f'Transcript:\n"""\n{transcript}\n"""\n'
+        )
+        try:
+            rationale = self.gemini_client.generate(
+                prompt=prompt, temperature=0.0
+            )
+            return str(rationale or "").strip()
+        except Exception as exc:
+            logging.warning("Stage-2 rationale generation failed: %s", exc)
+            return f"Decisions API selected '{predicted_answer}' (rationale unavailable)."
+
+    def evaluate_conversation_decisions(
+        self,
+        questions: list[dict[str, Any]],
+        conversation: Any,
+        conversation_id: str = "conv_1",
+        expected_answers: dict[str, Any] | None = None,
+    ) -> list[QuestionEvaluationResult]:
+        """Evaluates all scorecard questions for one conversation in a single Decisions pass."""
+        if not questions:
+            return []
+
+        expected_answers = expected_answers or {}
+        transcript = self._format_conversation_transcript(conversation)
+        decision_questions, question_specs = self._build_decision_questions(
+            questions
+        )
+        answers = self.gemini_client.create_decision(
+            input_text=transcript,
+            questions=decision_questions,
+            model_name=self.decisions_model,
+            project_id=self.project_id,
+            location=self.location,
+        )
+
+        # Graceful fallback to per-question generative evaluation on API error / safety block
+        if answers is None:
+            fallback_results: list[QuestionEvaluationResult] = []
+            for question in questions:
+                q_body = question.get("questionBody") or question.get(
+                    "body", ""
+                )
+                q_key = (
+                    question.get("abbreviation")
+                    or question.get("name")
+                    or q_body
+                )
+                expected = (
+                    expected_answers.get(q_key)
+                    or expected_answers.get(q_body)
+                    or expected_answers.get(question.get("abbreviation", ""))
+                )
+                res = self.evaluate_question(
+                    question=question,
+                    conversation=conversation,
+                    conversation_id=conversation_id,
+                    expected_answer=expected,
+                )
+                res.metadata["engine"] = "gemini_fallback"
+                res.metadata["stage2_escalated"] = True
+                fallback_results.append(res)
+            return fallback_results
+
+        results: list[QuestionEvaluationResult] = []
+        for idx, question in enumerate(questions):
+            slot_key = f"q_{idx}"
+            q_body = question.get("questionBody") or question.get("body", "")
+            q_id = (
+                question.get("name")
+                or question.get("abbreviation")
+                or q_body[:30]
+            )
+            q_key = (
+                question.get("abbreviation") or question.get("name") or q_body
+            )
+            expected = (
+                expected_answers.get(q_key)
+                or expected_answers.get(q_body)
+                or expected_answers.get(question.get("abbreviation", ""))
+            )
+
+            spec = question_specs[slot_key]
+            ans = answers.get(slot_key)
+            if not ans:
+                res = self.evaluate_question(
+                    question=question,
+                    conversation=conversation,
+                    conversation_id=conversation_id,
+                    expected_answer=expected,
+                )
+                res.metadata["engine"] = "gemini_fallback"
+                res.metadata["stage2_escalated"] = True
+                results.append(res)
+                continue
+
+            applicability = float(ans.get("applicability", 1.0))
+            choice_probs = ans.get("probabilities") or {}
+            if spec["type"] == "noul":
+                p_true = float(ans.get("true_probability", 0.5))
+                predicted = spec["yes_key"] if p_true >= 0.5 else spec["no_key"]
+                confidence = p_true if p_true >= 0.5 else (1.0 - p_true)
+            else:
+                raw_choice = str(ans.get("choice", "")).strip()
+                closed_p = float(
+                    choice_probs.get(raw_choice, ans.get("confidence", 0.0))
+                )
+                if (
+                    spec["include_na"]
+                    and applicability < self.decisions_na_threshold
+                ):
+                    predicted = spec["na_key"] or "N/A"
+                    confidence = max(0.0, 1.0 - applicability)
+                else:
+                    predicted = raw_choice
+                    confidence = (
+                        applicability * closed_p
+                        if spec["include_na"]
+                        else closed_p
+                    )
+
+            # Stage-2 uncertain adjudication
+            if confidence < self.decisions_confidence_threshold:
+                res = self.evaluate_question(
+                    question=question,
+                    conversation=conversation,
+                    conversation_id=conversation_id,
+                    expected_answer=expected,
+                )
+                res.metadata.update(
+                    {
+                        "engine": "gemini_uncertain_adjudication",
+                        "stage2_escalated": True,
+                        "stage1_predicted": predicted,
+                        "stage1_confidence": round(confidence, 4),
+                        "applicability": round(applicability, 4),
+                    }
+                )
+                results.append(res)
+                continue
+
+            predicted_score, expected_score = self._resolve_choice_scores(
+                question, predicted, expected
+            )
+            is_match = (
+                predicted.strip().lower() == str(expected).strip().lower()
+                if expected is not None
+                else None
+            )
+
+            need_rationale = self.decisions_rationale_mode == "all" or (
+                self.decisions_rationale_mode == "discrepancies"
+                and is_match is False
+            )
+            if need_rationale:
+                rationale = self._generate_discrepancy_rationale(
+                    question=question,
+                    transcript=transcript,
+                    predicted_answer=predicted,
+                    expected_answer=expected,
+                )
+                engine = "decisions_api+gemini_rationale"
+            else:
+                rationale = (
+                    f"Decisions API confident selection "
+                    f"(confidence={confidence:.2f}, applicability={applicability:.2f})."
+                )
+                engine = "decisions_api"
+
+            results.append(
+                QuestionEvaluationResult(
+                    conversation_id=conversation_id,
+                    question_id=q_id,
+                    question_body=q_body,
+                    predicted_answer=predicted,
+                    predicted_score=predicted_score,
+                    expected_answer=expected,
+                    expected_score=expected_score,
+                    is_match=is_match,
+                    rationale=rationale,
+                    confidence=round(confidence, 4),
+                    metadata={
+                        "engine": engine,
+                        "stage2_escalated": need_rationale,
+                        "applicability": round(applicability, 4),
+                        "choice_probabilities": choice_probs,
+                    },
+                )
+            )
+
+        return results
+
     def evaluate_scorecard_on_calibration_set(
         self,
         scorecard_template: str | dict[str, Any],
@@ -352,6 +727,19 @@ Return a valid JSON object matching the following structure:
                 or case.get("ground_truth")
                 or {}
             )
+
+            if self.use_decisions_api:
+                conv_results = self.evaluate_conversation_decisions(
+                    questions=questions,
+                    conversation=convo_data,
+                    conversation_id=convo_id,
+                    expected_answers=expected_answers,
+                )
+                for res in conv_results:
+                    results.append(res)
+                    if res.is_match is False:
+                        discrepancies.append(res)
+                continue
 
             for question in questions:
                 q_body = question.get("questionBody") or question.get(

@@ -13,23 +13,57 @@
 # limitations under the License.
 
 import asyncio
+import json
 import logging
+import math
 import threading
 import time
 import typing
 from typing import Any
 
+import google.auth
+import google.auth.transport.requests
+import requests
 from google import genai
 from tenacity import (
     AsyncRetrying,
     RetryCallState,
     Retrying,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
     wait_random,
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_DECISIONS_MODEL = "gemini-decision-exp"
+
+
+def _is_retryable_decisions_error(exc: BaseException) -> bool:
+    msg = str(exc).upper()
+    return any(
+        code in msg
+        for code in (
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "500",
+            "502",
+            "503",
+            "504",
+            "UNAVAILABLE",
+            "DEADLINE_EXCEEDED",
+            "TIMEOUT",
+        )
+    )
+
+
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _log_before_sleep(retry_state: RetryCallState) -> None:
@@ -426,3 +460,199 @@ class GeminiGenerate:
         except Exception:
             logger.exception("Gemini embedding generation failed")
             return []
+
+    @staticmethod
+    def _parse_decision_answers(
+        raw_answers: dict[str, Any],
+    ) -> dict[str, dict[str, Any]]:
+        """Normalizes SDK or REST decision answers for noul and choice questions."""
+        parsed: dict[str, dict[str, Any]] = {}
+        for qid, ans in (raw_answers or {}).items():
+            if isinstance(ans, dict):
+                applicability = _finite_float(ans.get("applicability"), 1.0)
+                confidence = _finite_float(ans.get("confidence"), 0.0)
+                noul_obj = ans.get("noul")
+                choice_obj = ans.get("choice")
+            else:
+                applicability = _finite_float(
+                    getattr(ans, "applicability", 1.0), 1.0
+                )
+                confidence = _finite_float(getattr(ans, "confidence", 0.0), 0.0)
+                noul_obj = getattr(ans, "noul", None)
+                choice_obj = getattr(ans, "choice", None)
+
+            if choice_obj is not None:
+                if isinstance(choice_obj, dict):
+                    selected = str(choice_obj.get("choice", "")).strip()
+                    raw_probs = choice_obj.get("probabilities") or {}
+                else:
+                    selected = str(getattr(choice_obj, "choice", "")).strip()
+                    raw_probs = getattr(choice_obj, "probabilities", None) or {}
+                probs = {
+                    str(k): _finite_float(v, 0.0)
+                    for k, v in dict(raw_probs).items()
+                }
+                if confidence <= 0.0 and selected in probs:
+                    confidence = probs[selected]
+                parsed[str(qid)] = {
+                    "type": "choice",
+                    "choice": selected,
+                    "probabilities": probs,
+                    "confidence": confidence,
+                    "applicability": applicability,
+                }
+            elif noul_obj is not None:
+                if isinstance(noul_obj, dict):
+                    p_true = _finite_float(
+                        noul_obj.get(
+                            "true_probability",
+                            noul_obj.get(
+                                "trueProbability", noul_obj.get("noul", 0.5)
+                            ),
+                        ),
+                        0.5,
+                    )
+                else:
+                    p_true = _finite_float(
+                        getattr(
+                            noul_obj,
+                            "true_probability",
+                            getattr(noul_obj, "noul", 0.5),
+                        ),
+                        0.5,
+                    )
+                if confidence <= 0.0:
+                    confidence = p_true if p_true >= 0.5 else (1.0 - p_true)
+                parsed[str(qid)] = {
+                    "type": "noul",
+                    "true_probability": p_true,
+                    "confidence": confidence,
+                    "applicability": applicability,
+                }
+        return parsed
+
+    def _create_decision_rest(
+        self,
+        input_text: str,
+        questions: dict[str, dict[str, Any]],
+        model_name: str,
+        project_id: str,
+        location: str,
+    ) -> dict[str, Any]:
+        """Vertex AI REST fallback for environments with older google-genai SDKs."""
+        creds = self.credentials
+        if creds is None:
+            creds, _ = google.auth.default(
+                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            )
+        creds.refresh(google.auth.transport.requests.Request())
+
+        host = (
+            "aiplatform.googleapis.com"
+            if location == "global"
+            else f"{location}-aiplatform.googleapis.com"
+        )
+        url = (
+            f"https://{host}/v1beta1/projects/{project_id}/locations/{location}"
+            f"/publishers/google/models/{model_name}:createDecision"
+        )
+        payload = {
+            "input": {"text": {"text": input_text}},
+            "questions": questions,
+        }
+        resp = requests.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {creds.token}",
+                "Content-Type": "application/json",
+            },
+            data=json.dumps(payload),
+            timeout=60,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def create_decision(
+        self,
+        input_text: str,
+        questions: dict[str, dict[str, Any]],
+        model_name: str | None = None,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> dict[str, dict[str, Any]] | None:
+        """Evaluates multiple noul/choice questions in a single forward pass on Vertex AI.
+
+        Args:
+            input_text: Shared transcript or context evaluated across all questions.
+            questions: Mapping of `{question_id: question_spec}` supporting
+              `noul` and `choice` questions.
+            model_name: Vertex AI Decisions model ID (defaults to `gemini-decision-exp`).
+            project_id: Optional GCP project override.
+            location: Optional Vertex AI location override.
+
+        Returns:
+            Normalized `{question_id: answer_dict}` mapping, or `None` on safety
+            block or API failure so callers can fall back gracefully.
+        """
+        if not questions:
+            return {}
+
+        target_model = model_name or DEFAULT_DECISIONS_MODEL
+        target_project = project_id or self.project_id
+        target_location = location or self.location
+
+        try:
+            client = self.client
+            if hasattr(client, "decisions"):
+                response = client.decisions.create(
+                    model=target_model,
+                    input=input_text,
+                    questions=questions,
+                )
+                prompt_feedback = getattr(response, "prompt_feedback", None)
+                if getattr(prompt_feedback, "block_reason", None):
+                    logger.warning(
+                        "Decisions API blocked input; falling back to generative judge."
+                    )
+                    return None
+                raw_answers = getattr(response, "answers", None) or {}
+                return self._parse_decision_answers(raw_answers)
+
+            for attempt in Retrying(
+                stop=stop_after_attempt(4),
+                wait=wait_exponential(multiplier=2, exp_base=2)
+                + wait_random(0, 1),
+                sleep=time.sleep,
+                retry=retry_if_exception(_is_retryable_decisions_error),
+                before_sleep=_log_before_sleep,
+                reraise=True,
+            ):
+                with attempt:
+                    data = self._create_decision_rest(
+                        input_text=input_text,
+                        questions=questions,
+                        model_name=target_model,
+                        project_id=target_project,
+                        location=target_location,
+                    )
+                    prompt_feedback = (
+                        data.get("prompt_feedback")
+                        or data.get("promptFeedback")
+                        or {}
+                    )
+                    if prompt_feedback.get(
+                        "block_reason"
+                    ) or prompt_feedback.get("blockReason"):
+                        logger.warning(
+                            "Decisions API blocked input; falling back to generative judge."
+                        )
+                        return None
+                    return self._parse_decision_answers(
+                        data.get("answers") or {}
+                    )
+        except Exception as exc:
+            logger.warning(
+                "Decisions API call failed (%s); falling back to generative judge.",
+                exc,
+            )
+            return None
