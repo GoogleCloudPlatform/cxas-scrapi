@@ -1047,10 +1047,11 @@ can render and verify it.
   like the tool, first in `python_code.py` and helpers after it, or
   `cxas lint` warns (T004).
 
-- **Linter configuration:** The sample's `cxaslint.yaml` turns off four lint
-  rules that don't fit this design (I001, T001, T011, I012), with the reason
-  next to each. Keep it in the app directory; every other rule stays on, apart
-  from per-file entries like the `current_date` one above.
+- **Linter configuration:** The sample's `cxaslint.yaml` turns off seven lint
+  rules that don't fit this design (`I001`, `T001`, `T011`, `I012`, `A007`,
+  `A009`, `T014`) plus `V105.ignore: [current_task, pending_handoff_reason]`,
+  with the reason next to each. Keep it in the app directory; every other rule
+  stays on, apart from per-file entries like the `current_date` one above.
 
 - **Deployment propagation:** After `cxas push`, wait about a minute before
   testing. `cxas push` doesn't change an existing app's display name; rename

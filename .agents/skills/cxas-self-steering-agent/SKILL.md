@@ -1,16 +1,18 @@
 ---
 name: cxas-self-steering-agent
 description: >-
-  Builds and refactors self-steering CXAS (CES, GECX) conversational agents for
-  chat or voice, where the model runs the whole conversation like a contact
+  Default build skill for new CXAS (CES, GECX) conversational agents (<40 tasks)
+  for chat or voice, where the model runs the whole conversation like a contact
   center agent: one root agent, Jinja progressive disclosure (playbooks and
   tasks loaded through open_playbook and load_task, dynamic tool hiding) and
   deterministic actions (greeting, verbatim text, goodbye and live agent
   handoff through set_next_agent_actions). Ships a working sample agent to
-  start from. Use when creating a new CXAS agent, adding playbooks, tasks or
-  tools to an agent built this way, replacing a steering agent with
-  sub-agents or a single big prompt, or finding out why such an agent sees or
-  calls the wrong tool.
+  start from. Use when creating a new CXAS agent (<40 tasks), executing Gate 3
+  of cxas-agent-foundry, adding playbooks, tasks or tools to an agent built this
+  way, replacing a steering agent with sub-agents or a single big prompt, or
+  finding out why such an agent sees or calls the wrong tool. Pairs with
+  cxas-agent-foundry for TDD, evals, and debugging, cxas-cuj-report-generator
+  for discovery, and cxas-composite-voice-agent-optimizer for dual-channel voice.
 ---
 
 # CXAS self-steering agent
@@ -39,6 +41,37 @@ The skill bundles a working sample agent
 
 Read [references/guide.md](references/guide.md) before designing or changing an
 agent. It has the reasoning, the code patterns, and the platform gotchas.
+
+## Where this fits in the lifecycle
+
+This skill owns **architecture, scaffolding, local verification, and structural
+edits** for `architecture: self-steering` agents (`<40` tasks, the default for
+new CXAS builds). Pair it with sibling skills for the rest of the lifecycle:
+
+- **Discovery (optional):** `.agents/skills/cxas-cuj-report-generator/SKILL.md`
+  turns raw BRDs/diagrams/API specs into `<project>/cuj_output/transcripts/*.yaml`.
+- **TDD & approval (before building; optional when standalone):** `.agents/skills/cxas-agent-foundry/SKILL.md`
+  (`agents/tdd-writer.md` in draft mode) writes `<project>/tdd.md` against this
+  spec.
+- **Reverse-TDD sync, evals & debugging (after local checks):** return to
+  `.agents/skills/cxas-agent-foundry/SKILL.md` (reverse-sync `tdd.md`, run
+  `eval-writer.md` for simulations/tool tests/callback tests, and iterate with
+  `references/debug.md`). When building standalone (not invoked from Foundry),
+  always tell the user the next step is Foundry's reverse-TDD sync + eval suite
+  rather than stopping at `run_conversation.py`.
+- **Large catalogs (`>=40` tasks):** use `.agents/skills/cxas-vector-steering/SKILL.md`.
+- **Dual-channel chat + voice (optional):** pair with
+  `.agents/skills/cxas-composite-voice-agent-optimizer/SKILL.md` using the
+  platform-predefined `_session.modality` (`"VOICE"` vs `"TEXT"`). **Never**
+  declare `_session` in `app.json` `variableDeclarations`; put the guarded
+  `{{% if _session is defined and _session.modality == "VOICE" %}}`
+  `<delivery_style>` block inside `agents/<Root_Agent>/instruction.txt` (not
+  `global_instruction.txt`, and never name tools inside `<delivery_style>`),
+  select voice vs chat `GREETING` from
+  `(callback_context.state.get("_session") or {}).get("modality") == "VOICE"`,
+  keep zero `afterModelCallbacks`, and check default plus
+  `--state '{"_session":{"modality":"TEXT"}}'` and
+  `--state '{"_session":{"modality":"VOICE"}}'` with `check_tool_visibility.py`.
 
 ## Before you start
 
@@ -168,7 +201,7 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
      `gemini-composite-v2` sometimes invented a lookup tool to fetch them and
      failed the turn.
    - Tool responses stay in `llm_request.contents` for the rest of the
-     conversation. Never return prose coaching keys (`message`,
+     conversation. Never return prose coaching keys (`agent_action`, `message`,
      `instructions`, `next_step_guidance`, `wrap_up_guidance`) telling the
      model what to say or do next; put behavior rules in `instruction.txt`.
    - Intake/update tools (`update_...`) return only the fields updated in
@@ -307,12 +340,15 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
    app name it prints), or use an existing app you own. Never push over an app
    someone else is using.
 
-1. Copy the sample into a new app directory:
+1. Copy the sample into a new app directory (if `<project>/gecx-config.json`
+   exists, read `gcp_project_id`, `location`, `app_name`, `deployed_app_id`,
+   `root_agent`, and `modality` from it, and keep `"app_dir": "cxas_app/"` in
+   `gecx-config.json` while scaffolding into `<project>/cxas_app/<app-dir>`):
 
    ```bash
    python3 <skill-dir>/scripts/scaffold_from_sample.py \
-     --target-dir cxas_app/<app-dir> --app-id <app-id> \
-     --project-id <project> --agent-name <Root_Agent_Name>
+     --target-dir <project>/cxas_app/<app-dir> --app-id <app-id> \
+     --project-id <project-id> --agent-name <Root_Agent_Name>
    ```
 
 1. Plan before editing files. Write a table with one row per task (its
@@ -358,14 +394,20 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
    `execute_live_agent_handover`, `set_next_agent_actions`, and `end_session`,
    and the `current_playbook`, `current_task`, `next_agent_actions`,
    `played_greeting`, `pending_handoff_reason`, and `handoff_summary`
-   variables. Reword the docstring and default message of
+   variables. Update `app.json` `languageSettings.defaultLanguageCode` and
+   `timeZoneSettings.timeZone` to match the requirements. When `modality` is
+   `text`, remove `audioProcessingConfig` (and unused audio recording configs).
+   When BigQuery export is not used, set
+   `loggingSettings.bigqueryExportSettings.enabled` to `false`, remove its
+   `"$env_var"` `project` placeholder, and set `environment.json` to `{}`
+   (otherwise populate `environment.json` and pass `--env-file` to `cxas lint`). Reword the docstring and default message of
    `execute_live_agent_handover` if the handoff goes to someone other than a
    representative. Write each new tool in the same shape as a sample tool
    (`tools/<name>/python_function/python_code.py` plus
    `tools/<name>/<name>.json`, entry function first), add it to the `tools`
    list, and declare every state variable and object property it reads or
    writes in `app.json` `variableDeclarations`. Then sync the descriptions:
-   `python3 <skill-dir>/scripts/sync_tool_descriptions.py cxas_app/<app-dir>`.
+   `uv run python3 <skill-dir>/scripts/sync_tool_descriptions.py <project>/cxas_app/<app-dir>`.
    The sync only updates tools that already have a JSON file, so copy a sample
    tool's JSON, replace the tool name in it, and leave the description for the
    sync to fill in.
@@ -373,27 +415,33 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
 1. Check before pushing:
 
    ```bash
-   cxas lint --app-dir cxas_app/<app-dir>
-   python3 <skill-dir>/scripts/check_tool_visibility.py cxas_app/<app-dir>
-   python3 <skill-dir>/scripts/run_locally.py cxas_app/<app-dir> callback \
+   uv run cxas lint --app-dir <project>/cxas_app/<app-dir>
+   uv run python3 <skill-dir>/scripts/sync_tool_descriptions.py --check <project>/cxas_app/<app-dir>
+   uv run python3 <skill-dir>/scripts/check_tool_visibility.py <project>/cxas_app/<app-dir>
+   uv run python3 <skill-dir>/scripts/run_locally.py <project>/cxas_app/<app-dir> callback \
      'open_playbook={"playbook_name": "<playbook>", "rationale": "test"}' \
      'load_task={"task_name": "<task>", "rationale": "test"}' callback \
      '<tool>={"<arg>": "<value>"}' callback
    ```
 
-   Keep the sample's `cxaslint.yaml`; it turns off only the four rules that
-   don't fit this design. The checker fails on a missing `load_task`,
+   Always pass the **inner** directory containing `app.json` and `cxaslint.yaml`
+   to `cxas lint --app-dir` (passing `<project>/` or `<project>/cxas_app/`
+   skips `cxaslint.yaml`). Keep
+   the sample's `cxaslint.yaml` intact; it turns off the 7 rules that don't fit
+   this design (`I001`, `T001`, `T011`, `I012`, `A007`, `A009`, `T014`) plus
+   `V105.ignore: [current_task, pending_handoff_reason]`. Fix every error and
+   every remaining `V105` warning. The checker fails on a missing `load_task`,
    undeclared instruction variables, single-brace control tags or variables,
    non-bare `{{ ... }}` output expressions, `not in` and subscripts (which a
    push rejects), Jinja comments (which the platform does not strip), hidden
    playbook or task lists, `<session_snapshot>` state dumps, prose state checks
    on declared variables, tools returning coaching prose or text to repeat
-   (`message`, `instructions`, `phrase`) or spreading a dict into the result,
+   (`agent_action`, `message`, `instructions`, `phrase`) or spreading a dict into the result,
    `afterModelCallbacks`, names shared by a playbook or task and a tool, router
    lists that don't match the instruction, routers writing other state or
    reading `rationale`, references to object properties that aren't
-   declared, tool names outside `{@TOOL: ...}` or in `<role>`
-   or `<constraints>`, tools visible at the start that
+   declared, tool names outside `{@TOOL: ...}` or in `<role>`, `<context>`,
+   `<constraints>`, or `<delivery_style>`, tools visible at the start that
    `<anytime_actions>` doesn't name, registered tools nothing uses, and a
    visible `end_session` or `set_next_agent_actions`. To check branches that
    depend on other state, pass the full state, including the playbook and task,
@@ -408,9 +456,9 @@ agent. It has the reasoning, the code patterns, and the platform gotchas.
 1. Push:
 
    ```bash
-   cxas push --app-dir cxas_app/<app-dir> --project-id <project> \
+   uv run cxas push --app-dir <project>/cxas_app/<app-dir> --project-id <project-id> \
      --location <location> \
-     --to projects/<project>/locations/<location>/apps/<app-id> --overwrite
+     --to projects/<project-id>/locations/<location>/apps/<app-id> --overwrite
    ```
 
    Wait about a minute before testing; a session that starts right after a push

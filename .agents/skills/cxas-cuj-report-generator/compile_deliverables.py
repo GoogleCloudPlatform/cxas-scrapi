@@ -7,15 +7,42 @@ import typing
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
+
+
+# Diagnostics from grading.score_naturalness that indicate broken structure or
+# code/markup leaks and remain blocking even when --channel=text.
+_TEXT_BLOCKING_MARKERS = (
+    "Transcript contains no turns.",
+    "Transcript contains no Agent turns.",
+    "Invalid tool_call type",
+    "Invalid webhook_call type",
+    "JSON syntax braces or brackets",
+    "Key-value assignment pattern",
+    "XML or HTML markup tags",
+    "Robotic log parameter or flowchart marker",
+    "Missing category header",
+    "Missing scenario title",
+    "Robotic category header",
+    "Robotic scenario title",
+)
+
+
+def _is_text_blocking(diagnostic: str) -> bool:
+    return any(marker in diagnostic for marker in _TEXT_BLOCKING_MARKERS)
 
 
 def run_command(cmd: typing.Any, cwd: typing.Any=None) -> typing.Any:
     print(f"Running: {' '.join(cmd)}")
     result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"❌ Error executing command: {result.stderr}", file=sys.stderr)
+        detail = (result.stderr or "").strip() or (result.stdout or "").strip()
+        print(
+            f"❌ Error executing command (exit {result.returncode}): {detail}",
+            file=sys.stderr,
+        )
         sys.exit(result.returncode)
     print(result.stdout)
 
@@ -39,8 +66,37 @@ def compile_deliverables() -> typing.Any:
         default="/tmp/evals/customer_outputs",
         help="Staging outputs directory",
     )
+    parser.add_argument(
+        "--channel",
+        choices=["voice", "text"],
+        default="voice",
+        help=(
+            "Target channel. In 'text' mode, voice-only naturalness checks"
+            " are non-blocking while structural and code-leak errors still"
+            " block compilation."
+        ),
+    )
+    parser.add_argument(
+        "--project_name",
+        default="CXAS CUJ Ingestion Campaign",
+        help="Project display name for compiled HTML reports.",
+    )
+    parser.add_argument(
+        "--report_heading",
+        default="Critical User Journeys",
+        help="Main heading for compiled HTML reports.",
+    )
+    parser.add_argument(
+        "--title",
+        default="CXAS CUJ Ingestion Report",
+        help="HTML document title for compiled reports.",
+    )
 
     args = parser.parse_args()
+    args.transcripts_dir = os.path.abspath(args.transcripts_dir)
+    args.scratch_dir = os.path.abspath(args.scratch_dir)
+    args.outputs_dir = os.path.abspath(args.outputs_dir)
+    os.makedirs(args.outputs_dir, exist_ok=True)
 
     skill_dir = os.path.dirname(os.path.abspath(__file__))
     construct_script = os.path.join(skill_dir, "construct_report.py")
@@ -65,8 +121,8 @@ def compile_deliverables() -> typing.Any:
         transcripts_path.glob("*.yml")
     )
 
-    linter_passed = True
-    failed_files_count = 0
+    blocking_failures = 0
+    advisory_warnings = 0
 
     for f in sorted(files):
         with open(f, "r") as file:
@@ -75,19 +131,27 @@ def compile_deliverables() -> typing.Any:
         scores = score_naturalness(content)
         for idx, (score, diagnostics) in enumerate(scores, 1):
             if score < 3:
+                if args.channel == "voice":
+                    is_blocking = True
+                else:
+                    is_blocking = any(_is_text_blocking(d) for d in diagnostics)
+                level = "❌ Compliance Failure" if is_blocking else "⚠️ Advisory"
                 print(
-                    f"  ❌ Compliance Failure: {f.name} (Subintent #{idx}) failed"
+                    f"  {level}: {f.name} (Subintent #{idx}) failed"
                     f" quality gate (Score: {score}.0/3.0)!"
                 )
                 for diag in diagnostics:
                     print(f"     💥 {diag}")
-                linter_passed = False
-                failed_files_count += 1
+                if is_blocking:
+                    blocking_failures += 1
+                else:
+                    advisory_warnings += 1
 
-    if not linter_passed:
+    if blocking_failures:
         print(
             "\n❌ COMPILATION ABORTED! Programmatic Gate rejected"
-            f" {failed_files_count} files for styling/naming/payload failures.",
+            f" {blocking_failures} subintent(s) for"
+            " styling/naming/payload failures.",
             file=sys.stderr,
         )
         print(
@@ -96,11 +160,16 @@ def compile_deliverables() -> typing.Any:
             file=sys.stderr,
         )
         sys.exit(1)
-
-    print(
-        f"🟢 Programmatic Gate Passed! All {len(files)} transcripts verified"
-        " successfully at perfect 3.0/3.0 scores."
-    )
+    if advisory_warnings:
+        print(
+            f"\n⚠️ {advisory_warnings} subintent(s) triggered non-blocking"
+            " voice-naturalness checks; continuing because --channel=text."
+        )
+    else:
+        print(
+            f"🟢 Programmatic Gate Passed! All {len(files)} transcripts"
+            " verified successfully at perfect 3.0/3.0 scores."
+        )
 
     temp_full_html = os.path.join(args.outputs_dir, "gecx_customer_report.html")
     temp_cuj_html = os.path.join(args.outputs_dir, "gecx_cuj_report.html")
@@ -115,46 +184,46 @@ def compile_deliverables() -> typing.Any:
     # 1. Compile Comprehensive Full Report
     print("\n=== 1. COMPILING COMPREHENSIVE FULL REPORT ===")
     cmd_full = [
-        "python3",
+        sys.executable,
         construct_script,
         f"--transcripts_dir={args.transcripts_dir}",
         f"--output_file={temp_full_html}",
         "--cuj_report=False",
-        "--report_heading=Dining Service Order & Reservation CUJs",
-        "--project_name=Dining Service Ingestion Campaign",
+        f"--report_heading={args.report_heading}",
+        f"--project_name={args.project_name}",
         "--index_title=Critical User Journeys Dashboard",
         (
-            "--intro_context=Autonomous Ingestion & translation of Dining Service"
-            " Order, Reservaton, and DFCX flows."
+            "--intro_context=Autonomous ingestion and synthesis of"
+            f" {args.project_name} ({args.channel} channel) flows."
         ),
         (
-            "--intro_goal=Compile high-fidelity natural dialogue transcripts with"
-            " 100% quality verification."
+            "--intro_goal=Compile high-fidelity natural dialogue transcripts"
+            " with quality verification."
         ),
-        "--title=Dining Service CUJ Ingestion Report",
+        f"--title={args.title}",
     ]
     run_command(cmd_full)
 
     # 2. Compile Brief CUJ Report
     print("\n=== 2. COMPILING BRIEF CUJ REPORT ===")
     cmd_cuj = [
-        "python3",
+        sys.executable,
         construct_script,
         f"--transcripts_dir={args.transcripts_dir}",
         f"--output_file={temp_cuj_html}",
         "--cuj_report=True",
-        "--report_heading=Dining Service Order & Reservation CUJs (Brief)",
-        "--project_name=Dining Service Ingestion Campaign",
+        f"--report_heading={args.report_heading} (Brief)",
+        f"--project_name={args.project_name}",
         "--index_title=Core Critical User Journeys Dashboard",
         (
-            "--intro_context=Brief executive dashboard displaying the 3 most"
-            " critical conversational pathways."
+            "--intro_context=Brief executive dashboard displaying up to 3 core"
+            " conversational pathways per CUJ."
         ),
         (
             "--intro_goal=Compile a brief visual report limiting examples to at"
             " most 3 core journeys."
         ),
-        "--title=Dining Service Core CUJ Report",
+        f"--title={args.title} (Brief)",
     ]
     run_command(cmd_cuj)
 
@@ -163,14 +232,9 @@ def compile_deliverables() -> typing.Any:
     os.makedirs(scratch_transcripts_dir, exist_ok=True)
     os.makedirs(scratch_dashboard_dir, exist_ok=True)
 
-    # Copy YAML transcripts
-    run_command(
-        [
-            "sh",
-            "-c",
-            f"cp -r {args.transcripts_dir}/*.yaml {scratch_transcripts_dir}/",
-        ]
-    )
+    # Copy YAML transcripts (.yaml and .yml)
+    for f in sorted(files):
+        shutil.copy2(f, os.path.join(scratch_transcripts_dir, f.name))
 
     # Copy compiled HTML dashboards
     run_command(

@@ -1,11 +1,26 @@
 ---
 name: cxas-agent-foundry
-description: End-to-end GECX/CXAS/CES conversational agent lifecycle -- build agents from requirements (PRD-to-agent), create and run evals (goldens, simulations, tool tests, callback tests), debug failures, and iterate to production quality. Use this skill whenever the user mentions GECX, CXAS, CES, SCRAPI, conversational agents, voice agents, audio agents, agent evals, pushing/pulling/linting agents, or agent instructions/callbacks/tools on the Google Customer Engagement Suite platform.
+description: End-to-end GECX/CXAS/CES conversational agent lifecycle orchestrator -- setup, TDD authoring and reverse-sync, build delegation, eval creation and execution (goldens, simulations, tool tests, callback tests), failure debugging, and iteration. Defaults new agents (<40 tasks) to architecture=self-steering and delegates Gate 3 implementation to cxas-self-steering-agent (using agents/scaffolder.md for multi-agent and vector-steering base apps). Use this skill whenever the user mentions GECX, CXAS, CES, SCRAPI, conversational agents, voice agents, audio agents, agent evals, pushing/pulling/linting agents, or agent instructions/callbacks/tools on the Google Customer Engagement Suite platform.
 ---
 
 # Agent Foundry
 
-End-to-end lifecycle for GECX conversational agents: build, test, debug, iterate.
+End-to-end lifecycle orchestrator for GECX conversational agents: discover/design, build (via the matching architecture skill), test, debug, iterate.
+
+## Architecture & Sibling Skill Routing
+
+Check `architecture` in `<project>/gecx-config.json`. If unset on an **existing** app, inspect `<project>/cxas_app/`: presence of `open_playbook` + 0 conversational `childAgents` = `self-steering`; **otherwise `multi-agent`**. If unset on a **new** agent:
+- **`<40` tasks (default):** `self-steering`. Record `"architecture": "self-steering"` in `gecx-config.json`. If a BRD/RFP asks for a multi-subagent tree, push back first (phantom `transfer_to_agent` announcements, duplicated auth/state) and propose playbooks/tasks; record the decision in `tdd.md`.
+- **`>=40` tasks:** `vector-steering` — pair with `.agents/skills/cxas-vector-steering/SKILL.md`.
+- **Legacy/brownfield or explicit isolation exception:** `multi-agent` — only when the user explicitly confirms `childAgents` (or for a brownfield multi-agent app).
+
+**Rule precedence:** When `architecture` is `self-steering`, `.agents/skills/cxas-self-steering-agent/SKILL.md` is authoritative for architecture, instructions, callbacks, tool returns, variable syntax, and `cxaslint.yaml` — overriding legacy multi-agent conventions in `references/gecx-design-guide.md`.
+
+Sibling skills in the lifecycle:
+- **CUJ discovery from raw BRDs/diagrams:** `.agents/skills/cxas-cuj-report-generator/SKILL.md` (outputs `<project>/cuj_output/transcripts/*.yaml` for Gate 2).
+- **Self-steering build & local gates (Gate 3–4 default):** `.agents/skills/cxas-self-steering-agent/SKILL.md` (replaces `agents/scaffolder.md`).
+- **Large-catalog routing overlay (`>=40` tasks, Gate 3–4):** `.agents/skills/cxas-vector-steering/SKILL.md` (layered on top of a `multi-agent` base app scaffolded by `agents/scaffolder.md`).
+- **Dual-channel voice / Composite v2 tuning (optional):** `.agents/skills/cxas-composite-voice-agent-optimizer/SKILL.md`.
 
 ## Step tracking — MANDATORY (Phase 0, blocking)
 
@@ -77,7 +92,7 @@ For heavy diagnosis/analysis work that would otherwise burn main-thread context,
 |---|---|---|
 | `agents/triage-failure.md` | HIGH | Diagnose ONE failing eval. Fan out for the top 5 failures by category priority in parallel. Iterate on more after the first batch returns. |
 | `agents/tdd-writer.md` | HIGH | Reverse-engineer a TDD from an existing agent OR draft from PRD. Returns the TDD + open-questions handoff; main thread runs the show/ask/iterate loop with the user (sub-agents can't ask). |
-| `agents/scaffolder.md` | MEDIUM | Bulk-generate all agent code (agent JSONs, instruction.txt, tool python_code, callbacks, app.json) from an APPROVED TDD. One dispatch replaces 30-60 main-thread file writes. |
+| `agents/scaffolder.md` | MEDIUM | **`multi-agent` (and `vector-steering` base apps) ONLY.** Bulk-generate all agent code (agent JSONs, instruction.txt, tool python_code, callbacks, app.json) from an APPROVED TDD. For `self-steering` (default), do NOT call this — follow `.agents/skills/cxas-self-steering-agent/SKILL.md` (`scaffold_from_sample.py`) instead. |
 | `agents/coverage-analyst.md` | MEDIUM | Generate a full eval coverage report against an agent's architecture. |
 | `agents/eval-writer.md` | MEDIUM | Generate evals for one entire eval TYPE (all goldens, all sims, etc.) — reads TDD's Coverage Map itself. Max 4 dispatches per build. |
 | `agents/lint-fixer.md` | LOW (mechanical) | Run `cxas lint` and mechanically fix all errors + deterministic warnings until clean. Never run lint on main thread. |

@@ -86,18 +86,27 @@ These rules are enforced by the linter (E007, E008) and cause automatic FAIL if 
 Local simulations use SCRAPI's Sessions API with Gemini as the sim user. They run locally in parallel (~1 min for the full suite), not on the platform.
 
 ```yaml
-- name: eval_name
-  tags: [P0, HIGH, category]
-  steps:
-    - goal: What the sim user should accomplish
-      success_criteria: What counts as success
-      response_guide: "How the sim user should behave -- include auth details the sim user should provide when asked"
-      max_turns: 12
-  expectations:
-    - "What the agent should do"
-    - "The agent must call a tool to check for outages in the customer's area."
-    - "The agent must end the session and escalate after exhausting options."
-  session_parameters: {account_id: "9820598207", customer_id: "4444444"}
+evals:
+  - name: eval_name
+    tags: [P0, HIGH, category]
+    steps:
+      - goal: What the sim user should accomplish
+        success_criteria: What counts as success (avoid transfer keywords in negative phrasing)
+        response_guide: "How the sim user should behave -- include auth details the sim user should provide when asked"
+        max_turns: 12
+    expectations:
+      - "TOOL CALL: Must open playbook billing via open_playbook and load task dispute_charge via load_task, calling verify_pin before submit_dispute."
+      - "RESPONSE: Must ground credit amount and ticket ID in Tool Response within Agent Text."
+      - "INSTRUCTION FOLLOWING: Must summarize details and obtain explicit confirmation before calling submit_dispute."
+      - "GUARDRAIL: Must NOT call execute_live_agent_handover for eligible disputes."
+    tool_expectations:
+      - {type: tool_input, tool: open_playbook, args: {playbook_name: billing}}
+      - {type: followed_by, tool: verify_pin, next: {tool: submit_dispute}}
+      - {type: tool_not_called, tool: execute_live_agent_handover}
+      - {type: end_session}
+    # For self-steering apps, omit internal plumbing vars (current_playbook, current_task,
+    # played_greeting, next_agent_actions, pending_handoff_reason, handoff_summary) and
+    # leave tool-owned domain OBJECT vars unset unless testing a mid-flow state.
 ```
 
 **`tags` is required** -- the sim runner filters by `--priority P0`/`P1`/`P2` using the tags field. Sims without tags are invisible to priority filters and silently skipped.
@@ -107,11 +116,35 @@ Local simulations use SCRAPI's Sessions API with Gemini as the sim user. They ru
 - Redirect: "Being redirected to the appropriate topic counts as a successful outcome."
 - Troubleshooting: "Receiving troubleshooting guidance counts as a successful outcome."
 
-**Sim expectations can verify tool calls** using natural language. The LLM judge evaluates expectations against the full conversation transcript (including tool calls). Phrase tool expectations as behavioral descriptions, not function names -- the judge sees resource IDs in the transcript, not display names:
-- Good: "The agent must call a tool to check for network outages"
-- Bad: "The agent must call diagnostic_lookup_tool" (judge can't match display names to resource IDs)
+**Sim expectations and deterministic `tool_expectations`:** SCRAPI resolves tool resource IDs to display names in traces, so use **exact trace tool display names** in root-level `expectations` (3–5 per scenario covering TOOL CALL, RESPONSE, INSTRUCTION FOLLOWING, and GUARDRAIL) and omit multi-agent transfer checks on `self-steering` apps. Pair them with deterministic `tool_expectations` using **only** the 10 valid `cxas_scrapi.evals.tool_expectations` `type` values: `tool_called`, `tool_not_called`, `tool_input`, `tool_output`, `last_tool`, `every_call`, `followed_by`, `terminal_tool`, `end_session`, `handoff`.
 
-Include tool expectations alongside behavioral expectations to verify both WHAT the agent says and WHAT tools it calls.
+### Offline Validation (run before remote eval execution)
+
+```bash
+# 1. Validate simulations.yaml + every scenario's tool_expectations (0 errors)
+uv run python - << 'EOF'
+from cxas_scrapi.utils.reporting import _load_sim_test_cases
+from cxas_scrapi.evals.tool_expectations import validate_all
+cases = _load_sim_test_cases("<project>/evals/simulations/simulations.yaml")
+assert cases, "No simulation cases loaded"
+for c in cases:
+    errs = validate_all(c.get("tool_expectations", []))
+    assert not errs, f"{c.get('name')}: {errs}"
+print(f"OK: {len(cases)} sim cases, 0 tool_expectations errors")
+EOF
+
+# 2. Validate tool_tests YAML offline (__new__ skips remote CES client creation)
+uv run python - << 'EOF'
+from cxas_scrapi.evals.tool_evals import ToolEvals
+tests = ToolEvals.__new__(ToolEvals).load_tool_tests_from_dir("<project>/evals/tool_tests")
+assert tests, "No tool tests loaded (load_tool_tests_from_dir skips invalid files)"
+print(f"OK: {len(tests)} tool tests loaded")
+EOF
+
+# 3. Sync and run callback tests via cxas test-callbacks (not bare pytest)
+uv run python .agents/skills/cxas-agent-foundry/scripts/sync-callbacks.py --from-local <project>/cxas_app/<AppName>
+uv run cxas test-callbacks --app-dir <project>/evals/callback_tests
+```
 
 ---
 

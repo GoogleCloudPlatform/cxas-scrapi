@@ -30,7 +30,7 @@ cmd=$(echo "$input" | jq -r '.tool_input.command // .arguments.command // ""')
 
 # Only act if running cxas push (or legacy cxas-eval push)
 if echo "$cmd" | grep -qE 'cxas(-eval)? push'; then
-  project_dir=$(resolve_project_dir)
+  project_dir=$(resolve_project_dir || true)
   if [ -z "$project_dir" ]; then
     if [ "$agent" = "claude" ]; then
       echo '{}'
@@ -70,12 +70,20 @@ if echo "$cmd" | grep -qE 'cxas(-eval)? push'; then
     fi
   fi
 
-  # Drift detection: pull platform state to temp dir and compare
-  if [ -d "$app_dir" ]; then
+  # Prefer workspace venv cxas over bare PATH binary.
+  cxas_bin="cxas"
+  if [ -x "${project_dir}/../.venv/bin/cxas" ]; then
+    cxas_bin="${project_dir}/../.venv/bin/cxas"
+  elif command -v uv >/dev/null 2>&1; then
+    cxas_bin="uv run cxas"
+  fi
+
+  # Drift detection: pull platform state to temp dir and compare (skip if caller passed --overwrite).
+  if [ -d "$app_dir" ] && ! echo "$cmd" | grep -qE '(^|[[:space:]])--overwrite($|[[:space:]])'; then
     tmp_dir=$(mktemp -d)
     trap 'rm -rf "$tmp_dir"' EXIT
 
-    if GOOGLE_CLOUD_PROJECT="$project" cxas pull "$app_resource" --project-id "$project" --location "$location" --target-dir "$tmp_dir" 2>/dev/null; then
+    if GOOGLE_CLOUD_PROJECT="$project" $cxas_bin pull "$app_resource" --project-id "$project" --location "$location" --target-dir "$tmp_dir" 2>/dev/null; then
       # Compare platform state vs local state
       drift=$(diff -rq "$tmp_dir" "$app_dir" 2>/dev/null || true)
       if [ -n "$drift" ]; then

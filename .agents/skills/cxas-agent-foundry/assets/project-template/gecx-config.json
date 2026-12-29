@@ -20,11 +20,19 @@
     "  HTTP 400. Format: gs://<bucket-name>.",
     "  For text agents, DELETE this field entirely (don't leave as null)."
   ],
+  "_comment_architecture": [
+    "ARCHITECTURE (default: self-steering for <40 tasks):",
+    "  self-steering:   1 root agent, open_playbook/load_task, dynamic tool hiding (cxas-self-steering-agent).",
+    "  vector-steering: Large catalog (>=40 tasks) hybrid semantic routing (cxas-vector-steering).",
+    "  multi-agent:     Legacy/brownfield childAgents tree or explicit isolation exception (agents/scaffolder.md)."
+  ],
   "gcp_project_id": "YOUR_PROJECT_ID",
   "location": "us",
   "app_name": "your-app-name",
   "deployed_app_id": null,
   "app_dir": "cxas_app/",
+  "architecture": "self-steering",
+  "root_agent": "Support_Agent",
   "model": "gemini-composite-v2",
   "modality": "audio",
   "default_channel": "audio",

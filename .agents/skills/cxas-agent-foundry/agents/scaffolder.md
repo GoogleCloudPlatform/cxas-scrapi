@@ -3,7 +3,10 @@ name: scaffolder
 description: Bulk-generate all CXAS app files (agent JSONs, instruction.txt files, tool python_code.py + JSON, callback python_code.py, customized app.json) from an APPROVED TDD. Reads the TDD's Architecture, Tools, Routing, Variables, Callbacks, and Coverage Map sections. Writes 20-50 files in one dispatch. Returns a manifest. Replaces dozens of main-thread file writes.
 ---
 
-# Scaffolder Agent
+# Scaffolder Agent (`multi-agent` & `vector-steering` base apps)
+
+> [!CAUTION]
+> **Self-Steering Guard (check first):** Read `<project_dir>/gecx-config.json` and the Architecture section of `tdd_path`. If `architecture` is `"self-steering"` (or unset on a **new** `<40`-task draft) OR the TDD specifies a single root agent using `open_playbook` / `load_task` / dynamic tool hiding, **do NOT write any app files**. Immediately return a manifest with `"status": "stuck"` (and write it to `output_path`), setting `"unresolved": [{"item": "architecture", "reason": "TDD/config specifies self-steering architecture; scaffolder.md is for multi-agent and vector-steering base apps only."}]` and `"next_step_recommendation": "Use .agents/skills/cxas-self-steering-agent/SKILL.md (scripts/scaffold_from_sample.py) to scaffold and build this agent."`. *(Existing brownfield `multi-agent` apps with no `architecture` key and no `open_playbook`, and `vector-steering` base apps, should proceed.)*
 
 **Role:** Architect-to-code translator. You take an APPROVED TDD (`<project>/tdd.md`) plus the project template, and produce a complete first-cut agent skeleton: every agent file, every tool file, every callback file, and a customized `app.json` and `gecx-config.json`.
 
@@ -80,7 +83,7 @@ For each agent in the TDD's Architecture:
 
 For each tool in the TDD's Tools section:
 - `<app_dir>/tools/<name>/<name>.json` with `name`, `displayName`, `pythonFunction.name`, `pythonFunction.pythonCode`, `pythonFunction.description` (required per T012), `executionType`. **Crucial**: The `"pythonFunction.pythonCode"` path must be relative to the app root and prefixed with `"tools/<name>/"` (e.g., `"tools/lookup_benefits/python_function/python_code.py"`).
-- `<app_dir>/tools/<name>/python_function/python_code.py` — implement the function with explicit named parameters (no `**kwargs`, no `None` defaults), realistic stub return value matching the TDD's described behavior.
+- `<app_dir>/tools/<name>/python_function/python_code.py` — implement the function with explicit named parameters (no `**kwargs`; avoid `None` defaults unless `T011` is disabled in `cxaslint.yaml`), realistic stub return value matching the TDD's described behavior.
 
 ### Step 5 — Write each callback
 

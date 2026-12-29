@@ -23,8 +23,8 @@
 # KEY PATTERNS DEMONSTRATED:
 #   1. tags is REQUIRED — sim runner filters by --priority P0/P1/P2
 #   2. response_guide includes auth credentials for the sim user to provide
-#   3. expectations use behavioral descriptions, not function names
-#      (the LLM judge sees resource IDs, not display names)
+#   3. expectations use exact trace tool display names (SCRAPI resolves tool
+#      IDs to display names in traces); pair with deterministic tool_expectations
 #   4. session_parameters left empty for variables derived by callbacks
 #   5. max_turns set to reasonable limit per flow complexity
 #   6. Multi-step sims test sequential goals in a single conversation

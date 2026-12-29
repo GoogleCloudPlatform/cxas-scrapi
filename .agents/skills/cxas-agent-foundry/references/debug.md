@@ -130,10 +130,11 @@ If the diagnosis matches neither list, that's a signal to re-dispatch with `conf
 The core principle: **LLM detects, callbacks execute.** The LLM handles detection (hostility, frustration, transfer requests, intent classification). Callbacks handle execution that must be deterministic (tool calls with correct args, session termination).
 
 When behavior is flaky:
-1. **Check tool availability first** — if the instruction references a tool the agent can't access, the LLM silently improvises. Most common and hardest-to-diagnose issue.
-2. **Fix the instruction** — make triggers clearer, remove conflicting constraints, add priority ordering. See `references/gecx-design-guide.md` → "Instruction Design Anti-Patterns".
-3. **Use the trigger pattern** — for actions that must be deterministic (escalation, session termination), the instruction tells the LLM to set a state variable, the callback intercepts and executes. See `references/gecx-design-guide.md` → "Trigger pattern for deterministic tool calls".
-4. **Use `after_model_callback`** — to guarantee text before `end_session`, or recover when the LLM forgets the state-setting call.
+1. **Check architecture first (`gecx-config.json`).** For **`self-steering`** apps, diagnose `TOOL_MISSING` / wrong-tool calls by running `python3 .agents/skills/cxas-self-steering-agent/scripts/check_tool_visibility.py <project>/cxas_app/<AppName> --state '{...}' --print` for the failing turn's state before proposing edits. **Never** add `after_model_callback`, regex/keyword utterance checks, or prose coaching keys (`agent_action`, `message`, `instructions`) in tool returns; use `set_next_agent_actions` for deterministic actions and re-run `check_tool_visibility.py` + `run_locally.py` + `uv run cxas lint` before pushing.
+2. **Check tool availability first** — if the instruction references a tool the agent can't access, the LLM silently improvises. Most common and hardest-to-diagnose issue.
+3. **Fix the instruction** — make triggers clearer, remove conflicting constraints, add priority ordering. See `references/gecx-design-guide.md` → "Instruction Design Anti-Patterns".
+4. **Use the trigger pattern** — for actions that must be deterministic (escalation, session termination), the instruction tells the LLM to set a state variable (or call `set_next_agent_actions` in `self-steering`), the `before_model_callback` intercepts and executes.
+5. **Use `after_model_callback` *(legacy `multi-agent` ONLY — forbidden in `self-steering`)*** — to guarantee text before `end_session`, or recover when the LLM forgets the state-setting call.
 
 ### Improvement Strategies by Issue Type
 
@@ -158,7 +159,7 @@ When behavior is flaky:
 | Sim user goes off-script | `response_guide` too vague | Be extremely directive: "You MUST cooperate fully" |
 | Sim user refuses steps | `response_guide` doesn't instruct cooperation | Add "Follow ALL steps without objection" |
 | Runs out of turns | Flow exceeds `max_turns` | Increase `max_turns` -- audio needs 4-6 extra |
-| Tool not called | Expectation uses function name | Use behavioral description: "must call a tool to check outages" |
+| Tool not called / wrong tool | Hidden in current step (`self-steering`) or wrong display name in expectation | Run `check_tool_visibility.py --state '{...}' --print` to check `{@TOOL: name}` visibility; verify exact trace tool display name and `tool_expectations` |
 
 **When to convert a golden to a simulation:** If a golden fails >40% of runs despite correct agent behavior (verified by reading transcripts), the flow is inherently variable. Convert to a simulation -- see `references/run.md` -> "Choosing Golden vs Sim" for the decision criteria.
 
@@ -227,6 +228,7 @@ For build-time sub-agent recovery (`tdd-writer`, `scaffolder`, `lint-fixer`, `ev
 1. **Running evals without pushing first** — `run-and-report.py` pushes goldens, not agent code. After editing `cxas_app/`, you must `cxas push` or evals test the old version.
 2. **Deleting evals during active runs** — causes ERROR state on the platform. Wait for the run to reach COMPLETED before modifying evals.
 3. **Repeating a failed approach** — always check `experiment_log.md` before proposing a fix. If a similar approach was already tried and caused a regression, try a fundamentally different strategy.
-4. **Overriding derived variables in eval `session_params`** — check the `before_agent_callback` source to see which variables are derived. Overriding them skips API calls and breaks downstream logic.
-5. **Using agent transcripts as goldens** — tests that the agent does what it already does. Goldens should represent ideal PRD behavior.
+4. **Overriding derived or internal self-steering variables in eval `session_params`** — check callback source and never override the 6 self-steering plumbing variables (`current_playbook`, `current_task`, `played_greeting`, `next_agent_actions`, `pending_handoff_reason`, `handoff_summary`) or tool-owned `OBJECT` variables unless testing a mid-flow fixture.
+5. **Missing `mkdir -p` before `cxas evals report --run`** — `cxas-scrapi` raises `ValueError` if `--output-dir` does not already exist; create it first, and verify every scenario's expectations denominator (`a/b`) matches the count in `simulations.yaml`.
+6. **Using agent transcripts as goldens** — tests that the agent does what it already does. Goldens should represent ideal PRD behavior.
 
