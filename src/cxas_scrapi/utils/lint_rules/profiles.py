@@ -36,11 +36,8 @@ import math
 import re
 from typing import TYPE_CHECKING, Any
 
-from cxas_scrapi.build.tokens import (
-    MODALITY_KIND,
-    TAG_RE,
-    find_dangling_tokens,
-)
+from cxas_scrapi.build.template_engine import find_unrendered_conditionals
+from cxas_scrapi.build.tokens import find_dangling_tokens
 from cxas_scrapi.utils.lint_rules.profile_context import (
     FIELD_AGENTS,
     FIELD_DISABLED,
@@ -312,14 +309,12 @@ class UnresolvedBuildTags(Rule):
                             ),
                         )
                     )
-                for m in TAG_RE.finditer(line):
-                    if m.group(2) == MODALITY_KIND:
-                        continue
+                for tag in find_unrendered_conditionals(line):
                     results.append(
                         self.make_result(
                             file=rel,
                             line=line_no,
-                            message=f"Unresolved build tag '{m.group(0)}'.",
+                            message=f"Unresolved build tag '{tag}'.",
                             fix=(
                                 "Rebuild with `cxas build` and declare the "
                                 "value in the build manifests."

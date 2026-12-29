@@ -78,7 +78,7 @@ class DeploymentMetadata(NamedTuple):
 
 
 def _is_app_text_file(path: Path, app_root: Path) -> bool:
-    if not path.is_file() or path.suffix not in _TEXT_SUFFIXES:
+    if not path.is_file() or path.suffix.lower() not in _TEXT_SUFFIXES:
         return False
     rel_parts = path.relative_to(app_root).parts
     if rel_parts and rel_parts[0] in _NON_APP_DIRS:
@@ -180,6 +180,8 @@ def _find_env_project_root(
     *,
     search_ancestors: bool,
 ) -> Path | None:
+    if "\x00" in env_name:
+        return None
     seen: set[Path] = set()
     candidates = [app_root, project_root]
     if search_ancestors:
@@ -193,7 +195,7 @@ def _find_env_project_root(
             env_file = find_env_file(
                 env_name, project_root=resolved, workspace_root=resolved
             )
-        except EnvNotFoundError:
+        except (EnvNotFoundError, ValueError, OSError):
             continue
         if env_file.resolve().is_relative_to(
             (resolved / ENVS_REL_DIR).resolve()
@@ -250,6 +252,9 @@ def _load_context_manifests(
     dep_env: str | None = None,
 ) -> tuple[Manifests | None, str | None]:
     if context.manifests_dir is not None:
+        raw_dir = str(context.manifests_dir)
+        if not raw_dir.strip() or "\x00" in raw_dir:
+            return None, "Manifests directory must be a valid non-empty path."
         manifests_dir = Path(context.manifests_dir)
         if not manifests_dir.is_dir():
             return None, f"Manifests directory not found: {manifests_dir}"

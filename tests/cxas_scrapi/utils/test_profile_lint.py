@@ -29,6 +29,9 @@ import yaml
 from cxas_scrapi.build.builder import build_app
 from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.cli.main import get_parser
+from cxas_scrapi.utils.lint_rules.profile_context import (
+    resolve_profile_context_checked,
+)
 from cxas_scrapi.utils.linter import (
     CES_PLATFORM_SYSTEM_TOOLS,
     Discovery,
@@ -2093,3 +2096,197 @@ def test_stale_unknown_bundle_channel_surfaces_p004_error_without_cli_flags(
     p004 = [r for r in rep.results if r.rule_id == "P004"]
     assert p004
     assert "Unknown channel 'STALE_REMOVED_CHANNEL'" in p004[0].message
+
+
+def test_p004_flags_full_ces_resource_paths_for_disabled_resources(
+    tmp_path: Path,
+) -> None:
+    """P004 catches disabled agents/tools referenced by full CES paths."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    app_name = "projects/my-proj/locations/us/apps/my-app"
+    (app_root / "app.json").write_text(
+        json.dumps(
+            {
+                "name": app_name,
+                "displayName": "Alpha Bank",
+                "rootAgent": f"{app_name}/agents/web_only_agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "childAgents": [f"{app_name}/agents/web_only_agent"],
+                "transferRules": [
+                    {"childAgent": f"{app_name}/agents/web_only_agent"}
+                ],
+                "tools": [f"{app_name}/tools/disabled_tool"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "environment.json").write_text(
+        json.dumps(
+            {
+                "agents": {f"{app_name}/agents/web_only_agent": {}},
+                "tools": {f"{app_name}/tools/disabled_tool": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "instruction.txt").write_text(
+        f"Transfer to {{@AGENT: {app_name}/agents/web_only_agent}} "
+        f"or call {{@TOOL: {app_name}/tools/disabled_tool}}.\n",
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="VOICE_TELEPHONY",
+    )
+    p004 = [r for r in rep.results if r.rule_id == "P004"]
+    assert len(p004) == 8
+
+
+def test_p003_flags_unclosed_and_malformed_conditional_tags(
+    tmp_path: Path,
+) -> None:
+    """P003 catches unclosed and malformed conditional build tags."""
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "instruction.txt").write_text(
+        "{@startChannel_WEB\n"
+        "{@endChannel}\n"
+        "{@startProfile}\n"
+        "{@endToolEnabled\n"
+        "{@startModality_Voice}ok{@endModality_Voice}\n",
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(app_root)
+    p003 = [r for r in rep.results if r.rule_id == "P003"]
+    assert len(p003) == 4
+
+
+@pytest.mark.parametrize("raw_dir", ["", "   "])
+def test_empty_manifests_dir_flag_fails_loudly(
+    tmp_path: Path, raw_dir: str
+) -> None:
+    """Explicit empty or whitespace --manifests-dir fails with exit code 1."""
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+
+    res = _run_cli(
+        [
+            "lint",
+            "--app-dir",
+            str(app_root),
+            "--rule",
+            "P001",
+            "--manifests-dir",
+            raw_dir,
+        ]
+    )
+    assert res.returncode == 1
+    assert "non-empty" in res.stderr.lower()
+
+
+def test_p004_handles_mixed_non_string_yaml_dict_keys(tmp_path: Path) -> None:
+    """P004 does not crash on YAML dicts mixing int and str keys."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank"}), encoding="utf-8"
+    )
+    (app_root / "agents" / "root_agent" / "root_agent.yaml").write_text(
+        "displayName: root_agent\ntools:\n  1: foo\n  disabled_tool: bar\n",
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="VOICE_TELEPHONY",
+    )
+    p004 = [r for r in rep.results if r.rule_id == "P004"]
+    assert any("disabled_tool" in r.message for r in p004)
+
+
+def test_null_byte_in_deployment_environment_does_not_crash(
+    tmp_path: Path,
+) -> None:
+    """Null byte in deployments/*.yaml environment is ignored cleanly."""
+    app_root = tmp_path / "app"
+    (app_root / "deployments").mkdir(parents=True)
+    (app_root / "deployments" / "dep.yaml").write_text(
+        'profileId: brand_1\nchannel: WEB\nenvironment: "dev\\0evil"\n',
+        encoding="utf-8",
+    )
+    ctx = LintContext(
+        project_root=app_root,
+        app_dir=app_root,
+        evals_dir=app_root / "evals",
+        app_root=app_root,
+    )
+    _, profile_id, channel, err = resolve_profile_context_checked(ctx)
+    assert profile_id == "brand_1"
+    assert channel == "WEB"
+    assert err is None
+
+
+def test_uppercase_text_extensions_scanned_by_p001_p003_p004(
+    tmp_path: Path,
+) -> None:
+    """P001, P003, and P004 scan files with uppercase extensions like .TXT."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "NOTES.TXT").write_text(
+        "Welcome to Beta Bank with @@profile.missing@@ "
+        "and {@TOOL: disabled_tool}.\n",
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="VOICE_TELEPHONY",
+    )
+    ids = {r.rule_id for r in rep.results}
+    assert {"P001", "P003", "P004"}.issubset(ids)
