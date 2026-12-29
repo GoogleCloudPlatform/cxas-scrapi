@@ -2162,6 +2162,35 @@ def test_s002_tool_ref_in_agent_ok(
     assert len(results) == 0
 
 
+def test_s002_hyphenated_toolset_tool_refs(
+    tmp_path: typing.Any, context: typing.Any
+) -> None:
+    from cxas_scrapi.utils.lint_rules.structure import AgentToolReferences  # noqa: PLC0415,I001
+
+    rule = AgentToolReferences()
+    api_dir = tmp_path / "toolsets" / "orders-api"
+    (api_dir / "open_api_toolset").mkdir(parents=True)
+    (api_dir / "orders-api.json").write_text(
+        '{"displayName": "orders-api", "openApiToolset": {}}'
+    )
+    (api_dir / "open_api_toolset" / "open_api_schema.yaml").write_text(
+        "paths:\n  /orders:\n    get:\n      operationId: listOrders\n"
+    )
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "root_agent.json").write_text(
+        '{"displayName": "root_agent", "toolsets": [{"toolset": "orders-api"}]}'
+    )
+    f = agent_dir / "instruction.txt"
+    f.write_text(
+        "Use {@TOOL: orders_api_listOrders} and {@TOOL: orders_api_unknown}."
+    )
+
+    results = rule.check(f, f.read_text(), context)
+    assert len(results) == 1
+    assert "orders_api_unknown" in results[0].message
+
+
 def test_s002_not_instruction_skipped(
     tmp_path: typing.Any, context: typing.Any
 ) -> None:
