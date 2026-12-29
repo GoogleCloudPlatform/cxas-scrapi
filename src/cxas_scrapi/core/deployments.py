@@ -446,6 +446,7 @@ class Deployments(Apps):
         phone_number_type: PhoneNumberType | str | None = None,
         country_code: int | None = None,
         telephony_region: str | None = None,
+        model_settings: types.ModelSettings | dict[str, Any] | None = None,
     ) -> types.Deployment:
         """Creates a new deployment with specified configuration.
 
@@ -475,6 +476,12 @@ class Deployments(Apps):
                 ``1`` for US; defaults to ``1`` on the backend).
             telephony_region: GCP region for telephony resources (e.g.
                 ``europe-west1``; defaults to the deployment location).
+            model_settings: Optional dict or ModelSettings proto (e.g.
+                ``{"model": "gemini-2.5-flash", "temperature": 1.0}``)
+                that overrides the app model settings for traffic served
+                by this deployment. Requires a google-cloud-ces release
+                whose ``Deployment`` defines ``model_settings``.
+                The service may also require allowlisting for overrides.
 
         Note: `modality`, `theme`, and `web_widget_title` are only applicable
         when `channel_type` is `ChannelType.WEB_UI`. Telephony provisioning
@@ -488,6 +495,10 @@ class Deployments(Apps):
         deployment = types.Deployment(
             display_name=display_name, app_version=app_version
         )
+        if model_settings is not None:
+            deployment.model_settings = self._build_model_settings(
+                model_settings
+            )
 
         # Convert string to enum if needed
         if isinstance(channel_type, str):
@@ -635,6 +646,14 @@ class Deployments(Apps):
                 - noise_suppression_level: Noise suppression level (low,
                     moderate, high, very_high).
                 - traffic_split: Traffic split configuration between versions.
+                - model_settings: Dict or ModelSettings proto. The service
+                    may require allowlisting for deployment overrides.
+                    ``{}`` sends a present, empty ``ModelSettings()`` with
+                    ``model_settings`` in the update mask. This does not
+                    guarantee that the service restores app defaults.
+                    ``None`` omits the field and mask path. With no other
+                    changes, the client still sends a name-only deployment
+                    with an empty update mask.
         """
         immutable_telephony_fields = (
             "google_telephony_config",
@@ -653,6 +672,13 @@ class Deployments(Apps):
             name=f"{self.app_name}/deployments/{deployment_id}"
         )
         mask_paths = []
+
+        model_settings = kwargs.pop("model_settings", None)
+        if model_settings is not None:
+            deployment.model_settings = self._build_model_settings(
+                model_settings
+            )
+            mask_paths.append("model_settings")
 
         channel_profile_fields = [
             "channel_type",
@@ -774,6 +800,21 @@ class Deployments(Apps):
             update_mask=field_mask_pb2.FieldMask(paths=mask_paths),
         )
         return self.client.update_deployment(request=request)
+
+    @staticmethod
+    def _build_model_settings(
+        model_settings: types.ModelSettings | dict[str, Any],
+    ) -> types.ModelSettings:
+        """Validates library support and returns a ModelSettings proto."""
+        fields = getattr(getattr(types.Deployment, "meta", None), "fields", {})
+        if "model_settings" not in fields:
+            raise NotImplementedError(
+                "model_settings requires a google-cloud-ces release whose "
+                "Deployment defines model_settings."
+            )
+        if isinstance(model_settings, types.ModelSettings):
+            return model_settings
+        return types.ModelSettings(**model_settings)
 
     def delete_deployment(self, deployment_id: str) -> None:
         """Deletes a specific deployment."""
