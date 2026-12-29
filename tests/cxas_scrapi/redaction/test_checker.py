@@ -21,7 +21,12 @@ from cxas_scrapi.redaction.extract import (
     align,
     conversation_to_leaves,
 )
-from cxas_scrapi.redaction.policy import RedactionPolicy, Surface
+from cxas_scrapi.redaction.policy import (
+    Category,
+    MatchMode,
+    RedactionPolicy,
+    Surface,
+)
 
 
 def _pair(
@@ -88,6 +93,61 @@ def test_partial_leak_and_allowed_last_four(policy: RedactionPolicy) -> None:
     )
     assert last_four.findings == []
     assert last_four.stats["payment_card"].redacted == 1
+
+
+def _token_policy() -> RedactionPolicy:
+    return RedactionPolicy(
+        categories=[
+            Category(
+                id="secret_token",
+                action="must_redact",
+                match=MatchMode.EXACT,
+                values=["tok-live-9f8e7d6c5b"],
+            )
+        ]
+    )
+
+
+def test_exact_partial_leak_prefix_surviving() -> None:
+    raw = "key is tok-live-9f8e7d6c5b ok"
+    stored = "key is tok-live-9f8e [REDACTED] ok"
+    result = check_pairs([_pair(raw, stored)], _token_policy(), "t", "live")
+    assert result.stats["secret_token"].occurrences == 1
+    assert _kinds(result) == ["partial_leak"]
+    assert not result.passed
+
+
+def test_exact_partial_leak_suffix_surviving() -> None:
+    raw = "key is tok-live-9f8e7d6c5b ok"
+    stored = "key is [REDACTED] 9f8e7d6c5b ok"
+    result = check_pairs([_pair(raw, stored)], _token_policy(), "t", "live")
+    assert _kinds(result) == ["partial_leak"]
+    assert not result.passed
+
+
+def test_exact_full_redaction_still_passes() -> None:
+    raw = "key is tok-live-9f8e7d6c5b ok"
+    stored = "key is [REDACTED] ok"
+    result = check_pairs([_pair(raw, stored)], _token_policy(), "t", "live")
+    assert result.passed
+    assert result.findings == []
+
+
+def test_pattern_partial_leak() -> None:
+    policy = RedactionPolicy(
+        categories=[
+            Category(
+                id="api_key",
+                action="must_redact",
+                patterns=[r"sk-[A-Za-z0-9]{8,}"],
+            )
+        ]
+    )
+    raw = "key is sk-live9f8e7d6c ok"
+    stored = "key is sk-live9f8e [REDACTED] ok"
+    result = check_pairs([_pair(raw, stored)], policy, "t", "live")
+    assert _kinds(result) == ["partial_leak"]
+    assert not result.passed
 
 
 def test_key_based_categories(policy: RedactionPolicy) -> None:

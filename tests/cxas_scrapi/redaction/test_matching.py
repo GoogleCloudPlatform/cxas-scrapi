@@ -84,6 +84,26 @@ def test_find_partial_respects_allow_last() -> None:
     assert [f.text for f in frag] == ["411111"]
 
 
+def test_find_text_partial_finds_surviving_fragments() -> None:
+    needle = "tok-live-9f8e7d6c5b"
+    prefix = matching.find_text_partial("key is tok-live-9f8e [X] ok", needle)
+    assert [m.text for m in prefix] == ["tok-live-9f8e"]
+    suffix = matching.find_text_partial("key is [X] 9f8e7d6c5b ok", needle)
+    assert [m.text for m in suffix] == ["9f8e7d6c5b"]
+
+
+def test_find_text_partial_respects_min_fragment() -> None:
+    needle = "tok-live-9f8e7d6c5b"
+    # Short coincidental overlap below the default threshold: no match.
+    assert matching.find_text_partial("key is tok ok", needle) == []
+    # No fragment at all in fully redacted text.
+    assert matching.find_text_partial("fully redacted", needle) == []
+    # An explicit threshold above the surviving fragment suppresses it.
+    assert (
+        matching.find_text_partial("key is tok-live-9f8e ok", needle, 20) == []
+    )
+
+
 def test_find_category_uses_values_and_patterns() -> None:
     cat = Category(
         id="c",
