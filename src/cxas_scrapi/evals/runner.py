@@ -45,6 +45,7 @@ from cxas_scrapi.utils.eval_utils import (
     EvalUtils,
     add_timestamp_suffix,
 )
+from cxas_scrapi.utils.gemini import resolve_gemini_location
 from cxas_scrapi.utils.rate_limiter import RateLimiter
 
 
@@ -132,7 +133,7 @@ def run_all_evals(
     single_bidi_stream: bool = False,
     progress_callback: Callable[[str, int, int], None] | None = None,
     capture_agent_audio: bool = False,
-    vertex_location: str = "global",
+    vertex_location: str | None = None,
     naturalness: bool | dict[str, typing.Any] | None = None,
     audio_analysis: bool = False,
     trace_config_path: str | None = None,
@@ -147,11 +148,14 @@ def run_all_evals(
     sim_user_tts_model: str | None = None,
     snapshot: bool = False,
     snapshot_label: str | None = None,
+    gemini_location: str | None = None,
 ) -> typing.Any:
     """Runs all evaluations and returns aggregated results.
 
     This high-level orchestration function decouples execution logic from pure
-    HTML report generation.
+    HTML report generation. `gemini_location` (with `vertex_location` as a
+    backwards-compatible alias) defaults to `GOOGLE_CLOUD_LOCATION` or
+    `'global'`.
 
     With ``snapshot=True`` the app is first frozen into a version + a personal
     ``cxas-test-snapshot-<user>`` deployment and all session-based tests run
@@ -162,6 +166,7 @@ def run_all_evals(
         _load_sim_test_cases,
     )
 
+    vertex_location = resolve_gemini_location(gemini_location, vertex_location)
     run_ctx = snapshot_testing.begin_run(
         app_name,
         snapshot=snapshot,

@@ -18,6 +18,7 @@ import ast
 import json
 import os
 import sys
+import typing
 from pathlib import Path
 
 import yaml
@@ -32,7 +33,7 @@ from cxas_scrapi.utils.envs import (
 from cxas_scrapi.utils.gemini import GeminiGenerate
 
 # CES multi-region codes that are NOT valid Vertex AI regional endpoints.
-_CES_ONLY_LOCATIONS = frozenset({"us", "eu"})
+_CES_ONLY_LOCATIONS = frozenset({"us", "eu", "au"})
 
 
 def discover_agent_callbacks(agent_dir: Path) -> list[tuple[str, Path]]:
@@ -244,6 +245,23 @@ def build_agent_config_context(agent_dir: Path) -> str:
     )
 
 
+def _extract_config_location(
+    config_data: dict[str, typing.Any],
+) -> str | None:
+    """Extracts a Gemini-compatible location from gecx-config.json data."""
+    for key in ("gemini_location", "vertex_location", "location"):
+        val = config_data.get(key)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if (
+                stripped
+                and stripped != "<YOUR_GCP_REGION>"
+                and stripped.lower() not in _CES_ONLY_LOCATIONS
+            ):
+                return stripped
+    return None
+
+
 def resolve_gcp_credentials(
     agent_dir: Path,
     cli_project_id: str | None = None,
@@ -266,7 +284,7 @@ def resolve_gcp_credentials(
         A tuple containing (project_id, location).
     """
     project_id = cli_project_id
-    location = cli_location
+    location = (cli_location or "").strip() or None
 
     # 2. Check environment variables
     if not project_id:
@@ -274,11 +292,17 @@ def resolve_gcp_credentials(
             "GOOGLE_CLOUD_PROJECT"
         )
     if not location:
-        env_loc = os.environ.get("LOCATION") or os.environ.get("REGION")
-        # CES multi-regions (us/eu) are not valid Vertex AI regions; ignore
-        # them here so a CES-oriented LOCATION=us doesn't break llm-lint.
-        if env_loc and env_loc.lower() not in _CES_ONLY_LOCATIONS:
-            location = env_loc
+        gcl = (os.environ.get("GOOGLE_CLOUD_LOCATION") or "").strip()
+        if gcl:
+            location = gcl
+        else:
+            # CES multi-regions (us/eu/au) are not valid Vertex AI regions;
+            # ignore them so a CES-oriented LOCATION=us doesn't break llm-lint.
+            for env_key in ("LOCATION", "REGION"):
+                env_loc = (os.environ.get(env_key) or "").strip()
+                if env_loc and env_loc.lower() not in _CES_ONLY_LOCATIONS:
+                    location = env_loc
+                    break
 
     # 3. Search for gecx-config.json by walking up from the agent directory
     current_dir = agent_dir.resolve()
@@ -291,14 +315,7 @@ def resolve_gcp_credentials(
                     if not project_id:
                         project_id = config_data.get("gcp_project_id")
                     if not location:
-                        cfg_loc = config_data.get("vertex_location") or (
-                            config_data.get("location")
-                        )
-                        if (
-                            isinstance(cfg_loc, str)
-                            and cfg_loc.lower() not in _CES_ONLY_LOCATIONS
-                        ):
-                            location = cfg_loc
+                        location = _extract_config_location(config_data)
             except (json.JSONDecodeError, OSError) as e:
                 print(
                     f"Warning: Failed to parse config at {config_path}: {e}",
@@ -320,14 +337,7 @@ def resolve_gcp_credentials(
                         if not project_id:
                             project_id = config_data.get("gcp_project_id")
                         if not location:
-                            cfg_loc = config_data.get("vertex_location") or (
-                                config_data.get("location")
-                            )
-                            if (
-                                isinstance(cfg_loc, str)
-                                and cfg_loc.lower() not in _CES_ONLY_LOCATIONS
-                            ):
-                                location = cfg_loc
+                            location = _extract_config_location(config_data)
                 except (json.JSONDecodeError, OSError):
                     pass
                 break
@@ -374,16 +384,20 @@ def llm_lint(args: argparse.Namespace) -> None:
         print(env.format_banner())
         if not getattr(args, "project_id", None) and env.gcp.project_id:
             args.project_id = env.gcp.project_id
-        # Never map CES multi-regions ('us'/'eu') into Vertex AI --location;
-        # only honor an explicit vertex_location from gecx-config overrides.
+        # Never map CES multi-regions ('us'/'eu'/'au') into Gemini --location;
+        # only honor an explicit gemini_location / vertex_location override.
         if not getattr(args, "location", None):
-            vloc = env.gecx_config_overrides.get("vertex_location")
-            if (
-                isinstance(vloc, str)
-                and vloc
-                and vloc.lower() not in _CES_ONLY_LOCATIONS
-            ):
-                args.location = vloc
+            for key in ("gemini_location", "vertex_location"):
+                vloc = env.gecx_config_overrides.get(key)
+                if isinstance(vloc, str):
+                    stripped = vloc.strip()
+                    if (
+                        stripped
+                        and stripped != "<YOUR_GCP_REGION>"
+                        and stripped.lower() not in _CES_ONLY_LOCATIONS
+                    ):
+                        args.location = stripped
+                        break
 
     agent_dir_arg = getattr(args, "agent_dir", None)
     if not agent_dir_arg and env is not None and env.app_dir:
