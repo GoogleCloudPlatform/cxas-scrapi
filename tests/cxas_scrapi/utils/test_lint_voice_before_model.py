@@ -662,3 +662,18 @@ def test_is_voice_app_does_not_leak_deployments_from_project_root(
         app_root=web_app,
     )
     assert is_voice_app(ctx) is False
+
+
+def test_c024_symlinked_project_root(tmp_path: Path) -> None:
+    """C024 reports relative paths cleanly when project_root is a symlink."""
+    real_app = tmp_path / "real_app"
+    cb_file = _callback(real_app)
+    link_app = tmp_path / "link_app"
+    os.symlink(real_app, link_app)
+
+    res = VoiceBeforeModelToolMutation().check(
+        cb_file, cb_file.read_text(encoding="utf-8"), _context(link_app)
+    )
+    assert res
+    assert all(r.rule_id == "C024" for r in res)
+    assert all(r.file == "before_model_callbacks/python_code.py" for r in res)

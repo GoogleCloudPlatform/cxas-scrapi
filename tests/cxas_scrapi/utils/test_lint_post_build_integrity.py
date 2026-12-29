@@ -29,6 +29,7 @@ import yaml
 from cxas_scrapi.utils.app_workspace import (
     discover_deployment_files,
     is_voice_app,
+    resolve_safe_app_file,
 )
 from cxas_scrapi.utils.env_vars import (
     collect_tool_and_toolset_env_var_placeholders,
@@ -1472,3 +1473,154 @@ def test_per_file_override_reenables_globally_off_non_target_cross_file_rule(
     rep_glob = _run_specific(tmp_path, {"I012"}, config=cfg_glob)
     assert [r.file for r in rep_glob.results] == ["agents/foo/foo.json"]
     assert rep_glob.results[0].severity == Severity.ERROR
+
+
+def test_inline_long_openapi_schema_no_enametoolong(tmp_path: Path) -> None:
+    """Over-long path probes and inline OpenAPI JSON schemas do not raise OSError."""
+    assert resolve_safe_app_file(tmp_path, "a" * 300) is None
+
+    app_json = _write_json(
+        tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
+    )
+    inline_schema = json.dumps(
+        {
+            "openapi": "3.0.0",
+            "info": {"title": "t" * 300, "version": "1.0"},
+            "servers": [{"url": "https://api.example.com"}],
+            "paths": {
+                "/ping": {"get": {"responses": {"200": {"description": "ok"}}}}
+            },
+        }
+    )
+    _write_json(
+        tmp_path / "tools" / "inline_api" / "inline_api.json",
+        {
+            "displayName": "inline_api",
+            "openApiTool": {"openApiSchema": inline_schema},
+        },
+    )
+
+    placeholders = collect_tool_and_toolset_env_var_placeholders(tmp_path)
+    assert placeholders == []
+    assert OpenApiSchemaValidity().check(app_json, "", _ctx(tmp_path)) == []
+
+
+def test_s018_explicit_instruction_does_not_fall_back_to_stale_instruction_txt(
+    tmp_path: Path,
+) -> None:
+    """S018 honors explicit inline/file instructions and ignores stale instruction.txt."""
+    app_json = _write_json(
+        tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
+    )
+    _write_json(
+        tmp_path / "agents" / "root" / "root.json",
+        {
+            "displayName": "root",
+            "instruction": "Handle billing cleanly.",
+            "childAgents": ["custom_path", "missing_ref", "default_agent"],
+        },
+    )
+    (tmp_path / "agents" / "root" / "instruction.txt").write_text(
+        "Stale self-transfer {@AGENT: root}.\n", encoding="utf-8"
+    )
+
+    _write_json(
+        tmp_path / "agents" / "custom_path" / "custom_path.json",
+        {
+            "displayName": "custom_path",
+            "instruction": "agents/custom_path/custom.txt",
+        },
+    )
+    (tmp_path / "agents" / "custom_path" / "custom.txt").write_text(
+        "Clean custom instruction.\n", encoding="utf-8"
+    )
+    (tmp_path / "agents" / "custom_path" / "instruction.txt").write_text(
+        "Stale self-transfer {@AGENT: custom_path}.\n", encoding="utf-8"
+    )
+
+    _write_json(
+        tmp_path / "agents" / "missing_ref" / "missing_ref.json",
+        {
+            "displayName": "missing_ref",
+            "instruction": "agents/missing_ref/nonexistent.txt",
+        },
+    )
+    (tmp_path / "agents" / "missing_ref" / "instruction.txt").write_text(
+        "Stale self-transfer {@AGENT: missing_ref}.\n", encoding="utf-8"
+    )
+
+    _write_json(
+        tmp_path / "agents" / "default_agent" / "default_agent.json",
+        {"displayName": "default_agent"},
+    )
+    (tmp_path / "agents" / "default_agent" / "instruction.txt").write_text(
+        "Real self-transfer {@AGENT: default_agent}.\n", encoding="utf-8"
+    )
+
+    res = AgentRefSelfOrOrphan().check(app_json, "", _ctx(tmp_path))
+    assert len(res) == 1
+    assert res[0].rule_id == "S018"
+    assert res[0].file == "agents/default_agent/instruction.txt"
+
+
+def test_t021_openapi_schema_path_with_spaces(tmp_path: Path) -> None:
+    """T021 discovers and validates explicit openApiSchema paths containing spaces."""
+    app_json = _write_json(
+        tmp_path / "app.json", {"displayName": "app", "rootAgent": "root"}
+    )
+    _write_json(
+        tmp_path / "tools" / "my tool" / "my tool.json",
+        {
+            "displayName": "my tool",
+            "openApiTool": {
+                "openApiSchema": "tools/my tool/api spec.yaml",
+            },
+        },
+    )
+    _write_yaml(
+        tmp_path / "tools" / "my tool" / "api spec.yaml",
+        {
+            "openapi": "3.0.0",
+            "info": {"title": "Spaced API", "version": "1.0"},
+            "servers": [{"url": "not-a-url"}],
+            "paths": {
+                "/health": {
+                    "get": {"responses": {"200": {"description": "ok"}}}
+                }
+            },
+        },
+    )
+
+    res = OpenApiSchemaValidity().check(app_json, "", _ctx(tmp_path))
+    assert len(res) == 1
+    assert res[0].rule_id == "T021"
+    assert res[0].file == "tools/my tool/api spec.yaml"
+
+
+def test_t020_env_file_custom_suffix_and_symlink(tmp_path: Path) -> None:
+    """T020 reads --env-file targets with arbitrary suffixes and symlinks."""
+    app = tmp_path / "app"
+    app_json = _write_json(
+        app / "app.json", {"displayName": "app", "rootAgent": "root"}
+    )
+    env_payload = {"tools": {"dangling_tool": {"url": "https://example.com"}}}
+
+    custom_env = tmp_path / "prod.env"
+    custom_env.write_text(json.dumps(env_payload), encoding="utf-8")
+    res_suffix = ToolToolsetEnvVarParity().check(
+        app_json, "", _ctx(app, env_file=custom_env)
+    )
+    assert len(res_suffix) == 1
+    assert res_suffix[0].rule_id == "T020"
+    assert "dangling_tool" in res_suffix[0].message
+
+    real_env = tmp_path / "real_env.json"
+    real_env.write_text(json.dumps(env_payload), encoding="utf-8")
+    link_env = tmp_path / "linked_env.json"
+    os.symlink(real_env, link_env)
+    res_link = ToolToolsetEnvVarParity().check(
+        app_json, "", _ctx(app, env_file=link_env)
+    )
+    assert len(res_link) == 1
+    assert res_link[0].rule_id == "T020"
+    assert "dangling_tool" in res_link[0].message

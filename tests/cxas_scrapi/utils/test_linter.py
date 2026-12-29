@@ -348,6 +348,56 @@ def test_lint_config_is_ignored() -> None:
     assert config.is_ignored("app/agents/root/instruction.txt") is False
 
 
+def test_lint_config_non_string_yaml_entries_no_crash() -> None:
+    config = LintConfig()
+    config.ignore = [123, None, True, "*.bak"]  # type: ignore[list-item]
+    config.per_file = {  # type: ignore[dict-item]
+        123: {"I007": "off"},
+        None: {"I007": "error"},
+        "**/root_agent/**": {"I007": "off"},
+    }
+
+    class DummyRule(Rule):
+        id = "I007"
+        default_severity = Severity.INFO
+
+        def check(
+            self,
+            file_path: typing.Any,
+            content: typing.Any,
+            context: typing.Any,
+        ) -> typing.Any:
+            return []
+
+    assert config.is_ignored("notes.bak") is True
+    assert config.is_ignored("app/agents/root/instruction.txt") is False
+    assert (
+        config.get_per_file_severity_override(
+            DummyRule(), "app/agents/root_agent/instruction.txt"
+        )
+        == Severity.OFF
+    )
+    assert (
+        config.get_per_file_severity_override(
+            DummyRule(), "app/agents/other/instruction.txt"
+        )
+        is None
+    )
+
+    config.ignore = 123  # type: ignore[assignment]
+    assert config.is_ignored("app/agents/root/instruction.txt") is False
+
+
+def test_lint_config_scalar_ignore_string_matches_as_single_pattern(
+    tmp_path: typing.Any,
+) -> None:
+    (tmp_path / "cxaslint.yaml").write_text("ignore: '*.bak'\n")
+    config = LintConfig.load(tmp_path)
+
+    assert config.is_ignored("notes.bak") is True
+    assert config.is_ignored("app/agents/root/instruction.txt") is False
+
+
 def test_lint_config_find_project_root_resolves_relative_cwd(
     tmp_path: typing.Any,
     monkeypatch: typing.Any,

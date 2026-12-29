@@ -905,13 +905,15 @@ def _read_schema_file_if_placeholder(
     if rel.is_absolute() or ".." in rel.parts:
         return None
     candidate_path = root
-    for part in rel.parts:
-        candidate_path = candidate_path / part
-        if candidate_path.is_symlink():
-            return None
-    if not candidate_path.is_file():
-        return None
     try:
+        # Inline single-line schemas are not paths; probing them can raise
+        # OSError (ENAMETOOLONG).
+        for part in rel.parts:
+            candidate_path = candidate_path / part
+            if candidate_path.is_symlink():
+                return None
+        if not candidate_path.is_file():
+            return None
         candidate_path.resolve().relative_to(root.resolve())
     except (OSError, ValueError):
         return None

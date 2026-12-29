@@ -240,15 +240,14 @@ def resolve_safe_app_file(app_root: Path, rel_path: str) -> Path | None:
         return None
 
     cur = app_root
-    for part in p.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return None
-
-    if not cur.is_file():
-        return None
-
     try:
+        # Over-long components raise OSError (ENAMETOOLONG) when probed.
+        for part in p.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        if not cur.is_file():
+            return None
         cur.resolve().relative_to(app_root.resolve())
     except (OSError, ValueError):
         return None
@@ -902,7 +901,6 @@ def _looks_like_schema_file_ref(val: typing.Any) -> bool:
         and bool(val.strip())
         and "://" not in val
         and "\n" not in val
-        and not any(c.isspace() for c in val)
         and val.strip().lower().endswith(CONFIG_EXTENSIONS)
     )
 

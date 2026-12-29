@@ -15,6 +15,7 @@
 """Unit tests for data store tool lint rules T017-T019."""
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -658,3 +659,82 @@ def test_t018_top_level_filter_parameter_behavior(
     )
     assert [r.rule_id for r in err_res] == ["T018"]
     assert err_res[0].severity == Severity.ERROR
+
+
+@pytest.mark.parametrize(
+    "connector_key", ["connectorConfig", "connector_config"]
+)
+def test_t018_empty_connector_config_classified_as_connector(
+    tmp_path: Path, connector_key: str
+) -> None:
+    """T018 treats an empty connectorConfig dict as a connector datastore."""
+    tool_path = _write_tool(
+        tmp_path,
+        "ds_empty_conn",
+        {
+            "displayName": "ds_empty_conn",
+            "dataStoreTool": {
+                "engineSource": {
+                    "dataStoreSources": [
+                        {
+                            "filter": "status = 'open'",
+                            "dataStore": {
+                                "name": "projects/p/locations/global/collections/c/dataStores/d",
+                                connector_key: {},
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+    )
+    res = DataStoreFilterParameterBehavior().check(
+        tool_path, tool_path.read_text(encoding="utf-8"), _context(tmp_path)
+    )
+    assert [r.rule_id for r in res] == ["T018"]
+    assert res[0].severity == Severity.WARNING
+
+
+def test_t017_t018_t019_symlinked_project_root(tmp_path: Path) -> None:
+    """T017, T018, and T019 report relative paths cleanly when project_root is a symlink."""
+    real_app = tmp_path / "real_app"
+    real_app.mkdir()
+    (real_app / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "voice_app",
+                "defaultChannelProfile": {
+                    "channelType": "GOOGLE_TELEPHONY_PLATFORM"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    tool_path = _write_tool(
+        real_app,
+        "ds_voice",
+        {
+            "displayName": "ds_voice",
+            "dataStoreTool": {
+                "filterParameterBehavior": "ALWAYS_INCLUDE",
+                "dataStoreSource": {"filter": "brand = '{{brand}}'"},
+            },
+        },
+    )
+    link_app = tmp_path / "link_app"
+    os.symlink(real_app, link_app)
+
+    ctx = _context(link_app)
+    content = tool_path.read_text(encoding="utf-8")
+    expected_rel = "tools/ds_voice/ds_voice.json"
+
+    t017 = DataStoreFilterTemplateSyntax().check(tool_path, content, ctx)
+    t018 = DataStoreFilterParameterBehavior().check(tool_path, content, ctx)
+    t019 = DataStoreVoiceModality().check(tool_path, content, ctx)
+
+    assert [r.rule_id for r in t017] == ["T017"]
+    assert t017[0].file == expected_rel
+    assert [r.rule_id for r in t018] == ["T018"]
+    assert t018[0].file == expected_rel
+    assert [r.rule_id for r in t019] == ["T019"]
+    assert t019[0].file == expected_rel

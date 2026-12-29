@@ -406,6 +406,13 @@ def _normalize_glob_path(path: str) -> str:
     return normalized
 
 
+def _matches_glob(norm_path: str, pattern: typing.Any) -> bool:
+    """Match a normalized path; non-string YAML patterns never match."""
+    return isinstance(pattern, str) and fnmatch.fnmatch(
+        norm_path, _normalize_glob_path(pattern)
+    )
+
+
 # ── Rule Registry ────────────────────────────────────────────────────────
 
 
@@ -568,7 +575,7 @@ class LintConfig:
         for pattern, overrides in self.per_file.items():
             if not isinstance(overrides, dict):
                 continue
-            if fnmatch.fnmatch(norm_path, _normalize_glob_path(pattern)):
+            if _matches_glob(norm_path, pattern):
                 sev = self._lookup_rule_override(overrides, rule_obj)
                 if sev is not None:
                     return sev
@@ -615,10 +622,13 @@ class LintConfig:
     def is_ignored(self, file_path: str) -> bool:
         """Check if a file matches any ignore pattern."""
         norm_path = _normalize_glob_path(file_path)
-        return any(
-            fnmatch.fnmatch(norm_path, _normalize_glob_path(p))
-            for p in self.ignore
+        # A bare YAML string is one pattern; iterating it would match on "*".
+        patterns = (
+            [self.ignore] if isinstance(self.ignore, str) else self.ignore
         )
+        if not isinstance(patterns, (list, tuple, set)):
+            return False
+        return any(_matches_glob(norm_path, p) for p in patterns)
 
     def get_options(self, rule_id: str) -> dict:
         """Get rule-specific options."""

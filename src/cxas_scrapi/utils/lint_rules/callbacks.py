@@ -22,7 +22,10 @@ import re
 import warnings
 from pathlib import Path
 
-from cxas_scrapi.utils.app_workspace import LIVE_AUDIO_MODELS
+from cxas_scrapi.utils.app_workspace import (
+    LIVE_AUDIO_MODELS,
+    rel_to_project,
+)
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -725,7 +728,7 @@ class VoiceBeforeModelToolMutation(Rule):
         visitor = _VoiceRequestMutationVisitor()
         visitor.visit(tree)
 
-        rel = str(file_path.relative_to(context.project_root))
+        rel = rel_to_project(file_path, context)
         return [
             self.make_result(
                 file=rel,

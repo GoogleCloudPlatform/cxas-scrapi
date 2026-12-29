@@ -1313,7 +1313,7 @@ class DataStoreFilterTemplateSyntax(Rule):
         if data is None:
             return []
 
-        rel = str(file_path.relative_to(context.project_root))
+        rel = rel_to_project(file_path, context)
         filters = _extract_data_store_filters(data)
         if any("{" in f_str or "}" in f_str for f_str in filters):
             return [
@@ -1339,7 +1339,7 @@ def _is_connector_source(source: dict[str, typing.Any]) -> bool:
     if isinstance(ds, dict):
         targets.append(ds)
     for target in targets:
-        if get_field(target, _FIELD_CONNECTOR_CONFIG):
+        if isinstance(get_field(target, _FIELD_CONNECTOR_CONFIG), dict):
             return True
         if (
             get_field(target, _FIELD_DATA_STORE_TYPE)
@@ -1382,7 +1382,7 @@ class DataStoreFilterParameterBehavior(Rule):
         raw_ds = get_field(data, _FIELD_DATA_STORE_TOOL)
         ds_tool = raw_ds if isinstance(raw_ds, dict) else {}
         behavior = get_field(ds_tool or data, _FIELD_FILTER_PARAM_BEHAVIOR)
-        rel = str(file_path.relative_to(context.project_root))
+        rel = rel_to_project(file_path, context)
 
         if behavior in _FILTER_BEHAVIOR_ALWAYS_INCLUDE:
             return [
@@ -1515,7 +1515,7 @@ class DataStoreVoiceModality(Rule):
 
         mod_configs = get_field(ds_tool, _FIELD_MODALITY_CONFIGS)
         audio_conf = _find_audio_modality_config(mod_configs)
-        rel = str(file_path.relative_to(context.project_root))
+        rel = rel_to_project(file_path, context)
         if audio_conf is None:
             return [
                 self.make_result(
@@ -1612,7 +1612,13 @@ class ToolToolsetEnvVarParity(Rule):
                 )
             ]
 
-        env_data = _load_config_dict(env_path)
+        # Read directly rather than via _load_config_dict, which skips
+        # symlinks and unknown suffixes that A018 and ``cxas push`` accept.
+        try:
+            raw_env = env_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return []
+        env_data = parse_config_content(env_path, raw_env)
         if env_data is None:
             return []
         return self._check_dangling_entries(ws, env_data, env_rel)

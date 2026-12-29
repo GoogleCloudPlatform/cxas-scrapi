@@ -1164,31 +1164,32 @@ def _read_agent_instruction(
     graph: AgentGraph,
     context: LintContext,
 ) -> tuple[str, str] | None:
-    """Return ``(instruction_text, report_rel)`` for an agent, or None."""
+    """Return ``(instruction_text, report_rel)`` for an agent, or None.
+
+    An explicit ``instruction`` (file path or inline text) always wins; the
+    default ``instruction.txt`` is only read when the config sets none.
+    """
     cfg = graph.agent_configs.get(agent_name)
     raw_inst = cfg.get("instruction") if isinstance(cfg, dict) else None
-    inst_path = (
-        resolve_safe_app_file(app_root, str(raw_inst))
-        if _is_file_path_ref(raw_inst)
-        else None
-    )
-    if inst_path is None:
-        default_inst = agent_dir / "instruction.txt"
-        if default_inst.is_file() and not default_inst.is_symlink():
-            inst_path = default_inst
-
-    if inst_path is not None:
-        try:
-            return (
-                inst_path.read_text(encoding="utf-8"),
-                rel_to_project(inst_path, context),
-            )
-        except (OSError, UnicodeDecodeError):
-            return None
     if isinstance(raw_inst, str) and raw_inst.strip():
-        cfg_path = graph.agent_config_paths.get(agent_name, agent_dir)
-        return raw_inst, rel_to_project(cfg_path, context)
-    return None
+        inst_path = resolve_safe_app_file(app_root, raw_inst)
+        if inst_path is None:
+            if _is_file_path_ref(raw_inst):
+                return None
+            cfg_path = graph.agent_config_paths.get(agent_name, agent_dir)
+            return raw_inst, rel_to_project(cfg_path, context)
+    else:
+        inst_path = agent_dir / "instruction.txt"
+        if inst_path.is_symlink() or not inst_path.is_file():
+            return None
+
+    try:
+        return (
+            inst_path.read_text(encoding="utf-8"),
+            rel_to_project(inst_path, context),
+        )
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 @rule("structure")
