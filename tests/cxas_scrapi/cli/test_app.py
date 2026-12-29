@@ -2142,6 +2142,165 @@ def test_app_push_lint_forwards_env_file_flag(
     assert "Lint PASSED (no errors)." in capsys.readouterr().out
 
 
+def test_app_push_patch_lint_aborts_on_errors_before_patching(
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    """`cxas push --patch --lint` aborts on lint errors before patching."""
+    _make_lint_app(tmp_path)
+    (tmp_path / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Transfer to {@AGENT: nonexistent}.",
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        app_dir=str(tmp_path),
+        to="projects/test-project/locations/us/apps/app-123",
+        env_file=None,
+        project_id="test-project",
+        location="us",
+        patch=True,
+        lint=True,
+    )
+
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target"
+        ) as mock_resolve,
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.run_hot_patch_cli"
+        ) as mock_hot_patch,
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(args)
+
+    assert excinfo.value.code == 1
+    mock_resolve.assert_not_called()
+    mock_hot_patch.assert_not_called()
+    assert "Lint FAILED" in capsys.readouterr().out
+
+
+def test_app_push_patch_lint_forwards_env_file_and_dispatches_when_clean(
+    tmp_path: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    """`cxas push --patch --lint --env-file` validates env and patches."""
+    _make_lint_app(tmp_path)
+    (tmp_path / "app.json").write_text(
+        json.dumps(
+            {
+                "name": "test-app",
+                "displayName": "Test App",
+                "rootAgent": "root_agent",
+                "variableDeclarations": [
+                    {
+                        "name": "enable_authentication",
+                        "schema": {"type": "BOOLEAN", "default": "$env_var"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_env = tmp_path / "bad_env.json"
+    bad_env.write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {
+                            "name": "enable_authentication",
+                            "schema": {"default": "not-a-bool"},
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bad_args = argparse.Namespace(
+        app_dir=str(tmp_path),
+        to="projects/test-project/locations/us/apps/app-123",
+        env_file=str(bad_env),
+        project_id="test-project",
+        location="us",
+        patch=True,
+        lint=True,
+    )
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target"
+        ) as mock_resolve,
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.run_hot_patch_cli"
+        ) as mock_hot_patch,
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_push(bad_args)
+
+    assert excinfo.value.code == 1
+    mock_resolve.assert_not_called()
+    mock_hot_patch.assert_not_called()
+    assert "A017" in capsys.readouterr().out
+
+    good_env = tmp_path / "good_env.json"
+    good_env.write_text(
+        json.dumps(
+            {
+                "app": {
+                    "variableDeclarations": [
+                        {
+                            "name": "enable_authentication",
+                            "schema": {"default": True},
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    target_app = "projects/test-project/locations/us/apps/app-123"
+    good_args = argparse.Namespace(
+        app_dir=str(tmp_path),
+        to=target_app,
+        env_file=str(good_env),
+        project_id="test-project",
+        location="us",
+        patch=True,
+        lint=True,
+    )
+    existing_state = cli_app._ExistingAppState(
+        metadata={},
+        native_locked=False,
+        active_lock=None,
+        exists=True,
+    )
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(mock.MagicMock(), target_app),
+        ),
+        mock.patch("cxas_scrapi.cli.app.Apps"),
+        mock.patch(
+            "cxas_scrapi.cli.app._safe_existing_app_state",
+            return_value=existing_state,
+        ),
+        mock.patch("cxas_scrapi.cli.app._enforce_push_gates"),
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.run_hot_patch_cli",
+            return_value=target_app,
+        ) as mock_hot_patch,
+    ):
+        result = cli_app.app_push(good_args)
+
+    assert result == target_app
+    mock_hot_patch.assert_called_once()
+    assert "Lint PASSED (no errors)." in capsys.readouterr().out
+
+
 def test_lint_app_dir_resolves_relative_target_dir(
     tmp_path: typing.Any,
     monkeypatch: typing.Any,
