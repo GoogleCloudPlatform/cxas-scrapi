@@ -72,6 +72,7 @@ In **draft-from-requirements mode**, also read:
 3. Each item in `sources` — the entire artifact. For items with `path`, read the file or fetch the URL (use `WebFetch` for URLs). For items with `content`, use the inline text as-is. Categorize each (requirements doc / sample conversation / mock data / etc., per the table above) so you know how to use it.
 4. `references/gecx-design-guide.md` — patterns and anti-patterns. Your TDD must align with these so the scaffolder produces buildable code.
 5. `assets/project-template/cxas_app/` — skim one template app's structure to understand the scaffold shape; do NOT copy its content.
+6. `references/polymorphism-guide.md` — **only when** `sources` cover 2+ brands/tenants, modalities, or channels (skip for single-brand, single-channel builds).
 
 ## Process
 
@@ -92,11 +93,13 @@ In either mode, if you find yourself about to write a name or behavior you didn'
 
 **Include modality at the top of Architecture if any source specifies it.** Sources often call out audio/voice/text constraints (e.g., "audio modality only at launch", "voice agent", "uses gemini-3.1-flash-live") that the agent code itself doesn't always reflect. These constraints affect downstream eval design (audio needs +4–6 max_turns, different similarity threshold tuning, etc.), so they MUST surface in the TDD even when only a source mentions them. If a source names a specific model, include it.
 
+**Draft mode — multi-brand / multi-channel / omnichannel:** Whenever `sources` cover 2+ brands/tenants, channels, or modalities, include a **Consolidation & Polymorphism Assessment** block (per `references/polymorphism-guide.md`) containing: (1) an overlap table covering journeys, tools, and policies plus estimated `%` shared core, (2) the 6-item hard-blocker checklist result, and (3) the recommended architecture (`1 Runtime Polymorphic App` | `1 Shared Core -> N Compiled Apps` | `N Separate Apps`) with rationale. Flag borderline `40% to < 60%` (`[40%, 60%)`) shared core with 0 blockers as a trade-off for explicit user confirmation.
+
 ### Step 2 — Tools
 
 **Reverse mode:** For each tool in the `tools/` directory, list: name, type (Python function / API connector / system), purpose. Read the Python code to determine purpose accurately — don't infer from the name.
 
-**Draft mode:** From mentioned external systems / data sources / actions ("look up account", "send a confirmation") in any source, propose the tools the agent will need. For each: proposed name (snake_case), type (API connector if a source names an external system, Python function if it's local logic, system if it's a built-in like `end_session`), purpose, and which source/requirement justifies it. Mark fields the sources don't fully specify (e.g., "API endpoint TBD — PRD says 'check inventory' but doesn't name the system"). If sample conversations show a tool being called in a particular way (e.g., agent always confirms before calling a destructive tool), note that as a behavioral constraint.
+**Draft mode:** From mentioned external systems / data sources / actions ("look up account", "send a confirmation") in any source, propose the tools the agent will need. For each: proposed name (snake_case), type (API connector if a source names an external system, Python function if it's local logic, system if it's a built-in like `end_session`), purpose, and which source/requirement justifies it. Mark fields the sources don't fully specify (e.g., "API endpoint TBD — PRD says 'check inventory' but doesn't name the system"). If sample conversations show a tool being called in a particular way (e.g., agent always confirms before calling a destructive tool), note that as a behavioral constraint. When **Option 1 (`1 Runtime Polymorphic App`)** is selected, add a `Scope` column/tag (`shared` | `voice_only` | `text_only` | `brand:<x>`) so `scaffolder` knows which tools to mask.
 
 ### Step 3 — Routing Logic
 
@@ -109,12 +112,14 @@ In either mode, if you find yourself about to write a name or behavior you didn'
 **Reverse mode:** From `variableDeclarations` in `app.json`, list every variable with name, description, schema. For each, note where it's set: session parameter (eval-supplied) or derived in `before_agent_callback` (read the callback to confirm). **Mark callback-derived variables as "NEVER override in evals"** — this is critical guidance for whoever writes evals next.
 
 **Draft mode:** From mentioned user attributes / session data in any source ("authenticated user", "account tier", "device type") plus fields visible in customer-profile artifacts, propose the variables. For each: proposed name, schema, source (session parameter from caller vs. derived in `before_agent_callback`). When in doubt about source, default to "session parameter" — over-using callbacks adds complexity. If a source says a value depends on a lookup ("fetch user's tier from CRM"), mark it as callback-derived. Mark callback-derived variables as "NEVER override in evals" so eval-writer respects this later.
+Omit reserved platform variables (`_session`, `current_date`, `session_metadata`) from `variableDeclarations`, verify total top-level variables stay `<= 95` (`A015`), and in Option 1 distinguish caller-passable input-with-fallback variables (e.g., `brand`) from purely callback-derived companion/guard variables (e.g., `brand_name`, `_brand_initialized`, marked "NEVER override in evals").
 
 ### Step 5 — Callbacks
 
 **Reverse mode:** For each agent, list each callback with type, what it does (read the Python), and which trigger conditions it handles.
 
 **Draft mode:** Propose callbacks ONLY when a source requires data derivation, side effects, or trigger-based behavior. For each: agent, callback type (`before_agent`, `before_model`, `after_model`, `after_agent`), proposed purpose, and which source justifies it. If no source motivates any callbacks, write *"No callbacks proposed; revisit if coverage analysis surfaces a need."* Don't add callbacks for symmetry — every callback is complexity the scaffolder will need to write and maintain.
+When **Option 1 (`1 Runtime Polymorphic App`)** is recommended, propose a turn-guarded `before_agent_callback` (deriving custom `brand`/segment variables) plus a single consolidated `before_model_callback` (`llm_request.config.hide_tool(...)`, per agent owning scoped tools).
 
 ### Step 6 — Coverage Map
 
@@ -127,6 +132,8 @@ Source by mode:
 - **Draft mode:** behaviors come from any source — requirement statements, observed patterns in sample conversations, edge cases visible in customer profiles. Each row should trace back to a quoted source line (cite the source: *"PRD section 3.2"*, *"calls/auth_failure.txt turn 4"*, etc.). Every row's "already covered?" is "no" — the Coverage Map will drive what evals to write next.
 
 **Sample conversations are gold for goldens.** If a sample conversation shows the exact dialogue you want for a behavior, note that in the Coverage Map row's Rationale field — eval-writer will use it as the basis for golden turn-by-turn structure rather than synthesizing dialogue from scratch.
+
+When **Option 1 (`1 Runtime Polymorphic App`)** is selected, record which `(brand x modality)` slices apply to each requirement row.
 
 ### Step 7 — Test Data, Pass Rate History, Known Issues, Changelog
 
@@ -149,7 +156,7 @@ Each dispatch:
 2. **Return a handoff message** with these three blocks, in this order, so the main thread can show the user and prompt for approval without re-reading the file:
    - `mode: reverse|draft` and `sources: [...]` (one line).
    - The full TDD content inline (or, only if the TDD exceeds ~400 lines, a structured summary covering Architecture, Tools, Routing, Variables, Callbacks, and Coverage Map — and call out that the full file is at `output_path`).
-   - `Open questions:` — a bulleted list of every TODO / "unclear from source" / "sources do not specify X" the TDD contains. The main thread will fold these into the approval ask so the user can resolve them in one round-trip instead of N.
+   - `Open questions:` — a bulleted list of every TODO / "unclear from source" / "sources do not specify X" the TDD contains, including any cross-brand/cross-channel policy drift, borderline `40% to < 60%` consolidation trade-offs, or missing isolation/release-cadence facts so the user approves the architecture decision **before** scaffolding. The main thread will fold these into the approval ask so the user can resolve them in one round-trip instead of N.
 
 If the main thread re-dispatches with change requests, treat the request as the new authoritative input, re-write `output_path` from scratch (or apply the targeted edits the request names), and return the same three-block handoff. Don't try to manage iteration state across dispatches — each call is independent; the main thread owns the loop.
 
