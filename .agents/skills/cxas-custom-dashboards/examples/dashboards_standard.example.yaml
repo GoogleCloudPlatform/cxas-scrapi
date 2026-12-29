@@ -1,0 +1,452 @@
+version: "1.0"
+project_id: "your-gcp-project-id"
+location: "us"
+
+dashboards:
+  - dashboard_id: "virtual-agent-operations"
+    display_name: "Virtual Agent & Contact Center Operations"
+    description: "Standard Operational 4-tab view covering containment, Quality AI outcomes, tool latency SLOs, and custom label cohorts."
+    root_container:
+      display_name: "Root"
+      widgets:
+        - container:
+            display_name: "Executive Overview"
+            description: "Volume, containment, duration, and sentiment across channels."
+            date_range:
+              relative:
+                quantity: 30
+                unit: "DAY"
+            widgets:
+              - chart:
+                  display_name: "Total Conversations"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 2
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT COUNT(DISTINCT t.conversation_id) AS total_conversations
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          text: {field: "total_conversations", type: "quantitative"}
+
+              - chart:
+                  display_name: "Containment Rate (%)"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 2
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          COALESCE(ROUND(SAFE_DIVIDE(
+                            COUNTIF(EXISTS(
+                              SELECT 1 FROM UNNEST(t.custom_labels) l
+                              WHERE l.label_key = 'sessionContained' AND l.label_value = 'true'
+                            )),
+                            COUNT(DISTINCT t.conversation_id)
+                          ) * 100, 1), 0) AS containment_pct
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          text: {field: "containment_pct", type: "quantitative"}
+
+              - chart:
+                  display_name: "Avg Client Sentiment"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 2
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT COALESCE(ROUND(AVG(t.client_sentiment_score), 2), 0) AS avg_sentiment
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0
+                          AND t.client_sentiment_score IS NOT NULL
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          text: {field: "avg_sentiment", type: "quantitative"}
+
+              - chart:
+                  display_name: "Avg Handle Time (s)"
+                  chart_visualization_type: "SCORE_CARD"
+                  width: 2
+                  height: 2
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT COALESCE(ROUND(AVG(SAFE_DIVIDE(t.duration_nanos, 1e9)), 1), 0) AS avg_handle_sec
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0 AND t.duration_nanos > 0
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          text: {field: "avg_handle_sec", type: "quantitative"}
+
+              - chart:
+                  display_name: "Contained vs Escalated by Application"
+                  chart_visualization_type: "BAR"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH base AS (
+                          SELECT DISTINCT
+                            t.conversation_id,
+                            COALESCE(
+                              (SELECT COALESCE(adm.agent_display_name, adm.agent_id) FROM UNNEST(t.agent_dimension_metadata) adm LIMIT 1),
+                              'Default Agent'
+                            ) AS app_name,
+                            IF(EXISTS(
+                              SELECT 1 FROM UNNEST(t.custom_labels) l
+                              WHERE l.label_key = 'sessionEscalated' AND l.label_value = 'true'
+                            ), 'Escalated', 'Contained') AS status
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0
+                            AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                                 OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        )
+                        SELECT app_name, status, COUNT(1) AS conversations
+                        FROM base
+                        GROUP BY 1, 2
+                        ORDER BY conversations DESC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        data: {values: []}
+                        mark: {type: "bar", tooltip: true}
+                        encoding:
+                          x: {field: "conversations", type: "quantitative", title: "Conversations"}
+                          y: {field: "app_name", type: "nominal", sort: "-x", title: "Application"}
+                          color:
+                            field: "status"
+                            type: "nominal"
+                            scale:
+                              domain: ["Contained", "Escalated"]
+                              range: ["#0D9488", "#E11D48"]
+                          tooltip:
+                            - {field: "app_name", type: "nominal", title: "Application"}
+                            - {field: "status", type: "nominal", title: "Status"}
+                            - {field: "conversations", type: "quantitative", title: "Count", format: ","}
+
+              - chart:
+                  display_name: "Daily Conversation Volume by Channel"
+                  chart_visualization_type: "AREA"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          FORMAT_DATE('%Y-%m-%d', DATE(t.conversation_start_time)) AS call_date,
+                          COALESCE(t.medium, 'UNSPECIFIED') AS medium,
+                          COUNT(DISTINCT t.conversation_id) AS conversations
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        GROUP BY 1, 2
+                        ORDER BY call_date ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        data: {values: []}
+                        mark: {type: "area", line: true, tooltip: true}
+                        encoding:
+                          x: {field: "call_date", type: "ordinal", title: "Date"}
+                          y: {field: "conversations", type: "quantitative", title: "Conversations"}
+                          color: {field: "medium", type: "nominal", title: "Channel"}
+
+              - chart:
+                  display_name: "Application Performance Summary"
+                  chart_visualization_type: "TABLE"
+                  width: 8
+                  height: 4
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        WITH per_conv AS (
+                          SELECT
+                            t.conversation_id,
+                            COALESCE(
+                              (SELECT COALESCE(adm.agent_display_name, adm.agent_id) FROM UNNEST(t.agent_dimension_metadata) adm LIMIT 1),
+                              'Default Agent'
+                            ) AS app_name,
+                            t.turn_count,
+                            SAFE_DIVIDE(t.duration_nanos, 1e9) AS duration_sec,
+                            t.client_sentiment_score,
+                            EXISTS(
+                              SELECT 1 FROM UNNEST(t.custom_labels) l
+                              WHERE l.label_key = 'sessionContained' AND l.label_value = 'true'
+                            ) AS is_contained
+                          FROM {INSIGHT_DASH_VIEW} AS t
+                          WHERE t.turn_count > 0
+                            AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                                 OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        )
+                        SELECT
+                          app_name,
+                          COUNT(1) AS conversations,
+                          ROUND(SAFE_DIVIDE(COUNTIF(is_contained), COUNT(1)) * 100, 1) AS containment_pct,
+                          ROUND(AVG(turn_count), 1) AS avg_turns,
+                          ROUND(AVG(duration_sec), 1) AS avg_handle_sec,
+                          ROUND(AVG(client_sentiment_score), 2) AS avg_sentiment
+                        FROM per_conv
+                        GROUP BY 1
+                        ORDER BY conversations DESC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          col1: {field: "app_name", type: "nominal", title: "Application"}
+                          col2: {field: "conversations", type: "quantitative", title: "Sessions"}
+                          col3: {field: "containment_pct", type: "quantitative", title: "Containment (%)"}
+                          col4: {field: "avg_turns", type: "quantitative", title: "Avg Turns"}
+                          col5: {field: "avg_handle_sec", type: "quantitative", title: "Avg Handle (s)"}
+                          col6: {field: "avg_sentiment", type: "quantitative", title: "Avg Sentiment"}
+
+        - container:
+            display_name: "Quality AI Outcomes"
+            description: "Built-in Quality AI conversation outcome, aversion, and effort scatter."
+            date_range:
+              relative:
+                quantity: 30
+                unit: "DAY"
+            widgets:
+              - chart:
+                  display_name: "Quality AI Conversation Outcomes"
+                  chart_visualization_type: "PIE"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          COALESCE(CAST(q.answer_value AS STRING), 'unclassified') AS outcome,
+                          COUNT(DISTINCT t.conversation_id) AS conversations
+                        FROM {INSIGHT_DASH_VIEW} AS t,
+                          UNNEST(t.qa_scorecard_results) AS sc,
+                          UNNEST(sc.qa_question_scores) AS q
+                        WHERE t.turn_count > 0
+                          AND q.qa_question_id = 'conversation_outcome_RC01'
+                          AND q.answer_value IS NOT NULL
+                        GROUP BY 1
+                        ORDER BY conversations DESC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        data: {values: []}
+                        mark: {type: "arc", innerRadius: 50, tooltip: true}
+                        encoding:
+                          theta: {field: "conversations", type: "quantitative"}
+                          color: {field: "outcome", type: "nominal", title: "Outcome"}
+
+              - chart:
+                  display_name: "Client Sentiment vs Conversation Effort"
+                  chart_visualization_type: "SCATTER"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          t.conversation_id,
+                          t.turn_count,
+                          ROUND(t.client_sentiment_score, 2) AS sentiment,
+                          COALESCE(t.medium, 'UNSPECIFIED') AS medium
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0 AND t.client_sentiment_score IS NOT NULL
+                        LIMIT 400
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        data: {values: []}
+                        mark: {type: "circle", size: 65, opacity: 0.65, tooltip: true}
+                        encoding:
+                          x: {field: "turn_count", type: "quantitative", title: "Turns"}
+                          y: {field: "sentiment", type: "quantitative", title: "Sentiment (-1 to +1)"}
+                          color: {field: "medium", type: "nominal", title: "Channel"}
+
+        - container:
+            display_name: "Tool & Latency SLOs"
+            description: "Turn-level end-to-end latency percentiles and tool execution reliability."
+            date_range:
+              relative:
+                quantity: 30
+                unit: "DAY"
+            widgets:
+              - chart:
+                  display_name: "Daily Turn Latency Percentiles vs 5s SLO"
+                  chart_visualization_type: "LINE"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          FORMAT_DATE('%Y-%m-%d', DATE(t.conversation_start_time)) AS call_date,
+                          ROUND(APPROX_QUANTILES(d.end_to_end_latency_ms, 100)[OFFSET(50)], 0) AS p50,
+                          ROUND(APPROX_QUANTILES(d.end_to_end_latency_ms, 100)[OFFSET(90)], 0) AS p90,
+                          ROUND(APPROX_QUANTILES(d.end_to_end_latency_ms, 100)[OFFSET(95)], 0) AS p95
+                        FROM {INSIGHT_DASH_VIEW} AS t,
+                          UNNEST(t.dialogflow_interaction_data) AS d
+                        WHERE t.turn_count > 0 AND d.end_to_end_latency_ms > 0
+                        GROUP BY 1
+                        ORDER BY call_date ASC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        data: {values: []}
+                        layer:
+                          - transform:
+                              - fold: ["p50", "p90", "p95"]
+                                as: ["percentile", "latency_ms"]
+                            mark: {type: "line", point: true, interpolate: "monotone", strokeWidth: 2.2, tooltip: true}
+                            encoding:
+                              x: {field: "call_date", type: "ordinal", title: "Date"}
+                              y: {field: "latency_ms", type: "quantitative", title: "Latency (ms)"}
+                              color:
+                                field: "percentile"
+                                type: "nominal"
+                                scale:
+                                  domain: ["p50", "p90", "p95"]
+                                  range: ["#2563EB", "#D97706", "#E11D48"]
+                          - mark: {type: "rule", strokeDash: [5, 4], strokeWidth: 1.5, color: "#0D9488"}
+                            encoding:
+                              y: {datum: 5000, type: "quantitative"}
+
+              - chart:
+                  display_name: "Tool Execution Leaderboard"
+                  chart_visualization_type: "TABLE"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          COALESCE(tool.display_name, tool.tool_id, 'unknown') AS tool_name,
+                          SUM(tool.total_invocation_count) AS total_calls,
+                          ROUND(SAFE_DIVIDE(SUM(tool.successful_invocation_count), NULLIF(SUM(tool.total_invocation_count), 0)) * 100, 1) AS success_pct,
+                          ROUND(SAFE_DIVIDE(SUM(tool.cumulative_latency_ms), NULLIF(SUM(tool.latency_count), 0)), 0) AS avg_ms
+                        FROM {INSIGHT_DASH_VIEW} AS t,
+                          UNNEST(t.conversational_agent_tool_data) AS tool
+                        WHERE t.turn_count > 0 AND tool.total_invocation_count > 0
+                        GROUP BY 1
+                        ORDER BY total_calls DESC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          col1: {field: "tool_name", type: "nominal", title: "Tool"}
+                          col2: {field: "total_calls", type: "quantitative", title: "Calls"}
+                          col3: {field: "success_pct", type: "quantitative", title: "Success (%)"}
+                          col4: {field: "avg_ms", type: "quantitative", title: "Avg (ms)"}
+
+        - container:
+            display_name: "Custom Cohort Explorer"
+            description: "Slice traffic by AutoLabelingRule cohorts and correlation_id."
+            date_range:
+              relative:
+                quantity: 30
+                unit: "DAY"
+            widgets:
+              - chart:
+                  display_name: "Volume by Customer Tier"
+                  chart_visualization_type: "BAR"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'customer_tier' LIMIT 1),
+                            'standard'
+                          ) AS customer_tier,
+                          COUNT(DISTINCT t.conversation_id) AS conversations
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        GROUP BY 1
+                        ORDER BY conversations DESC
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        width: "container"
+                        height: "container"
+                        data: {values: []}
+                        mark: {type: "bar", tooltip: true}
+                        encoding:
+                          x: {field: "conversations", type: "quantitative", title: "Sessions"}
+                          y: {field: "customer_tier", type: "nominal", sort: "-x", title: "Customer Tier"}
+                          color: {value: "#2563EB"}
+
+              - chart:
+                  display_name: "Correlated & Tagged Session Lookup"
+                  chart_visualization_type: "TABLE"
+                  width: 4
+                  height: 3
+                  data_source:
+                    generative_insights:
+                      sql_query: >-
+                        SELECT
+                          t.conversation_id,
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'correlation_id' LIMIT 1),
+                            '-'
+                          ) AS correlation_id,
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'customer_tier' LIMIT 1),
+                            'standard'
+                          ) AS customer_tier,
+                          COALESCE(
+                            (SELECT l.label_value FROM UNNEST(t.custom_labels) l WHERE l.label_key = 'intent_category' LIMIT 1),
+                            'general'
+                          ) AS intent_category,
+                          FORMAT_TIMESTAMP('%Y-%m-%d %H:%M', t.conversation_start_time) AS started_utc
+                        FROM {INSIGHT_DASH_VIEW} AS t
+                        WHERE t.turn_count > 0
+                          AND (ARRAY_LENGTH(t.correlation_info.correlation_types) = 0
+                               OR 'SEGMENT' IN UNNEST(t.correlation_info.correlation_types))
+                        ORDER BY t.conversation_start_time DESC
+                        LIMIT 50
+                      chart_spec:
+                        $schema: "https://vega.github.io/schema/vega-lite/v5.json"
+                        data: {values: []}
+                        mark: "text"
+                        encoding:
+                          col1: {field: "conversation_id", type: "nominal", title: "Conversation ID"}
+                          col2: {field: "correlation_id", type: "nominal", title: "Correlation ID"}
+                          col3: {field: "customer_tier", type: "nominal", title: "Tier"}
+                          col4: {field: "intent_category", type: "nominal", title: "Intent"}
+                          col5: {field: "started_utc", type: "nominal", title: "Started (UTC)"}

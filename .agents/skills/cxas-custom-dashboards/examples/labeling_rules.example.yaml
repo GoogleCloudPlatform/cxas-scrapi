@@ -1,0 +1,123 @@
+version: "1.0"
+project_id: "your-gcp-project-id"
+location: "us"
+
+auto_labeling_rules:
+  - rule_id: "correlation_id"
+    display_name: "Cross-Channel Correlation ID"
+    description: "Promotes the CES correlation_id session variable from updatedVariables to conversation labels."
+    active: true
+    label_key_type: "LABEL_KEY_TYPE_CUSTOM"
+    label_key: "correlation_id"
+    conditions:
+      - condition: "get_session_params('correlation_id') != ''"
+        value: "get_session_params('correlation_id')"
+
+  - rule_id: "customer_tier"
+    display_name: "Customer Tier Cohort"
+    description: "Promotes the customer_tier session parameter for cohort slicing."
+    active: true
+    label_key_type: "LABEL_KEY_TYPE_CUSTOM"
+    label_key: "customer_tier"
+    conditions:
+      - condition: "get_session_params('customer_tier') != ''"
+        value: "get_session_params('customer_tier')"
+      - condition: ""
+        value: "'standard'"
+
+  - rule_id: "auth_level"
+    display_name: "Authentication Level"
+    description: "Captures progressive authentication posture (verified, step_up_otp, guest)."
+    active: true
+    label_key_type: "LABEL_KEY_TYPE_CUSTOM"
+    label_key: "auth_level"
+    conditions:
+      - condition: "get_session_params('auth_level') != ''"
+        value: "get_session_params('auth_level')"
+      - condition: ""
+        value: "'unverified'"
+
+  - rule_id: "ingress_channel"
+    display_name: "Ingress Channel Origin"
+    description: "Promotes channel ingress source (web_chat, mobile_app, voice_sip_east, voice_sip_west)."
+    active: true
+    label_key_type: "LABEL_KEY_TYPE_CUSTOM"
+    label_key: "ingress_channel"
+    conditions:
+      - condition: "get_session_params('ingress_channel') != ''"
+        value: "get_session_params('ingress_channel')"
+      - condition: ""
+        value: "'unspecified'"
+
+  - rule_id: "ani_match_status"
+    display_name: "Caller ANI vs Profile Phone Match"
+    description: "Compares caller_ani against profile_phone_number when both are present."
+    active: true
+    label_key_type: "LABEL_KEY_TYPE_CUSTOM"
+    label_key: "ani_match_status"
+    conditions:
+      - condition: >-
+          get_session_params('caller_ani') != '' &&
+          get_session_params('profile_phone_number') != '' &&
+          get_session_params('caller_ani') == get_session_params('profile_phone_number')
+        value: "'MATCH'"
+      - condition: >-
+          get_session_params('caller_ani') != '' &&
+          get_session_params('profile_phone_number') != '' &&
+          get_session_params('caller_ani') != get_session_params('profile_phone_number')
+        value: "'MISMATCH'"
+
+  - rule_id: "intent_category"
+    display_name: "Servicing Intent (Variable + Tool Fallback)"
+    description: "Uses explicit intent_category when set, falling back to CES tool call and transcript inspection."
+    active: true
+    label_key_type: "LABEL_KEY_TYPE_CUSTOM"
+    label_key: "intent_category"
+    conditions:
+      - condition: "get_session_params('intent_category') != ''"
+        value: "get_session_params('intent_category')"
+      - condition: >-
+          'runtimeAnnotations' in conversation &&
+          conversation.runtimeAnnotations
+            .filter(a, 'cesTurnAnnotation' in a && 'messages' in a.cesTurnAnnotation)
+            .map(a, a.cesTurnAnnotation.messages).flatten()
+            .filter(m, 'chunks' in m).map(m, m.chunks).flatten()
+            .exists(c, 'toolCall' in c && 'displayName' in c.toolCall && c.toolCall.displayName == 'lookup_order')
+        value: "'order_status'"
+      - condition: >-
+          'runtimeAnnotations' in conversation &&
+          conversation.runtimeAnnotations
+            .filter(a, 'cesTurnAnnotation' in a && 'messages' in a.cesTurnAnnotation)
+            .map(a, a.cesTurnAnnotation.messages).flatten()
+            .filter(m, 'chunks' in m).map(m, m.chunks).flatten()
+            .exists(c, 'toolCall' in c && 'displayName' in c.toolCall && c.toolCall.displayName == 'update_billing')
+        value: "'billing_support'"
+      - condition: ""
+        value: "'general_inquiry'"
+
+  - rule_id: "human_handoff_requested"
+    display_name: "Explicit Human Escalation Request"
+    description: "Flags conversations where the customer explicitly asks to speak with a human or supervisor."
+    active: true
+    label_key_type: "LABEL_KEY_TYPE_CUSTOM"
+    label_key: "human_handoff_requested"
+    conditions:
+      - condition: >-
+          'transcript' in conversation &&
+          'transcriptSegments' in conversation.transcript &&
+          conversation.transcript.transcriptSegments.exists(
+            s,
+            'text' in s && 'segmentParticipant' in s && 'role' in s.segmentParticipant &&
+            (s.segmentParticipant.role == 'END_USER' || s.segmentParticipant.role == 3) &&
+            s.text.matches('(?i).*\\b(human|representative|supervisor|live agent|real person)\\b.*')
+          )
+        value: "'true'"
+      - condition: ""
+        value: "'false'"
+
+correlation_config:
+  full_conversation_config:
+    correlation_rules:
+      - rule_id: "correlation_id_join"
+        active: true
+        join_key_expression: "get_session_params('correlation_id')"

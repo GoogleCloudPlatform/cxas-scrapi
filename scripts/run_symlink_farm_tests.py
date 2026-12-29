@@ -35,6 +35,8 @@ _REPO_ROOT_IGNORE_PATHS = (
     "tests/cxas_scrapi/skills/test_self_steering_guardrail_child_agents.py",
     # Imports .agents/skills/cxas-vector-steering/scripts
     "tests/cxas_scrapi/test_vector_steering_skill.py",
+    # Imports .agents/skills/cxas-custom-dashboards/scripts
+    "tests/cxas_scrapi/test_custom_dashboards_skill.py",
     # CXASAsyncArtifactBuilder.__init__ creates examples/migration_artifacts
     "tests/cxas_scrapi/migration/test_artifacts_builder.py",
     "tests/cxas_scrapi/migration/test_service.py",
