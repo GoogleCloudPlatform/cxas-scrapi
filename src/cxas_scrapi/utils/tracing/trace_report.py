@@ -158,6 +158,7 @@ def _flatten_spans(
                         "input": _to_int(attrs.get("input token count")),
                         "output": _to_int(attrs.get("output token count")),
                         "thought": _to_int(attrs.get("thought token count")),
+                        "cached": _to_int(attrs.get("cached token count")),
                         "ttfc_ms": _to_int(
                             attrs.get("time to first chunk (ms)")
                         ),
@@ -176,7 +177,12 @@ def _flatten_spans(
 
 
 def _sum_tokens(spans: list[dict[str, Any]]) -> dict[str, int]:
-    totals = {"input": 0, "output": 0, "thought": 0}
+    """Sums LLM span token counts.
+
+    `cached` is the part of `input` served from the context cache, so it is
+    reported on its own and not added to `total`.
+    """
+    totals = {"input": 0, "output": 0, "thought": 0, "cached": 0}
     for s in spans:
         t = s.get("tokens")
         if not t:
@@ -194,7 +200,7 @@ def _conversation_totals(
 ) -> dict[str, Any]:
     total_ms = 0.0
     perceived_ms = 0.0
-    tokens = {"input": 0, "output": 0, "thought": 0, "total": 0}
+    tokens = {"input": 0, "output": 0, "thought": 0, "cached": 0, "total": 0}
     span_counts: dict[str, int] = {}
     for tm in turn_metrics:
         if tm.get("duration_ms") is not None:
@@ -253,7 +259,7 @@ def _to_int(x: Any) -> int | None:
         return None
     try:
         return int(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
