@@ -2908,3 +2908,123 @@ def test_archive_push_strips_stale_cxas_metadata_imported_from_archive(
     )
     assert "cxas.lock" not in client_new.metadata
     assert "cxas.last_push" in client_new.metadata
+
+
+def test_load_verified_archive_serializes_with_concurrent_build_out_dir_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """load_verified_archive locks the build out_dir to prevent torn reads."""
+    ws = make_build_workspace(tmp_path)
+    ws.w("global_instruction.txt", "Release 1 for @@profile.display_name@@\n")
+    out_dir = tmp_path / "dist" / "profile_1" / "voice-telephony"
+
+    r1 = builder.build_app(
+        ws.core,
+        ws.manifests,
+        "profile_1",
+        "VOICE_TELEPHONY",
+        "prod",
+        out_dir,
+        package_zip=True,
+    )
+    assert r1.zip_path is not None
+    zip_path = r1.zip_path
+
+    ws.w("global_instruction.txt", "Release 2 for @@profile.display_name@@\n")
+
+    desc_loaded = threading.Event()
+    commit_entered = threading.Event()
+    swap_done = threading.Event()
+    orig_load_json = ArtifactDescriptor.load_json
+    orig_commit = builder._commit_staged_targets
+
+    def _pause_after_desc_load(path: Path) -> ArtifactDescriptor:
+        desc = orig_load_json(path)
+        desc_loaded.set()
+        assert commit_entered.wait(timeout=5.0)
+        swap_done.wait(timeout=0.3)
+        return desc
+
+    def _signal_commit(
+        staged_items: Any,
+        swapped: Any,
+        dedupe_root: Path | None,
+        staged_zips: Any,
+    ) -> None:
+        commit_entered.set()
+        orig_commit(staged_items, swapped, dedupe_root, staged_zips)
+
+    monkeypatch.setattr(
+        ArtifactDescriptor, "load_json", staticmethod(_pause_after_desc_load)
+    )
+    monkeypatch.setattr(builder, "_commit_staged_targets", _signal_commit)
+
+    def _run_concurrent_build() -> None:
+        try:
+            assert desc_loaded.wait(timeout=5.0)
+            builder.build_app(
+                ws.core,
+                ws.manifests,
+                "profile_1",
+                "VOICE_TELEPHONY",
+                "prod",
+                out_dir,
+                package_zip=True,
+            )
+        finally:
+            swap_done.set()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(_run_concurrent_build)
+        verified = archive_verify.load_verified_archive(str(zip_path))
+        fut.result(timeout=5.0)
+
+    assert (
+        hashlib.sha256(verified.app_content).hexdigest()
+        == verified.descriptor.zip_sha256
+    )
+
+
+def test_load_verified_archive_dangling_descriptor_symlink_does_not_create_dirs(
+    tmp_path: Path,
+) -> None:
+    """A dangling descriptor symlink fails fast without creating directories."""
+    zip_path = tmp_path / "app.zip"
+    zip_path.write_bytes(
+        _make_zip_bytes({"agent/app.yaml": "displayName: x\n"})
+    )
+
+    ghost_dir = tmp_path / "missing_parent" / "nested"
+    desc_path = artifact_descriptor_path(zip_path)
+    desc_path.symlink_to(ghost_dir / "target.artifact.json")
+
+    assert not ghost_dir.exists()
+    with pytest.raises(
+        FileNotFoundError, match="Artifact descriptor not found"
+    ):
+        archive_verify.load_verified_archive(str(zip_path))
+    assert not ghost_dir.exists()
+
+
+def test_dispatch_archive_push_corrupt_deflate_entry_exits_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Corrupt DEFLATE payload with valid SHA-256 exits 1 instead of crashing."""
+    raw = bytearray(
+        _make_zip_bytes({"agent/app.yaml": "displayName: test\n" * 20})
+    )
+    payload_offset = 30 + len("agent/app.yaml")
+    raw[payload_offset] ^= 0xFF
+    raw[payload_offset + 1] ^= 0xFF
+
+    zip_path = tmp_path / "corrupt.zip"
+    zip_bytes = bytes(raw)
+    zip_path.write_bytes(zip_bytes)
+    ArtifactDescriptor(
+        zip_sha256=hashlib.sha256(zip_bytes).hexdigest()
+    ).save_json(artifact_descriptor_path(zip_path))
+
+    with pytest.raises(SystemExit) as exc_info:
+        archive_push.dispatch_archive_push(_archive_ns(zip_path, to=None))
+    assert exc_info.value.code == 1
+    assert "contains an unreadable entry" in capsys.readouterr().out

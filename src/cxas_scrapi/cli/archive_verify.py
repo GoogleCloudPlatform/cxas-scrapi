@@ -20,6 +20,7 @@ import hashlib
 import io
 import stat
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
@@ -91,17 +92,34 @@ class VerifiedArchive:
     has_cxas_metadata: bool = False
 
 
+def _descriptor_not_found(zip_path: Path, desc_path: Path) -> FileNotFoundError:
+    return FileNotFoundError(
+        f"Artifact descriptor not found: {desc_path} "
+        f"(expected sibling descriptor for '{zip_path.name}')"
+    )
+
+
 def _read_locked_archive_pair(
     zip_path: Path, desc_path: Path
 ) -> tuple[ArtifactDescriptor, bytes, Path]:
-    with artifact_lock(zip_path, desc_path):
+    # Resolve strictly before locking so a dangling descriptor symlink fails
+    # fast instead of letting the lock create its missing parent directories.
+    try:
+        zip_dir = zip_path.resolve(strict=True).parent
+    except (OSError, RuntimeError) as exc:
+        raise FileNotFoundError(f"Archive file not found: {zip_path}") from exc
+    try:
+        desc_dir = desc_path.resolve(strict=True).parent
+    except (OSError, RuntimeError) as exc:
+        raise _descriptor_not_found(zip_path, desc_path) from exc
+    archive_dirs = {zip_dir, desc_dir}
+    # A build publishes by replacing the entire output directory, so also lock
+    # the directories holding the pair to serialize against that swap.
+    with artifact_lock(zip_path, desc_path, *sorted(archive_dirs, key=str)):
         if not zip_path.is_file():
             raise FileNotFoundError(f"Archive file not found: {zip_path}")
         if not desc_path.is_file():
-            raise FileNotFoundError(
-                f"Artifact descriptor not found: {desc_path} "
-                f"(expected sibling descriptor for '{zip_path.name}')"
-            )
+            raise _descriptor_not_found(zip_path, desc_path)
         resolved_desc_path = desc_path.resolve(strict=True)
         descriptor = ArtifactDescriptor.load_json(resolved_desc_path)
         app_content = zip_path.read_bytes()
@@ -167,6 +185,11 @@ def _validate_archive_zip(zip_path: Path, app_content: bytes) -> bool:
     except zipfile.BadZipFile as exc:
         raise ValueError(
             f"Archive '{zip_path}' is not a valid ZIP file."
+        ) from exc
+    except (zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
+        # Corrupt, truncated, encrypted, or unsupported-compression entries.
+        raise ValueError(
+            f"Archive '{zip_path}' contains an unreadable entry: {exc}"
         ) from exc
 
 
