@@ -64,6 +64,14 @@ def test_unique_key_yaml12_loader_booleans_duplicates_and_merges() -> None:
     assert merged["child"] == {"k": 2, "country": "NO"}
 
 
+@pytest.mark.parametrize("unique_keys", [False, True])
+def test_load_yaml_12_explicit_map_tag_on_sequence_raises_constructor_error(
+    unique_keys: bool,
+) -> None:
+    with pytest.raises(yaml.constructor.ConstructorError):
+        load_yaml_12("!!map [a]", unique_keys=unique_keys)
+
+
 def test_is_escaping_path_ref_and_parse_openapi_schema_ref() -> None:
     for bad in (
         "C:/outside/schema.yaml",

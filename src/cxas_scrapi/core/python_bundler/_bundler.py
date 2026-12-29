@@ -487,12 +487,15 @@ def _entrypoint_closure(
     if not modules:
         if strip_only and env_files_present:
             return [], modules  # ``pythonEnvFiles/`` supplies the modules.
-        modules = inspect_shared_bundle(ep).bundled_modules
+        insp = inspect_shared_bundle(ep)
+        if insp.error is not None:
+            raise PythonBundlerError(insp.error)
+        modules = insp.bundled_modules
     closure = compute_closure(content, modules, str(ep))
     if strip_only and closure and not env_files_present:
         raise PythonBundlerError(
             f"{ep} imports {PYTHON_LIB_DIR} but --native-python-env found no "
-            f"{PYTHON_ENV_FILES_DIR}/ directory to ship it"
+            f"{PYTHON_ENV_FILES_DIR}/ directory"
         )
     return closure, modules
 

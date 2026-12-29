@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -40,7 +41,7 @@ from cxas_scrapi.cli.main import get_parser
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, BuildManifest
 from cxas_scrapi.core.python_bundler import (
     BUNDLE_START_MARKER,
-    PythonBundlerError,
+    bundle_python_lib,
 )
 from tests.cxas_scrapi.build_fixtures import write_file
 
@@ -310,8 +311,16 @@ def test_build_app_native_python_env_mode(tmp_path: Path) -> None:
         core_dir, manifests, out, profile="brand_a", native_python_env=True
     )
     assert (out / _CB_1_REL).read_text("utf-8") == entrypoint
-    _assert_no_python_lib_in_zip(rep.zip_path)
+    names = _assert_no_python_lib_in_zip(rep.zip_path)
+    assert not any(
+        n.startswith(("pythonEnvFiles/", "agent/pythonEnvFiles/"))
+        for n in names
+    )
     assert _zip_read(rep.zip_path, f"agent/{_CB_1_REL}") == entrypoint
+    assert (
+        "pythonEnvFiles/ is not packaged into ZIP archives under "
+        "--native-python-env; upload pythonEnvFiles/ separately."
+    ) in rep.warnings
 
 
 def test_build_app_native_python_env_requires_python_env_files(
@@ -486,7 +495,7 @@ def test_build_app_rejects_symlinks_in_core_python_lib(tmp_path: Path) -> None:
         / "agents/root_agent/before_model_callbacks/cb_leak/python_code.py",
         "import python_lib.leak\ndef run(): return python_lib.leak.SECRET\n",
     )
-    with pytest.raises((BuildError, PythonBundlerError, ValueError)):
+    with pytest.raises(BuildError, match="Symlinks are not permitted"):
         _build_profile(core, manifests, tmp_path / "dist_leak")
 
 
@@ -554,3 +563,20 @@ def test_build_app_rejects_undeclared_brand_var_in_python_lib(
     )
     with pytest.raises(BuildError, match="undeclared profile variable"):
         _build_profile(core, manifests, tmp_path / "dist_undeclared")
+
+
+def test_build_app_prebundled_without_python_lib_records_manifest_summary(
+    tmp_path: Path,
+) -> None:
+    core_dir, manifests, _entrypoint = _make_brand_a_workspace(tmp_path / "src")
+    pre_report = bundle_python_lib(core_dir)
+    shutil.rmtree(core_dir / "python_lib")
+    out = tmp_path / "dist_prebundled"
+    _build_profile(core_dir, manifests, out, profile="brand_a")
+    manifest = BuildManifest.load_json(out / BUILD_MANIFEST_FILENAME)
+    assert manifest.python_lib is not None
+    assert not manifest.python_lib.present
+    assert not manifest.python_lib.native_python_env
+    assert manifest.python_lib.entrypoints == (
+        (_CB_1_REL, pre_report.bundled_bytes[_CB_1_REL]),
+    )

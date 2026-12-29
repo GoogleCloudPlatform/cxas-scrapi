@@ -158,4 +158,5 @@ def collect_runtime_imports(source: str) -> list[RuntimeImport]:
 __all__ = [
     "RuntimeImport",
     "collect_runtime_imports",
+    "is_type_checking_guard",
 ]

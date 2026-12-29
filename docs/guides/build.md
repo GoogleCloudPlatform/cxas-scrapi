@@ -288,12 +288,14 @@ paths, and bundles larger than `64 KiB` per file (`32 MiB` total archive budget 
 The `.cxas-build-manifest.json` `python_lib` entry records
 `{"present", "native_python_env", "entrypoints": {<rel path>: <bundle bytes>}}`.
 
-Passing `--native-python-env` on `cxas build` still validates `python_lib/`
-and entrypoint imports but strips any existing bundle block instead of
-embedding one, for apps that ship `python_lib/` through CES `pythonEnvFiles`.
-The `pythonEnvFiles/` directory is maintained by hand (the generator was
-intentionally removed), and the build fails when an entrypoint imports
-`python_lib` but no `pythonEnvFiles/` directory exists.
+Passing `--native-python-env` on `cxas build` validates `python_lib/` and
+entrypoint imports and strips any existing embedded bundle block instead of
+embedding one, for apps that ship shared code through CES `pythonEnvFiles/`.
+You maintain `pythonEnvFiles/` yourself (`cxas build` does not generate it),
+and the build fails when an entrypoint imports `python_lib` but no
+`pythonEnvFiles/` directory exists. `pythonEnvFiles/` is **not** packaged into
+`--zip` archives and must be uploaded separately (combining
+`--native-python-env` with `--zip` emits a build warning).
 
 Without a `python_lib/` directory, only entrypoints that mention `python_lib` are
 checked: imports must resolve from the block already embedded in the entrypoint,

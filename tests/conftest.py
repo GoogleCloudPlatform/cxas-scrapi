@@ -16,7 +16,7 @@ import os
 import sys
 import typing
 import webbrowser
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from unittest.mock import MagicMock, create_autospec
 
 import google.cloud.ces_v1beta as real_ces
@@ -191,10 +191,10 @@ def _purge_python_lib() -> None:
 
 
 @pytest.fixture
-def isolated_python_lib() -> Iterator[Callable[[], None]]:
+def isolated_python_lib() -> Iterator[None]:
     """Purge ``python_lib`` modules and CXAS bundle finders around a test."""
     _purge_python_lib()
     try:
-        yield _purge_python_lib
+        yield
     finally:
         _purge_python_lib()

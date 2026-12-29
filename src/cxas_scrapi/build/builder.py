@@ -282,7 +282,11 @@ def _check_staged_zip_sizes(staged_zips: list[tuple[Path, Path]]) -> None:
 
 
 def _bundle_staged_python_lib(
-    ctx: StagingContext, *, native_python_env: bool
+    ctx: StagingContext,
+    warnings: list[str],
+    *,
+    native_python_env: bool,
+    package_zip: bool,
 ) -> list[Path]:
     try:
         report = bundle_python_lib(
@@ -290,7 +294,16 @@ def _bundle_staged_python_lib(
         )
     except PythonBundlerError as exc:
         raise BuildError(f"Shared Python bundling failed: {exc}") from exc
-    ctx.python_lib = report.summary() if report.python_lib_present else None
+    if native_python_env and package_zip:
+        warnings.append(
+            "pythonEnvFiles/ is not packaged into ZIP archives under "
+            "--native-python-env; upload pythonEnvFiles/ separately."
+        )
+    ctx.python_lib = (
+        report.summary()
+        if report.python_lib_present or report.bundled_bytes
+        else None
+    )
     return list(report.python_lib_files)
 
 
@@ -323,7 +336,10 @@ def _run_staging_build(
     for fpath in extra_files:
         warnings.extend(render_single_file(fpath, ctx))
     python_lib_files = _bundle_staged_python_lib(
-        ctx, native_python_env=native_python_env
+        ctx,
+        warnings,
+        native_python_env=native_python_env,
+        package_zip=package_zip,
     )
     # ``python_lib/`` ships inside bundled entrypoints, so validate it too.
     validate_final_app_configs(

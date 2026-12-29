@@ -590,3 +590,20 @@ def test_crlf_bundle_byte_count_and_size_cap_reflect_written_bytes(
     assert crlf_report.bundled_bytes[CB_REL] == len(
         (written_block + "\r\n").encode("utf-8")
     )
+
+
+def test_malformed_embedded_bundle_without_python_lib_raises(
+    tmp_path: Path,
+) -> None:
+    app = _app(tmp_path)
+    bundle_python_lib(app)
+    shutil.rmtree(app / "python_lib")
+    ep = app / CB_REL
+    ep.write_text(
+        ep.read_text(encoding="utf-8").replace(
+            "_modules = {", "_modules = [", 1
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(PythonBundlerError, match="Malformed CXAS bundle block"):
+        bundle_python_lib(app)
