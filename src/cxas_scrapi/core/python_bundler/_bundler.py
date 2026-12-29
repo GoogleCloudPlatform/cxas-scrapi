@@ -202,6 +202,24 @@ def load_python_lib_modules(
     return modules, files
 
 
+def _resolve_relative_base(
+    imp: RuntimeImport, owner: str, modules: ModuleTable
+) -> str:
+    """Resolve the anchor module of a relative ``from`` import in ``owner``."""
+    parts = owner.split(".")
+    if not modules[owner][1]:
+        parts = parts[:-1]
+    if imp.level > len(parts):
+        raise PythonBundlerError(
+            f"Relative import in {owner} (line {imp.lineno}) escapes "
+            f"{PYTHON_LIB_DIR}"
+        )
+    anchor = parts[: len(parts) - imp.level + 1]
+    if imp.module:
+        anchor.append(imp.module)
+    return ".".join(anchor)
+
+
 def _import_targets(
     imp: RuntimeImport, owner: str | None, modules: ModuleTable
 ) -> list[str]:
@@ -213,17 +231,35 @@ def _import_targets(
     elif owner is None:  # Relative imports only resolve inside python_lib.
         return []
     else:
-        parts = owner.split(".")[: None if modules[owner][1] else -1]
-        if imp.level > len(parts):
-            raise PythonBundlerError(
-                f"Relative import in {owner} (line {imp.lineno}) escapes "
-                f"{PYTHON_LIB_DIR}"
-            )
-        parts = parts[: len(parts) - imp.level + 1]
-        base = ".".join([*parts, imp.module] if imp.module else parts)
+        base = _resolve_relative_base(imp, owner, modules)
     if imp.imported_name == "*":
         return [base]
     return [base, f"{base}.{imp.imported_name}"]
+
+
+def _resolve_targets(
+    targets: list[str],
+    imp: RuntimeImport,
+    modules: ModuleTable,
+    where: str,
+) -> list[str]:
+    """Return existing modules from ``targets``, raising if unresolved."""
+    found: list[str] = []
+    missing: list[str] = []
+    for target in targets:
+        if target in modules:
+            found.append(target)
+        else:
+            missing.append(target)
+    if not missing or imp.is_optional:
+        return found
+    # ``from pkg import name`` may be an attribute unless ``pkg`` is empty.
+    if missing == targets or modules[targets[0]] == ("", True):
+        raise PythonBundlerError(
+            f"Unresolved shared Python import '{missing[0]}' in {where} "
+            f"(line {imp.lineno})"
+        )
+    return found
 
 
 def _resolve_imports(
@@ -237,15 +273,8 @@ def _resolve_imports(
             for t in _import_targets(imp, owner, modules)
             if is_python_lib_module(t)
         ]
-        missing = [t for t in targets if t not in modules]
-        # ``from pkg import name`` may be an attribute unless ``pkg`` is empty.
-        unresolved = missing == targets or modules[targets[0]] == ("", True)
-        if missing and unresolved and not imp.is_optional:
-            raise PythonBundlerError(
-                f"Unresolved shared Python import '{missing[0]}' in {where} "
-                f"(line {imp.lineno})"
-            )
-        resolved.update(t for t in targets if t not in missing)
+        if targets:
+            resolved.update(_resolve_targets(targets, imp, modules, where))
     return resolved
 
 
@@ -310,22 +339,36 @@ def strip_bundle(content: str) -> str:
     return "".join(lines[: span[0]] + lines[span[1] + 1 :])
 
 
+def _header_end(tree: ast.Module) -> tuple[int, int]:
+    """Return ``(count, end_lineno)`` for docstring/``__future__`` headers."""
+    body = tree.body
+    idx = 1 if ast.get_docstring(tree, clean=False) is not None else 0
+    while idx < len(body):
+        stmt = body[idx]
+        if not (
+            isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__"
+        ):
+            break
+        idx += 1
+    if idx == 0:
+        return 0, 0
+    last = body[idx - 1]
+    return idx, last.end_lineno or last.lineno
+
+
 def _insertion_index(tree: ast.Module, n_lines: int) -> int:
     """Return the 0-based line index after docstring/``__future__`` headers."""
-    end = 0
-    for i, stmt in enumerate(tree.body):
-        is_doc = i == 0 and ast.get_docstring(tree, clean=False) is not None
-        is_future = (
-            isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__"
-        )
-        if is_doc or is_future:
-            end = stmt.end_lineno or stmt.lineno
-            continue
-        first = (getattr(stmt, "decorator_list", None) or [stmt])[0].lineno
-        if first <= end:
-            raise PythonBundlerError("Statement shares the last header line")
-        return end or first - 1
-    return end if tree.body else n_lines
+    if not tree.body:
+        return n_lines
+    header_count, end = _header_end(tree)
+    if header_count == len(tree.body):
+        return end
+    stmt = tree.body[header_count]
+    decorators = getattr(stmt, "decorator_list", None)
+    first = decorators[0].lineno if decorators else stmt.lineno
+    if first <= end:
+        raise PythonBundlerError("Statement shares the last header line")
+    return end or first - 1
 
 
 def _newline_of(content: str) -> str:
@@ -385,25 +428,33 @@ def inspect_shared_bundle(path: Path) -> SharedBundleInspection:
     return SharedBundleInspection(has_bundle=True, bundled_modules=modules)
 
 
+def _resolve_manifest_py_ref(
+    app_dir: Path, manifest_rel: Path, ref: str, kind: str
+) -> Path | None:
+    """Resolve a manifest ``.py`` ref and reject symlinks under ``app_dir``."""
+    if not ref.lower().endswith(".py"):
+        return None
+    try:
+        resolved = resolve_visible_manifest_ref(
+            app_dir, manifest_rel, ref, kind, required=False
+        )
+    except ValueError as exc:
+        raise PythonBundlerError(str(exc)) from exc
+    if resolved is not None:
+        _reject_symlinks_below(resolved, app_dir)
+    return resolved
+
+
 def _manifest_python_refs(app_dir: Path, category: str) -> Iterator[Path]:
     """Yield ``.py`` files referenced by manifests of one category."""
     for _, manifest in iter_category_manifests(app_dir, category):
         data = load_manifest_mapping(manifest) or {}
+        manifest_rel = manifest.relative_to(app_dir)
         for ref, kind, _ in extract_manifest_file_refs(category, data):
-            if not ref.lower().endswith(".py"):
-                continue
-            try:
-                resolved = resolve_visible_manifest_ref(
-                    app_dir,
-                    manifest.relative_to(app_dir),
-                    ref,
-                    kind,
-                    required=False,
-                )
-            except ValueError as exc:
-                raise PythonBundlerError(str(exc)) from exc
+            resolved = _resolve_manifest_py_ref(
+                app_dir, manifest_rel, ref, kind
+            )
             if resolved is not None:
-                _reject_symlinks_below(resolved, app_dir)
                 yield resolved
 
 

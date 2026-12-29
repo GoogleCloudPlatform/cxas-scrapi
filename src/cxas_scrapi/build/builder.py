@@ -281,6 +281,29 @@ def _check_staged_zip_sizes(staged_zips: list[tuple[Path, Path]]) -> None:
         _check_zip_archive_size(stage_zip)
 
 
+def _bundle_staged_python_lib(
+    ctx: StagingContext, *, native_python_env: bool
+) -> list[Path]:
+    try:
+        report = bundle_python_lib(
+            ctx.staging_dir, native_python_env=native_python_env
+        )
+    except PythonBundlerError as exc:
+        raise BuildError(f"Shared Python bundling failed: {exc}") from exc
+    ctx.python_lib = report.summary() if report.python_lib_present else None
+    return list(report.python_lib_files)
+
+
+def _package_staged_zip(ctx: StagingContext, slug: str) -> Path:
+    staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
+    try:
+        package_app_archive(ctx.staging_dir, staged_zip)
+    except (OSError, ValueError) as exc:
+        raise BuildError(f"Failed to package {staged_zip.name}: {exc}") from exc
+    _check_zip_archive_size(staged_zip)
+    return staged_zip
+
+
 def _run_staging_build(
     ctx: StagingContext,
     *,
@@ -299,31 +322,18 @@ def _run_staging_build(
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
         warnings.extend(render_single_file(fpath, ctx))
-    try:
-        report = bundle_python_lib(
-            ctx.staging_dir, native_python_env=native_python_env
-        )
-    except PythonBundlerError as exc:
-        raise BuildError(f"Shared Python bundling failed: {exc}") from exc
-    ctx.python_lib = report.summary() if report.python_lib_present else None
+    python_lib_files = _bundle_staged_python_lib(
+        ctx, native_python_env=native_python_env
+    )
     # ``python_lib/`` ships inside bundled entrypoints, so validate it too.
     validate_final_app_configs(
-        ctx, extra_files=[*extra_files, *report.python_lib_files]
+        ctx, extra_files=[*extra_files, *python_lib_files]
     )
     slug = write_deployment_manifest(ctx)
     write_utf8_lf(ctx.staging_dir / BUILD_MARKER_FILE, "cxas-build\n")
     if not content_only_zip:
         write_build_manifest(ctx)
-    staged_zip: Path | None = None
-    if package_zip:
-        staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
-        try:
-            package_app_archive(ctx.staging_dir, staged_zip)
-        except (OSError, ValueError) as exc:
-            raise BuildError(
-                f"Failed to package {staged_zip.name}: {exc}"
-            ) from exc
-        _check_zip_archive_size(staged_zip)
+    staged_zip = _package_staged_zip(ctx, slug) if package_zip else None
     return warnings, slug, staged_zip
 
 

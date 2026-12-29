@@ -103,7 +103,7 @@ def test_absent_python_lib_is_noop(tmp_path: Path) -> None:
     assert (app / CB_REL).read_text() == "import json\n"
 
 
-def test_bundle_closure_block_layout_and_report(tmp_path: Path) -> None:
+def test_bundle_report_and_block_layout(tmp_path: Path) -> None:
     app = _app(tmp_path)
     report = bundle_python_lib(app)
     text = (app / CB_REL).read_text()
@@ -116,6 +116,12 @@ def test_bundle_closure_block_layout_and_report(tmp_path: Path) -> None:
     # Header (docstring + __future__) stays above the block.
     assert text.index("from __future__") < text.index(BUNDLE_START_MARKER)
     assert text.index(BUNDLE_END_MARKER) < text.index("import python_lib")
+    assert "unused" not in text
+
+
+def test_bundle_closure_modules_and_inspection(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    bundle_python_lib(app)
     insp = inspect_shared_bundle(app / CB_REL)
     assert insp.error is None
     assert sorted(insp.bundled_modules) == [
@@ -133,7 +139,6 @@ def test_bundle_closure_block_layout_and_report(tmp_path: Path) -> None:
         PLIB["python_lib/sub/__init__.py"],
         True,
     )
-    assert "unused" not in text
 
 
 def test_bundled_entrypoint_runs_in_isolated_subprocess(tmp_path: Path) -> None:
