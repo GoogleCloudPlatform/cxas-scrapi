@@ -443,6 +443,37 @@ def test_get_evaluation_thresholds(mock_agent_client_cls: typing.Any) -> None:
     )
 
 
+@patch("cxas_scrapi.core.evaluations.AgentServiceClient")
+@patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
+def test_get_evaluation_thresholds_respects_ces_transport_rest(
+    mock_eval_client_cls: typing.Any,
+    mock_agent_client_cls: typing.Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test get_evaluation_thresholds builds its client via
+    get_grpc_transport, so CES_TRANSPORT=rest is honored."""
+    monkeypatch.setenv("CES_TRANSPORT", "rest")
+    mock_agent_client = mock_agent_client_cls.return_value
+    mock_agent_client.get_app.return_value = types.App()
+
+    with patch(
+        "cxas_scrapi.core.evaluations.json_format.MessageToDict"
+    ) as mock_message_to_dict:
+        mock_message_to_dict.return_value = {
+            "evaluation_metrics_thresholds": {}
+        }
+        evals_client = Evaluations(app_name="projects/p/locations/l/apps/a")
+        res = evals_client.get_evaluation_thresholds()
+
+    assert res == {}
+    mock_agent_client.get_app.assert_called_once()
+    mock_agent_client_cls.get_transport_class.assert_called_with("rest")
+    agent_client_kwargs = mock_agent_client_cls.call_args.kwargs
+    assert "transport" in agent_client_kwargs
+    assert "credentials" not in agent_client_kwargs
+    assert "client_options" not in agent_client_kwargs
+
+
 @patch("cxas_scrapi.core.evaluations.types")
 @patch("cxas_scrapi.core.evaluations.EvaluationServiceClient")
 def test_run_evaluation(

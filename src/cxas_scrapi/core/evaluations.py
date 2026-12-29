@@ -1814,8 +1814,7 @@ class Evaluations(Common):
             raise ValueError("app_name is required.")
 
         agent_client = AgentServiceClient(
-            credentials=self.creds,
-            client_options=self.client_options,
+            transport=self.get_grpc_transport(AgentServiceClient),
             client_info=self.client_info,
         )
 
