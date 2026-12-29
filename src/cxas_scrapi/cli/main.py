@@ -877,6 +877,52 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _non_negative_int(value: str) -> int:
+    """argparse type for options that need a whole number of 0 or more."""
+    try:
+        number = int(value)
+    except ValueError:
+        number = -1
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"{value!r} is not 0 or more")
+    return number
+
+
+def _non_empty_str(value: str) -> str:
+    """argparse type for options that require a non-blank string."""
+    stripped = value.strip()
+    if not stripped:
+        raise argparse.ArgumentTypeError("value must not be empty")
+    return stripped
+
+
+def _time_filter(value: str) -> str:
+    """argparse type for relative durations like '7d', '24h', or '30m'."""
+    cleaned = value.strip()
+    unit_map = {"d": "days", "h": "hours", "m": "minutes"}
+    usage_error = (
+        f"{value!r} must be a positive duration ending in 'd', 'h', or 'm' "
+        "(e.g. '7d', '24h', '30m')"
+    )
+    if len(cleaned) < 2 or cleaned[-1].lower() not in unit_map:
+        raise argparse.ArgumentTypeError(usage_error)
+    digits = cleaned[:-1]
+    if not (digits.isascii() and digits.isdigit()):
+        raise argparse.ArgumentTypeError(usage_error)
+    amount = int(digits)
+    if amount < 1:
+        raise argparse.ArgumentTypeError(usage_error)
+    unit = cleaned[-1].lower()
+    try:
+        delta = datetime.timedelta(**{unit_map[unit]: amount})
+        datetime.datetime.now(datetime.timezone.utc) - delta
+    except OverflowError as err:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is out of range for a relative time filter"
+        ) from err
+    return f"{amount}{unit}"
+
+
 def evals_trends_cmd(args: argparse.Namespace) -> None:
     """Handles 'cxas evals trends'."""
     from cxas_scrapi.utils.eval_trends import write_eval_trends_markdown
@@ -1654,11 +1700,35 @@ def conversations_list(args: argparse.Namespace) -> None:
     project_id = Common._get_project_id(args.app_name)
     location = Common._get_location(args.app_name)
 
-    apps_client = Apps(project_id=project_id, location=location)
-    ch_client = ConversationHistory(
-        app_name=args.app_name, creds=apps_client.creds
-    )
-    conversations = ch_client.list_conversations()
+    list_kwargs: dict[str, Any] = {}
+    time_filter = getattr(args, "time_filter", None)
+    if time_filter is not None:
+        list_kwargs["time_filter"] = time_filter
+    source = getattr(args, "source", None)
+    if source is not None:
+        list_kwargs["source_filter"] = source
+    sources = getattr(args, "sources", None)
+    if sources is not None:
+        list_kwargs["sources"] = sources
+    extra_filter = getattr(args, "extra_filter", None)
+    if extra_filter is not None:
+        list_kwargs["extra_filter"] = extra_filter
+    limit = getattr(args, "limit", None)
+    if limit is not None:
+        list_kwargs["max_items"] = limit
+    page_size = getattr(args, "page_size", None)
+    if page_size is not None:
+        list_kwargs["page_size"] = page_size
+
+    try:
+        apps_client = Apps(project_id=project_id, location=location)
+        ch_client = ConversationHistory(
+            app_name=args.app_name, creds=apps_client.creds
+        )
+        conversations = ch_client.list_conversations(**list_kwargs)
+    except Exception as e:
+        print(f"Error listing conversations: {e}", file=sys.stderr)
+        sys.exit(1)
 
     conversations_dict = []
     for c in conversations:
@@ -1694,11 +1764,22 @@ def conversations_get(args: argparse.Namespace) -> None:
     project_id = Common._get_project_id(args.conversation_resource_name)
     location = Common._get_location(args.conversation_resource_name)
 
-    apps_client = Apps(project_id=project_id, location=location)
-    ch_client = ConversationHistory(app_name=app_name, creds=apps_client.creds)
-    conv = ch_client.get_conversation(
-        conversation_id=args.conversation_resource_name
-    )
+    get_kwargs: dict[str, Any] = {
+        "conversation_id": args.conversation_resource_name
+    }
+    source = getattr(args, "source", None)
+    if source is not None:
+        get_kwargs["source"] = source
+
+    try:
+        apps_client = Apps(project_id=project_id, location=location)
+        ch_client = ConversationHistory(
+            app_name=app_name, creds=apps_client.creds
+        )
+        conv = ch_client.get_conversation(**get_kwargs)
+    except Exception as e:
+        print(f"Error getting conversation: {e}", file=sys.stderr)
+        sys.exit(1)
 
     try:
         conv_dict = MessageToDict(conv._pb)
@@ -3770,6 +3851,67 @@ def get_parser() -> argparse.ArgumentParser:
         required=True,
         help="The CXAS App ID (projects/.../locations/.../apps/...).",
     )
+    parser_convs_list.add_argument(
+        "--time-filter",
+        type=_time_filter,
+        default=None,
+        help=(
+            "Relative time filter ending in d, h, or m "
+            "(e.g. '7d', '24h', '30m')."
+        ),
+    )
+    convs_source_group = parser_convs_list.add_mutually_exclusive_group(
+        required=False
+    )
+    convs_source_group.add_argument(
+        "--source",
+        type=str.upper,
+        choices=["LIVE", "SIMULATOR", "EVAL", "AGENT_TOOL"],
+        default=None,
+        help=(
+            "Filter conversations by a single source "
+            "(mutually exclusive with --sources)."
+        ),
+    )
+    convs_source_group.add_argument(
+        "--sources",
+        action="extend",
+        nargs="+",
+        type=str.upper,
+        choices=["LIVE", "SIMULATOR", "EVAL", "AGENT_TOOL"],
+        default=None,
+        help=(
+            "Filter conversations by one or more sources; repeatable "
+            "(mutually exclusive with --source)."
+        ),
+    )
+    parser_convs_list.add_argument(
+        "--extra-filter",
+        type=_non_empty_str,
+        default=None,
+        help=(
+            "Additional AIP-160 filter expression, standalone or ANDed with "
+            "--time-filter (e.g. 'ces_transcript.search(\"refund\")')."
+        ),
+    )
+    parser_convs_list.add_argument(
+        "--limit",
+        type=_non_negative_int,
+        default=None,
+        help=(
+            "Maximum number of conversations to return "
+            "(default: all; 0 returns [] without an RPC)."
+        ),
+    )
+    parser_convs_list.add_argument(
+        "--page-size",
+        type=_positive_int,
+        default=None,
+        help=(
+            "Server-side page size hint per RPC "
+            "(still paginates all results unless --limit is set)."
+        ),
+    )
     parser_convs_list.set_defaults(func=conversations_list)
 
     parser_convs_get = convs_subparsers.add_parser(
@@ -3778,6 +3920,13 @@ def get_parser() -> argparse.ArgumentParser:
     parser_convs_get.add_argument(
         "conversation_resource_name",
         help="The conversation resource name.",
+    )
+    parser_convs_get.add_argument(
+        "--source",
+        type=str.upper,
+        choices=["LIVE", "SIMULATOR", "EVAL", "AGENT_TOOL"],
+        default=None,
+        help="Optional conversation source (omit to search across all sources).",
     )
     parser_convs_get.set_defaults(func=conversations_get)
 

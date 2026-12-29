@@ -16,12 +16,14 @@
 """Tests for the main CLI entry point."""
 
 import argparse
+import json
 import subprocess
 import sys
 import typing
 from unittest import mock
 
 import pytest
+from google.cloud.ces_v1beta import types
 
 from cxas_scrapi.cli import main as main_cli
 from cxas_scrapi.cli.main import get_parser, run_session
@@ -209,7 +211,7 @@ def test_conversations_list(
         app_name="projects/test-project/locations/global/apps/test-app",
         creds=mock_apps_inst.creds,
     )
-    mock_ch_inst.list_conversations.assert_called_once()
+    mock_ch_inst.list_conversations.assert_called_once_with()
 
 
 def test_conversations_list_invalid_app_name(capsys: typing.Any) -> None:
@@ -263,6 +265,373 @@ def test_conversations_get_invalid_conversation_name(
     assert excinfo.value.code == 1
     captured = capsys.readouterr()
     assert "Error: Invalid Conversation Resource Name format" in captured.out
+
+
+def test_get_parser_conversations_list_filters() -> None:
+    """conversations list parses filter, source, limit, and page-size flags."""
+    parser = get_parser()
+    app = "projects/test-project/locations/global/apps/test-app"
+
+    args = parser.parse_args(
+        [
+            "conversations",
+            "list",
+            "--app-name",
+            app,
+            "--time-filter",
+            "24H",
+            "--sources",
+            "live",
+            "--sources",
+            "simulator",
+            "agent_tool",
+            "--extra-filter",
+            '  ces_transcript.search("hello")  ',
+            "--limit",
+            "25",
+            "--page-size",
+            "10",
+        ]
+    )
+    assert args.command == "conversations"
+    assert args.conversations_command == "list"
+    assert args.time_filter == "24h"
+    assert args.source is None
+    assert args.sources == ["LIVE", "SIMULATOR", "AGENT_TOOL"]
+    assert args.extra_filter == 'ces_transcript.search("hello")'
+    assert args.limit == 25
+    assert args.page_size == 10
+
+    single_source_args = parser.parse_args(
+        [
+            "conversations",
+            "list",
+            "--app-name",
+            app,
+            "--source",
+            "eval",
+        ]
+    )
+    assert single_source_args.source == "EVAL"
+    assert single_source_args.sources is None
+
+
+def test_get_parser_conversations_list_limit_zero() -> None:
+    """conversations list accepts --limit 0 as a valid non-negative int."""
+    parser = get_parser()
+    args = parser.parse_args(
+        [
+            "conversations",
+            "list",
+            "--app-name",
+            "projects/test-project/locations/global/apps/test-app",
+            "--limit",
+            "0",
+        ]
+    )
+    assert args.limit == 0
+
+
+@pytest.mark.parametrize(
+    ("bad_flag_args", "expected_err"),
+    [
+        (["--limit", "-1"], "is not 0 or more"),
+        (["--limit", "abc"], "is not 0 or more"),
+        (["--page-size", "0"], "is not 1 or more"),
+        (["--page-size", "-2"], "is not 1 or more"),
+        (["--page-size", "abc"], "is not 1 or more"),
+        (["--time-filter", ""], "positive duration"),
+        (["--time-filter", "0d"], "positive duration"),
+        (["--time-filter=-7d"], "positive duration"),
+        (["--time-filter", "1.5h"], "positive duration"),
+        (["--time-filter", "2w"], "positive duration"),
+        (["--time-filter", "9999999999d"], "out of range"),
+        (["--extra-filter", ""], "must not be empty"),
+        (["--extra-filter", "   "], "must not be empty"),
+        (["--source", "invalid"], "invalid choice"),
+        (["--sources", "live", "invalid"], "invalid choice"),
+        (["--sources"], "expected at least one argument"),
+        (["--source", "eval", "--sources", "live"], "not allowed with"),
+    ],
+)
+def test_get_parser_conversations_list_invalid_args(
+    bad_flag_args: list[str], expected_err: str, capsys: typing.Any
+) -> None:
+    """Invalid limit, page-size, filter, or source flags exit with code 2."""
+    parser = get_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(
+            [
+                "conversations",
+                "list",
+                "--app-name",
+                "projects/test-project/locations/global/apps/test-app",
+                *bad_flag_args,
+            ]
+        )
+    assert excinfo.value.code == 2
+    assert expected_err in capsys.readouterr().err
+
+
+def test_get_parser_conversations_get_source(capsys: typing.Any) -> None:
+    """conversations get parses optional --source case-insensitively."""
+    parser = get_parser()
+    args = parser.parse_args(
+        [
+            "conversations",
+            "get",
+            "projects/test-project/locations/global/apps/test-app/conversations/c1",
+            "--source",
+            "eval",
+        ]
+    )
+    assert args.command == "conversations"
+    assert args.conversations_command == "get"
+    assert args.source == "EVAL"
+
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(
+            [
+                "conversations",
+                "get",
+                "projects/test-project/locations/global/apps/test-app/conversations/c1",
+                "--source",
+                "bogus",
+            ]
+        )
+    assert excinfo.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+
+@mock.patch("cxas_scrapi.core.apps.Apps", autospec=True)
+@mock.patch(
+    "cxas_scrapi.core.conversation_history.ConversationHistory", autospec=True
+)
+def test_conversations_list_forwards_filters(
+    mock_ch_cls: typing.Any, mock_apps_cls: typing.Any
+) -> None:
+    """conversations_list forwards --sources and --source filters cleanly."""
+    parser = get_parser()
+    app = "projects/test-project/locations/global/apps/test-app"
+    mock_apps_cls.return_value.creds = mock.MagicMock()
+    mock_ch_inst = mock_ch_cls.return_value
+    mock_ch_inst.list_conversations.return_value = []
+
+    args_multi = parser.parse_args(
+        [
+            "conversations",
+            "list",
+            "--app-name",
+            app,
+            "--time-filter",
+            "24H",
+            "--sources",
+            "live",
+            "--sources",
+            "agent_tool",
+            "--extra-filter",
+            'ces_transcript.search("refund")',
+            "--limit",
+            "0",
+            "--page-size",
+            "20",
+        ]
+    )
+    main_cli.conversations_list(args_multi)
+
+    mock_ch_inst.list_conversations.assert_called_once_with(
+        time_filter="24h",
+        sources=["LIVE", "AGENT_TOOL"],
+        extra_filter='ces_transcript.search("refund")',
+        max_items=0,
+        page_size=20,
+    )
+
+    mock_ch_inst.list_conversations.reset_mock()
+    args_single = parser.parse_args(
+        [
+            "conversations",
+            "list",
+            "--app-name",
+            app,
+            "--source",
+            "eval",
+        ]
+    )
+    main_cli.conversations_list(args_single)
+    mock_ch_inst.list_conversations.assert_called_once_with(
+        source_filter="EVAL"
+    )
+
+
+@mock.patch("cxas_scrapi.core.apps.Apps", autospec=True)
+@mock.patch(
+    "cxas_scrapi.core.conversation_history.ConversationHistory", autospec=True
+)
+def test_conversations_list_omits_unset_filters(
+    mock_ch_cls: typing.Any, mock_apps_cls: typing.Any
+) -> None:
+    """conversations_list passes no kwargs when optional flags are unset."""
+    parser = get_parser()
+    args = parser.parse_args(
+        [
+            "conversations",
+            "list",
+            "--app-name",
+            "projects/test-project/locations/global/apps/test-app",
+        ]
+    )
+    mock_apps_cls.return_value.creds = mock.MagicMock()
+    mock_ch_inst = mock_ch_cls.return_value
+    mock_ch_inst.list_conversations.return_value = []
+
+    main_cli.conversations_list(args)
+
+    mock_ch_inst.list_conversations.assert_called_once_with()
+
+
+@mock.patch("cxas_scrapi.core.apps.Apps", autospec=True)
+@mock.patch(
+    "cxas_scrapi.core.conversation_history.ConversationHistory", autospec=True
+)
+def test_conversations_get_forwards_source(
+    mock_ch_cls: typing.Any, mock_apps_cls: typing.Any
+) -> None:
+    """conversations_get forwards --source when provided and omits otherwise."""
+    parser = get_parser()
+    conv_name = (
+        "projects/test-project/locations/global/apps/test-app/"
+        "conversations/test-conv"
+    )
+    mock_apps_cls.return_value.creds = mock.MagicMock()
+    mock_ch_inst = mock_ch_cls.return_value
+    mock_ch_inst.get_conversation.return_value = mock.MagicMock()
+
+    args_with_source = parser.parse_args(
+        ["conversations", "get", conv_name, "--source", "eval"]
+    )
+    main_cli.conversations_get(args_with_source)
+    mock_ch_inst.get_conversation.assert_called_once_with(
+        conversation_id=conv_name, source="EVAL"
+    )
+
+    mock_ch_inst.get_conversation.reset_mock()
+    args_without_source = parser.parse_args(["conversations", "get", conv_name])
+    main_cli.conversations_get(args_without_source)
+    mock_ch_inst.get_conversation.assert_called_once_with(
+        conversation_id=conv_name
+    )
+
+
+@mock.patch("cxas_scrapi.core.apps.Apps", autospec=True)
+@mock.patch(
+    "cxas_scrapi.core.conversation_history.ConversationHistory", autospec=True
+)
+def test_conversations_handlers_exit_cleanly_on_sdk_error(
+    mock_ch_cls: typing.Any, mock_apps_cls: typing.Any, capsys: typing.Any
+) -> None:
+    """conversations list/get report SDK errors to stderr and exit 1."""
+    parser = get_parser()
+    app = "projects/test-project/locations/global/apps/test-app"
+    conv_name = f"{app}/conversations/c1"
+    mock_apps_cls.return_value.creds = mock.MagicMock()
+    mock_ch_inst = mock_ch_cls.return_value
+
+    mock_ch_inst.list_conversations.side_effect = RuntimeError(
+        "invalid AIP-160 filter"
+    )
+    with pytest.raises(SystemExit) as list_exc:
+        main_cli.conversations_list(
+            parser.parse_args(["conversations", "list", "--app-name", app])
+        )
+    assert list_exc.value.code == 1
+    assert "Error listing conversations: invalid AIP-160 filter" in (
+        capsys.readouterr().err
+    )
+
+    mock_ch_inst.get_conversation.side_effect = RuntimeError(
+        "conversation not found"
+    )
+    with pytest.raises(SystemExit) as get_exc:
+        main_cli.conversations_get(
+            parser.parse_args(["conversations", "get", conv_name])
+        )
+    assert get_exc.value.code == 1
+    assert "Error getting conversation: conversation not found" in (
+        capsys.readouterr().err
+    )
+
+
+@mock.patch("cxas_scrapi.core.apps.Apps", autospec=True)
+@mock.patch(
+    "cxas_scrapi.core.conversation_history.ConversationHistory.get_grpc_transport",
+    return_value=mock.MagicMock(),
+)
+@mock.patch("cxas_scrapi.core.conversation_history.AgentServiceClient")
+def test_conversations_cli_to_sdk_request_integration(
+    mock_agent_client_cls: typing.Any,
+    mock_transport: typing.Any,
+    mock_apps_cls: typing.Any,
+    capsys: typing.Any,
+) -> None:
+    """CLI parsing flows through real ConversationHistory to CES requests."""
+    parser = get_parser()
+    app = "projects/test-project/locations/us/apps/test-app"
+    conv1 = types.Conversation(name=f"{app}/conversations/c1")
+    conv2 = types.Conversation(name=f"{app}/conversations/c2")
+
+    mock_apps_cls.return_value.creds = mock.MagicMock()
+    mock_client = mock_agent_client_cls.return_value
+    mock_client.list_conversations.return_value = iter([conv1, conv2])
+    mock_client.get_conversation.return_value = conv1
+
+    list_args = parser.parse_args(
+        [
+            "conversations",
+            "list",
+            "--app-name",
+            app,
+            "--time-filter",
+            "7D",
+            "--sources",
+            "live",
+            "--sources",
+            "agent_tool",
+            "--extra-filter",
+            'ces_transcript.search("refund")',
+            "--limit",
+            "1",
+            "--page-size",
+            "5",
+        ]
+    )
+    main_cli.conversations_list(list_args)
+
+    list_req = mock_client.list_conversations.call_args.kwargs["request"]
+    assert list_req.parent == app
+    assert list_req.filter.startswith('start_time > "')
+    assert list_req.filter.endswith('AND ces_transcript.search("refund")')
+    assert list(list_req.sources) == [
+        types.Conversation.Source.LIVE,
+        types.Conversation.Source.AGENT_TOOL,
+    ]
+    assert list_req.page_size == 5
+    list_stdout = capsys.readouterr().out
+    list_payload = json.loads(list_stdout[list_stdout.index("[") :])
+    assert [item["name"] for item in list_payload] == [conv1.name]
+
+    get_args = parser.parse_args(
+        ["conversations", "get", conv1.name, "--source", "eval"]
+    )
+    main_cli.conversations_get(get_args)
+
+    get_req = mock_client.get_conversation.call_args.kwargs["request"]
+    assert get_req.name == conv1.name
+    assert get_req.source == types.Conversation.Source.EVAL
+    get_stdout = capsys.readouterr().out
+    get_payload = json.loads(get_stdout[get_stdout.index("{") :])
+    assert get_payload["name"] == conv1.name
+    assert mock_transport.call_count == 2
 
 
 @mock.patch("cxas_scrapi.core.deployments.Deployments", autospec=True)
