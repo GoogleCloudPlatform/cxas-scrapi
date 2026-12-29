@@ -2969,6 +2969,60 @@ def test_build_app_zip_archive_32mib_exact_boundary(
         _build_profile(core, manifests, tmp_path / "over_limit")
 
 
+def test_build_all_distribution_zip_enforces_max_archive_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, manifests, _entrypoint = _make_brand_a_workspace(tmp_path)
+    _write(
+        tmp_path / "envs/prod/config.yaml",
+        "distributions:\n"
+        "  brand_a:\n"
+        "    app_id: brand-a-app\n"
+        "    manifests:\n"
+        "      - manifests/profiles/brand_a/identity.yaml\n"
+        "      - manifests/profiles/brand_a/channel_policy.yaml\n"
+        "    deployments:\n"
+        "      web:\n"
+        "        channel: WEB\n"
+        "        deployment_id: dep-web\n"
+        "        modality: TEXT\n",
+    )
+    probe_reps = build_all(
+        core,
+        manifests,
+        tmp_path / "probe",
+        "prod",
+        package_zip=True,
+        project_root=tmp_path,
+    )
+    assert probe_reps[0].zip_path is not None
+    with zipfile.ZipFile(probe_reps[0].zip_path) as zf:
+        final_bytes = sum(info.file_size for info in zf.infolist())
+
+    monkeypatch.setattr(builder_mod, "MAX_TOTAL_ARCHIVE_BYTES", final_bytes)
+    ok_reps = build_all(
+        core,
+        manifests,
+        tmp_path / "exact_ok",
+        "prod",
+        package_zip=True,
+        project_root=tmp_path,
+    )
+    assert ok_reps[0].zip_path is not None
+    assert ok_reps[0].zip_path.is_file()
+
+    monkeypatch.setattr(builder_mod, "MAX_TOTAL_ARCHIVE_BYTES", final_bytes - 1)
+    with pytest.raises(BuildError, match="exceeds total archive budget"):
+        build_all(
+            core,
+            manifests,
+            tmp_path / "over_limit",
+            "prod",
+            package_zip=True,
+            project_root=tmp_path,
+        )
+
+
 @pytest.mark.usefixtures("isolated_python_lib")
 def test_build_bundles_python_lib_into_zip_entrypoint_and_executes(
     tmp_path: Path,

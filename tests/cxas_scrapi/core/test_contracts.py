@@ -412,6 +412,11 @@ def test_build_manifest_python_lib_round_trips_sorted_entrypoints() -> None:
             "native_python_env": False,
             "entrypoints": {"a": True},
         },
+        {
+            "present": True,
+            "native_python_env": False,
+            "entrypoints": {"a": -1},
+        },
     ],
 )
 def test_python_lib_summary_rejects_malformed_payloads(raw: Any) -> None:

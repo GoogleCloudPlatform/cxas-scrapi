@@ -275,6 +275,12 @@ def _check_zip_archive_size(zip_path: Path) -> None:
         )
 
 
+def _check_staged_zip_sizes(staged_zips: list[tuple[Path, Path]]) -> None:
+    """Re-check distribution ZIPs, which also carry the build manifest."""
+    for stage_zip, _dest_zip in staged_zips:
+        _check_zip_archive_size(stage_zip)
+
+
 def _run_staging_build(
     ctx: StagingContext,
     *,
@@ -497,6 +503,7 @@ def _build_targets(
             staged_zips = stage_distribution_zips(
                 staged_items, dedupe_root, zip_stage_dir
             )
+            _check_staged_zip_sizes(staged_zips)
         _commit_staged_targets(staged_items, swapped, dedupe_root, staged_zips)
     except BaseException:
         _cleanup_failed_build(swapped, staging_dirs, created)

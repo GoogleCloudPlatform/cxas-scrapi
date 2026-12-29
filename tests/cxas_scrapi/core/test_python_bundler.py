@@ -418,3 +418,170 @@ def test_relative_import_escaping_python_lib_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(PythonBundlerError, match=r"escapes python_lib"):
         bundle_python_lib(app)
+
+
+def test_symlinked_roots_broken_python_lib_and_manifest_ref_rejected(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside_tools"
+    ext_ep = outside / "t" / "python_code.py"
+    ext_ep.parent.mkdir(parents=True)
+    ext_orig = "import python_lib.common\n"
+    ext_ep.write_text(ext_orig, encoding="utf-8")
+
+    app_root_link = _write(
+        tmp_path / "app_root_link", {"python_lib/common.py": "X = 1\n"}
+    )
+    os.symlink(outside, app_root_link / "tools")
+    with pytest.raises(PythonBundlerError, match="Symlinks are not permitted"):
+        bundle_python_lib(app_root_link)
+    assert ext_ep.read_text(encoding="utf-8") == ext_orig
+
+    app_broken = _write(tmp_path / "app_broken", {CB_REL: "import json\n"})
+    os.symlink(tmp_path / "missing_target", app_broken / "python_lib")
+    with pytest.raises(PythonBundlerError, match="Symlinks are not permitted"):
+        bundle_python_lib(app_broken)
+
+    app_manifest_link = _app(
+        tmp_path / "app_manifest_link",
+        **{
+            "agents/root_agent/root_agent.json": json.dumps(
+                {
+                    "displayName": "root_agent",
+                    "beforeAgentCallbacks": [
+                        {"pythonCode": "hooks/linked_hook.py"}
+                    ],
+                }
+            ),
+            "agents/root_agent/hooks/real_hook.py": "import python_lib.common\n",
+        },
+    )
+    os.symlink(
+        app_manifest_link / "agents/root_agent/hooks/real_hook.py",
+        app_manifest_link / "agents/root_agent/hooks/linked_hook.py",
+    )
+    with pytest.raises(PythonBundlerError, match="Symlinks are not permitted"):
+        bundle_python_lib(app_manifest_link)
+
+
+def test_ascii_encoding_cookie_with_non_ascii_python_lib_executes(
+    tmp_path: Path,
+) -> None:
+    ep_ascii = (
+        "# -*- coding: ascii -*-\n"
+        "import python_lib.branding\n"
+        "print(python_lib.branding.LABEL)\n"
+    )
+    app = _write(
+        tmp_path / "app",
+        {
+            "python_lib/branding.py": (
+                "from . import caf\u00e9\n"
+                'LABEL = f"{caf\u00e9.NAME} \u2014 \u65e5\u672c\u8a9e"\n'
+            ),
+            "python_lib/caf\u00e9.py": 'NAME = "Caf\u00e9"\n',
+            CB_REL: ep_ascii,
+        },
+    )
+    bundle_python_lib(app)
+    shutil.rmtree(app / "python_lib")
+    assert _run_isolated(app / CB_REL) == "Caf\u00e9 \u2014 \u65e5\u672c\u8a9e"
+
+
+def test_missing_python_lib_validates_and_native_env_strips_or_rejects(
+    tmp_path: Path,
+) -> None:
+    app_unresolved = _write(
+        tmp_path / "unresolved", {CB_REL: "import python_lib.missing\n"}
+    )
+    with pytest.raises(PythonBundlerError, match=r"python_lib\.missing"):
+        bundle_python_lib(app_unresolved)
+
+    app_bundled = _app(tmp_path / "bundled")
+    bundle_python_lib(app_bundled)
+    shutil.rmtree(app_bundled / "python_lib")
+    with pytest.raises(
+        PythonBundlerError, match="no pythonEnvFiles/ directory"
+    ):
+        bundle_python_lib(app_bundled, native_python_env=True)
+
+    (app_bundled / "pythonEnvFiles").mkdir()
+    report = bundle_python_lib(app_bundled, native_python_env=True)
+    assert report.summary() == PythonLibSummary(False, True, ())
+    assert (app_bundled / CB_REL).read_text(encoding="utf-8") == EP_SRC
+
+
+def test_module_and_package_directory_collision_rejected(
+    tmp_path: Path,
+) -> None:
+    app = _write(
+        tmp_path / "app",
+        {
+            "python_lib/foo.py": "A = 1\n",
+            "python_lib/foo/bar.py": "B = 2\n",
+            CB_REL: "import python_lib.foo.bar\n",
+        },
+    )
+    with pytest.raises(
+        PythonBundlerError, match=r"python_lib\.foo.*both a \.py file"
+    ):
+        bundle_python_lib(app)
+
+
+def test_transitive_closure_error_ordering_is_deterministic(
+    tmp_path: Path,
+) -> None:
+    app = _write(
+        tmp_path / "app",
+        {
+            "python_lib/a_mod.py": "import python_lib.missing_a\n",
+            "python_lib/z_mod.py": "import python_lib.missing_z\n",
+            CB_REL: "import python_lib.z_mod\nimport python_lib.a_mod\n",
+        },
+    )
+    messages: list[str] = []
+    for _ in range(5):
+        with pytest.raises(PythonBundlerError) as exc_info:
+            bundle_python_lib(app)
+        messages.append(str(exc_info.value))
+    assert len(set(messages)) == 1
+    assert "python_lib.missing_a" in messages[0]
+
+
+def test_crlf_bundle_byte_count_and_size_cap_reflect_written_bytes(
+    tmp_path: Path,
+) -> None:
+    lf_ep = "import python_lib.big\n"
+    crlf_ep = "import python_lib.big\r\n"
+    probe = _write(
+        tmp_path / "probe",
+        {"python_lib/big.py": "X = ''\n", CB_REL: lf_ep},
+    )
+    probe_report = bundle_python_lib(probe)
+    base_lf_bytes = probe_report.bundled_bytes[CB_REL]
+
+    pad = MAX_BUNDLE_BYTES_PER_FILE - base_lf_bytes
+    exact_lf_src = f"X = '{'y' * pad}'\n"
+    app_lf = _write(
+        tmp_path / "app_lf",
+        {"python_lib/big.py": exact_lf_src, CB_REL: lf_ep},
+    )
+    lf_report = bundle_python_lib(app_lf)
+    assert lf_report.bundled_bytes[CB_REL] == MAX_BUNDLE_BYTES_PER_FILE
+
+    app_crlf_over = _write(
+        tmp_path / "app_crlf_over",
+        {"python_lib/big.py": exact_lf_src, CB_REL: crlf_ep},
+    )
+    with pytest.raises(PythonBundlerError, match="exceeds"):
+        bundle_python_lib(app_crlf_over)
+
+    app_crlf_ok = _write(
+        tmp_path / "app_crlf_ok",
+        {"python_lib/big.py": "X = 'ok'\n", CB_REL: crlf_ep},
+    )
+    crlf_report = bundle_python_lib(app_crlf_ok)
+    written_block = _block((app_crlf_ok / CB_REL).read_bytes().decode("utf-8"))
+    assert crlf_report.bundled_bytes[CB_REL] == len(
+        (written_block + "\r\n").encode("utf-8")
+    )

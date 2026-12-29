@@ -116,6 +116,14 @@ def _reject_symlink(path: Path) -> None:
         raise PythonBundlerError(f"Symlinks are not permitted: {path}")
 
 
+def _reject_symlinks_below(path: Path, root: Path) -> None:
+    """Reject ``path`` if it or any parent below ``root`` is a symlink."""
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        _reject_symlink(current)
+
+
 def _compile_check(src: str, path: Path, label: str) -> None:
     try:
         with warnings.catch_warnings():
@@ -138,7 +146,11 @@ def _read_text(path: Path, label: str) -> str:
 
 
 def _walk_py_files(root: Path) -> list[Path]:
-    """Return sorted ``.py`` files under ``root``; any symlink is an error."""
+    """Return sorted ``.py`` files under ``root``; any symlink is an error.
+
+    A symlinked ``root`` is rejected too; a missing one yields no files.
+    """
+    _reject_symlink(root)
     found: list[Path] = []
     for dirpath, dirs, files in os.walk(root, followlinks=False):
         dirs[:] = sorted(
@@ -154,6 +166,20 @@ def _walk_py_files(root: Path) -> list[Path]:
     return found
 
 
+def _register_packages(
+    pkg: list[str], modules: ModuleTable, directory: Path
+) -> None:
+    """Add every package above a module; a same-named ``.py`` is an error."""
+    for depth in range(2, len(pkg) + 1):
+        name = ".".join(pkg[:depth])
+        # ``os.walk`` is top-down, so a sibling ``foo.py`` is seen first.
+        if not modules.setdefault(name, ("", True))[1]:
+            raise PythonBundlerError(
+                f"Shared module '{name}' is defined by both a .py file and "
+                f"a package directory: {directory}"
+            )
+
+
 def load_python_lib_modules(
     python_lib: Path,
 ) -> tuple[ModuleTable, list[Path]]:
@@ -161,7 +187,6 @@ def load_python_lib_modules(
 
     Returns the module table and the sorted ``.py`` files it was built from.
     """
-    _reject_symlink(python_lib)
     files = _walk_py_files(python_lib)
     modules: ModuleTable = {PYTHON_LIB_DIR: ("", True)}
     for path in files:
@@ -169,8 +194,7 @@ def load_python_lib_modules(
         pkg = [PYTHON_LIB_DIR, *dirs]
         if not all(part.isidentifier() for part in [*dirs, stem]):
             continue
-        for depth in range(2, len(pkg) + 1):
-            modules.setdefault(".".join(pkg[:depth]), ("", True))
+        _register_packages(pkg, modules, path.parent)
         src = _read_text(path, "Shared module")
         _compile_check(src, path, "Shared module")
         is_pkg = stem == "__init__"
@@ -232,7 +256,8 @@ def compute_closure(
     pending = _resolve_imports(entry_source, None, modules, where)
     closure: set[str] = set()
     while pending:
-        name = pending.pop()
+        name = min(pending)  # Deterministic order, so errors are too.
+        pending.remove(name)
         if name in closure:
             continue
         closure.add(name)
@@ -244,9 +269,12 @@ def compute_closure(
 
 
 def render_bundle(names: list[str], modules: ModuleTable) -> str:
-    """Render the inline installer block for ``names`` (LF line endings)."""
+    """Render the inline installer block for ``names`` (LF line endings).
+
+    Literals are pure ASCII so they survive any PEP 263 encoding cookie.
+    """
     body = "\n".join(
-        f"        {name!r}: ({modules[name][0]!r}, {modules[name][1]!r}),"
+        f"        {name!a}: ({modules[name][0]!a}, {modules[name][1]!r}),"
         for name in sorted(names)
     )
     return _BUNDLE_TEMPLATE.replace("{modules}", body)
@@ -300,14 +328,20 @@ def _insertion_index(tree: ast.Module, n_lines: int) -> int:
     return end if tree.body else n_lines
 
 
+def _newline_of(content: str) -> str:
+    return "\r\n" if "\r\n" in content else "\n"
+
+
 def insert_bundle(content: str, block: str) -> str:
-    """Return ``content`` with ``block`` spliced in after the module header."""
-    newline = "\r\n" if "\r\n" in content else "\n"
+    """Return ``content`` with ``block`` spliced in after the module header.
+
+    ``block`` must already use the line endings of ``content``.
+    """
     lines = _split_lines(content)
     at = _insertion_index(ast.parse(content), len(lines))
     if at and not lines[at - 1].endswith(("\n", "\r")):
-        lines[at - 1] += newline
-    result = "".join([*lines[:at], block.replace("\n", newline), *lines[at:]])
+        lines[at - 1] += _newline_of(content)
+    result = "".join([*lines[:at], block, *lines[at:]])
     # Backstop: the installer must be a top-level def right after the marker.
     installer_lineno = at + 2
     if not any(
@@ -369,6 +403,7 @@ def _manifest_python_refs(app_dir: Path, category: str) -> Iterator[Path]:
             except ValueError as exc:
                 raise PythonBundlerError(str(exc)) from exc
             if resolved is not None:
+                _reject_symlinks_below(resolved, app_dir)
                 yield resolved
 
 
@@ -377,13 +412,38 @@ def discover_entrypoints(app_dir: Path) -> list[Path]:
     found = [
         p
         for root in ENTRYPOINT_ROOTS
-        if (app_dir / root).is_dir()
         for p in _walk_py_files(app_dir / root)
         if p.name == ENTRYPOINT_FILENAME
     ]
     for category in ENTRYPOINT_ROOTS:
         found.extend(_manifest_python_refs(app_dir, category))
     return sorted(dict.fromkeys(p.resolve() for p in found))
+
+
+def _entrypoint_closure(
+    ep: Path,
+    content: str,
+    modules: ModuleTable,
+    *,
+    strip_only: bool,
+    env_files_present: bool,
+) -> tuple[list[str], ModuleTable]:
+    """Return the closure of ``content`` and the module table it came from.
+
+    Empty ``modules`` means the app has no ``python_lib/``: imports are then
+    checked against the block already embedded in ``ep``, if any.
+    """
+    if not modules:
+        if strip_only and env_files_present:
+            return [], modules  # ``pythonEnvFiles/`` supplies the modules.
+        modules = inspect_shared_bundle(ep).bundled_modules
+    closure = compute_closure(content, modules, str(ep))
+    if strip_only and closure and not env_files_present:
+        raise PythonBundlerError(
+            f"{ep} imports {PYTHON_LIB_DIR} but --native-python-env found no "
+            f"{PYTHON_ENV_FILES_DIR}/ directory to ship it"
+        )
+    return closure, modules
 
 
 def bundle_entrypoint(
@@ -397,17 +457,18 @@ def bundle_entrypoint(
     original = _read_text(ep, "Entrypoint")
     content = strip_bundle(original)
     _compile_check(content, ep, "Entrypoint")
-    closure = compute_closure(content, modules, str(ep))
-    if strip_only and closure and not env_files_present:
-        raise PythonBundlerError(
-            f"{ep} imports {PYTHON_LIB_DIR} but --native-python-env found no "
-            f"{PYTHON_ENV_FILES_DIR}/ directory to ship it"
-        )
+    closure, modules = _entrypoint_closure(
+        ep,
+        content,
+        modules,
+        strip_only=strip_only,
+        env_files_present=env_files_present,
+    )
     if strip_only or not closure:
         if content != original:
             ep.write_bytes(content.encode("utf-8"))
         return 0
-    block = render_bundle(closure, modules)
+    block = render_bundle(closure, modules).replace("\n", _newline_of(content))
     size = len(block.encode("utf-8"))
     if size > MAX_BUNDLE_BYTES_PER_FILE:
         raise PythonBundlerError(
@@ -442,16 +503,21 @@ def bundle_python_lib(
     """Bundle ``python_lib/`` into every Python entrypoint under ``app_dir``.
 
     ``native_python_env=True`` still validates imports but strips existing
-    blocks instead of embedding. Raises :class:`PythonBundlerError`.
+    blocks instead of embedding. Without ``python_lib/``, only entrypoints that
+    mention it are checked. Raises :class:`PythonBundlerError`.
     """
     app_dir = app_dir.resolve()
     python_lib = app_dir / PYTHON_LIB_DIR
-    if not python_lib.is_dir():
-        return PythonBundleReport(False, native_python_env)
-    modules, files = load_python_lib_modules(python_lib)
+    _reject_symlink(python_lib)
+    present = python_lib.is_dir()
+    modules, files = (
+        load_python_lib_modules(python_lib) if present else ({}, [])
+    )
     bundled: dict[str, int] = {}
     env_files_present = (app_dir / PYTHON_ENV_FILES_DIR).is_dir()
     for ep in discover_entrypoints(app_dir):
+        if not present and PYTHON_LIB_DIR.encode() not in ep.read_bytes():
+            continue
         size = bundle_entrypoint(
             ep,
             modules,
@@ -460,4 +526,4 @@ def bundle_python_lib(
         )
         if size:
             bundled[ep.relative_to(app_dir).as_posix()] = size
-    return PythonBundleReport(True, native_python_env, bundled, tuple(files))
+    return PythonBundleReport(present, native_python_env, bundled, tuple(files))

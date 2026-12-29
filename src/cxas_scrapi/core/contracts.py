@@ -249,11 +249,11 @@ class PythonLibSummary:
             raise ValueError("Expected object for 'python_lib'.")
         entrypoints = data.get("entrypoints", {})
         if not isinstance(entrypoints, dict) or not all(
-            isinstance(k, str) and type(v) is int
+            isinstance(k, str) and type(v) is int and v >= 0
             for k, v in entrypoints.items()
         ):
             raise ValueError(
-                "Expected object of integer byte counts for "
+                "Expected object of non-negative integer byte counts for "
                 "'python_lib.entrypoints'."
             )
         return cls(

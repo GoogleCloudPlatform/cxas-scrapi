@@ -10,7 +10,7 @@
 
 ## Overview
 
-The `cxas build` command builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory, profile manifests, and `envs/<name>/config.yaml` environment configs. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls, timestamps, or generated runtime code: identical inputs yield identical output trees and ZIP archives.
+The `cxas build` command builds deterministic, profile- and channel-specific CES apps from one shared `core/` directory, profile manifests, and `envs/<name>/config.yaml` environment configs. A **build profile** represents a brand, subsidiary, region, business unit, or modality variant—distinct from CES `Deployment.channelProfile` (transport types like `WEB_UI` or `GOOGLE_TELEPHONY_PLATFORM`). Builds use no LLM calls or timestamps, and the only generated runtime code is the deterministic [shared Python bundle](#shared-python-bundler): identical inputs yield identical output trees and ZIP archives.
 
 ## Environment & Distribution Layout
 
@@ -208,7 +208,7 @@ Output is staged and swapped atomically (including distribution ZIPs/descriptors
 
 Tokens and build-time conditional blocks resolve across `.json`, `.yaml`/`.yml`, `.txt`/`.md`, and extensionless OpenAPI schema files under archive roots (or referenced by manifests). Note that `.md` files inside archive roots (for example `agents/<id>/README.md` or `tools/<id>/README.md`) are rendered too, so avoid unescaped example `{@start...}` tags or `@@...@@` tokens inside archive-root `.md` files. Leftover `@@...@@` tokens or non-`Modality` conditional markers in any other shipped non-`.py` file fail closed. Quote `@@...@@` YAML scalars (e.g. `url: "@@routing.api_base@@"`). Tokens inside removed conditional branches are not evaluated.
 
-Python (`.py`) files are **copied verbatim** without token substitution or conditional block stripping; read build-injected `profile_*` app variables at runtime instead:
+Python (`.py`) files are **copied verbatim** without token substitution or conditional block stripping, except that entrypoints importing `python_lib` get an embedded [shared Python bundle](#shared-python-bundler). Read build-injected `profile_*` app variables at runtime instead:
 
 ```python
 brand_name = context.get_variable("profile_display_name")
@@ -281,8 +281,9 @@ del _cxas_install_bundle
 The block is stdlib-only, deterministic, and replaced in place when an
 already-bundled entrypoint is rebuilt. Builds fail with a clear error on
 unresolved `python_lib` imports, syntax errors or null bytes in `python_lib/`
-or entrypoints, symlinks under `python_lib/` or the entrypoint roots, and
-bundles larger than `64 KiB` per file (`32 MiB` total archive budget on
+or entrypoints, a `foo.py` next to a `foo/` package in `python_lib/`, symlinks
+at or under `python_lib/`, the entrypoint roots, or manifest-referenced `.py`
+paths, and bundles larger than `64 KiB` per file (`32 MiB` total archive budget on
 `cxas build --zip`). `python_lib/` itself is never packaged into the archive.
 The `.cxas-build-manifest.json` `python_lib` entry records
 `{"present", "native_python_env", "entrypoints": {<rel path>: <bundle bytes>}}`.
@@ -293,3 +294,7 @@ embedding one, for apps that ship `python_lib/` through CES `pythonEnvFiles`.
 The `pythonEnvFiles/` directory is maintained by hand (the generator was
 intentionally removed), and the build fails when an entrypoint imports
 `python_lib` but no `pythonEnvFiles/` directory exists.
+
+Without a `python_lib/` directory, only entrypoints that mention `python_lib` are
+checked: imports must resolve from the block already embedded in the entrypoint,
+or, with `--native-python-env`, are left to `pythonEnvFiles/`.
