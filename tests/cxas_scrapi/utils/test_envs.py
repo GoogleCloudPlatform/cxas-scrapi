@@ -22,6 +22,7 @@ import importlib.util
 import json
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 import yaml
@@ -31,6 +32,7 @@ from cxas_scrapi.cli.env_cli import (
     env_show,
     env_validate,
 )
+from cxas_scrapi.cli.main import get_parser
 from cxas_scrapi.utils.envs import (
     ENV_ALLOW_PROTECTED_VAR,
     EnvCycleError,
@@ -368,6 +370,68 @@ class TestInheritanceAndEnvFileResolution:
 
         with pytest.raises(EnvCycleError, match="a -> b -> a"):
             load_env("a")
+
+    def test_extends_protected_inheritance_rules(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(
+            tmp_path / "envs" / "prod" / "config.yaml",
+            {
+                "protected": True,
+                "gcp": {"project_id": "prod-p", "location": "us"},
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / "staging" / "config.yaml",
+            {"extends": "prod"},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "prod_explicit" / "config.yaml",
+            {"extends": "prod", "protected": True},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "prod_downgrade" / "config.yaml",
+            {"extends": "prod", "protected": False},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "grandchild_downgrade" / "config.yaml",
+            {"extends": "staging", "protected": False},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "dev" / "config.yaml",
+            {
+                "protected": False,
+                "gcp": {"project_id": "dev-p", "location": "us"},
+            },
+        )
+        _write_yaml(
+            tmp_path / "envs" / "dev_child_false" / "config.yaml",
+            {"extends": "dev", "protected": False},
+        )
+        _write_yaml(
+            tmp_path / "envs" / "dev_child_true" / "config.yaml",
+            {"extends": "dev", "protected": True},
+        )
+
+        with pytest.raises(EnvError, match=r"protected: false.*prod"):
+            load_env("prod_downgrade")
+        with pytest.raises(EnvError, match=r"protected: false.*staging"):
+            load_env("grandchild_downgrade")
+
+        staging = load_env("staging")
+        prod_explicit = load_env("prod_explicit")
+        dev_false = load_env("dev_child_false")
+        dev_true = load_env("dev_child_true")
+        assert staging is not None
+        assert staging.protected is True
+        assert prod_explicit is not None
+        assert prod_explicit.protected is True
+        assert dev_false is not None
+        assert dev_false.protected is False
+        assert dev_true is not None
+        assert dev_true.protected is True
 
     def test_env_file_auto_discovery_explicit_inheritance_and_null_opt_out(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1161,6 +1225,32 @@ class TestReviewFixes:
         assert _find_workspace_root(sub) == sub.resolve()
         assert _find_workspace_root(fake_home) == fake_home.resolve()
 
+    def test_workspace_root_handles_unresolved_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _raise_no_home(cls: type[Path]) -> Path:
+            raise RuntimeError("Could not determine home directory.")
+
+        monkeypatch.setattr(Path, "home", classmethod(_raise_no_home))
+
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        nested_repo = repo / "a" / "b"
+        nested_repo.mkdir(parents=True)
+        assert _find_workspace_root(nested_repo) == repo.resolve()
+
+        claude_ws = tmp_path / "claude_ws"
+        (claude_ws / ".claude").mkdir(parents=True)
+        nested_claude = claude_ws / "sub"
+        nested_claude.mkdir(parents=True)
+        assert _find_workspace_root(nested_claude) == claude_ws.resolve()
+
+        gemini_ws = tmp_path / "gemini_ws"
+        (gemini_ws / ".gemini").mkdir(parents=True)
+        nested_gemini = gemini_ws / "sub"
+        nested_gemini.mkdir(parents=True)
+        assert _find_workspace_root(nested_gemini) == gemini_ws.resolve()
+
     def test_pull_restore_no_missing_leak_and_preserves_siblings(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1789,10 +1879,6 @@ class TestReviewFixes:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """cxas evals report --run --env prod guards protected: true when goldens are enabled."""
-        from unittest import mock  # noqa: PLC0415
-
-        from cxas_scrapi.cli.main import get_parser  # noqa: PLC0415
-
         (tmp_path / ".git").mkdir()
         monkeypatch.chdir(tmp_path)
         monkeypatch.delenv("CXAS_ENV", raising=False)
@@ -1871,3 +1957,70 @@ class TestReviewFixes:
         ) as mock_gen3:
             args_ok.func(args_ok)
         mock_gen3.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("extra_args", "expect_blocked"),
+        [
+            (["--run", "--include", "all"], True),
+            (["--run", "--include", " ALL , tools "], True),
+            (["--run", "--include", "sims", "--platform-sims"], True),
+            (["--run", "--include", "tools", "--platform-sims"], False),
+            (["--run", "--include", "all", "--dry-run"], False),
+            (
+                [
+                    "--run",
+                    "--include",
+                    "sims",
+                    "--platform-sims",
+                    "--allow-protected",
+                ],
+                False,
+            ),
+        ],
+    )
+    def test_evals_report_run_protected_env_matrix(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        extra_args: list[str],
+        expect_blocked: bool,
+    ) -> None:
+        """evals report --run handles all/case/whitespace, --platform-sims, and --dry-run."""
+        (tmp_path / ".git").mkdir()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("CXAS_ENV", raising=False)
+        monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+        _write_yaml(
+            tmp_path / "envs" / "prod" / "config.yaml",
+            {
+                "protected": True,
+                "gcp": {"project_id": "prod-p", "location": "us"},
+                "app_id": "prod-a",
+            },
+        )
+        parser = get_parser()
+        args = parser.parse_args(
+            [
+                "evals",
+                "report",
+                "--output-dir",
+                str(tmp_path / "reports"),
+                "--env",
+                "prod",
+                *extra_args,
+            ]
+        )
+        with mock.patch(
+            "cxas_scrapi.utils.reporting.generate_combined_report_from_dir",
+            return_value=str(tmp_path / "report.html"),
+        ) as mock_gen:
+            if expect_blocked:
+                with pytest.raises(SystemExit) as excinfo:
+                    args.func(args)
+                assert excinfo.value.code == 1
+                assert "protected env" in capsys.readouterr().err
+                mock_gen.assert_not_called()
+            else:
+                args.func(args)
+                mock_gen.assert_called_once()

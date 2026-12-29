@@ -58,6 +58,8 @@ overrides:
       model: "gemini-2.5-pro"
 ```
 
+When using `extends:`, a child env cannot set `protected: false` when its resolved parent is `protected: true` (raises `EnvError`).
+
 ### `env_file` Resolution
 
 - **Explicit string `env_file:`** resolves relative to the declaring `config.yaml`'s folder first (for example `env_file: environment.json` inside `envs/dev/config.yaml` resolves to `envs/dev/environment.json`), falling back to the active project root if not present in the config folder. Inherited relative `env_file:` paths keep resolving relative to the parent config's folder. Paths must stay workspace-contained and do not expand `${ENV_VAR}`.
@@ -66,7 +68,7 @@ overrides:
 
 ## Guardrails
 
-- **Protected environments (`protected: true`):** Mutating commands (`push`, `delete`, `app-lock`, `app-unlock`, `rollback`, `workspace up`, `ci-test`, `deployments promote`, `evals report --run` with goldens or `--snapshot`, `run --snapshot`, and mutating foundry scripts) refuse to run against a `protected: true` env unless `--allow-protected` is passed or `CXAS_ALLOW_PROTECTED=1` is set (bare `CI=true` does not bypass protection). Every mutation prints a 1-line banner `Env: <name> -> <project>/<location>/<app>` first.
+- **Protected environments (`protected: true`):** Mutating commands (`push`, `delete`, `app-lock`, `app-unlock`, `rollback`, `workspace up`, `workspace down`, `workspace cleanup`, `ci-test`, `deployments promote`, `evals report --run` with goldens/`all` or `--platform-sims` with sims/`all` (skipped on `--dry-run`), `evals report --snapshot`, `run --snapshot`, and mutating foundry scripts) refuse to run against a `protected: true` env unless `--allow-protected` is passed or `CXAS_ALLOW_PROTECTED=1` is set (bare `CI=true` does not bypass protection). Mutating commands other than `workspace` print a 1-line `Env: <name> -> <project>/<location>/<app>` banner first.
 - **Declarative edit lock (`locked: true`):** When an env sets `locked: true`, `cxas push` and `cxas push --patch` automatically enable `--with-lock` (atomically unlocking before pushing and re-locking native `App.locked=true` afterward, including brand-new apps created on first push). `cxas app-lock-status --env <name>` checks live `App.locked` against the declared policy, printing a mismatch warning and reporting `expected_locked` / `lock_policy_mismatch` in `--json` output if the live app is unlocked.
 - **Workspace containment & safe paths:** `extends:` is restricted to `envs/` (absolute paths and `../` traversal escaping `envs/` are rejected); `app_dir`, `env_file`, `GECX_PROJECT`, and `.active-project` must resolve inside the workspace root; `env_file` does not expand `${ENV_VAR}` references from env YAML.
 - **No silent env-var hijacking:** Passing an explicit app selector (such as `--to`, `--app-name`, `--display-name`, `--app-resource-name`, `--project-id`, `--location`, or `--deployment-id`) on the CLI while an env is active only via `CXAS_ENV` fails fast so personal `app.json` overrides and `env_file` are never silently injected onto another app.

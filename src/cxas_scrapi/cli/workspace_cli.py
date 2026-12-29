@@ -24,7 +24,12 @@ from cxas_scrapi.collab import workspace as ws
 from cxas_scrapi.collab.metadata import current_user
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
-from cxas_scrapi.utils.envs import EnvError, guard_env_var_conflict, load_env
+from cxas_scrapi.utils.envs import (
+    EnvError,
+    guard_env_var_conflict,
+    guard_protected_mutation,
+    load_env,
+)
 
 if TYPE_CHECKING:
     import argparse
@@ -52,6 +57,35 @@ def _add_project_location_env_args(
             "env var."
         ),
     )
+
+
+def _add_allow_protected_arg(
+    parser: argparse.ArgumentParser,
+    help_text: str,
+) -> None:
+    parser.add_argument(
+        "--allow-protected",
+        action="store_true",
+        default=False,
+        help=help_text,
+    )
+
+
+def _guard_workspace_mutation(
+    env: Any,
+    args: argparse.Namespace,
+    command: str,
+) -> None:
+    try:
+        guard_protected_mutation(
+            env,
+            command=command,
+            allow_protected=bool(getattr(args, "allow_protected", False)),
+            print_banner=False,
+        )
+    except EnvError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def _resolve_apps_client(
@@ -231,6 +265,7 @@ def workspace_down_cmd(args: argparse.Namespace) -> None:
             )
 
     apps, env = _resolve_apps_client(args, identifier)
+    _guard_workspace_mutation(env, args, "workspace down")
 
     if pr_num is not None:
         try:
@@ -332,7 +367,9 @@ def workspace_cleanup_cmd(args: argparse.Namespace) -> None:
     include_ci = bool(getattr(args, "include_ci", False))
     ci_ttl_hours = float(getattr(args, "ci_ttl_hours", ws.DEFAULT_CI_TTL_HOURS))
     user = None if all_users else current_user()
-    apps, _ = _resolve_apps_client(args)
+    apps, env = _resolve_apps_client(args)
+    if not getattr(args, "dry_run", False):
+        _guard_workspace_mutation(env, args, "workspace cleanup")
 
     try:
         expired = ws.expired_workspaces(
@@ -383,18 +420,33 @@ def workspace_cleanup_cmd(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     deleted = 0
+    skipped = 0
+    failed = 0
     for info in expired:
         try:
-            ws.delete_workspace(apps, info, force=all_users or info.is_ci)
+            ws.delete_workspace(
+                apps,
+                info,
+                force=all_users or info.is_ci,
+                require_expired=True,
+                ci_ttl_hours=ci_ttl_hours,
+            )
             print(f"Deleted {info.display_name} ({info.name}).")
             deleted += 1
+        except ws.WorkspaceNotExpiredError as e:
+            print(f"Skipped: {e}")
+            skipped += 1
         except Exception as e:
             print(
                 f"Warning: failed to delete {info.display_name}: {e}",
                 file=sys.stderr,
             )
-    print(f"Cleanup complete: deleted {deleted}/{len(expired)} workspace(s).")
-    if deleted < len(expired):
+            failed += 1
+    summary = f"Cleanup complete: deleted {deleted}/{len(expired)} workspace(s)"
+    if skipped:
+        summary += f" ({skipped} skipped)"
+    print(f"{summary}.")
+    if failed:
         sys.exit(1)
 
 
@@ -460,11 +512,9 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=False,
         help="Do not write envs/.local/ws-<branch>.yaml.",
     )
-    p_up.add_argument(
-        "--allow-protected",
-        action="store_true",
-        default=False,
-        help="Allow creating/updating a workspace against a protected env.",
+    _add_allow_protected_arg(
+        p_up,
+        "Allow creating/updating a workspace against a protected env.",
     )
     _add_project_location_env_args(p_up)
     p_up.set_defaults(func=workspace_up_cmd)
@@ -528,6 +578,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=False,
         help="Skip confirmation prompt.",
     )
+    _add_allow_protected_arg(
+        p_down,
+        "Allow deleting a workspace against a protected env.",
+    )
     _add_project_location_env_args(p_down)
     p_down.set_defaults(func=workspace_down_cmd)
 
@@ -566,6 +620,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         default=False,
         help="Skip confirmation prompt.",
+    )
+    _add_allow_protected_arg(
+        p_cleanup,
+        "Allow deleting expired workspaces against a protected env.",
     )
     _add_project_location_env_args(p_cleanup)
     p_cleanup.set_defaults(func=workspace_cleanup_cmd)

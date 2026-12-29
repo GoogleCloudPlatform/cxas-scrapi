@@ -942,13 +942,18 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-    include_list = args.include.split(",") if args.include else []
+    include_list = [
+        c.strip().lower() for c in (args.include or "").split(",") if c.strip()
+    ]
+    include_set = set(include_list)
+    selected = include_set or {"all"}
+    mutating = {"all", "goldens"} | (
+        {"sims"} if getattr(args, "platform_sims", False) else set()
+    )
     mutates_ces = (
         bool(getattr(args, "run", False))
-        and (
-            not include_list
-            or any(c.strip().lower() == "goldens" for c in include_list)
-        )
+        and not bool(getattr(args, "dry_run", False))
+        and bool(selected & mutating)
     ) or bool(getattr(args, "snapshot", False))
 
     if runtime is not None and runtime.env is not None:

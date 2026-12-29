@@ -95,6 +95,10 @@ class SharedBranchError(ValueError):
     """Raised when ``workspace up`` runs on a shared branch without name."""
 
 
+class WorkspaceNotExpiredError(ValueError):
+    """Raised when ``require_expired=True`` sees a non-expired workspace."""
+
+
 # ---------------------------------------------------------------------------
 # Time helpers
 # ---------------------------------------------------------------------------
@@ -469,12 +473,28 @@ def foreign_owner(info: WorkspaceInfo, user: str | None = None) -> str | None:
     return None if _user_matches(info.owner, caller) else info.owner
 
 
+def _assert_workspace_expired(
+    info: WorkspaceInfo,
+    now: datetime.datetime | None,
+    ci_ttl_hours: float,
+) -> None:
+    if not info.is_expired(now, ci_ttl_hours=ci_ttl_hours):
+        expiry_desc = info.expiry or info.last_change or "no expiry"
+        raise WorkspaceNotExpiredError(
+            f"Workspace '{info.display_name}' ({info.name}) is no longer "
+            f"expired ({expiry_desc})."
+        )
+
+
 def delete_workspace(
     apps: Apps,
     app: Any,
     *,
     user: str | None = None,
     force: bool = False,
+    require_expired: bool = False,
+    ci_ttl_hours: float = DEFAULT_CI_TTL_HOURS,
+    now: datetime.datetime | None = None,
 ) -> WorkspaceInfo:
     """Delete a workspace app, refusing non-workspaces and foreign owners."""
     info = (
@@ -508,6 +528,8 @@ def delete_workspace(
             f"Workspace '{auth_info.display_name}' is owned by {auth_owner}, "
             "not you. Pass --force to delete another user's workspace."
         )
+    if require_expired:
+        _assert_workspace_expired(auth_info, now, ci_ttl_hours)
     auth_meta = decode_cxas_metadata(app_obj)
     if (
         getattr(app_obj, "locked", False) is True
@@ -518,7 +540,16 @@ def delete_workspace(
         AppMetadataStore(info.name, apps=apps, user=caller).release_lock(
             caller, force=force
         )
-    apps.delete_app(app_name=info.name, force=True)
+        if require_expired:
+            app_obj = apps.get_app(app_name=info.name)
+            auth_info = workspace_info_from_app(app_obj)
+            _assert_workspace_expired(auth_info, now, ci_ttl_hours)
+    delete_kwargs: dict[str, Any] = {"app_name": info.name, "force": True}
+    if require_expired:
+        raw_etag = getattr(app_obj, "etag", "")
+        if isinstance(raw_etag, str) and raw_etag:
+            delete_kwargs["etag"] = raw_etag
+    apps.delete_app(**delete_kwargs)
     return auth_info
 
 
