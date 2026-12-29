@@ -243,7 +243,7 @@ def test_reset_registry() -> None:
     registry_restored = build_registry()
     restored_rules = registry_restored.all_rules()
     assert len(restored_rules) == initial_count
-    assert len(restored_rules) == 110  # noqa: PLR2004
+    assert len(restored_rules) == 116  # noqa: PLR2004
     assert {"V008", "S014", "A019"} <= {r.id for r in restored_rules}
 
 
@@ -590,8 +590,10 @@ def test_discovery_filtering(tmp_path: typing.Any) -> None:
 def test_build_registry_all_rules() -> None:
     registry = build_registry()
     all_rules = registry.all_rules()
-    assert {"V008", "S014", "A019"} <= {r.id for r in all_rules}
-    assert len(all_rules) == 110  # noqa: PLR2004
+    assert {"V008", "S014", "A019", "C020", "C021", "V107", "V108"} <= {
+        r.id for r in all_rules
+    }
+    assert len(all_rules) == 116  # noqa: PLR2004
 
 
 def test_build_context(tmp_path: typing.Any) -> None:
