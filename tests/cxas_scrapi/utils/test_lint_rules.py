@@ -691,6 +691,113 @@ def test_c006_bare_except(tmp_path: typing.Any, context: typing.Any) -> None:
     assert "Bare" in results[0].message
 
 
+def test_c006_bare_except_flags_even_when_logged(
+    tmp_path: typing.Any, context: typing.Any
+) -> None:
+    from cxas_scrapi.utils.lint_rules.callbacks import BareExcept  # noqa: PLC0415,I001
+
+    rule = BareExcept()
+    f = tmp_path / "python_code.py"
+    f.write_text("try:\n    x = 1\nexcept:\n    print('err')\n    raise\n")
+
+    results = rule.check(f, f.read_text(), context)
+    assert len(results) == 1
+    assert "Bare" in results[0].message
+
+
+def test_c006_typed_except_pass_and_continue(
+    tmp_path: typing.Any, context: typing.Any
+) -> None:
+    from cxas_scrapi.utils.lint_rules.callbacks import BareExcept  # noqa: PLC0415,I001
+
+    rule = BareExcept()
+    f = tmp_path / "python_code.py"
+    f.write_text(
+        "def fn(items):\n"
+        "    for item in items:\n"
+        "        try:\n"
+        "            int(item)\n"
+        "        except ValueError:\n"
+        "            # ignore bad value\n"
+        "            pass\n"
+        "        try:\n"
+        "            float(item)\n"
+        "        except Exception:\n"
+        "            continue  # skip\n"
+    )
+
+    results = rule.check(f, f.read_text(), context)
+    assert len(results) == 2
+    assert all(r.rule_id == "C006" for r in results)
+    assert all("pass/continue" in r.message for r in results)
+
+
+def test_c006_allows_handled_typed_except(
+    tmp_path: typing.Any, context: typing.Any
+) -> None:
+    from cxas_scrapi.utils.lint_rules.callbacks import BareExcept  # noqa: PLC0415,I001
+
+    rule = BareExcept()
+    f = tmp_path / "python_code.py"
+    f.write_text(
+        "def fn():\n"
+        "    try:\n"
+        "        return {'success': True}\n"
+        "    except ValueError:\n"
+        "        return {'success': False, 'error_code': 'BAD_INPUT'}\n"
+        "    except KeyError:\n"
+        "        raise\n"
+    )
+
+    assert rule.check(f, f.read_text(), context) == []
+
+
+def test_c006_ignores_strings_docstrings_and_syntax_errors(
+    tmp_path: typing.Any, context: typing.Any
+) -> None:
+    from cxas_scrapi.utils.lint_rules.callbacks import BareExcept  # noqa: PLC0415,I001
+
+    rule = BareExcept()
+    f = tmp_path / "python_code.py"
+    f.write_text(
+        '"""Example:\nexcept:\n    pass\n"""\n'
+        'MSG = """\nexcept Exception:\n    pass\n"""\n'
+    )
+    assert rule.check(f, f.read_text(), context) == []
+
+    bad = tmp_path / "broken.py"
+    bad.write_text("def broken(:\n    pass\n")
+    assert rule.check(bad, bad.read_text(), context) == []
+
+
+def test_c006_tools_and_non_python_skip(
+    tmp_path: typing.Any, context: typing.Any
+) -> None:
+    from cxas_scrapi.utils.lint_rules.callbacks import ToolBareExcept  # noqa: PLC0415,I001
+    from cxas_scrapi.utils.linter import get_registered_rules  # noqa: PLC0415,I001
+
+    assert any(r.id == "C006" for r in get_registered_rules()["tools"])
+
+    rule = ToolBareExcept()
+    tool_dir = tmp_path / "tools" / "get_balance" / "python_function"
+    tool_dir.mkdir(parents=True)
+    py_file = tool_dir / "python_code.py"
+    py_file.write_text(
+        "def get_balance():\n"
+        "    try:\n"
+        "        return {'ok': True}\n"
+        "    except ValueError:\n"
+        "        pass\n"
+    )
+    results = rule.check(py_file, py_file.read_text(), context)
+    assert len(results) == 1
+    assert results[0].rule_id == "C006"
+
+    json_file = tmp_path / "tools" / "get_balance" / "get_balance.json"
+    json_file.write_text('{"description": "\\nexcept:\\n    pass"}')
+    assert rule.check(json_file, json_file.read_text(), context) == []
+
+
 def test_c007_unknown_tool(tmp_path: typing.Any, context: typing.Any) -> None:
     from cxas_scrapi.utils.lint_rules.callbacks import ToolNamingConvention  # noqa: PLC0415,I001
 

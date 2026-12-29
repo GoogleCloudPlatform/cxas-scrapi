@@ -44,7 +44,7 @@ rules:
   # C003: error      # camelCase function name
   # C004: error      # Returns dict instead of LlmResponse
   # C005: error      # Hardcoded phrase list for intent detection
-  # C006: error      # Bare except without logging
+  # C006: error      # Bare except or silent pass/continue
   # C007: info       # tools.* call naming convention
 
   # Tool rules
