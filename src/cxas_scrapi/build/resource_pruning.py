@@ -45,7 +45,7 @@ from cxas_scrapi.core.app_tree import (
 from cxas_scrapi.utils.yaml_utils import CONFIG_EXTENSIONS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from cxas_scrapi.build.context import ConfigMap
@@ -468,59 +468,24 @@ def prune_agent_config_refs(data: Any, renderer: BuildRenderer) -> bool:
     return False
 
 
-def _env_key_disabled(
-    key: Any,
-    disabled: frozenset[str],
-    col: str,
+def _env_item_disabled(
+    item: Any,
     path: Path,
     renderer: BuildRenderer,
+    disabled_ref: Callable[[Any], bool],
 ) -> bool:
-    app_name = renderer.app_resource_name
-    matched = matches_resource_ref(
-        key, disabled, col, app_resource_name=app_name
-    )
-    if not matched and isinstance(key, str):
-        rendered = renderer.render_config(key, path)
-        matched = matches_resource_ref(
-            rendered, disabled, col, app_resource_name=app_name
-        )
-    return matched
-
-
-def _env_dict_disabled(
-    item: dict[Any, Any],
-    disabled: frozenset[str],
-    col: str,
-    path: Path,
-    renderer: BuildRenderer,
-) -> bool:
+    if not isinstance(item, dict):
+        return disabled_ref(item)
     first_err: BuildError | None = None
-    for k, val in sorted(
-        item.items(), key=lambda kv: kv[0] not in RESOURCE_ID_KEYS
-    ):
+    for key, val in item.items():
         try:
-            if (
-                k in RESOURCE_ID_KEYS
-                or resolve_identity_key(k, path, renderer) is not None
-            ) and _env_key_disabled(val, disabled, col, path, renderer):
+            if resolve_identity_key(key, path, renderer) and disabled_ref(val):
                 return True
         except BuildError as exc:
             first_err = first_err or exc
     if first_err is not None:
         raise first_err
     return False
-
-
-def _env_item_disabled(
-    item: Any,
-    disabled: frozenset[str],
-    col: str,
-    path: Path,
-    renderer: BuildRenderer,
-) -> bool:
-    if isinstance(item, dict):
-        return _env_dict_disabled(item, disabled, col, path, renderer)
-    return _env_key_disabled(item, disabled, col, path, renderer)
 
 
 def prune_env_section(
@@ -532,16 +497,26 @@ def prune_env_section(
         if col == AGENTS_DIR
         else renderer.disabled_tools
     )
+
+    def disabled_ref(value: Any) -> bool:
+        app_name = renderer.app_resource_name
+        if matches_resource_ref(
+            value, disabled, col, app_resource_name=app_name
+        ):
+            return True
+        return isinstance(value, str) and matches_resource_ref(
+            renderer.render_config(value, path),
+            disabled,
+            col,
+            app_resource_name=app_name,
+        )
+
     if isinstance(raw_v, dict):
-        return {
-            k: v
-            for k, v in raw_v.items()
-            if not _env_key_disabled(k, disabled, col, path, renderer)
-        }
+        return {k: v for k, v in raw_v.items() if not disabled_ref(k)}
     if isinstance(raw_v, list):
         return [
             item
             for item in raw_v
-            if not _env_item_disabled(item, disabled, col, path, renderer)
+            if not _env_item_disabled(item, path, renderer, disabled_ref)
         ]
     return raw_v

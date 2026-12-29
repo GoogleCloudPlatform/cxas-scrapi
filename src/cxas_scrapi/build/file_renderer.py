@@ -149,23 +149,21 @@ def _assert_app_name_invariant(
 def _prune_env_sections(
     prepared: ConfigMap, path: Path, renderer: BuildRenderer
 ) -> None:
-    disabled_sections = {
-        col
-        for col, disabled in (
-            (AGENTS_DIR, renderer.disabled_agents),
-            (TOOLS_DIR, renderer.disabled_tools),
-        )
-        if disabled
+    disabled = {
+        AGENTS_DIR: renderer.disabled_agents,
+        TOOLS_DIR: renderer.disabled_tools,
     }
-    if not disabled_sections:
+    if not any(disabled.values()):
         return
-    for raw_k, raw_v in list(prepared.items()):
-        rendered_k = (
-            renderer.render_config(raw_k, path)
-            if isinstance(raw_k, str)
-            else raw_k
-        )
-        if isinstance(rendered_k, str) and rendered_k in disabled_sections:
+    # Validate keys before pruning can hide them, without resolving dead tokens.
+    try:
+        for key in iter_config_strings(prepared, keys_only=True):
+            renderer.eval_key_conditionals(key)
+    except ConditionalSyntaxError as exc:
+        raise ConditionalSyntaxError(f"{path}: {exc}") from exc
+    for raw_k, raw_v in prepared.items():
+        rendered_k = renderer.render_config(raw_k, path)
+        if disabled.get(rendered_k):
             prepared[raw_k] = prune_env_section(
                 raw_v, rendered_k, path, renderer
             )

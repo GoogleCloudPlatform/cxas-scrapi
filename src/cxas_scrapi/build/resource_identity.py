@@ -291,19 +291,18 @@ def _defer_wrapped_pairs(token: yaml.Token, text: str, raw: set[int]) -> None:
                 raw.difference_update((first, i))
 
 
-def _yaml_token_ends(lines: list[str]) -> list[int]:
-    probe = TAG_RE.sub(lambda m: " " * len(m[0]), "\n".join(lines))
+def _strip_raw_comments(
+    lines: list[str], raw: set[int], tokens: list[yaml.Token]
+) -> None:
     ends = [0] * len(lines)
-    try:
-        for token in yaml.scan(probe, Loader=Yaml12SafeLoader):
-            start, end = token.start_mark, token.end_mark
-            for i in range(start.line, end.line):
-                ends[i] = len(lines[i])
-            if end.column and start.index != end.index:
-                ends[end.line] = end.column
-    except yaml.scanner.ScannerError:
-        return [len(line) for line in lines]
-    return ends
+    for token in tokens:
+        start, end = token.start_mark, token.end_mark
+        for i in range(start.line, end.line):
+            ends[i] = len(lines[i])
+        if end.column and start.index != end.index:
+            ends[end.line] = end.column
+    for index in raw:
+        lines[index] = _raw_directive(lines[index], ends[index])
 
 
 def _raw_directive(line: str, end: int) -> str:
@@ -313,12 +312,26 @@ def _raw_directive(line: str, end: int) -> str:
     prefix = line[: comment.start()]
     if TAG_RE.fullmatch(prefix.strip()):
         return prefix
-    depth = 0
-    for tag in TAG_RE.finditer(line):
-        if tag.start() > comment.start() and not depth:
-            return line[: tag.start()]
-        depth += 1 if tag[1] == "start" else -1
-    return line
+    depth = sum(
+        1 if tag[1] == "start" else -1 for tag in TAG_RE.finditer(prefix)
+    )
+    return line if depth else prefix
+
+
+def _mask_raw_line(lines: list[str], probe: list[str], index: int) -> bool:
+    if index >= len(lines) or probe[index] == "#":
+        return False
+    line = lines[index]
+    if not TAG_RE.search(line):
+        return False
+    # Preserve quoted hash positions. Treat standalone directives and branches
+    # still invalid after masking as comments, never as extra indentation.
+    standalone = TAG_RE.fullmatch(_raw_directive(line, 0).strip())
+    if standalone or probe[index] != line:
+        probe[index] = "#"
+    else:
+        probe[index] = TAG_RE.sub(lambda m: " " * len(m[0]), line)
+    return True
 
 
 def _raw_yaml_lines(lines: list[str]) -> set[int]:
@@ -332,12 +345,12 @@ def _raw_yaml_lines(lines: list[str]) -> set[int]:
             break
         except yaml.scanner.ScannerError as exc:
             index = exc.problem_mark.line
-            if index >= len(probe) or not TAG_RE.search(probe[index]):
+            if not _mask_raw_line(lines, probe, index):
                 return raw
             raw.add(index)
-            probe[index] = TAG_RE.sub(" ", probe[index])
     for token in tokens:
         _defer_wrapped_pairs(token, source, raw)
+    _strip_raw_comments(lines, raw, tokens)
     return raw
 
 
@@ -345,10 +358,6 @@ def _render_yaml(text: str, renderer: BuildRenderer) -> str:
     lines = text.split("\n")
     if not has_conditional_markers(text) or not (raw := _raw_yaml_lines(lines)):
         return text
-    if "#" in text:
-        ends = _yaml_token_ends(lines)
-        for index in raw:
-            lines[index] = _raw_directive(lines[index], ends[index])
     marks: list[tuple[int, str]] = []
     rendered = renderer.eval_conditional_blocks(
         "\n".join(lines), dynamic_offsets=marks, raw_lines=raw
