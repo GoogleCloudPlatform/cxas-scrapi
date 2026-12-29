@@ -19,6 +19,7 @@ from cxas_scrapi.utils.lint_rules import (  # noqa: F401
     callbacks,
     config,
     evals,
+    flow,
     instructions,
     runtime_traps,
     schema,

@@ -326,6 +326,9 @@ class LintContext:
     agent_to_parents: dict[str, set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
+    flow_cache: dict[str, typing.Any] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @property
     def all_known_tools(self) -> set:

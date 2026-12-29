@@ -176,6 +176,8 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | C012 | `after-model-unreturned-response` | Error | `after_model_callback` mutates or constructs `LlmResponse` without returning it |
     | C018 | `callback-llm-response-traps` | Error | Catches `Part.from_text(partial=...)`, `Part.from_end_session(session_escalated=...)`, `partial=True` hazards, and empty `parts=[]` |
     | C019 | `sandbox-typing-and-imports` | Error | Unimported `typing` annotations, blocked sandbox HTTP/process imports, or `ThreadPoolExecutor` + `tools.*` (callbacks and tools) |
+    | C020 | `before-tool-return-type` | Error | `before_tool_callback` must return a `dict` override or `None` (tracked across helpers and branches) |
+    | C021 | `uncommitted-state-before-tool` | Error | Calling Python `tools.*` after mutating `callback_context.state` reads stale uncommitted state |
 
     ---
 
@@ -250,6 +252,26 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     Invalid Python syntax means the callback file can't be loaded. The platform silently fails to register callbacks with syntax errors.
 
     *Fix:* Fix the syntax error. Run `python -m py_compile python_code.py` locally to check.
+
+    ---
+
+    **C020 — before-tool-return-type**
+
+    A `before_tool_callback` may return either `None` (let the tool run) or a `dict` (short-circuit the tool call with a synthetic result). Returning a string, list, primitive, or `LlmResponse` causes runtime serialization errors.
+
+    *Triggers:* Any reachable return path in `before_tool_callback` (including helper functions, closures, and conditional branches) evaluates to a non-dict, non-`None` type.
+
+    *Fix:* Return a `dict` (for example `{"error": "..."}`) or `None`.
+
+    ---
+
+    **C021 — uncommitted-state-before-tool**
+
+    Session state writes performed inside a callback are buffered until the callback returns. Invoking a Python tool via `tools.<name>(...)` or `async_tools.<name>(...)` in the same callback after mutating a state key that the target tool reads causes the tool to see stale state. Platform tools (`end_session`, `customize_response`), external toolsets (`toolsets/`), and non-Python tools (`openApiTool`, `dataStoreTool`, `connectorTool`, `clientFunction`, `systemTool`, `mcpTool`, `googleSearchTool`, `fileSearchTool`, `widgetTool`) are ignored.
+
+    *Triggers:* A callback mutates `callback_context.state` (via subscript assignment, `.update()`, `.setdefault()`, `.pop()`, `.clear()`, or `del`) and later calls a Python tool that reads an overlapping key or top-level `state`, or calls a tool whose definition cannot be resolved locally.
+
+    *Fix:* Pass the updated value explicitly as a tool argument, or invoke the tool before mutating `callback_context.state`.
 
 === "T — Tools"
 
@@ -544,6 +566,8 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | V104 | `instruction-variable-ref` | Error | Instruction {var} references must resolve to a declared variable |
     | V105 | `variable-single-writer` | Warning | Each session variable should have one writer tool when tools run in parallel |
     | V106 | `tool-flat-variable-group` | Info | A tool that writes several flat variables should keep them in one OBJECT variable |
+    | V107 | `state-key-uninitialized-read` | Warning | Unguarded `state["key"]` read has no guaranteed upstream writer across the agent transfer graph |
+    | V108 | `state-masked-raw-compare` | Warning | Masked or hashed session state key compared against a raw value |
 
     ---
 
@@ -614,3 +638,23 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     *Triggers:* A tool writes more than `max_flat_variables` (default 2) declared non-OBJECT variables.
 
     *Fix:* Move them into one OBJECT variable, declared with `properties` and a `default`, and write the whole object from that tool. Tune the threshold with `options: V106: max_flat_variables: N`, or exclude names with `ignore: [...]`.
+
+    ---
+
+    **V107 — state-key-uninitialized-read**
+
+    An unguarded `state["key"]` subscript read raises `KeyError` when reached from an agent path that never initialized `key` (and `key` has no default value in `variableDeclarations`). The analyzer resolves agent transfer edges across `childAgents`, `transferRules`, enabled guardrails, and Python `Part.from_agent_transfer` calls, and respects local presence guards (`if "key" in state:`, `if state.get("key"):`, `try ... except KeyError`, and `bool(state.get("key"))` combined with `and`).
+
+    *Triggers:* A callback or attached Python tool reads `state["key"]` without a guard, default declaration, or guaranteed upstream writer along all reachable paths from `rootAgent`.
+
+    *Fix:* Use `state.get("key")` with a fallback, guard the read with `if "key" in state:`, or declare a default value in `variableDeclarations`. To allow externally injected keys (such as telephony session parameters), list them under `options: V107: ignore: [...]` in `cxaslint.yaml`.
+
+    ---
+
+    **V108 — state-masked-raw-compare**
+
+    Comparing a masked or hashed session state key (written via `hashlib`, `hmac`, masking helpers, mask literals like `****1234`, or masking `re.sub` replacements) against a raw unmasked value silently evaluates to `False` (or `True` for `!=`) at runtime. Non-masking `re.sub` normalizations (stripping punctuation, whitespace, or backreference formatting) and Markdown/text literals are excluded. Diagnostics include the upstream file and line where the key was masked.
+
+    *Triggers:* A callback or tool compares a masked state key with `==` or `!=` against an unmasked value or literal.
+
+    *Fix:* Apply the same masking or hashing helper to both sides before comparing. To allow intentional exceptions (such as comparing against a pre-hashed parameter), list keys under `options: V108: ignore: [...]` in `cxaslint.yaml`, or escalate to `V108: error` once calibrated.
