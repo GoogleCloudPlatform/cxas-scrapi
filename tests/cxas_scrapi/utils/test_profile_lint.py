@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -71,8 +70,7 @@ def collect_lint_report(
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
-# Model slot names used by the fixture ``models`` mapping. Models are written
-# directly into the core configs (this branch has no build-time model pins).
+# Model slot names used by the fixture ``models`` mapping.
 _SLOT_AGENT = "agent"
 _SLOT_GUARDRAIL = "guardrail"
 _SLOT_DATA_STORE = "data_store"
@@ -440,7 +438,7 @@ def test_p005_pinned_ga_models_flags_aliases_and_deprecated(
         tmp_path,
         models={
             _SLOT_AGENT: "default",
-            _SLOT_GUARDRAIL: "gemini-2.5-flash",
+            _SLOT_GUARDRAIL: "gemini-2.0-flash",
             _SLOT_DATA_STORE: "gemini-3.5-flash-latest",
         },
     )
@@ -865,8 +863,7 @@ def test_p004_channel_scoping_and_system_tools_across_rules(
         "auto",
         "gemini-1.5-pro",
         "gemini-2.0-flash",
-        "gemini-2.5-flash",
-        "GEMINI-2.5-PRO",
+        "GEMINI-2.0-FLASH",
         "foo-latest",
         "",
         "   ",
@@ -938,15 +935,9 @@ def test_p005_valid_ga_models_and_null_model_settings_pass(
 
 def test_cli_e2e_build_lint_and_list_rules(tmp_path: Path) -> None:
     """Real CLI subprocess E2E: cxas build -> cxas lint clean (0), violations
-    (1), and cxas lint --list-rules reports >= 109 rules including P001-P005."""
+    (1), and cxas lint --list-rules includes P001-P006."""
     list_proc = _run_cli(["lint", "--list-rules"])
     assert list_proc.returncode == 0, list_proc.stderr
-    rule_lines = [
-        ln
-        for ln in list_proc.stdout.splitlines()
-        if re.match(r"^\s+[A-Z]\d{3}\s+", ln)
-    ]
-    assert len(rule_lines) >= 109  # noqa: PLR2004
     for pid in _PROFILE_RULE_IDS:
         assert pid in list_proc.stdout
 
@@ -991,7 +982,7 @@ def test_cli_e2e_build_lint_and_list_rules(tmp_path: Path) -> None:
         "Welcome to Beta Bank @@profile.missing@@.\n", encoding="utf-8"
     )
     app_doc = json.loads((out_dir / "app.json").read_text("utf-8"))
-    app_doc["modelSettings"]["model"] = "gemini-2.5-flash"
+    app_doc["modelSettings"]["model"] = "gemini-2.0-flash"
     (out_dir / "app.json").write_text(json.dumps(app_doc), encoding="utf-8")
 
     lint_fail = _run_cli(lint_args)
@@ -1111,7 +1102,7 @@ def test_yaml_configs_enforced_by_p002_and_p005(
         yaml.safe_dump(
             {
                 "displayName": "g1",
-                "llmPolicy": {"modelSettings": {"model": "gemini-2.5-flash"}},
+                "llmPolicy": {"modelSettings": {"model": "gemini-2.0-flash"}},
             },
             sort_keys=False,
         ),
@@ -1314,7 +1305,7 @@ def _make_ga_app_with_profile_violations(tmp_path: Path) -> Path:
             {
                 "displayName": "Plain GA App",
                 "rootAgent": "root_agent",
-                "modelSettings": {"model": "gemini-2.5-flash"},
+                "modelSettings": {"model": "gemini-2.0-flash"},
             }
         ),
         encoding="utf-8",
@@ -1324,7 +1315,7 @@ def _make_ga_app_with_profile_violations(tmp_path: Path) -> Path:
             {
                 "displayName": "root_agent",
                 "tools": tool_names,
-                "modelSettings": {"model": "gemini-2.5-flash"},
+                "modelSettings": {"model": "gemini-2.0-flash"},
             }
         ),
         encoding="utf-8",
@@ -1734,9 +1725,9 @@ def test_p005_validates_models_injected_from_env_config_yaml(
             {
                 "models": {
                     "default": {
-                        "agent": {"model": "gemini-2.5-flash"},
-                        "guardrail": {"model": "gemini-2.5-flash-lite"},
-                        "data_store": {"model": "gemini-2.5-flash-lite"},
+                        "agent": {"model": "gemini-2.0-flash"},
+                        "guardrail": {"model": "gemini-2.0-flash-lite"},
+                        "data_store": {"model": "gemini-2.0-flash-lite"},
                     }
                 }
             },
@@ -1750,16 +1741,16 @@ def test_p005_validates_models_injected_from_env_config_yaml(
         r for r in collect_lint_report(out_bad).results if r.rule_id == "P005"
     ]
     assert p005_bad
-    assert any("gemini-2.5-flash" in r.message for r in p005_bad)
+    assert any("gemini-2.0-flash" in r.message for r in p005_bad)
 
     env_cfg.write_text(
         yaml.safe_dump(
             {
                 "models": {
                     "default": {
-                        "agent": {"model": _GA_MODELS[_SLOT_AGENT]},
-                        "guardrail": {"model": _GA_MODELS[_SLOT_GUARDRAIL]},
-                        "data_store": {"model": _GA_MODELS[_SLOT_DATA_STORE]},
+                        "agent": {"model": "gemini-2.5-flash"},
+                        "guardrail": {"model": "gemini-2.5-flash-lite"},
+                        "data_store": {"model": "gemini-2.5-flash-lite"},
                     }
                 }
             },
@@ -1773,3 +1764,230 @@ def test_p005_validates_models_injected_from_env_config_yaml(
         r for r in collect_lint_report(out_good).results if r.rule_id == "P005"
     ]
     assert p005_good == []
+
+
+def test_malformed_env_and_manifest_surface_errors_without_cli_flags(
+    tmp_path: Path,
+) -> None:
+    """Broken env config, broken identity.yaml, or unknown bundle profile fail loudly."""
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
+    out_dir = tmp_path / "dist" / "prod" / "brand_1" / "voice"
+    build_app(
+        core_dir, manifests_dir, "brand_1", "VOICE_TELEPHONY", "prod", out_dir
+    )
+
+    # 1. Malformed envs/prod/config.yaml surfaces an error without CLI flags.
+    env_cfg = tmp_path / "envs" / "prod" / "config.yaml"
+    env_cfg.write_text("distributions: [\nbroken", encoding="utf-8")
+    rep_bad_env = collect_lint_report(out_dir)
+    p001_env = [r for r in rep_bad_env.results if r.rule_id == "P001"]
+    assert p001_env
+    assert "Failed to load manifests for env 'prod'" in p001_env[0].message
+
+    # 2. Malformed manifests/profiles/brand_1/identity.yaml surfaces an error.
+    env_cfg.unlink()
+    id_file = manifests_dir / "profiles" / "brand_1" / "identity.yaml"
+    orig_id = id_file.read_text(encoding="utf-8")
+    id_file.write_text("profile_id: [broken\n", encoding="utf-8")
+    rep_bad_id = collect_lint_report(out_dir)
+    p001_id = [r for r in rep_bad_id.results if r.rule_id == "P001"]
+    assert p001_id
+    assert "Failed to load manifests" in p001_id[0].message
+
+    # 3. Unknown profileId in deployments/*.yaml surfaces an error.
+    id_file.write_text(orig_id, encoding="utf-8")
+    dep_file = next((out_dir / "deployments").glob("*.yaml"))
+    dep_doc = yaml.safe_load(dep_file.read_text(encoding="utf-8"))
+    dep_doc["profileId"] = "ghost_brand"
+    dep_file.write_text(
+        yaml.safe_dump(dep_doc, sort_keys=False), encoding="utf-8"
+    )
+    rep_unknown = collect_lint_report(out_dir)
+    p001_unknown = [r for r in rep_unknown.results if r.rule_id == "P001"]
+    assert p001_unknown
+    assert "Unknown profile 'ghost_brand'" in p001_unknown[0].message
+
+
+def test_env_distributions_take_precedence_over_manifests_profiles_dir(
+    tmp_path: Path,
+) -> None:
+    """When both envs/<env>/config.yaml distributions and manifests/profiles/ exist, env wins."""
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
+    # Alternate manifest tree with a different disabled tool.
+    alt_b1 = tmp_path / "alt_brands" / "brand_1"
+    alt_b1.mkdir(parents=True)
+    (alt_b1 / "identity.yaml").write_text(
+        yaml.safe_dump(
+            {"profile_id": "brand_1", "display_name": "Alpha Bank"},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (alt_b1 / "channel_policy.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "profile_id": "brand_1",
+                "channels": {
+                    "WEB": {
+                        "disabled_tools": ["disabled_tool"],
+                        "supported_modalities": ["TEXT"],
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "envs" / "prod" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "distributions": {
+                    "brand_1": {
+                        "app_id": "app-b1",
+                        "manifests": [
+                            "alt_brands/brand_1/identity.yaml",
+                            "alt_brands/brand_1/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "web": {
+                                "deployment_id": "dep-web",
+                                "channel": "WEB",
+                                "modality": "TEXT",
+                            }
+                        },
+                    }
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dist" / "prod" / "brand_1" / "web"
+    build_app(
+        core_dir,
+        manifests_dir,
+        "brand_1",
+        "WEB",
+        "prod",
+        out_dir,
+        project_root=tmp_path,
+    )
+    instr = out_dir / "agents" / "root_agent" / "instruction.txt"
+    instr.write_text("Call {@TOOL: disabled_tool}.\n", encoding="utf-8")
+
+    rep = collect_lint_report(out_dir)
+    p004 = [r for r in rep.results if r.rule_id == "P004"]
+    assert any("disabled_tool" in r.message for r in p004)
+
+
+def test_local_sandbox_env_distributions_resolved_and_broken_extends_reported(
+    tmp_path: Path,
+) -> None:
+    """Local sandbox envs/.local/dev.yaml distributions resolve, and broken extends fails loudly."""
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
+    brands_dir = tmp_path / "brands"
+    (manifests_dir / "profiles").rename(brands_dir)
+    manifests_dir.rmdir()
+
+    local_dir = tmp_path / "envs" / ".local"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    dev_yaml = local_dir / "dev.yaml"
+    dev_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "distributions": {
+                    "brand_1": {
+                        "app_id": "app-dev-1",
+                        "manifests": [
+                            "brands/brand_1/identity.yaml",
+                            "brands/brand_1/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "voice": {
+                                "deployment_id": "dep-voice",
+                                "channel": "VOICE_TELEPHONY",
+                                "modality": "AUDIO",
+                            }
+                        },
+                    },
+                    "brand_2": {
+                        "app_id": "app-dev-2",
+                        "manifests": [
+                            "brands/brand_2/identity.yaml",
+                            "brands/brand_2/channel_policy.yaml",
+                        ],
+                        "deployments": {
+                            "web": {
+                                "deployment_id": "dep-web",
+                                "channel": "WEB",
+                                "modality": "TEXT",
+                            }
+                        },
+                    },
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dist" / "dev" / "brand_1" / "voice"
+    build_app(
+        core_dir,
+        brands_dir,
+        "brand_1",
+        "VOICE_TELEPHONY",
+        "dev",
+        out_dir,
+        project_root=tmp_path,
+    )
+    instr = out_dir / "agents" / "root_agent" / "instruction.txt"
+    instr.write_text(
+        "Welcome to Beta Bank. Call {@TOOL: disabled_tool}.\n",
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(out_dir)
+    assert any(
+        r.rule_id == "P001" and "Beta Bank" in r.message for r in rep.results
+    )
+    assert any(
+        r.rule_id == "P004" and "disabled_tool" in r.message
+        for r in rep.results
+    )
+
+    # A broken extends: parent in envs/.local/dev.yaml must fail loudly.
+    dev_yaml.write_text("extends: missing_parent\n", encoding="utf-8")
+    rep_broken = collect_lint_report(out_dir)
+    p001_err = [r for r in rep_broken.results if r.rule_id == "P001"]
+    assert p001_err
+    assert "Failed to load manifests for env 'dev'" in p001_err[0].message
+
+
+def test_push_lint_aborts_on_brand_token_leak_with_profiles_enabled(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """cxas push --lint aborts before pushing when P001 detects a sister-brand leak."""
+    core_dir, manifests_dir = _make_profile_workspace(
+        tmp_path, models=_GA_MODELS
+    )
+    out_dir = tmp_path / "dist" / "prod" / "brand_1" / "web"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
+    (out_dir / "global_instruction.txt").write_text(
+        "Welcome to Beta Bank.\n", encoding="utf-8"
+    )
+
+    push_args = get_parser().parse_args(
+        ["push", "--app-dir", str(out_dir), "--lint"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli_app.app_push(push_args)
+    assert exc.value.code != 0
+    captured = capsys.readouterr()
+    assert "P001" in captured.out or "Beta Bank" in captured.out

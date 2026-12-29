@@ -639,7 +639,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
 === "P — Profile-Based Build"
 
-    Rules in the `P` category validate apps built by `cxas build` and are gated behind `CXAS_EXPERIMENTAL_PROFILES=1` (along with the `--manifests-dir`, `--profile`, and `--channel` flags on `cxas lint`). `P001` and `P004` use build profile context (resolved automatically from `deployments/*.yaml` plus `--manifests-dir` or the nearest `manifests/` directory above the built app, or overridden with `--profile` and `--channel`). Without profile context those two rules are skipped cleanly.
+    Rules in the `P` category validate apps built by `cxas build` and are gated behind `CXAS_EXPERIMENTAL_PROFILES=1` (along with the `--manifests-dir`, `--profile`, and `--channel` flags on `cxas lint`). `P001` and `P004` use build profile context: profile, channel, and environment are read from `deployments/*.yaml` (or overridden with `--profile`/`--channel`), and manifests resolve in order `--manifests-dir` -> `envs/<name>/config.yaml` (or `envs/.local/<name>.yaml`) `distributions:` -> `manifests/profiles/` under the app, project root, or nearest ancestor. Without profile context those two rules are skipped cleanly.
 
     | ID | Name | Default | Description |
     |----|------|---------|-------------|
@@ -647,7 +647,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | P002 | `agent-tool-count-cap` | Warning | Agent references more than `max_tools` tools (default 20) |
     | P003 | `unresolved-build-tags` | Error | Built app contains unresolved `@@...@@` placeholders or `{@start/end...}` conditional tags |
     | P004 | `pruned-resources-absent` | Error | Channel-disabled agents or tools are still present or referenced in the built app |
-    | P005 | `pinned-ga-models` | Error | Explicit model slot uses an alias (`default`, `latest`, `auto`) or a deprecated `gemini-1.x` / `2.0` / `2.5` model |
+    | P005 | `pinned-ga-models` | Error | Explicit model slot uses an alias (`default`, `latest`, `auto`) or a deprecated `gemini-1.x` / `2.0` model |
     | P006 | `unreachable-agent` | Warning | Agent under `agents/` is not reachable from `app.json` `rootAgent` via `childAgents` or `transferRules` |
 
     ---
@@ -696,11 +696,11 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **P005 — pinned-ga-models**
 
-    Ensures explicit model fields across the three CES-applied slots (`app.json` & agent `modelSettings`, LLM guardrail `llmPolicy` / `llmPromptSecurity.customPolicy`, and enabled data-store `rewriterConfig` / `summarizationConfig`) are pinned to concrete, non-deprecated GA models (such as `gemini-3.5-flash` or `gemini-3.5-flash-lite`).
+    Ensures explicit model fields across the three CES-applied slots (`app.json` & agent `modelSettings`, LLM guardrail `llmPolicy` / `llmPromptSecurity.customPolicy`, and enabled data-store `rewriterConfig` / `summarizationConfig`) are pinned to concrete, non-deprecated GA models (such as `gemini-2.5-flash` or `gemini-3.5-flash`).
 
-    *Triggers:* An explicit `modelSettings.model` value is an alias (`default`, `latest`, `auto`, or contains `latest`) or matches a deprecated `gemini-1.x`, `gemini-2.0`, or `gemini-2.5` model.
+    *Triggers:* An explicit `modelSettings.model` value is an alias (`default`, `latest`, `auto`, or contains `latest`) or matches a deprecated `gemini-1.x` or `gemini-2.0` model.
 
-    *Fix:* Set each explicit `modelSettings.model` to a concrete GA model (such as `gemini-3.5-flash` or `gemini-3.5-flash-lite`) in the source configs, or remove the field to use the CES default.
+    *Fix:* Pin models in the env manifest `models:` block (`agent` / `guardrail` / `data_store`) or set each explicit `modelSettings.model` to a concrete GA model (or remove the field to use the CES default).
 
     ---
 
