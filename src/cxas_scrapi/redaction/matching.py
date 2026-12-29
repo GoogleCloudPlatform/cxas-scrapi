@@ -91,8 +91,6 @@ _MARKUP_RE = re.compile(r"\{[^{}]{0,40}\}|<[^<>]{0,60}>")
 # Punctuation that may separate digit groups ("4111-1111", "4111, 1111").
 _SEPARATORS = {"-", ",", ".", "/", "(", ")"}
 
-_MAX_GAP_TOKENS = 4
-
 
 @dataclasses.dataclass(frozen=True)
 class DigitRun:
@@ -172,7 +170,6 @@ def digit_runs(text: str) -> list[DigitRun]:
     digits = ""
     start = end = -1
     pending_mult = 1
-    gap = 0
 
     def flush() -> None:
         nonlocal digits, start, end
@@ -181,19 +178,15 @@ def digit_runs(text: str) -> list[DigitRun]:
         digits = ""
         start = end = -1
 
-    for (tok, t_start, t_end), kind in zip(tokens, kinds, strict=True):
+    for (_tok, t_start, t_end), kind in zip(tokens, kinds, strict=True):
         if kind is None:
             flush()
             pending_mult = 1
-            gap = 0
             continue
         if kind == "":
-            # Punctuation never breaks a run; filler words do after a few.
-            if digits and tok not in _SEPARATORS:
-                gap += 1
-                if gap > _MAX_GAP_TOKENS:
-                    flush()
-                    gap = 0
+            # Separators and filler words never break a run: both are
+            # closed vocabularies ("4111-1111", "4111 uh, 1111"). Only a
+            # non-bridgeable token (kind is None) ends a digit run.
             continue
         if kind.startswith("*"):
             pending_mult = int(kind[1:])
@@ -207,7 +200,6 @@ def digit_runs(text: str) -> list[DigitRun]:
         )
         pending_mult = 1
         end = t_end
-        gap = 0
     flush()
     return runs
 

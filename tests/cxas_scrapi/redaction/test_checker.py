@@ -148,3 +148,18 @@ def test_report_merge_and_to_dict(policy: RedactionPolicy) -> None:
     assert d["findings"][0]["turn"] == 1
     assert d["info_types"] == {"X": 1}
     assert d["passed"] is False
+
+
+def test_spoken_card_with_many_fillers_is_a_leak(
+    policy: RedactionPolicy,
+) -> None:
+    # A card number spoken with many hesitations between digit groups
+    # must still register as one occurrence (and fail when unredacted).
+    text = (
+        "Pay with card 4111 uh um er ah and then wait sorry uh um "
+        "1111 1111 1111."
+    )
+    result = check_pairs([_pair(text, text)], policy, "test", "live")
+    card = result.stats["payment_card"]
+    assert card.occurrences == 1
+    assert _kinds(result) == ["leak"]
