@@ -327,7 +327,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | E001 | `eval-yaml-parse` | Error | Eval file must be valid YAML |
     | E002 | `eval-structure` | Error | Golden eval must have `conversations:` key |
     | E003 | `eval-tool-exists` | Warning | Tool calls in evals must reference existing tools |
-    | E004 | `eval-session-param` | Warning | Session parameters should reference known variables |
+    | E004 | `eval-session-param` | Warning | Deprecated no-op; superseded by V100, which checks eval session parameters and variables |
     | E005 | `eval-duplicate-keys` | Error | Duplicate YAML keys (second overwrites first) |
     | E006 | `eval-no-mocks` | Warning | Golden with `tool_calls` but no `session_parameters` |
     | E007 | `eval-agent-not-string` | Error | Golden `agent` field must be a plain string, not a dict |
@@ -553,6 +553,8 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     *Triggers:* Dotted path or flat name referenced but not found in `variableDeclarations`.
 
+    For CES evaluation JSON (`evaluations/<name>/<name>.json`), V100 runs as a structure rule (Warning by default) and reads `userInput.variables` in golden steps, `updatedVariables` expectations, and scenario `variableOverrides`. JSON keys are literal: use `{"profile": {"id": "a"}}`, not `{"profile.id": "a"}`. Extra keys follow the object's `additionalProperties` schema when present.
+
     *Fix:* Declare the variable under `variableDeclarations` in `app.json`.
 
     ---
@@ -562,6 +564,8 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     State writes in callbacks or tools must assign values that match the declared schema type for that variable.
 
     *Triggers:* Literal type of assigned value (e.g. integer) doesn't match the declared schema type (e.g. STRING).
+
+    For CES evaluation JSON, V101 runs as a structure rule (Warning by default) on the same fields as V100 and flags only clear mismatches, such as `false` for an `ARRAY` variable. `null` values, untyped schemas, and array items are not checked, and `INTEGER` accepts any JSON number. V101 checks typed `additionalProperties` and reports the actual JSON kind without printing the value.
 
     *Fix:* Assign a value of the correct type, or update the schema in `app.json`.
 

@@ -19,11 +19,14 @@ import typing
 
 import pytest
 
+from cxas_scrapi.utils.lint_rules.evals import UndeclaredSessionParam
 from cxas_scrapi.utils.lint_rules.variables import (
     CallbackNestedPropertyExists,
     CallbackStaleFlatVar,
     CallbackVariableDeclared,
     CallbackVariableTypeMatch,
+    EvaluationJsonVariableDeclared,
+    EvaluationJsonVariableTypeMatch,
     EvalVariableDeclared,
     InstructionStaleFlatVar,
     InstructionVariableRef,
@@ -35,7 +38,16 @@ from cxas_scrapi.utils.lint_rules.variables import (
     _clear_writer_cache,
     _collect_state_accesses,
 )
-from cxas_scrapi.utils.linter import LintContext
+from cxas_scrapi.utils.linter import (
+    Discovery,
+    LintConfig,
+    LintContext,
+    LintReport,
+    Severity,
+    build_context,
+    build_registry,
+    run_rules,
+)
 
 _VAR_APP_JSON = """\
 {
@@ -658,3 +670,570 @@ def test_v106_two_flat_variables_are_fine(tmp_path: typing.Any) -> None:
     ctx = _writer_app(tmp_path, {"lookup": _LOOKUP})
     path = _tool_path(tmp_path, "lookup")
     assert ToolFlatVariableGroup().check(path, path.read_text(), ctx) == []
+
+
+# -- CES evaluation JSON (V100, V101) ----------------------------------------
+
+_EVAL_JSON_APP = {
+    "name": "test-app",
+    "rootAgent": "Root_Agent",
+    "variableDeclarations": [
+        {"name": "flat_str", "schema": {"type": "STRING"}},
+        {"name": "is_member", "schema": {"type": "BOOLEAN"}},
+        {
+            "name": "item_ids",
+            "schema": {"type": "ARRAY", "items": {"type": "STRING"}},
+        },
+        {"name": "retry_count", "schema": {"type": "INTEGER"}},
+        {"name": "balance", "schema": {"type": "NUMBER"}},
+        {
+            "name": "customer",
+            "schema": {
+                "type": "OBJECT",
+                "properties": {
+                    "account_id": {"type": "STRING"},
+                    "tier": {"type": "STRING"},
+                },
+            },
+        },
+        {
+            "name": "profile",
+            "schema": {
+                "type": "OBJECT",
+                "properties": {"id": {"type": "STRING"}},
+                "additionalProperties": {"type": "NUMBER"},
+            },
+        },
+        {"name": "freeform_obj", "schema": {"type": "OBJECT"}},
+        {"name": "untyped", "schema": {}},
+        {"name": "odd_type", "schema": {"type": "TYPE_UNSPECIFIED"}},
+        {"name": "list_type", "schema": {"type": ["STRING"]}},
+    ],
+    "predefinedVariableDeclarations": [
+        {"name": "channel", "schema": {"type": "STRING"}}
+    ],
+}
+
+
+@pytest.fixture
+def eval_json_context(tmp_path: typing.Any) -> LintContext:
+    """LintContext for a synthetic exported app with typed declarations."""
+    (tmp_path / "app.json").write_text(json.dumps(_EVAL_JSON_APP))
+    _clear_schema_cache()
+    return LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+        app_root=tmp_path,
+    )
+
+
+def _write_evaluation(
+    app_root: typing.Any, name: str, data: typing.Any
+) -> typing.Any:
+    """Writes ``evaluations/<name>/<name>.json`` and returns the eval dir."""
+    eval_dir = app_root / "evaluations" / name
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    text = data if isinstance(data, str) else json.dumps(data, indent=2)
+    (eval_dir / f"{name}.json").write_text(text)
+    return eval_dir
+
+
+def _golden(*turns: list[dict]) -> dict:
+    """Builds a golden evaluation with one list of steps per turn."""
+    return {
+        "displayName": "golden",
+        "golden": {"turns": [{"steps": steps} for steps in turns]},
+    }
+
+
+def _check_eval_json(
+    eval_dir: typing.Any, context: LintContext
+) -> tuple[list, list]:
+    return (
+        EvaluationJsonVariableDeclared().check(eval_dir, "", context),
+        EvaluationJsonVariableTypeMatch().check(eval_dir, "", context),
+    )
+
+
+def test_v100_eval_json_flags_undeclared_variables(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "order_status",
+        _golden(
+            [
+                {"userInput": {"variables": {"flat_str": "a", "promo": "X"}}},
+                {"userInput": {"text": "Where is my order?"}},
+                {"expectation": {"updatedVariables": {"order_state": "sent"}}},
+            ]
+        ),
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert v101 == []
+    assert [r.rule_id for r in v100] == ["V100", "V100"]
+    assert {r.severity for r in v100} == {Severity.WARNING}
+    assert {r.file for r in v100} == {
+        "evaluations/order_status/order_status.json"
+    }
+    by_var = {r.message.split("'")[1]: r for r in v100}
+    assert set(by_var) == {"promo", "order_state"}
+    assert "userInput.variables" in by_var["promo"].message
+    assert "expectation.updatedVariables" in by_var["order_state"].message
+    lines = (eval_dir / "order_status.json").read_text().splitlines()
+    assert '"promo"' in lines[by_var["promo"].line - 1]
+    assert '"order_state"' in lines[by_var["order_state"].line - 1]
+    # A path to the JSON file itself is accepted too.
+    json_file = eval_dir / "order_status.json"
+    assert (
+        EvaluationJsonVariableDeclared().check(json_file, "", eval_json_context)
+        == v100
+    )
+
+
+def test_v100_eval_json_declared_variables_pass(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "all_declared",
+        _golden(
+            [
+                {
+                    "userInput": {
+                        "variables": {
+                            "flat_str": "a",
+                            "channel": "web",
+                            "_session": {"id": "s1"},
+                            "customer": {"account_id": "a1", "tier": "gold"},
+                            "freeform_obj": {"any": {"nested": [1, "x"]}},
+                        }
+                    }
+                },
+                {"userInput": {"text": "hi"}},
+                {
+                    "expectation": {
+                        "updatedVariables": {
+                            "is_member": True,
+                            "item_ids": ["a"],
+                            "retry_count": 2,
+                            "balance": 10.5,
+                            "untyped": 5,
+                        }
+                    }
+                },
+            ]
+        ),
+    )
+    assert _check_eval_json(eval_dir, eval_json_context) == ([], [])
+
+
+def test_v100_eval_json_scenario_variable_overrides(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "scenario_one",
+        {
+            "displayName": "scenario one",
+            "scenario": {
+                "task": "Ask about the order.",
+                "variableOverrides": {"flat_str": "x", "legacy_flag": True},
+            },
+        },
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert v101 == []
+    assert len(v100) == 1
+    assert "'legacy_flag'" in v100[0].message
+    assert "scenario.variableOverrides" in v100[0].message
+
+
+def test_v100_eval_json_nested_property_and_stale_flat(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "nested",
+        _golden(
+            [
+                {
+                    "userInput": {
+                        "variables": {
+                            "customer": {"account_id": "a1", "nickname": "n"},
+                            "tier": "gold",
+                        }
+                    }
+                }
+            ]
+        ),
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert v101 == []
+    messages = sorted(r.message for r in v100)
+    assert len(messages) == 2  # noqa: PLR2004
+    assert any(
+        "'customer.nickname'" in m and "no property 'nickname'" in m
+        for m in messages
+    )
+    stale = next(r for r in v100 if "'tier'" in r.message)
+    assert '{"customer": {"tier": "<value>"}}' in stale.fix_suggestion
+    assert "customer.tier" not in stale.fix_suggestion
+
+
+def test_eval_json_dotted_keys_are_literal(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    variables = {
+        "profile.id": "a",
+        "flat_str.child": 5,
+        "profile": {"id": "a"},
+        "customer": {"tier.label": "x"},
+    }
+    eval_dir = _write_evaluation(
+        tmp_path, "literal", _golden([{"userInput": {"variables": variables}}])
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert v101 == []
+    assert len(v100) == 3
+    assert "'profile.id'" in v100[0].message
+    assert "'flat_str.child'" in v100[1].message
+    assert "no property 'tier.label'" in v100[2].message
+
+
+def test_eval_json_stale_flat_key_points_to_its_own_line(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    variables = {"profile": {"id": "a"}, "id": "b"}
+    eval_dir = _write_evaluation(
+        tmp_path, "flat", {"scenario": {"variableOverrides": variables}}
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert v101 == []
+    assert len(v100) == 1
+    lines = (eval_dir / "flat.json").read_text().splitlines()
+    assert '"id": "b"' in lines[v100[0].line - 1]
+    assert '{"profile": {"id": "<value>"}}' in v100[0].fix_suggestion
+
+
+def test_eval_json_additional_properties_follow_their_schema(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    def step(extra: typing.Any) -> dict:
+        return {
+            "userInput": {"variables": {"profile": {"id": "a", "extra": extra}}}
+        }
+
+    good = _write_evaluation(tmp_path, "good", _golden([step(5)]))
+    assert _check_eval_json(good, eval_json_context) == ([], [])
+    bad = _write_evaluation(tmp_path, "bad", _golden([step("five")]))
+    v100, v101 = _check_eval_json(bad, eval_json_context)
+    assert v100 == []
+    assert len(v101) == 1
+    assert "'profile.extra'" in v101[0].message
+    assert "declared as NUMBER, but the value is string" in v101[0].message
+
+
+def test_v101_eval_json_reports_kinds_without_session_values(
+    tmp_path: typing.Any,
+    eval_json_context: LintContext,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel = "private-sample-123"
+    variables = {"retry_count": sentinel, "flat_str": {"id": sentinel}}
+    eval_dir = _write_evaluation(
+        tmp_path, "private", _golden([{"userInput": {"variables": variables}}])
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert v100 == []
+    assert len(v101) == 2
+    report = LintReport(results=v101)
+    report.print_report(show_fixes=True)
+    for output in (capsys.readouterr().out, report.to_json()):
+        assert sentinel not in output
+        assert "'retry_count' in userInput.variables" in output
+        assert "declared as INTEGER, but the value is string" in output
+        assert "declared as STRING, but the value is object" in output
+
+
+def test_v100_v101_eval_json_accept_snake_case_keys(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "snake",
+        _golden(
+            [
+                {"user_input": {"variables": {"promo": 1}}},
+                {"expectation": {"updated_variables": {"item_ids": False}}},
+            ]
+        ),
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert [r.message.split("'")[1] for r in v100] == ["promo"]
+    assert [r.message.split("'")[1] for r in v101] == ["item_ids"]
+
+
+@pytest.mark.parametrize(
+    ("variables", "path", "declared", "actual"),
+    [
+        ({"item_ids": False}, "item_ids", "ARRAY", "boolean"),
+        ({"is_member": "yes"}, "is_member", "BOOLEAN", "string"),
+        ({"retry_count": "3"}, "retry_count", "INTEGER", "string"),
+        ({"balance": True}, "balance", "NUMBER", "boolean"),
+        ({"flat_str": 42}, "flat_str", "STRING", "number"),
+        ({"customer": ["a1"]}, "customer", "OBJECT", "array"),
+        (
+            {"customer": {"account_id": 123}},
+            "customer.account_id",
+            "STRING",
+            "number",
+        ),
+    ],
+)
+def test_v101_eval_json_flags_clear_type_mismatch(
+    tmp_path: typing.Any,
+    eval_json_context: LintContext,
+    variables: dict,
+    path: str,
+    declared: str,
+    actual: str,
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "mismatch",
+        _golden([{"expectation": {"updatedVariables": variables}}]),
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert v100 == []
+    assert len(v101) == 1
+    assert v101[0].rule_id == "V101"
+    assert v101[0].severity == Severity.WARNING
+    assert f"'{path}'" in v101[0].message
+    assert f"declared as {declared}, but the value is {actual}" in (
+        v101[0].message
+    )
+
+
+def test_v101_eval_json_compatible_values_not_flagged(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "compatible",
+        _golden(
+            [
+                {
+                    "userInput": {
+                        "variables": {
+                            "retry_count": 3.0,
+                            "balance": 1,
+                            "flat_str": None,
+                            "item_ids": ["a", 1],
+                            "customer": {},
+                        }
+                    }
+                },
+                {
+                    "expectation": {
+                        "updatedVariables": {
+                            "retry_count": 3,
+                            "balance": 2.5,
+                            "is_member": False,
+                            "freeform_obj": {"n": [1], "s": "x"},
+                            "untyped": [1],
+                            "odd_type": True,
+                            "list_type": 7,
+                        }
+                    }
+                },
+            ]
+        ),
+    )
+    assert _check_eval_json(eval_dir, eval_json_context) == ([], [])
+
+
+def test_v101_eval_json_reports_repeated_mismatch_once(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "repeated",
+        _golden(
+            [
+                {
+                    "expectation": {
+                        "toolCall": {"tool": "lookup", "args": {"item_ids": []}}
+                    }
+                },
+                {"expectation": {"updatedVariables": {"item_ids": False}}},
+            ],
+            [{"expectation": {"updatedVariables": {"item_ids": False}}}],
+        ),
+    )
+    _, v101 = _check_eval_json(eval_dir, eval_json_context)
+    assert len(v101) == 1
+    lines = (eval_dir / "repeated.json").read_text().splitlines()
+    first = next(i for i, x in enumerate(lines, 1) if '"item_ids": false' in x)
+    # Points at the expectation, not at the earlier tool argument.
+    assert v101[0].line == first
+
+
+def test_eval_json_object_values_are_reported_once(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "objects",
+        _golden(
+            [{"userInput": {"variables": {"promo": {"code": "X", "n": 1}}}}],
+            [
+                {"userInput": {"variables": {"promo": {"code": "Y"}}}},
+                {"expectation": {"updatedVariables": {"flat_str": {"a": 1}}}},
+            ],
+        ),
+    )
+    v100, v101 = _check_eval_json(eval_dir, eval_json_context)
+    # Keys inside an undeclared or non-OBJECT variable are not walked.
+    assert [r.message.split("'")[1] for r in v100] == ["promo"]
+    assert [r.message.split("'")[1] for r in v101] == ["flat_str"]
+    assert "declared as STRING, but the value is object" in v101[0].message
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not json {",
+        "[]",
+        '"just a string"',
+        "{}",
+        '{"golden": []}',
+        '{"golden": {"turns": {"steps": []}}}',
+        '{"golden": {"turns": [null, 1, "x", {"steps": "x"}, {"steps": '
+        '[null, 2, {"userInput": []}, {"userInput": {"variables": ["promo"]}},'
+        ' {"expectation": {"updatedVariables": "promo"}},'
+        ' {"expectation": null}]}]}}',
+        '{"scenario": {"variableOverrides": null}}',
+        '{"scenario": ["variableOverrides"]}',
+    ],
+)
+def test_eval_json_rules_skip_malformed_or_unexpected_shapes(
+    tmp_path: typing.Any, eval_json_context: LintContext, text: str
+) -> None:
+    eval_dir = _write_evaluation(tmp_path, "odd", text)
+    assert _check_eval_json(eval_dir, eval_json_context) == ([], [])
+
+
+def test_eval_json_rules_skip_missing_file_and_undeclared_app(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    yaml_only = tmp_path / "evaluations" / "yaml_only"
+    yaml_only.mkdir(parents=True)
+    (yaml_only / "yaml_only.yaml").write_text("displayName: yaml_only\n")
+    assert _check_eval_json(yaml_only, eval_json_context) == ([], [])
+
+    # No variableDeclarations at all: nothing to check against.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "app.json").write_text('{"name": "bare"}')
+    _clear_schema_cache()
+    ctx = LintContext(
+        project_root=bare,
+        app_dir=bare,
+        evals_dir=bare / "evals",
+        app_root=bare,
+    )
+    eval_dir = _write_evaluation(
+        bare,
+        "e",
+        _golden([{"userInput": {"variables": {"promo": "X"}}}]),
+    )
+    assert _check_eval_json(eval_dir, ctx) == ([], [])
+
+
+def test_v100_yaml_rule_still_ignores_json_files(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    eval_dir = _write_evaluation(
+        tmp_path,
+        "e",
+        _golden([{"userInput": {"variables": {"promo": "X"}}}]),
+    )
+    json_file = eval_dir / "e.json"
+    assert (
+        EvalVariableDeclared().check(
+            json_file, json_file.read_text(), eval_json_context
+        )
+        == []
+    )
+
+
+def test_e004_stays_registered_as_deprecated_noop(
+    tmp_path: typing.Any, var_context: LintContext
+) -> None:
+    e004 = [r for r in build_registry().all_rules() if r.id == "E004"]
+    assert [(r.category, r.name) for r in e004] == [
+        ("evals", "eval-session-param")
+    ]
+    assert "V100" in e004[0].description
+
+    f = tmp_path / "evals" / "goldens" / "g.yaml"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("session_parameters:\n  missing_var: 'x'\n")
+    # E004 adds nothing on top of V100, so findings are not reported twice.
+    assert UndeclaredSessionParam().check(f, f.read_text(), var_context) == []
+    v100 = EvalVariableDeclared().check(f, f.read_text(), var_context)
+    assert [r.rule_id for r in v100] == ["V100"]
+
+
+def test_eval_json_rules_run_through_linter(
+    tmp_path: typing.Any, eval_json_context: LintContext
+) -> None:
+    _write_evaluation(
+        tmp_path,
+        "smoke",
+        _golden(
+            [
+                {"userInput": {"variables": {"promo": "X"}}},
+                {"expectation": {"updatedVariables": {"item_ids": False}}},
+            ]
+        ),
+    )
+    registry = build_registry()
+    categories = {
+        rid: {r.category for r in registry.all_rules() if r.id == rid}
+        for rid in ("V100", "V101")
+    }
+    assert categories == {
+        "V100": {"callbacks", "tools", "evals", "structure"},
+        "V101": {"callbacks", "tools", "structure"},
+    }
+    config = LintConfig()
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    context = build_context(tmp_path, config, discovery)
+
+    def lint(only: list[str] | None = None) -> list[tuple[str, str, str]]:
+        report = LintReport()
+        run_rules(
+            registry,
+            config,
+            context,
+            discovery,
+            report,
+            categories=only,
+            specific_rules={"V100", "V101"},
+        )
+        return sorted(
+            (r.rule_id, r.file, r.severity.value) for r in report.results
+        )
+
+    json_file = "evaluations/smoke/smoke.json"
+    expected = [("V100", json_file, "warning"), ("V101", json_file, "warning")]
+    assert lint() == expected
+    assert lint(["structure"]) == expected
+    assert lint(["evals"]) == []
+
+    # Severity can be tuned for evaluation JSON alone with a per-file glob.
+    config.per_file = {"*evaluations/*": {"V100": "off", "V101": "error"}}
+    assert lint() == [("V101", json_file, "error")]

@@ -1329,3 +1329,334 @@ class ToolFlatVariableGroup(Rule):
                 ),
             )
         ]
+
+
+# -- CES evaluation JSON (V100, V101) ----------------------------------------
+#
+# Exported apps keep golden and scenario evaluations in
+# ``evaluations/<name>/<name>.json`` (proto3 JSON of ``Evaluation``). Session
+# variables appear in three places:
+#   golden.turns[].steps[].userInput.variables           (session input)
+#   golden.turns[].steps[].expectation.updatedVariables  (expected state)
+#   scenario.variableOverrides                           (session input)
+
+# JSON value kinds accepted for each declared schema type. Struct values store
+# every number as a double, so INTEGER accepts any JSON number.
+_EVAL_JSON_KINDS = {
+    "STRING": "string",
+    "BOOLEAN": "boolean",
+    "INTEGER": "number",
+    "NUMBER": "number",
+    "OBJECT": "object",
+    "ARRAY": "array",
+}
+
+
+class _EvalJsonVarUse(typing.NamedTuple):
+    """A literal key path and its type information, without session values."""
+
+    source: str
+    parts: tuple[str, ...]
+    line: int
+    schema: dict | None
+    parent: dict | None
+    actual: str | None
+
+    @property
+    def path(self) -> str:
+        return ".".join(self.parts)
+
+
+def _first_key(node: typing.Any, *keys: str) -> typing.Any:
+    if isinstance(node, dict):
+        for key in keys:
+            if key in node:
+                return node[key]
+    return None
+
+
+def _evaluation_var_maps(data: dict) -> list[tuple[str, dict]]:
+    """Collect variable maps, skipping malformed turns, steps and inputs."""
+    maps: list[tuple[str, dict]] = []
+
+    def add(source: str, variables: typing.Any) -> None:
+        if isinstance(variables, dict):
+            maps.append((source, variables))
+
+    turns = _first_key(data.get("golden"), "turns")
+    for turn in turns if isinstance(turns, list) else []:
+        steps = _first_key(turn, "steps")
+        for step in steps if isinstance(steps, list) else []:
+            user_input = _first_key(step, "userInput", "user_input")
+            add("userInput.variables", _first_key(user_input, "variables"))
+            add(
+                "expectation.updatedVariables",
+                _first_key(
+                    _first_key(step, "expectation"),
+                    "updatedVariables",
+                    "updated_variables",
+                ),
+            )
+    add(
+        "scenario.variableOverrides",
+        _first_key(
+            data.get("scenario"), "variableOverrides", "variable_overrides"
+        ),
+    )
+    return maps
+
+
+def _evaluation_key_lines(text: str, data: dict) -> dict[tuple[int, str], int]:
+    """Index key offsets by containing object and literal key, not leaf name.
+
+    JSON decoding preserves insertion order. Visit keys in that same order,
+    consuming whole quoted strings so escaped quotes cannot start a key.
+    """
+    lines: dict[tuple[int, str], int] = {}
+    strings = re.finditer(r'"(?:[^"\\]|\\.)*"(?P<key>\s*:)?', text)
+    keys = (m for m in strings if m["key"])
+    offset, line = 0, 1
+
+    def visit(node: typing.Any) -> None:
+        nonlocal offset, line
+        if isinstance(node, list):
+            for item in node:
+                visit(item)
+        elif isinstance(node, dict):
+            for name, child in node.items():
+                match = next(keys)
+                line += text.count("\n", offset, match.start())
+                offset = match.start()
+                lines[id(node), name] = line
+                visit(child)
+
+    visit(data)
+    return lines
+
+
+def _evaluation_var_uses(
+    data: dict, schema: dict, text: str
+) -> list[_EvalJsonVarUse]:
+    """Resolve one literal key at a time. Dots have no special meaning."""
+    uses: list[_EvalJsonVarUse] = []
+    lines = _evaluation_key_lines(text, data)
+
+    def walk(
+        source: str,
+        node: dict,
+        prefix: tuple[str, ...],
+        parent: dict | None,
+    ) -> None:
+        if parent is None:
+            props, extra = schema, None
+        else:
+            props = parent.get("properties") or {}
+            extra = _first_key(
+                parent, "additionalProperties", "additional_properties"
+            )
+            if not props and extra is None:
+                return  # Free-form object.
+            if extra is True:
+                extra = {}
+            elif not isinstance(extra, dict):
+                extra = None
+        for key, value in node.items():
+            if parent is None and key in STATE_BUILTINS:
+                continue
+            parts = (*prefix, key)
+            declared = props.get(key, extra)
+            uses.append(
+                _EvalJsonVarUse(
+                    source,
+                    parts,
+                    lines[id(node), key],
+                    declared,
+                    parent,
+                    _json_kind(value),
+                )
+            )
+            if (
+                isinstance(value, dict)
+                and isinstance(declared, dict)
+                and declared.get("type") == "OBJECT"
+            ):
+                walk(source, value, parts, declared)
+
+    for source, variables in _evaluation_var_maps(data):
+        walk(source, variables, (), None)
+    return uses
+
+
+def _load_evaluation_json(file_path: Path) -> tuple[Path, str, dict] | None:
+    """Load the JSON of a discovered ``evaluations/<name>`` directory."""
+    if file_path.is_dir():
+        file_path = file_path / f"{file_path.name}.json"
+    if file_path.suffix != ".json" or not file_path.is_file():
+        return None
+    try:
+        text = file_path.read_text()
+        data = json.loads(text)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return (file_path, text, data) if isinstance(data, dict) else None
+
+
+def _evaluation_json_uses(
+    file_path: Path, context: LintContext
+) -> tuple[str, list[_EvalJsonVarUse]] | None:
+    """Return ``(rel_path, uses)`` or None when there is nothing to do."""
+    loaded = _load_evaluation_json(file_path)
+    if loaded is None:
+        return None
+    schema = _load_var_schema(context)
+    if not schema:
+        return None
+    json_path, text, data = loaded
+    rel = str(json_path.relative_to(context.project_root))
+    return rel, _evaluation_var_uses(data, schema, text)
+
+
+def _json_kind(value: typing.Any) -> str | None:
+    """Return the JSON kind of a parsed value, or None for null."""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    return None
+
+
+@rule("structure")
+class EvaluationJsonVariableDeclared(Rule):
+    """V100 for CES evaluation JSON files (``evaluations/<name>/<name>.json``).
+
+    Checks session input variables and ``updatedVariables`` expectations
+    against ``variableDeclarations``. The YAML evals keep using
+    ``EvalVariableDeclared``.
+    """
+
+    id = "V100"
+    name = "variable-declared"
+    description = (
+        "CES evaluation JSON variables must reference declared variables"
+    )
+    default_severity = Severity.WARNING
+    target = "evaluation_config"
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        found = _evaluation_json_uses(file_path, context)
+        if found is None:
+            return []
+        rel, uses = found
+        schema = _load_var_schema(context)
+        results = []
+        nested = {
+            key: name
+            for name, spec in schema.items()
+            if spec.get("type") == "OBJECT"
+            for key in spec.get("properties") or {}
+        }
+        seen: set[tuple[str, ...]] = set()
+        for use in uses:
+            if use.schema is not None or use.parts in seen:
+                continue
+            seen.add(use.parts)
+            key = use.parts[-1]
+            prefix = f"Evaluation variable '{use.path}' in {use.source}"
+            if use.parent is not None:
+                parent = ".".join(use.parts[:-1])
+                message = (
+                    f"{prefix}: '{parent}' has no property '{key}' "
+                    f"(properties: {_available_properties(use.parent)})"
+                )
+                fix = (
+                    f"Use a declared property on '{parent}', or add '{key}' "
+                    "to its schema"
+                )
+            elif key in nested:
+                name = nested[key]
+                example = json.dumps({name: {key: "<value>"}})
+                message = (
+                    f"{prefix} is a property of '{name}', "
+                    "not a top-level variable"
+                )
+                fix = f"Move the value into the nested object: {example}"
+            else:
+                message = (
+                    f"{prefix} is not declared in app.json variableDeclarations"
+                )
+                fix = (
+                    "Declare it under variableDeclarations, or remove it "
+                    "from the evaluation. Declared top-level vars: "
+                    f"{_available_top_level(schema)}"
+                )
+            results.append(
+                self.make_result(
+                    file=rel, line=use.line, message=message, fix=fix
+                )
+            )
+        return results
+
+
+@rule("structure")
+class EvaluationJsonVariableTypeMatch(Rule):
+    """V101 for CES evaluation JSON files (``evaluations/<name>/<name>.json``).
+
+    Flags only clear mismatches between a JSON value and the declared schema
+    type, such as ``false`` for an ARRAY variable. Nulls, untyped or unknown
+    schema types, and array items are not checked.
+    """
+
+    id = "V101"
+    name = "variable-type-match"
+    description = (
+        "CES evaluation JSON values must match the declared variable type"
+    )
+    default_severity = Severity.WARNING
+    target = "evaluation_config"
+
+    def check(
+        self, file_path: Path, content: str, context: LintContext
+    ) -> list[LintResult]:
+        found = _evaluation_json_uses(file_path, context)
+        if found is None:
+            return []
+        rel, uses = found
+        results = []
+        seen: set[tuple[tuple[str, ...], str]] = set()
+        for use in uses:
+            declared = _first_key(use.schema, "type")
+            expected = (
+                _EVAL_JSON_KINDS.get(declared)
+                if isinstance(declared, str)
+                else None
+            )
+            actual = use.actual
+            if expected is None or actual is None or actual == expected:
+                continue
+            if (use.parts, actual) in seen:
+                continue
+            seen.add((use.parts, actual))
+            results.append(
+                self.make_result(
+                    file=rel,
+                    line=use.line,
+                    message=(
+                        f"Evaluation variable '{use.path}' in {use.source} "
+                        f"is declared as {declared}, but the value is "
+                        f"{actual}"
+                    ),
+                    fix=(
+                        f"Use a JSON {expected} value, or change the schema "
+                        f"type of '{use.path}'"
+                    ),
+                )
+            )
+        return results

@@ -59,7 +59,7 @@ rules:
   # E001: error      # Invalid YAML
   # E002: error      # Missing 'conversations' key
   # E003: error      # Tool call references non-existent tool
-  # E004: error      # Undeclared session parameter
+  # E004: off        # Deprecated no-op; V100 checks eval variables
   # E005: error      # Duplicate YAML keys
   # E006: error      # Golden with tool_calls but no session_parameters
   # E007: error      # Agent field is not a string
