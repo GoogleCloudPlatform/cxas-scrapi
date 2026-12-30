@@ -20,11 +20,14 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime
+import errno
 import hashlib
 import io
 import json
+import logging
 import os
 import re
+import stat
 import threading
 import zipfile
 from dataclasses import replace
@@ -50,6 +53,7 @@ from cxas_scrapi.cli.push_common import preserved_cxas_metadata
 from cxas_scrapi.collab.drift import DriftEntry, DriftReport
 from cxas_scrapi.collab.metadata import AppMetadataStore
 from cxas_scrapi.collab.workspace import workspace_info_from_app
+from cxas_scrapi.core import artifact_lock as artifact_lock_mod
 from cxas_scrapi.core import packaging as packaging_mod
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
@@ -1077,12 +1081,13 @@ def test_push_archive_raises_when_import_omits_app_name_for_post_upload_steps(
     [None, f"{_OTHER_APP_NAME}/versions/v99"],
     ids=["descriptor_without_version", "stale_other_app"],
 )
-def test_app_push_archive_explicit_app_version_pins_and_persists_descriptor(
+def test_app_push_archive_explicit_app_version_pins_without_writing_descriptor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     desc_ver: str | None,
 ) -> None:
     zip_path, desc_path, _ = _make_archive_pair(tmp_path, app_version=desc_ver)
+    original_desc_text = desc_path.read_text(encoding="utf-8")
     client = RecordingAppsClient(imported_app_name=_APP_NAME)
     dep_calls = _stub_deployments(monkeypatch)
     _stub_resolve_app_args(monkeypatch, client)
@@ -1093,8 +1098,38 @@ def test_app_push_archive_explicit_app_version_pins_and_persists_descriptor(
     )
     assert app_mod.app_push(args) == _APP_NAME
     assert dep_calls == [(_APP_NAME, "prod-web", ver, _DEP_FULL)]
-    persisted = ArtifactDescriptor.load_json(desc_path)
-    assert persisted.app_version == ver
+    assert desc_path.read_text(encoding="utf-8") == original_desc_text
+    assert ArtifactDescriptor.load_json(desc_path).app_version == desc_ver
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX non-root read-only artifact mount test",
+)
+def test_app_push_archive_explicit_app_version_succeeds_on_read_only_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ro_dir = tmp_path / "ro_artifacts"
+    ro_dir.mkdir()
+    zip_path, desc_path, _ = _make_archive_pair(ro_dir, app_version=None)
+    client = RecordingAppsClient(imported_app_name=_APP_NAME)
+    dep_calls = _stub_deployments(monkeypatch)
+    _stub_resolve_app_args(monkeypatch, client)
+
+    ver = f"{_APP_NAME}/versions/v7"
+    args = _archive_ns(
+        zip_path, to=_APP_NAME, deployment="prod-web", app_version=ver
+    )
+    os.chmod(desc_path, 0o444)
+    os.chmod(ro_dir, 0o555)
+    try:
+        assert app_mod.app_push(args) == _APP_NAME
+    finally:
+        os.chmod(ro_dir, 0o755)
+        os.chmod(desc_path, 0o644)
+    assert dep_calls == [(_APP_NAME, "prod-web", ver, _DEP_FULL)]
+    assert ArtifactDescriptor.load_json(desc_path).app_version is None
 
 
 def test_bare_descriptor_app_version_reports_full_resource_error_not_cross_app(
@@ -1908,6 +1943,7 @@ class _StatefulCesAppsClient:
         exists: bool = True,
         imported_user_meta: dict[str, str] | None = None,
         import_error: Exception | None = None,
+        import_warnings: list[str] | None = None,
         update_error_after_import: Exception | None = None,
     ) -> None:
         self.creds = object()
@@ -1919,6 +1955,7 @@ class _StatefulCesAppsClient:
         self.etag = "e1"
         self.imported_user_meta: dict[str, str] = dict(imported_user_meta or {})
         self.import_error = import_error
+        self.import_warnings: list[str] = list(import_warnings or [])
         self.update_error_after_import = update_error_after_import
         self.imported = False
         self.uploaded_zips: list[bytes] = []
@@ -1992,7 +2029,9 @@ class _StatefulCesAppsClient:
         self.imported = True
         self.etag += "i"
         return SimpleNamespace(
-            result=lambda: SimpleNamespace(name=app_name, warnings=[])
+            result=lambda: SimpleNamespace(
+                name=app_name, warnings=list(self.import_warnings)
+            )
         )
 
     def import_as_new_app(
@@ -2013,7 +2052,9 @@ class _StatefulCesAppsClient:
         self.imported = True
         self.etag += "i"
         return SimpleNamespace(
-            result=lambda: SimpleNamespace(name=self.app_name, warnings=[])
+            result=lambda: SimpleNamespace(
+                name=self.app_name, warnings=list(self.import_warnings)
+            )
         )
 
     def make_versions_cls(
@@ -3028,3 +3069,573 @@ def test_dispatch_archive_push_corrupt_deflate_entry_exits_cleanly(
         archive_push.dispatch_archive_push(_archive_ns(zip_path, to=None))
     assert exc_info.value.code == 1
     assert "contains an unreadable entry" in capsys.readouterr().out
+
+
+def test_archive_push_import_warnings_restore_metadata_and_native_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ImportApp warnings restore cxas.* metadata and native lock cleanly."""
+    zip_path, desc_path, _ = _make_archive_pair(tmp_path)
+    pre_meta = {
+        "cxas.lock_policy": json.dumps("managed"),
+        "cxas.workspace": json.dumps({"owner": "alice@example.com"}),
+        "cxas.expiry": json.dumps("2026-12-31T00:00:00Z"),
+        "cxas.last_push": json.dumps({"seq": 5, "by": "alice@example.com"}),
+    }
+    client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        locked=True,
+        metadata=pre_meta,
+        imported_user_meta={"user.keep": "yes"},
+        import_warnings=["tool bad_tool failed validation"],
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+    monkeypatch.setattr(archive_push, "Versions", client.make_versions_cls())
+    dep_calls = _stub_deployments(monkeypatch)
+    baseline_calls: list[str] = []
+    monkeypatch.setattr(
+        archive_push,
+        "record_last_push",
+        lambda app, **_kw: baseline_calls.append(app),
+    )
+
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        app_mod.app_push(
+            _archive_ns(
+                zip_path,
+                to=_APP_NAME,
+                with_lock=True,
+                on_console_diff="overwrite",
+                create_version=True,
+                deployment="prod-web",
+            )
+        )
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "tool bad_tool failed validation" in err
+    assert "Lock ownership changed" not in caplog.text
+    assert client.locked is True
+    assert json.loads(client.metadata["cxas.lock_policy"]) == "managed"
+    assert "cxas.lock" not in client.metadata
+    assert json.loads(client.metadata["cxas.workspace"]) == {
+        "owner": "alice@example.com"
+    }
+    assert json.loads(client.metadata["cxas.expiry"]) == "2026-12-31T00:00:00Z"
+    assert json.loads(client.metadata["cxas.last_push"])["seq"] == 5
+    assert client.metadata["user.keep"] == "yes"
+    assert client.version_snapshots == []
+    assert dep_calls == []
+    assert baseline_calls == []
+    assert ArtifactDescriptor.load_json(desc_path).app_version is None
+
+
+def test_archive_push_import_warnings_restore_unlocked_and_strip_stale_meta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Warnings preserve unlocked cxas.* metadata and strip stale archive keys."""
+    baseline_calls: list[str] = []
+    lock_new_calls: list[str] = []
+    monkeypatch.setattr(
+        archive_push,
+        "record_last_push",
+        lambda app, **_kw: baseline_calls.append(app),
+    )
+    monkeypatch.setattr(
+        archive_push,
+        "lock_new_app",
+        lambda _apps, app, _caller: lock_new_calls.append(app),
+    )
+
+    # 1. Unlocked existing app retains workspace/expiry/last_push on warnings.
+    zip_plain, _, _ = _make_archive_pair(tmp_path)
+    unlocked_client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        locked=False,
+        metadata={
+            "cxas.workspace": json.dumps({"owner": "alice@example.com"}),
+            "cxas.expiry": json.dumps("2026-12-31T00:00:00Z"),
+            "cxas.last_push": json.dumps({"seq": 9, "by": "alice@example.com"}),
+        },
+        import_warnings=["agent root failed validation"],
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: unlocked_client)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(
+            _archive_ns(zip_plain, to=_APP_NAME, on_console_diff="overwrite")
+        )
+    assert exc_info.value.code == 1
+    assert "agent root failed validation" in capsys.readouterr().err
+    assert unlocked_client.locked is False
+    assert json.loads(unlocked_client.metadata["cxas.last_push"])["seq"] == 9
+    assert "cxas.workspace" in unlocked_client.metadata
+    assert "cxas.expiry" in unlocked_client.metadata
+
+    # 2. Archive containing stale cxas.* keys on clean existing app & new app.
+    stale_meta = {
+        "cxas.lock": json.dumps(
+            {"by": "bob@example.com", "until": _future_iso()}
+        ),
+        "cxas.workspace": json.dumps({"owner": "dev@example.com"}),
+        "user.env": "prod",
+    }
+    zip_stale, meta_stale = _make_archive_with_metadata(
+        tmp_path, "warn_stale", stale_meta
+    )
+    clean_client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        metadata={"user.tier": "prod"},
+        imported_user_meta=meta_stale,
+        import_warnings=["guardrail bad_gr rejected"],
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: clean_client)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(
+            _archive_ns(zip_stale, to=_APP_NAME, on_console_diff="overwrite")
+        )
+    assert exc_info.value.code == 1
+    assert "guardrail bad_gr rejected" in capsys.readouterr().err
+    assert "cxas.lock" not in clean_client.metadata
+    assert "cxas.workspace" not in clean_client.metadata
+    assert clean_client.metadata["user.env"] == "prod"
+
+    new_client = _StatefulCesAppsClient(
+        app_name=_APP_NAME,
+        exists=False,
+        imported_user_meta=meta_stale,
+        import_warnings=["guardrail bad_gr rejected"],
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: new_client)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(
+            _archive_ns(
+                zip_stale,
+                to=None,
+                display_name="New Warn App",
+                with_lock=True,
+                on_console_diff="overwrite",
+            )
+        )
+    assert exc_info.value.code == 1
+    assert "guardrail bad_gr rejected" in capsys.readouterr().err
+    assert "cxas.lock" not in new_client.metadata
+    assert "cxas.workspace" not in new_client.metadata
+    assert new_client.locked is False
+    assert baseline_calls == []
+    assert lock_new_calls == []
+
+
+def _write_distributions_env(
+    root: Path,
+    *,
+    env_name: str = "prod",
+    env_gcp: dict[str, str] | None = None,
+    distributions: dict[str, Any] | None = None,
+    gecx_config: dict[str, Any] | None = None,
+) -> None:
+    cfg: dict[str, Any] = {
+        "namespace": "acme-prod",
+        "distributions": distributions
+        or {
+            "brand_a": {
+                "app_id": "${namespace}-brand-a",
+                "gcp": {"project_id": "dist-proj", "location": "eu"},
+                "manifests": ["manifests/profiles/brand_a/identity.yaml"],
+                "deployments": {
+                    "web": {
+                        "deployment_id": "dep-web",
+                        "channel": "WEB",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+            "brand_full": {
+                "app_id": "projects/full-proj/locations/asia/apps/full-app",
+                "manifests": ["manifests/profiles/brand_full/identity.yaml"],
+                "deployments": {
+                    "web": {
+                        "deployment_id": "dep-web",
+                        "channel": "WEB",
+                        "modality": "TEXT",
+                    }
+                },
+            },
+        },
+    }
+    if env_gcp is not None:
+        cfg["gcp"] = env_gcp
+    _write_env_config(root, env_name, cfg)
+    if gecx_config is not None:
+        (root / "gecx-config.json").write_text(
+            json.dumps(gecx_config), encoding="utf-8"
+        )
+
+
+def _make_member_archive(
+    tmp_path: Path,
+    name: str,
+    *,
+    member: MemberSpec | None,
+) -> tuple[Path, bytes]:
+    zip_bytes = _make_zip_bytes(
+        {"agent/app.yaml": f"displayName: {name}\ncountry: NO\n"}
+    )
+    zip_path = tmp_path / f"{name}.zip"
+    zip_path.write_bytes(zip_bytes)
+    ArtifactDescriptor(
+        member=member,
+        zip_sha256=hashlib.sha256(zip_bytes).hexdigest(),
+    ).save_json(artifact_descriptor_path(zip_path))
+    return zip_path, zip_bytes
+
+
+def test_archive_push_env_distributions_resolves_target_and_ignores_gecx_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--env with distributions: resolves profile target and ignores gecx-config."""
+    _write_distributions_env(
+        tmp_path,
+        env_gcp={"project_id": "env-proj", "location": "us"},
+        gecx_config={
+            "gcp_project_id": "gecx-proj",
+            "location": "us-west1",
+            "deployed_app_id": "hijack-app",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+
+    # 1. dist.gcp overrides env.gcp and ignores gecx-config deployed_app_id.
+    zip_a, raw_a = _make_member_archive(
+        tmp_path,
+        "brand_a",
+        member=MemberSpec(profile_id="brand_a", environment="prod"),
+    )
+    expected_a = "projects/dist-proj/locations/eu/apps/acme-prod-brand-a"
+    init_calls: list[tuple[str | None, str | None]] = []
+    client_a = RecordingAppsClient(imported_app_name=expected_a)
+
+    def _capture_apps(
+        project_id: str | None = None, location: str | None = None
+    ) -> RecordingAppsClient:
+        init_calls.append((project_id, location))
+        return client_a
+
+    monkeypatch.setattr(app_mod, "Apps", _capture_apps)
+    args_a = _archive_ns(
+        zip_a,
+        to=None,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env="prod",
+    )
+    assert app_mod.app_push(args_a) == expected_a
+    assert init_calls == [("dist-proj", "eu")]
+    assert client_a.uploaded_zips == [raw_a]
+    assert client_a.calls == [_import_call(expected_a, strategy=None)]
+    assert (args_a.project_id, args_a.location) == ("dist-proj", "eu")
+
+    # 2. Full projects/... dist.app_id resolves directly.
+    zip_full, _ = _make_member_archive(
+        tmp_path,
+        "brand_full",
+        member=MemberSpec(profile_id="brand_full", environment="prod"),
+    )
+    expected_full = "projects/full-proj/locations/asia/apps/full-app"
+    full_inits: list[tuple[str | None, str | None]] = []
+    client_full = RecordingAppsClient(imported_app_name=expected_full)
+
+    def _capture_full(
+        project_id: str | None = None, location: str | None = None
+    ) -> RecordingAppsClient:
+        full_inits.append((project_id, location))
+        return client_full
+
+    monkeypatch.setattr(app_mod, "Apps", _capture_full)
+    args_full = _archive_ns(
+        zip_full,
+        to=None,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env="prod",
+    )
+    assert app_mod.app_push(args_full) == expected_full
+    assert full_inits == [("full-proj", "asia")]
+    assert client_full.calls == [_import_call(expected_full, strategy=None)]
+
+    # 3. Explicit --to overrides distributions lookup even without member.
+    zip_plain, _ = _make_member_archive(tmp_path, "plain", member=None)
+    override_app = "projects/override-proj/locations/us/apps/manual"
+    client_ovr = RecordingAppsClient(imported_app_name=override_app)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client_ovr)
+    args_ovr = _archive_ns(
+        zip_plain,
+        to=override_app,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env="prod",
+    )
+    assert app_mod.app_push(args_ovr) == override_app
+    assert client_ovr.calls == [_import_call(override_app, strategy=None)]
+
+
+@pytest.mark.parametrize(
+    ("member", "env_gcp", "dist_gcp", "deployment", "expected_fragment"),
+    [
+        pytest.param(
+            None,
+            {"project_id": "env-proj", "location": "us"},
+            None,
+            None,
+            "no build 'member' metadata",
+            id="missing_member",
+        ),
+        pytest.param(
+            MemberSpec(profile_id="brand_a", environment="staging"),
+            {"project_id": "env-proj", "location": "us"},
+            None,
+            None,
+            "built for environment 'staging', not --env 'prod'",
+            id="mismatched_environment",
+        ),
+        pytest.param(
+            MemberSpec(profile_id="unknown_brand", environment="prod"),
+            {"project_id": "env-proj", "location": "us"},
+            None,
+            None,
+            "Profile 'unknown_brand'",
+            id="unknown_profile_id",
+        ),
+        pytest.param(
+            MemberSpec(profile_id="brand_a", environment="prod"),
+            None,
+            None,
+            None,
+            "missing gcp project_id or location",
+            id="missing_gcp_does_not_fallback_to_gecx_config",
+        ),
+        pytest.param(
+            MemberSpec(profile_id="brand_a", environment="prod"),
+            {"project_id": "env-proj", "location": "us"},
+            {"project_id": "dist-proj", "location": "eu"},
+            f"{_OTHER_APP_NAME}/deployments/web",
+            "different app",
+            id="deployment_validated_against_resolved_distribution",
+        ),
+    ],
+)
+def test_archive_push_env_distributions_fails_closed_before_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    member: MemberSpec | None,
+    env_gcp: dict[str, str] | None,
+    dist_gcp: dict[str, str] | None,
+    deployment: str | None,
+    expected_fragment: str,
+) -> None:
+    dist_entry: dict[str, Any] = {
+        "app_id": "${namespace}-brand-a",
+        "manifests": ["manifests/profiles/brand_a/identity.yaml"],
+        "deployments": {
+            "web": {
+                "deployment_id": "dep-web",
+                "channel": "WEB",
+                "modality": "TEXT",
+            }
+        },
+    }
+    if dist_gcp is not None:
+        dist_entry["gcp"] = dist_gcp
+    _write_distributions_env(
+        tmp_path,
+        env_gcp=env_gcp,
+        distributions={"brand_a": dist_entry},
+        gecx_config={
+            "gcp_project_id": "gecx-proj",
+            "location": "us",
+            "deployed_app_id": "gecx-app",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    zip_path, _ = _make_member_archive(tmp_path, "dist_fail", member=member)
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env="prod",
+        deployment=deployment,
+        create_version=deployment is not None,
+    )
+    _assert_app_push_rejected_before_api(
+        monkeypatch, capsys, args, expected_fragment
+    )
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX non-root 0o711 grandparent permission test",
+)
+def test_standalone_and_deduped_archives_do_not_lock_grandparent_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standalone and build_all deduped ZIPs succeed under 0o711 grandparent."""
+    # 1. Standalone packaged archive under a traverse-only 0o711 grandparent.
+    locked_root = tmp_path / "traverse_only"
+    archive_dir = locked_root / "artifacts"
+    archive_dir.mkdir(parents=True)
+    app_dir = _make_plain_app(tmp_path)
+    zip_path = package_app_archive(app_dir, archive_dir / "release.zip")
+
+    # 2. build_all deduplicated ZIP under a traverse-only 0o711 grandparent.
+    ws = make_distribution_workspace(tmp_path)
+    dedupe_parent = tmp_path / "dedupe_traverse_only"
+    dedupe_out = dedupe_parent / "dist"
+    builder.build_all(
+        ws.core, ws.manifests, dedupe_out, "prod", package_zip=True
+    )
+    deduped_zip = dedupe_out / "profile_1.zip"
+    assert deduped_zip.is_file()
+
+    client = _stub_versions_client(monkeypatch)
+    os.chmod(locked_root, 0o711)
+    os.chmod(dedupe_parent, 0o711)
+    try:
+        for zpath in (zip_path, deduped_zip):
+            args = _archive_ns(zpath, to=_APP_NAME, create_version=True)
+            assert _prepare_and_push_archive(zpath, client, args) == _APP_NAME
+            assert (
+                ArtifactDescriptor.load_json(
+                    artifact_descriptor_path(zpath)
+                ).app_version
+                == _V1
+            )
+    finally:
+        os.chmod(locked_root, 0o755)
+        os.chmod(dedupe_parent, 0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX sibling-lock fallback test",
+)
+def test_fallback_sibling_lock_only_locks_grandparent_for_build_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fallback lock creates .<dir>.lock outside archive dir only for build dirs."""
+    real_fcntl = artifact_lock_mod._fcntl
+    assert real_fcntl is not None
+
+    def _flock(fd: int, op: int) -> None:
+        if op == real_fcntl.LOCK_EX and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        real_fcntl.flock(fd, op)
+
+    # 1. Standalone packaged archive creates no lock file outside its dir.
+    standalone_parent = tmp_path / "standalone_parent"
+    standalone_dir = standalone_parent / "artifacts"
+    standalone_dir.mkdir(parents=True)
+    standalone_zip = package_app_archive(
+        _make_plain_app(tmp_path), standalone_dir / "pkg.zip"
+    )
+
+    # 2. build_all deduplicated ZIP creates no lock file outside out_root.
+    dist_ws_dir = tmp_path / "dist_ws"
+    dist_ws_dir.mkdir()
+    ws_dist = make_distribution_workspace(dist_ws_dir)
+    dedupe_parent = tmp_path / "dedupe_parent"
+    dedupe_root = dedupe_parent / "dist"
+    builder.build_all(
+        ws_dist.core, ws_dist.manifests, dedupe_root, "prod", package_zip=True
+    )
+    deduped_zip = dedupe_root / "profile_1.zip"
+
+    # 3. Single-target cxas build output dir WITH .cxas-build-output DOES lock
+    #    the output dir (creating .<out_dir>.lock in its parent).
+    single_ws_dir = tmp_path / "single_ws"
+    single_ws_dir.mkdir()
+    ws_single = make_build_workspace(single_ws_dir)
+    single_out = tmp_path / "single_parent" / "web_out"
+    report = builder.build_app(
+        ws_single.core,
+        ws_single.manifests,
+        "profile_1",
+        "VOICE_TELEPHONY",
+        "prod",
+        single_out,
+        package_zip=True,
+    )
+    assert report.zip_path is not None
+
+    monkeypatch.setattr(
+        artifact_lock_mod,
+        "_fcntl",
+        SimpleNamespace(
+            LOCK_EX=real_fcntl.LOCK_EX,
+            LOCK_UN=real_fcntl.LOCK_UN,
+            flock=_flock,
+        ),
+    )
+
+    archive_verify.load_verified_archive(str(standalone_zip))
+    assert not (standalone_parent / f".{standalone_dir.name}.lock").exists()
+
+    archive_verify.load_verified_archive(str(deduped_zip))
+    assert not (dedupe_parent / f".{dedupe_root.name}.lock").exists()
+
+    archive_verify.load_verified_archive(str(report.zip_path))
+    assert (single_out.parent / f".{single_out.name}.lock").is_file()
+
+
+def test_archive_push_catches_artifact_lock_runtime_error_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """RuntimeError from artifact_lock exits 1 cleanly on load and persist."""
+    zip_path, _, _ = _make_archive_pair(tmp_path)
+
+    @contextlib.contextmanager
+    def _fail_lock(*_paths: Path | str) -> Iterator[None]:
+        raise RuntimeError("simulated lock backend unavailable")
+        yield
+
+    # 1. Lock RuntimeError during load_verified_archive.
+    with monkeypatch.context() as mp:
+        mp.setattr(archive_verify, "artifact_lock", _fail_lock)
+        with pytest.raises(SystemExit) as exc_info:
+            app_mod.app_push(_archive_ns(zip_path, to=_APP_NAME))
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "Failed to push app:" in out
+    assert "simulated lock backend unavailable" in out
+
+    # 2. Lock RuntimeError during _persist_descriptor_update after version.
+    monkeypatch.setattr(archive_push, "artifact_lock", _fail_lock)
+    client = _stub_versions_client(monkeypatch)
+    _stub_resolve_app_args(monkeypatch, client)
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.app_push(
+            _archive_ns(
+                zip_path,
+                to=_APP_NAME,
+                create_version=True,
+                on_console_diff="overwrite",
+            )
+        )
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "failed to update" in out
+    assert "simulated lock backend unavailable" in out

@@ -39,6 +39,8 @@ except ImportError:
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = ["artifact_lock", "sibling_lock_path"]
+
 _NO_LOCK_BACKEND_MSG = (
     "OS file locking requires POSIX fcntl or Windows msvcrt, which are "
     "unavailable on this platform."
@@ -104,8 +106,15 @@ def _os_fd_lock(path: Path, flags: int, mode: int = 0o777) -> Iterator[None]:
             os.close(fd)
 
 
+def sibling_lock_path(target: Path) -> Path:
+    """Return the sibling ``.<name>.lock`` path used in fallback lock mode."""
+    if not target.name or target == target.parent:
+        raise ValueError(f"artifact_lock cannot lock filesystem root: {target}")
+    return target.with_name(f".{target.name}.lock")
+
+
 def _sibling_lock(target: Path) -> contextlib.AbstractContextManager[None]:
-    lock = target.with_name(f".{target.name}.lock")
+    lock = sibling_lock_path(target)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     return _os_fd_lock(lock, flags, mode=0o600)
 
@@ -176,6 +185,10 @@ def _lock_targets(paths: tuple[Path, ...]) -> dict[Path, list[Path]]:
             targets.add(link_target)
     groups: dict[Path, list[Path]] = {}
     for target in sorted(targets, key=str):
+        if not target.name or target == target.parent:
+            raise ValueError(
+                f"artifact_lock cannot lock filesystem root: {target}"
+            )
         groups.setdefault(target.parent, []).append(target)
     return groups
 

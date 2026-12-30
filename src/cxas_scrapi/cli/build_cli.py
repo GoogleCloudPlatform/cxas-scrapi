@@ -35,8 +35,8 @@ from cxas_scrapi.core.packaging import package_app_archive
 from cxas_scrapi.utils.envs import (
     ENV_NAME_VAR,
     EnvError,
+    load_env,
     print_env_warnings,
-    resolve_runtime_config,
 )
 
 if TYPE_CHECKING:
@@ -51,13 +51,19 @@ def _print_build_report(report: BuildReport) -> None:
         print(f"  Warning: {warning}")
 
 
-def _run_all_builds(args: argparse.Namespace, env_ref: str) -> None:
+def _run_all_builds(
+    args: argparse.Namespace,
+    env_ref: str,
+    *,
+    project_root: Path | None = None,
+) -> None:
     reports = build_all(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
         out_root=args.out,
         environment=env_ref,
         package_zip=args.zip,
+        project_root=project_root,
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports]))
@@ -66,7 +72,12 @@ def _run_all_builds(args: argparse.Namespace, env_ref: str) -> None:
         _print_build_report(report)
 
 
-def _run_single_build(args: argparse.Namespace, env_ref: str) -> None:
+def _run_single_build(
+    args: argparse.Namespace,
+    env_ref: str,
+    *,
+    project_root: Path | None = None,
+) -> None:
     report = build_app(
         core_dir=args.core_dir,
         manifests_dir=args.manifests_dir,
@@ -75,6 +86,8 @@ def _run_single_build(args: argparse.Namespace, env_ref: str) -> None:
         environment=env_ref,
         out_dir=args.out,
         package_zip=args.zip,
+        project_root=project_root,
+        deployment=getattr(args, "deployment", None),
     )
     if args.json:
         print(report.model_dump_json())
@@ -83,13 +96,20 @@ def _run_single_build(args: argparse.Namespace, env_ref: str) -> None:
 
 
 def _require_non_empty_build_args(args: argparse.Namespace) -> None:
-    """Exit with an error when a required build path flag is blank."""
+    """Exit with an error when a required or optional build flag is blank."""
     for flag, value in (
         ("--core-dir", args.core_dir),
         ("--manifests-dir", args.manifests_dir),
         ("--out", args.out),
     ):
         if not value or not value.strip():
+            print(f"Error: {flag} must be a non-empty value.", file=sys.stderr)
+            sys.exit(1)
+    for flag, value in (
+        ("--deployment", getattr(args, "deployment", None)),
+        ("--project-root", getattr(args, "project_root", None)),
+    ):
+        if value is not None and not value.strip():
             print(f"Error: {flag} must be a non-empty value.", file=sys.stderr)
             sys.exit(1)
 
@@ -113,10 +133,16 @@ def _resolve_build_env(args: argparse.Namespace) -> str:
 
 
 def _validate_build_target_flags(args: argparse.Namespace) -> None:
-    """Validate mutual exclusion between ``--all`` and ``--profile``/``--channel``."""
+    """Validate mutual exclusion between ``--all`` and single-target flags."""
     if args.all and (args.profile is not None or args.channel is not None):
         print(
             "Error: --all cannot be combined with --profile or --channel.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if args.all and getattr(args, "deployment", None) is not None:
+        print(
+            "Error: --all cannot be combined with --deployment.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -134,17 +160,35 @@ def app_build(args: argparse.Namespace) -> None:
     _require_non_empty_build_args(args)
     env_ref = _resolve_build_env(args)
     _validate_build_target_flags(args)
+    raw_project_root = getattr(args, "project_root", None)
+    project_root = (
+        Path(raw_project_root) if raw_project_root is not None else None
+    )
     try:
-        start_dir = Path(args.manifests_dir).resolve().parent
-        runtime = resolve_runtime_config(env_ref, start_dir=start_dir)
-        print_env_warnings(runtime.warnings)
-        if not args.json and runtime.env is not None:
-            print(runtime.env.format_banner())
+        start_dir = (
+            project_root
+            if project_root is not None
+            else Path(args.manifests_dir).resolve().parent
+        )
+        resolved_env = load_env(
+            env_ref, start_dir=start_dir, project_root=project_root
+        )
+        if resolved_env is not None:
+            print_env_warnings(resolved_env.warnings)
+            if not args.json:
+                print(resolved_env.format_banner())
         if args.all:
-            _run_all_builds(args, env_ref)
+            _run_all_builds(args, env_ref, project_root=project_root)
         else:
-            _run_single_build(args, env_ref)
-    except (BuildError, EnvError, ManifestError, OSError, shutil.Error) as exc:
+            _run_single_build(args, env_ref, project_root=project_root)
+    except (
+        BuildError,
+        EnvError,
+        ManifestError,
+        OSError,
+        RuntimeError,
+        shutil.Error,
+    ) as exc:
         print(f"Build Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -179,6 +223,6 @@ def app_package(args: argparse.Namespace) -> None:
         out = package_app_archive(raw_app_dir, zip_path, raw_env_file)
         desc_path = artifact_descriptor_path(out)
         print(f"Packaged app to {out} (descriptor: {desc_path})")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"Package Error: {exc}", file=sys.stderr)
         sys.exit(1)

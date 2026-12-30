@@ -145,12 +145,34 @@ def test_parser_registers_build_and_package(
     parser = get_parser()
     build_args = parser.parse_args(
         _build_argv(
-            "core", "manifests", "dist", "--all", "--zip", "--json", prog=False
+            "core",
+            "manifests",
+            "dist",
+            "--all",
+            "--zip",
+            "--json",
+            "--project-root",
+            "repo",
+            prog=False,
         )
     )
     assert build_args.func is build_parser.app_build
     assert build_args.func.func_name == app_build.__name__
     assert (build_args.all, build_args.zip, build_args.json) == (True,) * 3
+    assert build_args.project_root == "repo"
+    single_args = parser.parse_args(
+        _build_argv(
+            "core",
+            "manifests",
+            "dist",
+            "--deployment",
+            "web_us",
+            profile="p1",
+            channel="WEB",
+            prog=False,
+        )
+    )
+    assert single_args.deployment == "web_us"
     pkg_args = parser.parse_args(_pkg_argv("dist/profile_1/web", "out.zip"))
     assert pkg_args.func is build_parser.app_package
     assert pkg_args.func.func_name == app_package.__name__
@@ -860,3 +882,249 @@ def test_cli_build_all_resolves_parent_repo_env_from_nested_subdir(
     assert "Tier=repo-prod" in (
         out_all / "profile_1" / "web" / "global_instruction.txt"
     ).read_text(encoding="utf-8")
+
+
+def _write_multi_deployment_web_env(root: Path) -> None:
+    write_file(
+        root / "envs/prod/config.yaml",
+        {
+            "namespace": "acme-prod",
+            "env_vars": {"tier": "pinned-prod"},
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-profile-1",
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        "web_us": {
+                            "deployment_id": "dep-web-us",
+                            "channel": "WEB",
+                            "modality": "TEXT",
+                            "model_settings": {"model": "gemini-2.5-flash"},
+                        },
+                        "web_eu": {
+                            "deployment_id": "dep-web-eu",
+                            "channel": "WEB",
+                            "modality": "TEXT",
+                            "model_settings": {"model": "gemini-2.5-pro"},
+                        },
+                    },
+                }
+            },
+        },
+    )
+
+
+def test_cli_build_deployment_disambiguates_same_channel_distribution(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    core, manifests = _setup_cli_workspace(tmp_path)
+    _write_multi_deployment_web_env(tmp_path)
+
+    ambiguous_out = tmp_path / "ambiguous_out"
+    assert (
+        _run_main_exit(
+            monkeypatch,
+            _build_argv(
+                core,
+                manifests,
+                ambiguous_out,
+                profile="profile_1",
+                channel="WEB",
+                prog=False,
+            ),
+        )
+        == 1
+    )
+    assert "Build Error:" in capsys.readouterr().err
+
+    out_eu = tmp_path / "eu_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _build_argv(
+            core,
+            manifests,
+            out_eu,
+            "--deployment",
+            "web_eu",
+            "--json",
+            profile="profile_1",
+            channel="WEB",
+        ),
+    )
+    main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["profile_id"] == "profile_1"
+    manifest = json.loads(
+        (out_eu / ".cxas-build-manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["member"]["deployment_id"] == "dep-web-eu"
+    app_data = json.loads((out_eu / "app.json").read_text(encoding="utf-8"))
+    assert app_data["modelSettings"]["model"] == "gemini-2.5-pro"
+
+
+def test_cli_build_project_root_resolves_external_envs_for_single_and_all(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    source_root = tmp_path / "source_tree"
+    source_root.mkdir()
+    core, manifests = _setup_cli_workspace(source_root)
+    (source_root / "envs" / "prod" / "config.yaml").unlink()
+    write_file(
+        core / "global_instruction.txt",
+        "Tier=@@env.tier@@ Profile=@@profile.display_name@@\n",
+    )
+
+    pinned_root = tmp_path / "pinned_project"
+    pinned_root.mkdir()
+    write_file(
+        pinned_root / "envs/prod/config.yaml",
+        {"env_vars": {"tier": "from-project-root"}},
+    )
+
+    out_single = tmp_path / "single_root_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _build_argv(
+            core,
+            manifests,
+            out_single,
+            "--project-root",
+            str(pinned_root),
+            "--json",
+            profile="profile_1",
+            channel="WEB",
+        ),
+    )
+    main()
+    assert json.loads(capsys.readouterr().out)["profile_id"] == "profile_1"
+    assert "Tier=from-project-root" in (
+        out_single / "global_instruction.txt"
+    ).read_text(encoding="utf-8")
+
+    out_all = tmp_path / "all_root_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _build_argv(
+            core,
+            manifests,
+            out_all,
+            "--all",
+            "--project-root",
+            str(pinned_root),
+            "--json",
+        ),
+    )
+    main()
+    reports = json.loads(capsys.readouterr().out)
+    assert {r["channel"] for r in reports} == {"WEB", "VOICE_TELEPHONY"}
+    assert "Tier=from-project-root" in (
+        out_all / "profile_1" / "web" / "global_instruction.txt"
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_err"),
+    [
+        pytest.param(
+            ["--all", "--deployment", "web_us"],
+            "--all cannot be combined with --deployment",
+            id="all_with_deployment",
+        ),
+        pytest.param(
+            ["--profile", "profile_1", "--channel", "WEB", "--deployment", ""],
+            "--deployment must be a non-empty value",
+            id="empty_deployment",
+        ),
+        pytest.param(
+            [
+                "--profile",
+                "profile_1",
+                "--channel",
+                "WEB",
+                "--deployment",
+                "   ",
+            ],
+            "--deployment must be a non-empty value",
+            id="whitespace_deployment",
+        ),
+        pytest.param(
+            ["--all", "--project-root", ""],
+            "--project-root must be a non-empty value",
+            id="empty_project_root",
+        ),
+        pytest.param(
+            ["--all", "--project-root", "   "],
+            "--project-root must be a non-empty value",
+            id="whitespace_project_root",
+        ),
+    ],
+)
+def test_cli_build_rejects_invalid_deployment_and_project_root_flags(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    extra: list[str],
+    expected_err: str,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    core, manifests = _setup_cli_workspace(tmp_path)
+    out_dir = tmp_path / "invalid_flag_out"
+    argv = _build_argv(core, manifests, out_dir, *extra, prog=False)
+    assert _run_main_exit(monkeypatch, argv) == 1
+    assert expected_err in capsys.readouterr().err
+    assert not out_dir.exists()
+
+
+def test_cli_build_and_package_catch_artifact_lock_runtime_error_cleanly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    core, manifests = _setup_cli_workspace(tmp_path)
+    app_dir = _make_min_app(tmp_path, "lock_fail_app")
+    monkeypatch.setattr(artifact_lock_mod, "_fcntl", None)
+    monkeypatch.setattr(artifact_lock_mod, "_msvcrt", None, raising=False)
+
+    assert (
+        _run_main_exit(
+            monkeypatch,
+            _build_argv(
+                core,
+                manifests,
+                tmp_path / "lock_out",
+                profile="profile_1",
+                channel="WEB",
+                prog=False,
+            ),
+        )
+        == 1
+    )
+    build_err = capsys.readouterr().err
+    assert "Build Error:" in build_err
+    assert "OS file locking requires" in build_err
+    assert "Traceback" not in build_err
+
+    assert (
+        _run_main_exit(
+            monkeypatch,
+            _pkg_argv(app_dir, tmp_path / "lock_fail.zip"),
+        )
+        == 1
+    )
+    pkg_err = capsys.readouterr().err
+    assert "Package Error:" in pkg_err
+    assert "OS file locking requires" in pkg_err
+    assert "Traceback" not in pkg_err

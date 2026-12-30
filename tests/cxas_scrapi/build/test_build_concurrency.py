@@ -18,14 +18,19 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import errno
 import hashlib
+import os
+import stat
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from cxas_scrapi.build import builder, output_fs
+from cxas_scrapi.core import artifact_lock as artifact_lock_mod
 from cxas_scrapi.core.contracts import (
     BUILD_MARKER_FILE,
     ArtifactDescriptor,
@@ -244,3 +249,73 @@ def test_prune_stale_build_outputs_locks_each_removed_stale_member_dir(
     assert active_dir.is_dir()
     assert not stale_dir.exists()
     assert not (out_root / "removed_profile").exists()
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX sibling-lock fallback test",
+)
+def test_prune_stale_build_outputs_cleans_sibling_locks_and_preserves_user_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fallback sibling locks are cleaned on empty stale profiles; user files stay."""
+    real_fcntl = artifact_lock_mod._fcntl
+    assert real_fcntl is not None
+
+    def _flock(fd: int, op: int) -> None:
+        if op == real_fcntl.LOCK_EX and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        real_fcntl.flock(fd, op)
+
+    monkeypatch.setattr(
+        artifact_lock_mod,
+        "_fcntl",
+        SimpleNamespace(
+            LOCK_EX=real_fcntl.LOCK_EX,
+            LOCK_UN=real_fcntl.LOCK_UN,
+            flock=_flock,
+        ),
+    )
+
+    out_root = tmp_path / "dist"
+    active_dir = out_root / "active_profile" / "web"
+    stale_only = out_root / "removed_profile" / "web"
+    stale_with_file = out_root / "keep_file_profile" / "web"
+    stale_with_custom = out_root / "keep_dir_profile" / "web"
+    stale_with_symlink = out_root / "keep_link_profile" / "web"
+    for member_dir in (
+        active_dir,
+        stale_only,
+        stale_with_file,
+        stale_with_custom,
+        stale_with_symlink,
+    ):
+        member_dir.mkdir(parents=True)
+        (member_dir / BUILD_MARKER_FILE).write_text(
+            "cxas-build\n", encoding="utf-8"
+        )
+
+    user_note = stale_with_file.parent / "notes.txt"
+    user_note.write_text("keep me\n", encoding="utf-8")
+    custom_subdir = stale_with_custom.parent / "custom_dir"
+    custom_subdir.mkdir()
+    outside_target = tmp_path / "outside.txt"
+    outside_target.write_text("precious\n", encoding="utf-8")
+    user_link = stale_with_symlink.parent / "extra.link"
+    user_link.symlink_to(outside_target)
+
+    output_fs.prune_stale_build_outputs(out_root, {active_dir.resolve()})
+
+    assert active_dir.is_dir()
+    assert not stale_only.exists()
+    assert not (out_root / "removed_profile").exists()
+
+    assert not stale_with_file.exists()
+    assert user_note.read_text(encoding="utf-8") == "keep me\n"
+
+    assert not stale_with_custom.exists()
+    assert custom_subdir.is_dir()
+
+    assert not stale_with_symlink.exists()
+    assert user_link.is_symlink()
+    assert outside_target.read_text(encoding="utf-8") == "precious\n"

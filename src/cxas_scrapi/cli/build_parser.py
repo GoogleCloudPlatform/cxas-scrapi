@@ -44,6 +44,20 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     parser_build.add_argument("--profile", help="Build profile ID.")
     parser_build.add_argument("--channel", help="Channel name.")
     parser_build.add_argument(
+        "--deployment",
+        help=(
+            "Deployment key within a distribution when multiple deployments "
+            "share a channel."
+        ),
+    )
+    parser_build.add_argument(
+        "--project-root",
+        help=(
+            "Project root directory containing envs/ "
+            "(defaults to parent of --manifests-dir)."
+        ),
+    )
+    parser_build.add_argument(
         "--env",
         default=None,
         help=(

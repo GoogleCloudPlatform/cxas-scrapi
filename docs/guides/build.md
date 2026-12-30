@@ -135,7 +135,7 @@ Build every `(profile, channel)` pair (or distribution) declared for an environm
 cxas build --core-dir core/ --manifests-dir manifests/ --env prod --out dist/ --all
 ```
 
-Build a single `(profile, channel)` target and package it to a deterministic ZIP:
+Build a single `(profile, channel)` target and package it to a deterministic ZIP (pass `--deployment <key>` when a distribution declares multiple deployments on the same channel, and `--project-root <dir>` when `envs/` lives outside the parent of `--manifests-dir`):
 
 ```bash
 cxas build \
@@ -168,7 +168,10 @@ cxas package \
 Upload a packaged archive verbatim (the sibling `.artifact.json` descriptor is
 required and its SHA-256 is checked before any API call), optionally creating a
 version and/or pinning a deployment to the created version (`--create-version`),
-an explicit `--app-version`, or the `app_version` recorded in `.artifact.json`:
+an explicit `--app-version`, or the `app_version` recorded in `.artifact.json`.
+Only `--create-version` writes the new `app_version` back into `.artifact.json`;
+explicit `--app-version` pins leave `.artifact.json` untouched so read-only CI
+artifact directories work cleanly:
 
 ```bash
 cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --deployment <id>]
@@ -176,7 +179,7 @@ cxas push --archive dist/profile_1_web.zip --env prod --allow-protected --with-l
 cxas push --archive dist/profile_1_web.zip --to my-ces-app --deployment <id> --app-version <app>/versions/<version_id>
 ```
 
-`cxas push --archive` supports `--env` / `CXAS_ENV` target resolution, `--allow-protected` / `CXAS_ALLOW_PROTECTED`, `--with-lock` (including `locked: true` environments), and `--on-console-diff`, while preserving server-side `App.metadata["cxas.*"]` collaboration/workspace metadata across `ImportApp` and updating the `cxas.last_push` drift baseline. Because the archive bytes are uploaded verbatim, auto-resolved `environment.json` and `app_dir` from `--env` are ignored. Local-source and incompatible push flags (`--app-dir`, `--env-file`, `--lint`, `--dry-run`, `--patch`, `--fail-if-version-exists`) are rejected with `--archive`.
+`cxas push --archive` supports `--env` / `CXAS_ENV` target resolution, `--allow-protected` / `CXAS_ALLOW_PROTECTED`, `--with-lock` (including `locked: true` environments), and `--on-console-diff`, while preserving server-side `App.metadata["cxas.*"]` collaboration/workspace metadata across `ImportApp` and updating the `cxas.last_push` drift baseline. When `--env` defines `distributions:` with no top-level `app_id` and no explicit `--to`/`--app-name`/`--display-name` is passed, target resolution looks up `distributions.<member.profile_id>` (combining `--project-id`/`--location`, `distribution.gcp`, and `env.gcp`, without falling back to `gecx-config.json`) and fails closed if the archive lacks `member` metadata, was built for a different environment, is missing from `distributions:`, or lacks GCP coordinates. Because the archive bytes are uploaded verbatim, auto-resolved `environment.json` and `app_dir` from `--env` are ignored. Local-source and incompatible push flags (`--app-dir`, `--env-file`, `--lint`, `--dry-run`, `--patch`, `--fail-if-version-exists`) are rejected with `--archive`.
 
 ## Python API & SHA-Dedupe Packaging
 

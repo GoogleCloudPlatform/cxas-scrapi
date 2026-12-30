@@ -47,9 +47,10 @@ from cxas_scrapi.utils.envs import (
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from cxas_scrapi.core.apps import Apps
+    from cxas_scrapi.core.contracts import MemberSpec
 
 __all__ = [
     "PushEnvContext",
@@ -57,6 +58,7 @@ __all__ = [
     "has_env_configured",
     "lock_new_app",
     "preserved_cxas_metadata",
+    "resolve_distribution_target",
     "resolve_push_env",
     "upload_app_bytes",
 ]
@@ -73,7 +75,33 @@ _LOCK_NEW_APP_ERRORS = (
 )
 
 
-def _handle_import_result(result: Any, success_verb: str) -> str | None:
+def _report_import_warnings(
+    warnings: list[str],
+    app_name: str | None,
+    on_warnings: Callable[[str | None], None] | None,
+) -> None:
+    print(
+        f"ERROR: {len(warnings)} resource(s) were rejected by the server "
+        "and are not present in the imported app:",
+        file=sys.stderr,
+    )
+    for warning in warnings:
+        print(f"  - {warning}", file=sys.stderr)
+    print(
+        "Fix the reported resources and push again.",
+        file=sys.stderr,
+    )
+    if on_warnings is not None:
+        on_warnings(app_name)
+    sys.exit(1)
+
+
+def _handle_import_result(
+    result: Any,
+    success_verb: str,
+    *,
+    on_warnings: Callable[[str | None], None] | None = None,
+) -> str | None:
     """Helper to wait for import LRO and report the outcome.
 
     The server excludes any resource that fails validation from the imported
@@ -92,18 +120,7 @@ def _handle_import_result(result: Any, success_verb: str) -> str | None:
     warnings = list(getattr(app, "warnings", None) or [])
 
     if warnings:
-        print(
-            f"ERROR: {len(warnings)} resource(s) were rejected by the server "
-            "and are not present in the imported app:",
-            file=sys.stderr,
-        )
-        for warning in warnings:
-            print(f"  - {warning}", file=sys.stderr)
-        print(
-            "Fix the reported resources and push again.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+        _report_import_warnings(warnings, app_name, on_warnings)
 
     if app_name:
         print(f"Successfully {success_verb}: {app_name}")
@@ -121,6 +138,7 @@ def upload_app_bytes(
     display_name: str | None = None,
     overwrite: bool = False,
     ignore_app_lock: bool = False,
+    on_warnings: Callable[[str | None], None] | None = None,
 ) -> str | None:
     """Upload packaged ZIP bytes to CES and wait for the import LRO."""
     print("Uploading to CES...")
@@ -139,7 +157,9 @@ def upload_app_bytes(
             display_name=display_name, app_content=app_content
         )
     return _handle_import_result(
-        result, "pushed to" if identifier else "pushed"
+        result,
+        "pushed to" if identifier else "pushed",
+        on_warnings=on_warnings,
     )
 
 
@@ -263,6 +283,84 @@ def resolve_push_env(
         env_file=env_file,
         is_ephemeral=is_ephemeral,
         already_guarded=already_guarded,
+    )
+
+
+def _format_distribution_app_resource(
+    env: ResolvedEnv,
+    profile_id: str,
+    args: argparse.Namespace,
+    *,
+    explicit_project_id: str | None,
+    explicit_location: str | None,
+) -> str:
+    dist = env.distributions.get(profile_id)
+    if dist is None:
+        raise ValueError(
+            f"Profile '{profile_id}' from archive descriptor is not declared "
+            f"under 'distributions:' in environment '{env.name}'."
+        )
+    if dist.app_id.startswith("projects/"):
+        return dist.app_id
+    dist_gcp = dist.gcp
+    project_id = (
+        explicit_project_id
+        or getattr(dist_gcp, "project_id", None)
+        or env.gcp.project_id
+    )
+    location = (
+        explicit_location
+        or getattr(dist_gcp, "location", None)
+        or env.gcp.location
+    )
+    if not project_id or not location:
+        raise ValueError(
+            f"Cannot resolve target app for distribution '{profile_id}' in "
+            f"environment '{env.name}': missing gcp project_id or location "
+            "(configure distributions.<profile>.gcp, env gcp, or pass "
+            "--project-id and --location)."
+        )
+    args.project_id = project_id
+    args.location = location
+    return f"projects/{project_id}/locations/{location}/apps/{dist.app_id}"
+
+
+def resolve_distribution_target(
+    push_env: PushEnvContext,
+    member: MemberSpec | None,
+    args: argparse.Namespace,
+    *,
+    has_explicit_target: bool,
+    explicit_project_id: str | None,
+    explicit_location: str | None,
+) -> str | None:
+    """Resolve an archive push target from ``env.distributions`` when active."""
+    env = push_env.env
+    if (
+        has_explicit_target
+        or push_env.is_ephemeral
+        or env is None
+        or not env.distributions
+        or env.app_id
+    ):
+        return push_env.identifier
+    if member is None:
+        raise ValueError(
+            f"Environment '{env.name}' uses 'distributions:' with no top-level "
+            "'app_id', and the archive descriptor has no build 'member' "
+            "metadata; pass --to or --app-name explicitly."
+        )
+    if member.environment != env.name:
+        raise ValueError(
+            f"Archive was built for environment '{member.environment}', not "
+            f"--env '{env.name}'; pass --to or --app-name to override."
+        )
+    return _format_distribution_app_resource(
+        env,
+        member.profile_id,
+        args,
+        explicit_project_id=explicit_project_id,
+        explicit_location=explicit_location,
     )
 
 

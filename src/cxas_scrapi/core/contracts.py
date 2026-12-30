@@ -35,6 +35,20 @@ if TYPE_CHECKING:
 
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
 
+__all__ = [
+    "ARTIFACT_DESCRIPTOR_SUFFIX",
+    "BUILD_MANIFEST_FILENAME",
+    "BUILD_MARKER_FILE",
+    "CONTRACT_SCHEMA_VERSION",
+    "ArtifactDescriptor",
+    "BuildManifest",
+    "MemberSpec",
+    "artifact_descriptor_path",
+    "atomic_write_target",
+    "is_build_output",
+    "write_utf8_lf",
+]
+
 
 def _create_umask_temp_file(target: Path) -> Path:
     """Create an exclusive sibling temp file honoring the process umask."""
@@ -120,6 +134,16 @@ def artifact_descriptor_path(zip_path: Path | str) -> Path:
     """Return the sibling ``.artifact.json`` path for ``zip_path``."""
     path = Path(zip_path)
     return path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+
+
+def is_build_output(app_dir: Path) -> bool:
+    """Return True if ``app_dir`` holds the ``cxas build`` ownership marker.
+
+    The marker must be a regular file, not a symlink; its contents are not
+    read.
+    """
+    marker = Path(app_dir) / BUILD_MARKER_FILE
+    return marker.is_file() and not marker.is_symlink()
 
 
 def _require_str(mapping: dict[str, Any], key: str, *, context: str) -> str:

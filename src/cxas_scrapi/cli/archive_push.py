@@ -35,6 +35,7 @@ from cxas_scrapi.cli.app import (
 from cxas_scrapi.cli.archive_verify import (
     DEPLOYMENTS_SEGMENT,
     PreparedArchivePush,
+    build_output_lock_dirs,
     check_target_ownership,
     prepare_archive_push,
     validate_local_deployment_target,
@@ -44,6 +45,7 @@ from cxas_scrapi.cli.push_common import (
     guard_push_protected,
     lock_new_app,
     preserved_cxas_metadata,
+    resolve_distribution_target,
     resolve_push_env,
     upload_app_bytes,
 )
@@ -85,6 +87,7 @@ _DEFAULT_ON_CONSOLE_DIFF = "warn"
 ARCHIVE_PUSH_ERRORS = (
     OSError,
     ValueError,
+    RuntimeError,
     GoogleAPIError,
     GoogleAuthError,
     LockHeldError,
@@ -136,7 +139,7 @@ def _pin_deployment_version(
     app_name: str,
     deployment: str,
     concrete_version: str,
-) -> str:
+) -> None:
     """Pin a validated ``deployment`` to a concrete ``app_version``."""
     deployment_id = deployment.rsplit(DEPLOYMENTS_SEGMENT, 1)[-1]
     deployments_client = Deployments(app_name=app_name, creds=apps_client.creds)
@@ -148,7 +151,6 @@ def _pin_deployment_version(
         or f"{app_name}{DEPLOYMENTS_SEGMENT}{deployment_id}"
     )
     print(f"Pinned deployment {pinned_name} to {concrete_version}")
-    return concrete_version
 
 
 def _restore_archive_metadata(
@@ -217,10 +219,9 @@ def _run_post_upload_steps(
             pin_version = _create_pushed_version(apps_client, app_name, args)
             descriptor = replace(descriptor, app_version=pin_version)
         if ready.deployment is not None and pin_version is not None:
-            concrete_version = _pin_deployment_version(
+            _pin_deployment_version(
                 apps_client, app_name, ready.deployment, pin_version
             )
-            descriptor = replace(descriptor, app_version=concrete_version)
     except ARCHIVE_PUSH_ERRORS as exc:
         return descriptor, exc
     return descriptor, None
@@ -240,16 +241,15 @@ def _descriptor_changed_on_disk(
 
 def _persist_descriptor_update(
     ready: PreparedArchivePush, descriptor: ArtifactDescriptor
-) -> OSError | ValueError | None:
+) -> OSError | ValueError | RuntimeError | None:
     verified = ready.verified
     if descriptor == verified.descriptor:
         return None
     try:
-        # A build publishes by replacing the entire output directory.
-        build_dirs = (
-            (verified.resolved_desc_path.parent,)
-            if verified.descriptor.member is not None
-            else ()
+        # A single-target build publishes by replacing its output directory.
+        build_dirs = build_output_lock_dirs(
+            verified.zip_path.resolve().parent,
+            verified.resolved_desc_path.parent,
         )
         with artifact_lock(verified.zip_path, verified.desc_path, *build_dirs):
             save_target = verified.desc_path.resolve(strict=True)
@@ -261,7 +261,7 @@ def _persist_descriptor_update(
                 )
                 return None
             descriptor.save_json(save_target)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         return exc
     return None
 
@@ -342,6 +342,40 @@ def _resolve_post_store(
     return AppMetadataStore(effective_app, apps=apps_client, user=caller)
 
 
+def _restore_post_import_metadata(
+    apps_client: Apps,
+    prepared: PreparedArchivePush,
+    *,
+    app_name: str | None,
+    target_app_name: str | None,
+    meta_store: AppMetadataStore | None,
+    existing_state: ExistingAppState,
+    active_push_lock: _CxasPayload | None,
+    caller: str,
+    create_version: bool,
+) -> tuple[str | None, AppMetadataStore | None]:
+    effective_app = app_name or target_app_name
+    effective_store = _resolve_post_store(
+        apps_client, effective_app, target_app_name, meta_store, caller
+    )
+    desired_meta: _CxasPayload = {}
+    if existing_state.exists:
+        staged_meta, _ = preserved_cxas_metadata(
+            existing_state.metadata,
+            active_lock=active_push_lock,
+            create_version=create_version,
+            was_natively_locked=existing_state.native_locked,
+        )
+        desired_meta = decode_cxas_keys(staged_meta)
+    _restore_archive_metadata(
+        effective_store,
+        effective_app,
+        desired_meta,
+        force_sanitize=prepared.verified.has_cxas_metadata,
+    )
+    return effective_app, effective_store
+
+
 def _complete_archive_upload(
     apps_client: Apps,
     prepared: PreparedArchivePush,
@@ -356,24 +390,16 @@ def _complete_archive_upload(
     caller: str,
     want_locked: bool,
 ) -> None:
-    effective_app = app_name or target_app_name
-    effective_store = _resolve_post_store(
-        apps_client, effective_app, target_app_name, meta_store, caller
-    )
-    desired_meta: _CxasPayload = {}
-    if existing_state.exists:
-        staged_meta, _ = preserved_cxas_metadata(
-            existing_state.metadata,
-            active_lock=active_push_lock,
-            create_version=prepared.create_version,
-            was_natively_locked=existing_state.native_locked,
-        )
-        desired_meta = decode_cxas_keys(staged_meta)
-    _restore_archive_metadata(
-        effective_store,
-        effective_app,
-        desired_meta,
-        force_sanitize=prepared.verified.has_cxas_metadata,
+    effective_app, effective_store = _restore_post_import_metadata(
+        apps_client,
+        prepared,
+        app_name=app_name,
+        target_app_name=target_app_name,
+        meta_store=meta_store,
+        existing_state=existing_state,
+        active_push_lock=active_push_lock,
+        caller=caller,
+        create_version=prepared.create_version,
     )
     try:
         if prepared.create_version or prepared.deployment is not None:
@@ -444,6 +470,20 @@ def push_archive(
         active_lock=existing_state.active_lock,
         caller=caller,
     ) as (ignore_app_lock, active_push_lock, clear_ephemeral_lock):
+
+        def _restore_on_warnings(imported_app: str | None) -> None:
+            _restore_post_import_metadata(
+                apps_client,
+                prepared,
+                app_name=imported_app,
+                target_app_name=target_app_name,
+                meta_store=meta_store,
+                existing_state=existing_state,
+                active_push_lock=active_push_lock,
+                caller=caller,
+                create_version=False,
+            )
+
         app_name = upload_app_bytes(
             apps_client,
             prepared.verified.app_content,
@@ -452,6 +492,7 @@ def push_archive(
             display_name=display_name,
             overwrite=bool(getattr(args, "overwrite", False)),
             ignore_app_lock=ignore_app_lock,
+            on_warnings=_restore_on_warnings,
         )
         _complete_archive_upload(
             apps_client,
@@ -477,6 +518,14 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
+    has_explicit_target = bool(
+        getattr(args, "to", None)
+        or getattr(args, "app_name", None)
+        or getattr(args, "display_name", None)
+    )
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
+
     push_env = resolve_push_env(args, include_local_paths=False)
     guard_push_protected(
         push_env.env, args, already_guarded=push_env.already_guarded
@@ -485,18 +534,24 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
     archive = args.archive
     try:
         prepared = prepare_archive_push(archive, args)
-        validate_local_deployment_target(
-            prepared, args, identifier=push_env.identifier
+        identifier = resolve_distribution_target(
+            push_env,
+            prepared.verified.descriptor.member,
+            args,
+            has_explicit_target=has_explicit_target,
+            explicit_project_id=explicit_project_id,
+            explicit_location=explicit_location,
         )
+        validate_local_deployment_target(prepared, args, identifier=identifier)
         print(f"Pushing archive {archive}...")
         apps_client, app_name, display_name = resolve_push_target(
-            push_env.identifier, push_env.display_name_arg, args
+            identifier, push_env.display_name_arg, args
         )
         return push_archive(
             prepared,
             apps_client,
             target_app_name=app_name,
-            identifier=push_env.identifier,
+            identifier=identifier,
             display_name=display_name,
             args=args,
             env=push_env.env,

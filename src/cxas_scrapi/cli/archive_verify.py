@@ -29,6 +29,7 @@ from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
     ArtifactDescriptor,
     artifact_descriptor_path,
+    is_build_output,
 )
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
@@ -40,6 +41,7 @@ __all__ = [
     "VERSIONS_SEGMENT",
     "PreparedArchivePush",
     "VerifiedArchive",
+    "build_output_lock_dirs",
     "check_target_ownership",
     "load_verified_archive",
     "normalize_deployment_arg",
@@ -99,6 +101,16 @@ def _descriptor_not_found(zip_path: Path, desc_path: Path) -> FileNotFoundError:
     )
 
 
+def build_output_lock_dirs(*dirs: Path) -> tuple[Path, ...]:
+    """Return unique build-output directories that may be swapped atomically."""
+    return tuple(
+        sorted(
+            {d for d in dirs if d != d.parent and is_build_output(d)},
+            key=str,
+        )
+    )
+
+
 def _read_locked_archive_pair(
     zip_path: Path, desc_path: Path
 ) -> tuple[ArtifactDescriptor, bytes, Path]:
@@ -112,10 +124,11 @@ def _read_locked_archive_pair(
         desc_dir = desc_path.resolve(strict=True).parent
     except (OSError, RuntimeError) as exc:
         raise _descriptor_not_found(zip_path, desc_path) from exc
-    archive_dirs = {zip_dir, desc_dir}
-    # A build publishes by replacing the entire output directory, so also lock
-    # the directories holding the pair to serialize against that swap.
-    with artifact_lock(zip_path, desc_path, *sorted(archive_dirs, key=str)):
+    # A single-target build publishes by replacing its output directory, so
+    # also lock any directory carrying the build-output marker.
+    with artifact_lock(
+        zip_path, desc_path, *build_output_lock_dirs(zip_dir, desc_dir)
+    ):
         if not zip_path.is_file():
             raise FileNotFoundError(f"Archive file not found: {zip_path}")
         if not desc_path.is_file():

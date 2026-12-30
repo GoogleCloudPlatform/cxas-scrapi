@@ -40,11 +40,12 @@ from cxas_scrapi.core.app_tree import (
     parse_openapi_schema_file_ref,
     resolve_visible_manifest_ref,
 )
-from cxas_scrapi.core.artifact_lock import artifact_lock
+from cxas_scrapi.core.artifact_lock import artifact_lock, sibling_lock_path
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     BUILD_MARKER_FILE,
     BuildManifest,
+    is_build_output,
 )
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
@@ -248,16 +249,6 @@ def collect_manifest_referenced_files(root_dir: Path) -> set[Path]:
                 root_dir, root_res, cat, entry, fpath, env_data, referenced
             )
     return referenced
-
-
-def is_build_output(app_dir: Path) -> bool:
-    """Return True if ``app_dir`` holds the ``cxas build`` ownership marker.
-
-    The marker must be a regular file, not a symlink; its contents are not
-    read.
-    """
-    marker = Path(app_dir) / BUILD_MARKER_FILE
-    return marker.is_file() and not marker.is_symlink()
 
 
 def _reject_symlinks(root: Path, label: str) -> None:
@@ -484,28 +475,49 @@ def _remove_stale_dir(path: Path, *, rmtree: bool) -> bool:
     return True
 
 
+def _cleanup_empty_profile_dir(
+    profile_dir: Path, removed_dirs: list[Path]
+) -> None:
+    try:
+        entries = list(profile_dir.iterdir())
+    except OSError as exc:
+        logger.warning(
+            "Failed to inspect profile output dir '%s': %s",
+            profile_dir,
+            exc,
+        )
+        return
+    stale_lock_names = {sibling_lock_path(d).name for d in removed_dirs}
+    for entry in entries:
+        try:
+            is_stale_lock = (
+                entry.name in stale_lock_names
+                and entry.is_file()
+                and not entry.is_symlink()
+            )
+        except OSError:
+            return
+        if not is_stale_lock:
+            return
+    for entry in entries:
+        with contextlib.suppress(OSError):
+            entry.unlink()
+    _remove_stale_dir(profile_dir, rmtree=False)
+
+
 def _prune_profile_dir(profile_dir: Path, active_targets: set[Path]) -> None:
     stale = [
         d
         for d in iter_real_subdirs(profile_dir)
         if _is_stale_channel_dir(d, active_targets)
     ]
-    removed = False
+    removed_dirs: list[Path] = []
     for member_dir in stale:
         with artifact_lock(member_dir):
-            removed |= _remove_stale_dir(member_dir, rmtree=True)
-    if removed:
-        try:
-            is_empty = not any(profile_dir.iterdir())
-        except OSError as exc:
-            logger.warning(
-                "Failed to inspect profile output dir '%s': %s",
-                profile_dir,
-                exc,
-            )
-            return
-        if is_empty:
-            _remove_stale_dir(profile_dir, rmtree=False)
+            if _remove_stale_dir(member_dir, rmtree=True):
+                removed_dirs.append(member_dir)
+    if removed_dirs:
+        _cleanup_empty_profile_dir(profile_dir, removed_dirs)
 
 
 def prune_stale_build_outputs(

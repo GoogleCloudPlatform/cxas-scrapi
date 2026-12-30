@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from cxas_scrapi.core import artifact_lock as artifact_lock_mod
-from cxas_scrapi.core.artifact_lock import artifact_lock
+from cxas_scrapi.core.artifact_lock import artifact_lock, sibling_lock_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -475,6 +475,28 @@ def test_fallback_locks_resolved_descriptor(
 def test_artifact_lock_requires_at_least_one_path() -> None:
     with pytest.raises(ValueError, match="at least one path"):
         artifact_lock()
+
+
+def test_artifact_lock_and_sibling_lock_path_reject_filesystem_root(
+    tmp_path: Path,
+) -> None:
+    root = Path(tmp_path.anchor)
+    assert sibling_lock_path(tmp_path / "app.zip") == tmp_path / ".app.zip.lock"
+    with pytest.raises(ValueError, match="filesystem root"):
+        sibling_lock_path(root)
+    with (
+        pytest.raises(ValueError, match="filesystem root"),
+        artifact_lock(root),
+    ):
+        pass
+    if os.name == "posix":
+        root_link = tmp_path / "root_link"
+        root_link.symlink_to(root)
+        with (
+            pytest.raises(ValueError, match="filesystem root"),
+            artifact_lock(root_link),
+        ):
+            pass
 
 
 @pytest.mark.skipif(
