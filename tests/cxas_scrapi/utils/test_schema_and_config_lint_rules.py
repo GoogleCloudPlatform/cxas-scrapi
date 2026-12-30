@@ -977,3 +977,16 @@ def test_a002_yaml_accepts_display_name_and_optional_name(
     json_results = rule.check(app_json, app_json.read_text(), context)
     assert [r.rule_id for r in json_results] == ["A002"]
     assert "name" in json_results[0].message
+
+
+@pytest.mark.parametrize("filename", ["app.yaml", "app.yml"])
+@pytest.mark.parametrize("content", ["", "   \n", "# comment only\n"])
+def test_a002_flags_empty_or_comment_only_yaml_app_manifest(
+    tmp_path: Path, context: LintContext, filename: str, content: str
+) -> None:
+    rule = MissingRequiredFields()
+    app_file = tmp_path / filename
+    app_file.write_text(content, encoding="utf-8")
+    results = rule.check(app_file, content, context)
+    assert [r.rule_id for r in results] == ["A002"]
+    assert "displayName" in results[0].message

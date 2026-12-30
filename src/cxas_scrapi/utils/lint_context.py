@@ -136,7 +136,9 @@ def configured_model(cfg: dict[str, typing.Any]) -> str | None:
     """Return ``modelSettings.model`` from an app/agent config, if set."""
     model_settings = get_field(cfg, MODEL_SETTINGS_KEYS)
     if isinstance(model_settings, dict):
-        return model_settings.get("model") or None
+        model = model_settings.get("model")
+        if isinstance(model, str) and model:
+            return model
     return None
 
 

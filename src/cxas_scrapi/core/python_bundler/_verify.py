@@ -194,7 +194,7 @@ def verify_shared_python(app_dir: Path) -> list[SharedPythonIssue]:
     modules: ModuleTable | None = None
     try:
         if python_lib.is_symlink() or python_lib.is_dir():
-            modules, _ = load_python_lib_modules(python_lib)
+            modules, _, _ = load_python_lib_modules(python_lib)
         entrypoints = discover_entrypoints(app_dir)
     except PythonBundlerError as exc:
         return [SharedPythonIssue(app_dir, str(exc), "Fix the reported file.")]

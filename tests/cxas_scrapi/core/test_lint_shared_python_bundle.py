@@ -26,7 +26,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from cxas_scrapi.core.python_bundler import (
+    BUNDLE_END_MARKER,
     BUNDLE_START_MARKER,
+    PythonBundlerError,
     bundle_python_lib,
     verify_shared_python,
 )
@@ -448,3 +450,96 @@ def test_cli_e2e_build_then_lint(tmp_path: Path) -> None:
     shutil.rmtree(core / "pythonEnvFiles")
     code, findings = _lint_json(core)
     assert (code, [f["severity"] for f in findings]) == (1, ["error"])
+
+
+def test_verify_shared_python_and_c025_handle_relative_and_symlinked_app_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_c025: RunC025
+) -> None:
+    """Relative and symlinked ``app_dir`` paths resolve without ``ValueError``."""
+    real_app = _make_app(
+        tmp_path / "real_app",
+        **{
+            "agents/root/root.json": {
+                "displayName": "root",
+                "tools": ["end_session"],
+                "beforeModelCallbacks": [{"pythonCode": CB_REL}],
+            },
+            CB_REL: CB_SRC,
+            "python_lib/helpers.py": HELPERS_SRC,
+        },
+    )
+    bundle_python_lib(real_app)
+
+    monkeypatch.chdir(tmp_path)
+    rel_app = Path("real_app")
+    assert verify_shared_python(rel_app) == []
+    assert run_c025(rel_app).results == []
+
+    link_app = tmp_path / "app_link"
+    link_app.symlink_to(real_app)
+    assert verify_shared_python(link_app) == []
+    assert run_c025(link_app).results == []
+
+
+def test_bundle_missing_parent_package_errors(
+    tmp_path: Path, run_c025: RunC025
+) -> None:
+    """Embedded bundle with ``python_lib.a.b`` but no ``python_lib.a`` errors."""
+    app = _make_app(
+        tmp_path,
+        **{
+            CB_REL: "import python_lib.a.b\n",
+            "python_lib/a/__init__.py": "",
+            "python_lib/a/b.py": "X = 1\n",
+        },
+    )
+    bundle_python_lib(app)
+    cb = app / CB_REL
+    lines = cb.read_text(encoding="utf-8").splitlines(keepends=True)
+    cb.write_text(
+        "".join(ln for ln in lines if "'python_lib.a':" not in ln),
+        encoding="utf-8",
+    )
+    shutil.rmtree(app / "python_lib")
+
+    issues = verify_shared_python(app)
+    assert [i.severity for i in issues] == ["error"]
+    assert "python_lib.a.b" in issues[0].message
+
+    rep = run_c025(app)
+    assert [r.severity for r in rep.results] == [Severity.ERROR]
+    assert "python_lib.a.b" in rep.results[0].message
+
+
+def test_bundle_python_lib_processes_marker_only_entrypoint_without_python_lib(
+    tmp_path: Path,
+) -> None:
+    """Entrypoints with bundle markers are processed even without ``python_lib``."""
+    app_bad = _make_app(
+        tmp_path / "bad_marker",
+        **{
+            CB_REL: (
+                f"{BUNDLE_START_MARKER}\n"
+                "def before_model_callback(c, r): return None\n"
+            )
+        },
+    )
+    with pytest.raises(PythonBundlerError, match="Unbalanced"):
+        bundle_python_lib(app_bad)
+
+    app_strip = _make_app(
+        tmp_path / "strip_marker",
+        **{
+            CB_REL: (
+                f"{BUNDLE_START_MARKER}\n"
+                "_modules = {}\n"
+                f"{BUNDLE_END_MARKER}\n"
+                "def before_model_callback(c, r): return None\n"
+            )
+        },
+    )
+    bundle_python_lib(app_strip, native_python_env=True)
+    content = (app_strip / CB_REL).read_text(encoding="utf-8")
+    assert BUNDLE_START_MARKER not in content
+    assert BUNDLE_END_MARKER not in content
+    assert "def before_model_callback" in content

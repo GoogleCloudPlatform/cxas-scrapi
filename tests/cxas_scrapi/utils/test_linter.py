@@ -23,6 +23,7 @@ import pytest
 
 from cxas_scrapi.core.app_tree import is_openapi_schema_file
 from cxas_scrapi.utils.lint_context import (
+    configured_model,
     extract_variable_schema,
     scan_category_manifests,
 )
@@ -970,6 +971,53 @@ def test_discovery_and_context_model_resolution(tmp_path: typing.Any) -> None:
         context_cli.get_model_for_file(agent2_dir / "instruction.txt")
         == "gemini-2.5-flash"
     )
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    [123, {"id": "gemini-2.5-flash"}, ["gemini-2.5-flash"], True, ""],
+)
+def test_configured_model_and_run_rules_ignore_non_string_model_setting(
+    tmp_path: Path, bad_model: typing.Any
+) -> None:
+    assert configured_model({"modelSettings": {"model": bad_model}}) is None
+
+    (tmp_path / "app.json").write_text(
+        json.dumps(
+            {
+                "name": "test-app",
+                "displayName": "Test App",
+                "rootAgent": "agent1",
+                "modelSettings": {"model": bad_model},
+            }
+        ),
+        encoding="utf-8",
+    )
+    agent_dir = tmp_path / "agents" / "agent1"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "agent1.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Agent 1",
+                "tools": ["end_session"],
+                "modelSettings": {"model": bad_model},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (agent_dir / "instruction.txt").write_text(
+        "<role>Assistant</role>\n", encoding="utf-8"
+    )
+
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    assert discovery.discover_app_model() is None
+    assert discovery.discover_agent_models() == {}
+
+    config = LintConfig()
+    context = build_context(tmp_path, config, discovery)
+    assert context.model is None
+    report = LintReport()
+    run_rules(build_registry(), config, context, discovery, report)
 
 
 def test_run_rules_with_model_filtering(tmp_path: typing.Any) -> None:

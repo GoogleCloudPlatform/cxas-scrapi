@@ -98,10 +98,10 @@ class MissingRequiredFields(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         rel = str(file_path.relative_to(context.project_root))
-        if (
-            file_path.name not in APP_CONFIG_FILENAMES
-            or (data := load_config_dict(file_path, content)) is None
-        ):
+        if file_path.name not in APP_CONFIG_FILENAMES:
+            return []
+        data = load_config_dict(file_path, content, empty_yaml_is_dict=True)
+        if data is None:
             return []
 
         results = []
