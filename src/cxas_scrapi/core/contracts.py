@@ -30,6 +30,11 @@ if TYPE_CHECKING:
 _ContractT = TypeVar("_ContractT", bound="_JsonContract")
 
 
+def write_utf8_lf(path: Path, text: str) -> None:
+    """Write ``text`` as UTF-8 bytes without OS newline translation."""
+    path.write_bytes(text.encode("utf-8"))
+
+
 class _JsonContract:
     """Shared JSON file persistence for top-level contract records."""
 
@@ -50,7 +55,7 @@ class _JsonContract:
 
     def save_json(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
+        write_utf8_lf(path, self.to_json())
 
 
 CONTRACT_SCHEMA_VERSION = "1.0"
@@ -80,20 +85,39 @@ def _validate_schema_version(value: Any, *, context: str) -> str:
     return value
 
 
-@dataclass(frozen=True)
+def _optional_str(
+    mapping: dict[str, Any], key: str, *, context: str
+) -> str | None:
+    val = mapping.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val:
+        raise ValueError(f"{context} '{key}' must be a non-empty string.")
+    return val
+
+
+@dataclass(frozen=True, kw_only=True)
 class MemberSpec:
-    """Identifies a built workspace member (profile, channel, environment)."""
+    """Identifies a built workspace member (profile, environment, channel)."""
 
     profile_id: str
-    channel: str
     environment: str
+    channel: str | None = None
+    app_id: str | None = None
+    deployment_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "profile_id": self.profile_id,
-            "channel": self.channel,
             "environment": self.environment,
         }
+        if self.channel is not None:
+            payload["channel"] = self.channel
+        if self.app_id is not None:
+            payload["app_id"] = self.app_id
+        if self.deployment_id is not None:
+            payload["deployment_id"] = self.deployment_id
+        return payload
 
     @classmethod
     def from_dict(cls, data: Any) -> MemberSpec:
@@ -101,8 +125,12 @@ class MemberSpec:
             raise ValueError("Contract 'member' must be an object.")
         return cls(
             profile_id=_require_str(data, "profile_id", context="member"),
-            channel=_require_str(data, "channel", context="member"),
             environment=_require_str(data, "environment", context="member"),
+            channel=_optional_str(data, "channel", context="member"),
+            app_id=_optional_str(data, "app_id", context="member"),
+            deployment_id=_optional_str(
+                data, "deployment_id", context="member"
+            ),
         )
 
 
@@ -112,25 +140,69 @@ class BuildManifest(_JsonContract):
 
     member: MemberSpec
     schema_version: str = CONTRACT_SCHEMA_VERSION
+    deduped: bool | None = None
+    bundle_sha256: str | None = None
+    artifact_path: str | None = None
+    deployments: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_schema_version(self.schema_version, context="Build manifest")
+        if self.deduped is not None and not isinstance(self.deduped, bool):
+            raise ValueError("Build manifest 'deduped' must be a boolean.")
+        for opt_str in ("bundle_sha256", "artifact_path"):
+            val = getattr(self, opt_str)
+            if val is not None and (not isinstance(val, str) or not val):
+                raise ValueError(
+                    f"Build manifest '{opt_str}' must be a non-empty string."
+                )
+        if not isinstance(self.deployments, tuple) or any(
+            not isinstance(d, str) or not d for d in self.deployments
+        ):
+            raise ValueError(
+                "Build manifest 'deployments' must be a tuple of non-empty "
+                "strings."
+            )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "member": self.member.to_dict(),
         }
+        if self.deduped is not None:
+            payload["deduped"] = self.deduped
+        if self.bundle_sha256 is not None:
+            payload["bundle_sha256"] = self.bundle_sha256
+        if self.artifact_path is not None:
+            payload["artifact_path"] = self.artifact_path
+        if self.deployments:
+            payload["deployments"] = list(self.deployments)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Any) -> BuildManifest:
         if not isinstance(data, dict):
             raise ValueError("Build manifest root must be a JSON object.")
+        raw_deps = data.get("deployments")
+        if raw_deps is None:
+            deployments: tuple[str, ...] = ()
+        elif isinstance(raw_deps, list) and all(
+            isinstance(d, str) and d for d in raw_deps
+        ):
+            deployments = tuple(raw_deps)
+        else:
+            raise ValueError(
+                "Build manifest 'deployments' must be a list of non-empty "
+                "strings."
+            )
         return cls(
             schema_version=_validate_schema_version(
                 data.get("schema_version"), context="Build manifest"
             ),
             member=MemberSpec.from_dict(data.get("member")),
+            deduped=data.get("deduped"),
+            bundle_sha256=data.get("bundle_sha256"),
+            artifact_path=data.get("artifact_path"),
+            deployments=deployments,
         )
 
 
