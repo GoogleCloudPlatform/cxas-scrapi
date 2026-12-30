@@ -288,6 +288,7 @@ class AppMetadataStore:
         self.retry_backoff = retry_backoff
         self._user = user
         self._atomic_lock_writes = True
+        self.last_app: types.App | None = None
 
     @property
     def user(self) -> str:
@@ -348,11 +349,14 @@ class AppMetadataStore:
         check_lock: bool = True,
         _forbid_untracked_native_lock: bool = False,
         _on_app: Callable[[types.App], None] | None = None,
+        validate_app: Callable[[types.App], None] | None = None,
     ) -> dict[str, Any]:
         """Atomically read-modify-writes the decoded ``cxas.*`` dict."""
         last_exc: Exception | None = None
         for attempt in range(self.max_retries):
             app = self._fetch()
+            if validate_app is not None:
+                validate_app(app)
             raw = dict(app.metadata)
             current = _decode_cxas(raw)
             pre_lock = current.get(LOCK_KEY)
@@ -400,13 +404,14 @@ class AppMetadataStore:
             )
             meta_changed = new_meta != raw
             if not meta_changed and bool(app.locked) == desired_locked:
+                self.last_app = app
                 return result
 
             try:
                 if self._atomic_lock_writes:
                     with_lock = bool(app.locked) or desired_locked
                     try:
-                        self._write(
+                        self.last_app = self._write(
                             app.etag,
                             metadata=new_meta if meta_changed else None,
                             locked=desired_locked if with_lock else None,
@@ -419,7 +424,7 @@ class AppMetadataStore:
                             "Atomic metadata+locked write refused: %s", e
                         )
                         self._atomic_lock_writes = False
-                self._write_with_unlock(
+                self.last_app = self._write_with_unlock(
                     app, new_meta if meta_changed else None, desired_locked
                 )
                 return result
@@ -444,18 +449,22 @@ class AppMetadataStore:
         app: types.App,
         new_meta: dict[str, str] | None,
         desired_locked: bool,
-    ) -> None:
+    ) -> types.App:
         """Legacy path: clear ``App.locked``, write, restore it."""
         unlocked_by_us = False
+        latest = app
         try:
             etag = app.etag
             if app.locked and (new_meta is not None or not desired_locked):
-                etag = self._write(etag, locked=False).etag
+                latest = self._write(etag, locked=False)
+                etag = latest.etag
                 unlocked_by_us = True
             if new_meta is not None:
-                etag = self._write(etag, metadata=new_meta).etag
+                latest = self._write(etag, metadata=new_meta)
+                etag = latest.etag
             if desired_locked and (unlocked_by_us or not app.locked):
-                self._write(etag, locked=True)
+                latest = self._write(etag, locked=True)
+            return latest
         except Exception:
             if unlocked_by_us:
                 self._relock_best_effort()
@@ -588,7 +597,13 @@ class AppMetadataStore:
         )
         return new_lock
 
-    def release_lock(self, user: str, force: bool = False) -> bool:
+    def release_lock(
+        self,
+        user: str,
+        force: bool = False,
+        *,
+        validate_app: Callable[[types.App], None] | None = None,
+    ) -> bool:
         """Clears ``App.locked`` and deletes ``cxas.lock``."""
         had_lock = False
 
@@ -618,6 +633,7 @@ class AppMetadataStore:
             check_lock=False,
             _forbid_untracked_native_lock=not force,
             _on_app=_on_app,
+            validate_app=validate_app,
         )
         return had_lock
 

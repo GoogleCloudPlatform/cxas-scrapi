@@ -89,7 +89,10 @@ def _guard_workspace_mutation(
 
 
 def _resolve_apps_client(
-    args: argparse.Namespace, identifier: str | None = None
+    args: argparse.Namespace,
+    identifier: str | None = None,
+    *,
+    guard_command: str | None = None,
 ) -> tuple[Apps, Any]:
     env = None
     try:
@@ -104,6 +107,9 @@ def _resolve_apps_client(
     except EnvError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
+
+    if guard_command is not None:
+        _guard_workspace_mutation(env, args, guard_command)
 
     is_resource = bool(identifier and identifier.startswith("projects/"))
     project_id = (
@@ -264,8 +270,9 @@ def workspace_down_cmd(args: argparse.Namespace) -> None:
                 current_user(), branch
             )
 
-    apps, env = _resolve_apps_client(args, identifier)
-    _guard_workspace_mutation(env, args, "workspace down")
+    apps, env = _resolve_apps_client(
+        args, identifier, guard_command="workspace down"
+    )
 
     if pr_num is not None:
         try:
@@ -367,9 +374,12 @@ def workspace_cleanup_cmd(args: argparse.Namespace) -> None:
     include_ci = bool(getattr(args, "include_ci", False))
     ci_ttl_hours = float(getattr(args, "ci_ttl_hours", ws.DEFAULT_CI_TTL_HOURS))
     user = None if all_users else current_user()
-    apps, env = _resolve_apps_client(args)
-    if not getattr(args, "dry_run", False):
-        _guard_workspace_mutation(env, args, "workspace cleanup")
+    apps, _ = _resolve_apps_client(
+        args,
+        guard_command=(
+            None if getattr(args, "dry_run", False) else "workspace cleanup"
+        ),
+    )
 
     try:
         expired = ws.expired_workspaces(

@@ -950,11 +950,10 @@ def combined_evals_report_cmd(args: argparse.Namespace) -> None:
     mutating = {"all", "goldens"} | (
         {"sims"} if getattr(args, "platform_sims", False) else set()
     )
-    mutates_ces = (
-        bool(getattr(args, "run", False))
-        and not bool(getattr(args, "dry_run", False))
-        and bool(selected & mutating)
-    ) or bool(getattr(args, "snapshot", False))
+    mutates_ces = not bool(getattr(args, "dry_run", False)) and (
+        (bool(getattr(args, "run", False)) and bool(selected & mutating))
+        or bool(getattr(args, "snapshot", False))
+    )
 
     if runtime is not None and runtime.env is not None:
         print_env_warnings(runtime.warnings)

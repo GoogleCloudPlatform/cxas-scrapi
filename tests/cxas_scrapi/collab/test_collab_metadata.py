@@ -450,3 +450,56 @@ def test_invalid_native_lock_is_neither_stale_nor_acquirable(
         store.acquire_lock(user="alice")
     assert not fake.writes
     assert fake.metadata == metadata
+
+
+def test_release_lock_validate_app_aborts_before_mutation_and_records_last_app() -> (
+    None
+):
+    future = (
+        datetime.datetime.now(datetime.timezone.utc)
+        + datetime.timedelta(minutes=30)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake = _FakeApps(
+        metadata={"cxas.lock": json.dumps({"by": "alice", "until": future})},
+        locked=True,
+    )
+    store = AppMetadataStore(APP_NAME, apps=fake, retry_backoff=0.0, user="bob")
+
+    def _reject(app: types.App) -> None:
+        raise ValueError(f"still active ({app.etag})")
+
+    with pytest.raises(ValueError, match="still active"):
+        store.release_lock("bob", force=True, validate_app=_reject)
+
+    assert not fake.writes
+    assert fake.locked is True
+    assert "cxas.lock" in fake.metadata
+
+    # When validation passes, release_lock unlocks and records updated last_app
+    seen_etags: list[str] = []
+    assert (
+        store.release_lock(
+            "bob",
+            force=True,
+            validate_app=lambda app: seen_etags.append(app.etag),
+        )
+        is True
+    )
+    assert seen_etags == ["etag-1"]
+    assert fake.locked is False
+    assert store.last_app is not None
+    assert store.last_app.etag == "etag-2"
+
+    # Fallback (non-atomic) unlock path also records final updated last_app
+    fake_legacy = _FakeApps(
+        metadata={"cxas.lock": json.dumps({"by": "alice", "until": future})},
+        locked=True,
+        reject_atomic_locked_write=True,
+    )
+    legacy_store = AppMetadataStore(
+        APP_NAME, apps=fake_legacy, retry_backoff=0.0, user="bob"
+    )
+    assert legacy_store.release_lock("bob", force=True) is True
+    assert fake_legacy.locked is False
+    assert legacy_store.last_app is not None
+    assert legacy_store.last_app.etag == fake_legacy.etag

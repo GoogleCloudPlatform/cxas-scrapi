@@ -1966,6 +1966,11 @@ class TestReviewFixes:
             (["--run", "--include", "sims", "--platform-sims"], True),
             (["--run", "--include", "tools", "--platform-sims"], False),
             (["--run", "--include", "all", "--dry-run"], False),
+            (["--snapshot"], True),
+            (["--snapshot", "--dry-run"], False),
+            (["--run", "--snapshot", "--dry-run"], False),
+            (["--run", "--include", "sims", "--snapshot"], True),
+            (["--snapshot", "--allow-protected"], False),
             (
                 [
                     "--run",

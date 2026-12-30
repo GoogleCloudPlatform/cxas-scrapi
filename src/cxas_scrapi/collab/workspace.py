@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
+from google.api_core import exceptions as gexc
 
 from cxas_scrapi.collab.metadata import (
     EXPIRY_KEY,
@@ -68,6 +69,8 @@ from cxas_scrapi.utils.envs import (
 )
 
 if TYPE_CHECKING:
+    from google.cloud.ces_v1beta import types
+
     from cxas_scrapi.core.apps import Apps
 
 logger = logging.getLogger(__name__)
@@ -486,6 +489,49 @@ def _assert_workspace_expired(
         )
 
 
+def _assert_deletable_workspace(
+    info: WorkspaceInfo,
+    *,
+    user: str | None,
+    force: bool,
+) -> None:
+    if not info.is_workspace:
+        raise NotAWorkspaceError(
+            f"'{info.display_name}' ({info.name}) is not a workspace "
+            "(missing cxas.workspace / cxas.parent metadata). "
+            "Use `cxas delete` for regular apps."
+        )
+    owner = foreign_owner(info, user=user)
+    if owner and not force:
+        raise NotOwnerError(
+            f"Workspace '{info.display_name}' is owned by {owner}, not you. "
+            "Pass --force to delete another user's workspace."
+        )
+
+
+def _delete_expired_app(
+    apps: Apps,
+    app_obj: types.App,
+    now: datetime.datetime | None,
+    ci_ttl_hours: float,
+) -> None:
+    etag = app_obj.etag
+    if not etag:
+        raise RuntimeError(
+            f"Missing etag for {app_obj.name}; "
+            "refusing expired-workspace deletion."
+        )
+    try:
+        apps.delete_app(app_name=app_obj.name, force=True, etag=etag)
+    except (gexc.Aborted, gexc.FailedPrecondition):
+        latest = apps.get_app(app_name=app_obj.name)
+        if latest.etag != etag:
+            _assert_workspace_expired(
+                workspace_info_from_app(latest), now, ci_ttl_hours
+            )
+        raise
+
+
 def delete_workspace(
     apps: Apps,
     app: Any,
@@ -500,34 +546,12 @@ def delete_workspace(
     info = (
         app if isinstance(app, WorkspaceInfo) else workspace_info_from_app(app)
     )
-    if not info.is_workspace:
-        raise NotAWorkspaceError(
-            f"'{info.display_name}' ({info.name}) is not a workspace "
-            "(missing cxas.workspace / cxas.parent metadata). "
-            "Use `cxas delete` for regular apps."
-        )
-    owner = foreign_owner(info, user=user)
-    if owner and not force:
-        raise NotOwnerError(
-            f"Workspace '{info.display_name}' is owned by {owner}, not you. "
-            "Pass --force to delete another user's workspace."
-        )
+    _assert_deletable_workspace(info, user=user, force=force)
     # CES ListApps omits App.locked (returning False) and may return stale
     # metadata; always fetch the authoritative GetApp view and propagate errors.
     app_obj = apps.get_app(app_name=info.name)
     auth_info = workspace_info_from_app(app_obj)
-    if not auth_info.is_workspace:
-        raise NotAWorkspaceError(
-            f"'{auth_info.display_name}' ({auth_info.name}) is not a workspace "
-            "(missing cxas.workspace / cxas.parent metadata). "
-            "Use `cxas delete` for regular apps."
-        )
-    auth_owner = foreign_owner(auth_info, user=user)
-    if auth_owner and not force:
-        raise NotOwnerError(
-            f"Workspace '{auth_info.display_name}' is owned by {auth_owner}, "
-            "not you. Pass --force to delete another user's workspace."
-        )
+    _assert_deletable_workspace(auth_info, user=user, force=force)
     if require_expired:
         _assert_workspace_expired(auth_info, now, ci_ttl_hours)
     auth_meta = decode_cxas_metadata(app_obj)
@@ -537,19 +561,29 @@ def delete_workspace(
         or LOCK_POLICY_KEY in auth_meta
     ):
         caller = user or current_user()
-        AppMetadataStore(info.name, apps=apps, user=caller).release_lock(
-            caller, force=force
+        store = AppMetadataStore(info.name, apps=apps, user=caller)
+
+        def _validate(fresh_app: types.App) -> None:
+            _assert_workspace_expired(
+                workspace_info_from_app(fresh_app), now, ci_ttl_hours
+            )
+
+        store.release_lock(
+            caller,
+            force=force,
+            validate_app=_validate if require_expired else None,
         )
         if require_expired:
-            app_obj = apps.get_app(app_name=info.name)
-            auth_info = workspace_info_from_app(app_obj)
-            _assert_workspace_expired(auth_info, now, ci_ttl_hours)
-    delete_kwargs: dict[str, Any] = {"app_name": info.name, "force": True}
+            if store.last_app is None or not store.last_app.etag:
+                raise RuntimeError(
+                    f"Missing etag for {info.name} after lock release; "
+                    "refusing expired-workspace deletion."
+                )
+            app_obj = store.last_app
     if require_expired:
-        raw_etag = getattr(app_obj, "etag", "")
-        if isinstance(raw_etag, str) and raw_etag:
-            delete_kwargs["etag"] = raw_etag
-    apps.delete_app(**delete_kwargs)
+        _delete_expired_app(apps, app_obj, now, ci_ttl_hours)
+    else:
+        apps.delete_app(app_name=info.name, force=True)
     return auth_info
 
 
