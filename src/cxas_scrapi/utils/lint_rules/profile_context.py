@@ -308,11 +308,11 @@ def _load_context_manifests(
         if not raw_dir.strip() or "\x00" in raw_dir:
             return None, "Manifests directory must be a valid non-empty path."
         manifests_dir = Path(context.manifests_dir)
-        if not manifests_dir.is_dir():
-            return None, f"Manifests directory not found: {manifests_dir}"
         try:
+            if not manifests_dir.is_dir():
+                return None, f"Manifests directory not found: {manifests_dir}"
             return load_manifests(manifests_dir), None
-        except ManifestError as exc:
+        except (ManifestError, OSError) as exc:
             return (
                 None,
                 f"Failed to load manifests from '{manifests_dir}': {exc}",
@@ -328,7 +328,9 @@ def _load_context_manifests(
         return env_manifests, env_err
 
     manifests_dir = _find_manifests_dir(
-        app_root, context.project_root, search_ancestors=has_bundle_profile
+        app_root,
+        context.project_root,
+        search_ancestors=has_bundle_profile or has_explicit_target,
     )
     if manifests_dir is None:
         err = (

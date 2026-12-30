@@ -20,6 +20,7 @@ import typing
 from pathlib import Path
 
 import pytest
+import yaml
 
 from cxas_scrapi.core.app_tree import is_openapi_schema_file
 from cxas_scrapi.utils.lint_context import (
@@ -1712,3 +1713,111 @@ def test_flat_openapi_schema_classified_consistently_across_linter_and_env_vars(
     assert set(discovery.discover_tools()) == {"lookup"}
     assert set(discovery.discover_tool_configs()) == {"lookup"}
     assert set(scan_category_manifests(tmp_path, "tools")) == {"lookup"}
+
+
+def _make_app_with_deprecated_models(app_root: Path) -> None:
+    agent_dir = app_root / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Demo",
+                "rootAgent": "root_agent",
+                "modelSettings": {"model": "default"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (agent_dir / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "modelSettings": {"model": "gemini-1.5-pro"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_app_config_rule_per_file_off_on_app_json_still_checks_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    _make_app_with_deprecated_models(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump({"per_file": {"app.json": {"P005": "off"}}}),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"P005"},
+    )
+    assert [r.file for r in report.results] == [
+        "agents/root_agent/root_agent.json"
+    ]
+
+
+def test_app_config_rule_global_off_with_per_file_opt_in_fires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    _make_app_with_deprecated_models(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rules": {"P005": "off"},
+                "per_file": {"agents/*": {"P005": "error"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"P005"},
+    )
+    assert [r.file for r in report.results] == [
+        "agents/root_agent/root_agent.json"
+    ]
+    assert report.results[0].severity == Severity.ERROR
+
+
+def test_app_config_rule_ignore_app_json_still_checks_other_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    _make_app_with_deprecated_models(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump({"ignore": ["app.json"]}),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"P005"},
+    )
+    assert [r.file for r in report.results] == [
+        "agents/root_agent/root_agent.json"
+    ]

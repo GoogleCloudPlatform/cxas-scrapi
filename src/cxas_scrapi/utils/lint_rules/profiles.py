@@ -36,7 +36,10 @@ import math
 import re
 from typing import TYPE_CHECKING, Any
 
-from cxas_scrapi.build.brand_variables import collect_foreign_identity_tokens
+from cxas_scrapi.build.brand_variables import (
+    collect_foreign_identity_tokens,
+    extract_file_strings,
+)
 from cxas_scrapi.build.template_engine import find_unrendered_conditionals
 from cxas_scrapi.build.tokens import find_dangling_tokens
 from cxas_scrapi.utils.lint_rules.profile_context import (
@@ -108,6 +111,21 @@ def _compile_token_pattern(tok: str) -> re.Pattern[str]:
     pre = rf"(?<!{_IDENT_CHAR})" if re.match(_IDENT_CHAR, tok) else ""
     post = rf"(?!{_IDENT_CHAR})" if re.search(rf"{_IDENT_CHAR}\Z", tok) else ""
     return re.compile(f"{pre}{re.escape(tok)}{post}", re.IGNORECASE)
+
+
+def _find_token(
+    pattern: re.Pattern[str], strings: list[str]
+) -> tuple[str, int | None] | None:
+    """Return ``(matched_text, line)`` for the first match in ``strings``.
+
+    ``strings`` is ``extract_file_strings`` output: the line is only known for
+    a match in the raw text (first entry), not in a parsed config string.
+    """
+    for idx, text in enumerate(strings):
+        m = pattern.search(text)
+        if m:
+            return m.group(0), line_of(text, m.start()) if idx == 0 else None
+    return None
 
 
 def _iter_guardrail_dir_configs(entry: Path) -> Iterator[Path]:
@@ -202,18 +220,19 @@ class BrandTokenLeak(Rule):
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
         for path in iter_app_text_files(app_root, include_python=True):
-            text = read_text_safe(path)
+            strings = extract_file_strings(path)
             for tok, pat in patterns.items():
-                m = pat.search(text)
-                if m:
+                hit = _find_token(pat, strings)
+                if hit is not None:
+                    found, line = hit
                     results.append(
                         self.make_result(
                             file=rel_path(path, context),
-                            line=line_of(text, m.start()),
+                            line=line,
                             message=(
                                 f"Profile '{profile_id}' app contains "
                                 f"forbidden token '{tok}' "
-                                f"(found '{m.group(0)}')."
+                                f"(found '{found}')."
                             ),
                             fix=(
                                 "Template the text with @@profile.*@@ tokens "

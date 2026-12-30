@@ -2776,3 +2776,107 @@ def test_p001_flags_sister_url_ending_with_slash_in_deeper_path(
     )
     p001 = [r for r in rep.results if r.rule_id == "P001"]
     assert any("https://beta.example/" in r.message for r in p001)
+
+
+def test_p001_detects_json_escaped_non_ascii_sister_brand_token(
+    tmp_path: Path,
+) -> None:
+    """P001 decodes JSON/YAML string escapes so \\uXXXX-encoded leaks fire."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Crédit Bank",
+    )
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    # ensure_ascii=True serializes "Crédit Bank" as "Cr\u00e9dit Bank".
+    (app_root / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "instruction": "Welcome to Crédit Bank support.",
+            },
+            ensure_ascii=True,
+        ),
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="WEB",
+    )
+    p001 = [r for r in rep.results if r.rule_id == "P001"]
+    assert any("Crédit Bank" in r.message for r in p001)
+
+
+def test_explicit_profile_searches_ancestor_manifests_without_deployments(
+    tmp_path: Path,
+) -> None:
+    """Passing --profile/--channel discovers ancestor manifests/profiles/ even
+    when the app directory has no deployments/*.yaml metadata."""
+    _write_manifests(
+        tmp_path / "manifests",
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    nested_app = tmp_path / "dist" / "brand_1" / "web"
+    (nested_app / "agents" / "root_agent").mkdir(parents=True)
+    (nested_app / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    (nested_app / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Leaked Beta Bank mention.\n", encoding="utf-8"
+    )
+
+    rep = collect_lint_report(
+        nested_app,
+        profile="brand_1",
+        channel="WEB",
+    )
+    p001 = [r for r in rep.results if r.rule_id == "P001"]
+    assert any("Beta Bank" in r.message for r in p001)
+
+
+def test_invalid_manifests_dir_paths_fail_cleanly_with_setup_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NUL bytes, symlink loops, and overlong paths produce clean SETUP errors."""
+    app_root = tmp_path / "app"
+    app_root.mkdir()
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank"}), encoding="utf-8"
+    )
+
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    bad_paths = [
+        "bad\x00manifests",
+        str(loop_a),
+        str(tmp_path / ("a" * 5000)),
+    ]
+    for bad_dir in bad_paths:
+        ctx = LintContext(
+            project_root=app_root,
+            app_dir=app_root,
+            evals_dir=app_root / "evals",
+            app_root=app_root,
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_app._configure_lint_profile_context(
+                ctx, manifests_dir=bad_dir, json_output=True
+            )
+        assert exc_info.value.code == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload[0]["rule_id"] == "SETUP"

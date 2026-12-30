@@ -43,6 +43,7 @@ __all__ = [
     "collect_declared_variable_names",
     "collect_foreign_identity_tokens",
     "compute_brand_variables",
+    "extract_file_strings",
     "merge_brand_variable_declarations",
 ]
 
@@ -281,7 +282,12 @@ def collect_foreign_identity_tokens(
     ]
 
 
-def _extract_file_strings(path: Path) -> list[str]:
+def extract_file_strings(path: Path) -> list[str]:
+    """Return the raw text of ``path``, then any parsed config strings.
+
+    Parsed keys and values expose text hidden by JSON/YAML escapes. Returns an
+    empty list when the file is unreadable.
+    """
     try:
         raw_text = path.read_text("utf-8")
     except (OSError, UnicodeDecodeError):
@@ -312,7 +318,7 @@ def _check_file_for_leaks(
 ) -> None:
     if rel in _SKIP_LEAK_SCAN_FILES:
         return
-    _check_strings_for_leaks(_extract_file_strings(fpath), rel, foreign_tokens)
+    _check_strings_for_leaks(extract_file_strings(fpath), rel, foreign_tokens)
 
 
 def _iter_shipped_files(

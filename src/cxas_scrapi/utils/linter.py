@@ -513,6 +513,13 @@ class LintConfig:
 
         return rule_obj.default_severity
 
+    def may_apply_to_any_file(self, rule_obj: Rule) -> bool:
+        """Whether a rule is on globally or configured in any ``per_file``."""
+        return self.get_severity(rule_obj) != Severity.OFF or any(
+            overrides and rule_obj.id in overrides
+            for overrides in self.per_file.values()
+        )
+
     def is_ignored(self, file_path: str) -> bool:
         """Check if a file matches any ignore pattern."""
         return any(fnmatch.fnmatch(file_path, p) for p in self.ignore)
@@ -556,6 +563,9 @@ def load_structured_config(
         return None
     return data if isinstance(data, dict) else None
 
+
+# ``Rule.target`` of rules dispatched once per app, on the app config file.
+APP_CONFIG_TARGET = "app_config"
 
 # Maps CLI per-resource flags to their schema rule IDs.
 SINGLE_RESOURCE_RULES = {
@@ -714,26 +724,32 @@ class _RuleRunner:
             return
         for file_path in files.values():
             rel = str(file_path.relative_to(self.context.project_root))
+            active_rules = rules
             if self.config.is_ignored(rel):
-                continue
+                # Whole-app rules still report on files that are not ignored.
+                active_rules = [
+                    r for r in rules if r.target == APP_CONFIG_TARGET
+                ]
+                if not active_rules:
+                    continue
             content = ""
             if file_path.is_file():
                 try:
                     content = file_path.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
-            self._check_file(rules, file_path, rel, content)
+            self._check_file(active_rules, file_path, rel, content)
 
     def _normalize_result_file(self, res_file: str) -> str:
         path = Path(res_file)
         if not path.is_absolute():
             return res_file
+        root = self.context.project_root
+        # Prefer the unresolved path so a symlinked config keeps its own name.
+        if not path.is_relative_to(root):
+            path, root = path.resolve(), root.resolve()
         try:
-            return (
-                path.resolve()
-                .relative_to(self.context.project_root.resolve())
-                .as_posix()
-            )
+            return path.relative_to(root).as_posix()
         except ValueError:
             return res_file
 
@@ -748,14 +764,21 @@ class _RuleRunner:
         if res_file and not PurePosixPath(rel).is_relative_to(res_file):
             if self.config.is_ignored(res_file):
                 return False
-            res_override = self.config.get_severity_override(rule_obj, res_file)
-            if (res_override or rule_obj.default_severity) == Severity.OFF:
-                return False
-            if res_override is not None:
-                result.severity = res_override
-        elif override is not None:
+            override = self.config.get_severity_override(rule_obj, res_file)
+        elif self.config.is_ignored(rel):
+            return False
+        if (override or rule_obj.default_severity) == Severity.OFF:
+            return False
+        if override is not None:
             result.severity = override
         return True
+
+    def _should_check(self, rule_obj: Rule, override: Severity | None) -> bool:
+        # ``app_config`` rules scan the whole app but are only dispatched on
+        # app.json, so its override must not hide findings in other files.
+        if rule_obj.target == APP_CONFIG_TARGET:
+            return self.config.may_apply_to_any_file(rule_obj)
+        return (override or rule_obj.default_severity) != Severity.OFF
 
     def _check_file(
         self, rules: list[Rule], file_path: Path, rel: str, content: str
@@ -765,7 +788,7 @@ class _RuleRunner:
             if not rule_obj.is_applicable_for_model(file_model):
                 continue
             override = self.config.get_severity_override(rule_obj, rel)
-            if (override or rule_obj.default_severity) == Severity.OFF:
+            if not self._should_check(rule_obj, override):
                 continue
             for result in rule_obj.check(file_path, content, self.context):
                 if self._apply_result_overrides(
@@ -777,7 +800,7 @@ class _RuleRunner:
 def _target_files(discovery: Discovery) -> dict[str, dict[str, Path]]:
     """Files per ``Rule.target`` for target-dispatched rules."""
     files: dict[str, dict[str, Path]] = {
-        "app_config": {},
+        APP_CONFIG_TARGET: {},
         "instruction": _instruction_files(discovery),
         "agent_config": discovery.discover_agent_configs(),
         "tool_config": discovery.discover_tool_configs(),
@@ -789,7 +812,7 @@ def _target_files(discovery: Discovery) -> dict[str, dict[str, Path]]:
     }
     app_cfg = discovery.discover_app_config()
     if app_cfg:
-        files["app_config"] = {"app": app_cfg}
+        files[APP_CONFIG_TARGET] = {"app": app_cfg}
     return files
 
 

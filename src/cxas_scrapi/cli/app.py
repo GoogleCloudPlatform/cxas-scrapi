@@ -2158,7 +2158,15 @@ def _configure_lint_profile_context(
                 "Manifests directory must be a non-empty path.",
                 json_output=json_output,
             )
-        context.manifests_dir = Path(stripped).resolve()
+        try:
+            context.manifests_dir = Path(stripped).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Overlong path, symlink loop (Python < 3.13), or NUL byte.
+            _fail_lint_setup(
+                str(context.app_root or context.app_dir),
+                f"Invalid manifests directory {stripped!r}: {exc}",
+                json_output=json_output,
+            )
     else:
         context.manifests_dir = None
     context.profile_id = profile
