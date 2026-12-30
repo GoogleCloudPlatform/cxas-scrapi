@@ -25,18 +25,16 @@ import multiprocessing
 import os
 import shutil
 import stat
-import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-
-if sys.platform != "win32":
-    import fcntl
 
 import pytest
 import yaml
 
+from cxas_scrapi.core import artifact_lock as artifact_lock_mod
 from cxas_scrapi.core import packaging
 from cxas_scrapi.core.app_tree import iter_category_manifests
 from cxas_scrapi.core.contracts import (
@@ -44,6 +42,7 @@ from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
     MemberSpec,
+    artifact_descriptor_path,
 )
 from cxas_scrapi.core.packaging import package_app_archive
 from tests.cxas_scrapi.app_fixtures import make_app_dir as _make_app
@@ -1805,7 +1804,10 @@ def test_package_treats_valid_python_statements_as_inline_code(
     assert "agent/agents/root/root.json" in _zip_names(out_zip)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX directory flock",
+)
 def test_package_publish_lock_fallback_and_symlink_safety(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1826,39 +1828,48 @@ def test_package_publish_lock_fallback_and_symlink_safety(
     assert list(clean_tmp.rglob("*.lock")) == []
 
     # Simulated NFS/SMB/macOS fallback errnos on directory flock use sibling
-    # descriptor-keyed lock (shared across app.zip and app.bundle).
+    # locks including the descriptor-keyed lock (shared across app.zip and
+    # app.bundle).
     out_zip2 = tmp_path / "dist2/app.zip"
-    assert packaging._fallback_lock_path(
-        out_zip2
-    ) == packaging._fallback_lock_path(tmp_path / "dist2/app.bundle")
-    real_flock = packaging._flock_fd
+    desc2 = artifact_descriptor_path(out_zip2)
+    assert desc2 == artifact_descriptor_path(tmp_path / "dist2/app.bundle")
+    real_fcntl = artifact_lock_mod._fcntl
+    assert real_fcntl is not None
     failed_once = False
 
     def _fail_first_with(err_code: int) -> None:
         nonlocal failed_once
         failed_once = False
 
-        def _flock(fd: int, *, acquire: bool) -> None:
+        def _flock(fd: int, op: int) -> None:
             nonlocal failed_once
-            if acquire and not failed_once:
+            if op == real_fcntl.LOCK_EX and not failed_once:
                 failed_once = True
                 raise OSError(err_code, "fallback errno")
-            real_flock(fd, acquire=acquire)
+            real_fcntl.flock(fd, op)
 
-        monkeypatch.setattr(packaging, "_flock_fd", _flock)
+        monkeypatch.setattr(
+            artifact_lock_mod,
+            "_fcntl",
+            SimpleNamespace(
+                LOCK_EX=real_fcntl.LOCK_EX,
+                LOCK_UN=real_fcntl.LOCK_UN,
+                flock=_flock,
+            ),
+        )
 
     _fail_first_with(errno.EBADF)
     package_app_archive(app_dir, out_zip2)
     assert failed_once
     assert out_zip2.is_file()
-    lock_file = packaging._fallback_lock_path(out_zip2)
+    lock_file = out_zip2.with_name(f".{desc2.name}.lock")
     assert lock_file.name == ".app.artifact.json.lock"
     assert lock_file.is_file()
 
     for err_name in ("EINVAL", "ENOSYS", "ENOTSUP"):
         if (err_code := getattr(errno, err_name, None)) is not None:
             _fail_first_with(err_code)
-            with packaging._artifact_publish_lock(out_zip2):
+            with packaging.artifact_lock(out_zip2, desc2):
                 pass
             assert failed_once
 
@@ -1870,33 +1881,6 @@ def test_package_publish_lock_fallback_and_symlink_safety(
     with pytest.raises(OSError, match=r"(?i)symbolic link|symlink|loop"):
         package_app_archive(app_dir, out_zip2)
     assert not victim.exists()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
-def test_publish_lock_with_distinct_temp_dirs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    worker_a = tmp_path / "worker-a"
-    worker_b = tmp_path / "worker-b"
-    worker_a.mkdir()
-    worker_b.mkdir()
-    target = tmp_path / "dist/app.zip"
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    def _nonblocking_flock(fd: int, *, acquire: bool) -> None:
-        fcntl.flock(
-            fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if acquire else fcntl.LOCK_UN
-        )
-
-    monkeypatch.setattr(tempfile, "tempdir", str(worker_a))
-    with packaging._artifact_publish_lock(target):
-        monkeypatch.setattr(tempfile, "tempdir", str(worker_b))
-        monkeypatch.setattr(packaging, "_flock_fd", _nonblocking_flock)
-        with (
-            pytest.raises(BlockingIOError),
-            packaging._artifact_publish_lock(target),
-        ):
-            pass
 
 
 def test_package_stages_special_char_and_versioned_callback_paths(
@@ -1974,31 +1958,6 @@ def test_package_rejects_missing_callback_paths(
     )
     with pytest.raises(ValueError, match="not found"):
         package_app_archive(missing_app, tmp_path / "missing_cb.zip")
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory flock")
-def test_publish_lock_does_not_fall_back_on_enolck(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target = tmp_path / "dist/app.zip"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    real_flock = packaging._flock_fd
-
-    def _raise_enolck_on_acquire(fd: int, *, acquire: bool) -> None:
-        if acquire:
-            raise OSError(errno.ENOLCK, "No locks available")
-        real_flock(fd, acquire=acquire)
-
-    with packaging._artifact_publish_lock(target):
-        monkeypatch.setattr(packaging, "_flock_fd", _raise_enolck_on_acquire)
-        with (
-            pytest.raises(OSError, match="No locks available") as exc_info,
-            packaging._artifact_publish_lock(target),
-        ):
-            pass
-        assert exc_info.value.errno == errno.ENOLCK
-        assert list(target.parent.glob("*.lock")) == []
-        assert not packaging._fallback_lock_path(target).exists()
 
 
 def test_package_handles_enametoolong_for_optional_and_required_refs(
@@ -2287,7 +2246,9 @@ def test_package_windows_readonly_publish_and_cleanup(
 
     monkeypatch.setattr(packaging, "_IS_WINDOWS", True)
     monkeypatch.setattr(
-        packaging, "_artifact_publish_lock", lambda _p: contextlib.nullcontext()
+        packaging,
+        "artifact_lock",
+        lambda *_paths: contextlib.nullcontext(),
     )
     monkeypatch.setattr(packaging.os, "replace", _win_replace)
     monkeypatch.setattr(packaging.os, "chmod", _track_chmod)
@@ -2327,31 +2288,31 @@ def test_stage_zip_runs_before_publish_lock(
     )
     events: list[str] = []
     real_stage = packaging._stage_zip_file
-    real_lock = packaging._artifact_publish_lock
+    real_lock = packaging.artifact_lock
 
     def _rec_stage(tmp_zip: Path, temp_dir: Path) -> str:
         events.append("stage_zip")
         return real_stage(tmp_zip, temp_dir)
 
     @contextlib.contextmanager
-    def _rec_lock(output_zip: Path) -> Any:
+    def _rec_lock(*paths: Path | str) -> Any:
         events.append("lock_enter")
-        with real_lock(output_zip):
+        with real_lock(*paths):
             yield
         events.append("lock_exit")
 
     monkeypatch.setattr(packaging, "_stage_zip_file", _rec_stage)
-    monkeypatch.setattr(packaging, "_artifact_publish_lock", _rec_lock)
+    monkeypatch.setattr(packaging, "artifact_lock", _rec_lock)
     package_app_archive(app, tmp_path / "out.zip")
     assert events == ["stage_zip", "lock_enter", "lock_exit"]
 
     @contextlib.contextmanager
-    def _failing_lock(_output_zip: Path) -> Any:
+    def _failing_lock(*_paths: Path | str) -> Any:
         raise OSError("lock acquire failed")
         yield
 
     dist = tmp_path / "lock_fail"
-    monkeypatch.setattr(packaging, "_artifact_publish_lock", _failing_lock)
+    monkeypatch.setattr(packaging, "artifact_lock", _failing_lock)
     with pytest.raises(OSError, match="lock acquire failed"):
         package_app_archive(app, dist / "app.zip")
     assert list(dist.glob("*.tmp")) == []

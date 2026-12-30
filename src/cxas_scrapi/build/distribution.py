@@ -38,9 +38,9 @@ from cxas_scrapi.build.output_fs import (
 )
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.contracts import (
-    ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
     BuildManifest,
+    artifact_descriptor_path,
 )
 from cxas_scrapi.core.packaging import package_app_archive
 
@@ -244,7 +244,7 @@ def _unlink_staged_zip_and_descriptor(staged_zip: Path | None) -> None:
         return
     for candidate in (
         staged_zip,
-        staged_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX),
+        artifact_descriptor_path(staged_zip),
     ):
         if candidate.exists() or candidate.is_symlink():
             candidate.unlink()
@@ -269,7 +269,11 @@ def _package_to_out_root(src_dir: Path, dest_zip: Path) -> str:
 
 def _record_expected(dest_zip: Path, expected: set[Path]) -> None:
     expected.add(dest_zip.resolve())
-    expected.add(dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).resolve())
+    expected.add(artifact_descriptor_path(dest_zip).resolve())
+
+
+def _distribution_zip_name(brand: str, slug: str | None = None) -> str:
+    return f"{brand}.zip" if slug is None else f"{brand}-{slug}.zip"
 
 
 def collect_prior_distribution_artifacts(out_root: Path) -> set[str]:
@@ -298,9 +302,7 @@ def collect_prior_distribution_artifacts(out_root: Path) -> set[str]:
             ap = bm.artifact_path
             if ap and ap.endswith(".zip") and Path(ap).name == ap:
                 artifacts.add(ap)
-                artifacts.add(
-                    Path(ap).with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).name
-                )
+                artifacts.add(artifact_descriptor_path(ap).name)
     return artifacts
 
 
@@ -310,10 +312,14 @@ def _is_owned_distribution_file(
     if name in prior_artifacts:
         return True
     for brand, slugs in owned_slugs.items():
-        stems = {brand, *(f"{brand}-{slug}" for slug in slugs)}
-        for suffix in (".zip", ARTIFACT_DESCRIPTOR_SUFFIX):
-            if name.endswith(suffix) and name.removesuffix(suffix) in stems:
-                return True
+        zips = {
+            _distribution_zip_name(brand),
+            *(_distribution_zip_name(brand, slug) for slug in slugs),
+        }
+        if name in zips or name in {
+            artifact_descriptor_path(z).name for z in zips
+        }:
+            return True
     return False
 
 
@@ -351,7 +357,7 @@ def _stage_deduped_brand(
 ) -> None:
     first = items[0]
     all_slugs = tuple(item.dep_slug for item in items)
-    artifact_name = f"{brand}.zip"
+    artifact_name = _distribution_zip_name(brand)
     stage_zip = zip_stage_dir / artifact_name
     dest_zip = out_root / artifact_name
     # In-ZIP manifest cannot embed its own ZIP SHA-256; leave bundle_sha256
@@ -388,7 +394,7 @@ def _stage_split_brand(
     staged_zips: list[tuple[Path, Path]],
 ) -> None:
     for item in items:
-        artifact_name = f"{brand}-{item.dep_slug}.zip"
+        artifact_name = _distribution_zip_name(brand, item.dep_slug)
         stage_zip = zip_stage_dir / artifact_name
         dest_zip = out_root / artifact_name
         write_build_manifest(
@@ -431,9 +437,7 @@ def stage_distribution_zips(
             )
     for _stage_zip, dest_zip in staged_zips:
         _validate_dest_not_symlink_or_dir(dest_zip)
-        _validate_dest_not_symlink_or_dir(
-            dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-        )
+        _validate_dest_not_symlink_or_dir(artifact_descriptor_path(dest_zip))
     return staged_zips
 
 
@@ -507,13 +511,11 @@ def commit_distribution_zips(
 ) -> None:
     """Atomically move staged ZIPs/descriptors into ``out_root`` and prune."""
     for stage_zip, dest_zip in staged_zips:
-        stage_art = stage_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+        stage_art = artifact_descriptor_path(stage_zip)
         if not stage_art.exists():
             raise BuildError(f"Missing staged artifact descriptor: {stage_art}")
         _validate_dest_not_symlink_or_dir(dest_zip)
-        _validate_dest_not_symlink_or_dir(
-            dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-        )
+        _validate_dest_not_symlink_or_dir(artifact_descriptor_path(dest_zip))
 
     token = uuid.uuid4().hex[:8]
     backups: list[tuple[Path, Path]] = []
@@ -521,8 +523,8 @@ def commit_distribution_zips(
     expected: set[Path] = set()
     try:
         for stage_zip, dest_zip in staged_zips:
-            stage_art = stage_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
-            dest_art = dest_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+            stage_art = artifact_descriptor_path(stage_zip)
+            dest_art = artifact_descriptor_path(dest_zip)
             _replace_with_backup(
                 stage_zip, dest_zip, token, backups, moved_dests
             )

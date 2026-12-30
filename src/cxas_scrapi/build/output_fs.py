@@ -40,7 +40,13 @@ from cxas_scrapi.core.app_tree import (
     parse_openapi_schema_file_ref,
     resolve_visible_manifest_ref,
 )
-from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, BuildManifest
+from cxas_scrapi.core.artifact_lock import artifact_lock, sibling_lock_path
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    BUILD_MARKER_FILE,
+    BuildManifest,
+    is_build_output,
+)
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
 from cxas_scrapi.utils.env_vars import ENV_VAR_PLACEHOLDER
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
@@ -70,7 +76,6 @@ logger = logging.getLogger(__name__)
 
 _STAGE_IGNORE_PATTERNS = ("__pycache__", "*.pyc", ".DS_Store")
 _CORE_MANIFESTS_DIRNAME = "manifests"
-BUILD_MARKER_FILE = ".cxas-build-output"
 _ARCHIVE_ROOT_PARTS: tuple[tuple[str, ...], ...] = tuple(
     PurePosixPath(r).parts for r in sorted(VALID_ARCHIVE_ROOTS)
 )
@@ -246,16 +251,6 @@ def collect_manifest_referenced_files(root_dir: Path) -> set[Path]:
     return referenced
 
 
-def is_build_output(app_dir: Path) -> bool:
-    """Return True if ``app_dir`` holds the ``cxas build`` ownership marker.
-
-    The marker must be a regular file, not a symlink; its contents are not
-    read.
-    """
-    marker = Path(app_dir) / BUILD_MARKER_FILE
-    return marker.is_file() and not marker.is_symlink()
-
-
 def _reject_symlinks(root: Path, label: str) -> None:
     if root.is_symlink():
         raise BuildError(f"Symlinks are not permitted in {label}: {root}")
@@ -400,8 +395,13 @@ def mkdirs_tracked(path: Path, created: list[Path]) -> None:
     """``mkdir -p`` that records each newly created dir (outermost first)."""
     missing = [d for d in (path, *path.parents) if not d.exists()]
     for d in reversed(missing):
-        d.mkdir()
-        created.append(d)
+        try:
+            d.mkdir()
+        except FileExistsError:
+            if not d.is_dir():
+                raise
+        else:
+            created.append(d)
 
 
 def remove_empty_dirs(created: list[Path]) -> None:
@@ -421,6 +421,8 @@ def iter_real_subdirs(root: Path) -> list[Path]:
         return []
     subdirs: list[Path] = []
     for entry in entries:
+        if entry.name.startswith("."):
+            continue
         try:
             if entry.is_dir() and not entry.is_symlink():
                 subdirs.append(entry)
@@ -473,28 +475,48 @@ def _remove_stale_dir(path: Path, *, rmtree: bool) -> bool:
     return True
 
 
+def _unlink_member_sibling_lock(member_dir: Path) -> None:
+    lock_file = sibling_lock_path(member_dir)
+    with contextlib.suppress(OSError):
+        if lock_file.is_file() and not lock_file.is_symlink():
+            lock_file.unlink()
+
+
+def _remove_profile_dir_if_empty(profile_dir: Path) -> bool:
+    try:
+        is_empty = not any(profile_dir.iterdir())
+    except OSError as exc:
+        logger.warning(
+            "Failed to inspect profile output dir '%s': %s",
+            profile_dir,
+            exc,
+        )
+        return False
+    return is_empty and _remove_stale_dir(profile_dir, rmtree=False)
+
+
 def _prune_profile_dir(profile_dir: Path, active_targets: set[Path]) -> None:
     stale = [
         d
         for d in iter_real_subdirs(profile_dir)
         if _is_stale_channel_dir(d, active_targets)
     ]
-    removed = False
     for member_dir in stale:
-        if _remove_stale_dir(member_dir, rmtree=True):
-            removed = True
-    if removed:
-        try:
-            is_empty = not any(profile_dir.iterdir())
-        except OSError as exc:
-            logger.warning(
-                "Failed to inspect profile output dir '%s': %s",
-                profile_dir,
-                exc,
-            )
+        # Remove the lock file and emptied profile dir while holding the lock,
+        # so waiters detect the orphaned inode and never race a holder of a
+        # newer lock file or directory.
+        with artifact_lock(member_dir):
+            if not _remove_stale_dir(member_dir, rmtree=True):
+                continue
+            _unlink_member_sibling_lock(member_dir)
+            profile_removed = _remove_profile_dir_if_empty(profile_dir)
+        if os.name == "nt":
+            # Windows refuses to unlink an open file, so retry once released;
+            # that refusal also protects any lock file another caller has open.
+            _unlink_member_sibling_lock(member_dir)
+            profile_removed = _remove_profile_dir_if_empty(profile_dir)
+        if profile_removed:
             return
-        if is_empty:
-            _remove_stale_dir(profile_dir, rmtree=False)
 
 
 def prune_stale_build_outputs(

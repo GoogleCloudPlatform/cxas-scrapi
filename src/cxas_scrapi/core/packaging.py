@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import hashlib
 import json
 import os
@@ -29,12 +28,6 @@ import warnings
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
-
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
 
 from cxas_scrapi.core.app_tree import (
     extract_manifest_file_refs,
@@ -46,12 +39,13 @@ from cxas_scrapi.core.app_tree import (
     resolve_strict_path,
     resolve_visible_manifest_ref,
 )
+from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
-    ARTIFACT_DESCRIPTOR_SUFFIX,
     BUILD_MANIFEST_FILENAME,
     ArtifactDescriptor,
     BuildManifest,
     MemberSpec,
+    artifact_descriptor_path,
 )
 from cxas_scrapi.utils.env_vars import (
     resolve_app_env_variables_in_dir,
@@ -63,9 +57,6 @@ from cxas_scrapi.utils.tracing.app_config import (
     resolve_env_booleans_in_dir,
 )
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 VALID_ARCHIVE_ROOTS: frozenset[str] = frozenset(
     {
@@ -91,11 +82,6 @@ _ROOTS_LOWER = frozenset(r.lower() for r in VALID_ARCHIVE_ROOTS) | {
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 _ARCHIVE_WRAPPER_DIR = PurePosixPath("agent")
 _IS_WINDOWS = sys.platform == "win32"
-_DIR_LOCK_FALLBACK_ERRNOS: frozenset[int] = frozenset(
-    code
-    for name in ("EBADF", "EOPNOTSUPP", "ENOTSUP", "EINVAL", "ENOSYS")
-    if (code := getattr(errno, name, None)) is not None
-)
 
 
 @dataclass
@@ -405,60 +391,6 @@ def _create_sibling_temp(target: Path, suffix: str = ".tmp") -> Path:
     return Path(tmp_name)
 
 
-def _flock_fd(fd: int, *, acquire: bool) -> None:
-    if _IS_WINDOWS:
-        # Windows msvcrt.LK_LOCK retries for up to ~10s under contention.
-        os.lseek(fd, 0, os.SEEK_SET)
-        mode = msvcrt.LK_LOCK if acquire else msvcrt.LK_UNLCK
-        msvcrt.locking(fd, mode, 1)
-    else:
-        fcntl.flock(fd, fcntl.LOCK_EX if acquire else fcntl.LOCK_UN)
-
-
-def _fallback_lock_path(output_zip: Path) -> Path:
-    desc_name = output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX).name
-    return output_zip.with_name(f".{desc_name}.lock")
-
-
-def _open_sibling_lock_file(output_zip: Path) -> int:
-    lock_path = _fallback_lock_path(output_zip)
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    return os.open(lock_path, flags, 0o600)
-
-
-def _acquire_fd_lock(fd: int) -> int:
-    try:
-        _flock_fd(fd, acquire=True)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-@contextlib.contextmanager
-def _artifact_publish_lock(output_zip: Path) -> Iterator[None]:
-    if _IS_WINDOWS:
-        fd = _acquire_fd_lock(_open_sibling_lock_file(output_zip))
-    else:
-        dir_fd = os.open(
-            output_zip.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        )
-        try:
-            fd = _acquire_fd_lock(dir_fd)
-        except OSError as exc:
-            if exc.errno not in _DIR_LOCK_FALLBACK_ERRNOS:
-                raise
-            fd = _acquire_fd_lock(_open_sibling_lock_file(output_zip))
-    try:
-        yield
-    finally:
-        try:
-            with contextlib.suppress(OSError):
-                _flock_fd(fd, acquire=False)
-        finally:
-            os.close(fd)
-
-
 def _backup_existing_zip(output_zip: Path) -> Path:
     backup_zip = _create_sibling_temp(output_zip, suffix=".bak")
     try:
@@ -552,6 +484,7 @@ def _resolve_publish_modes(
         (output_zip, "output_zip"),
         (desc_path, "artifact descriptor"),
     ):
+        _reject_symlink(target, label)
         if target.is_dir():
             raise IsADirectoryError(
                 f"{label} target is an existing directory: {target}"
@@ -577,7 +510,7 @@ def _commit_staged_artifacts(
     zip_replaced = False
     zip_mode: int | None = None
     try:
-        with _artifact_publish_lock(output_zip):
+        with artifact_lock(output_zip, desc_path):
             try:
                 zip_mode, desc_mode = _resolve_publish_modes(
                     output_zip, desc_path
@@ -700,9 +633,12 @@ def package_app_archive(
     """
     raw_output_zip = Path(output_zip)
     _reject_symlink(raw_output_zip, "output_zip")
+    _reject_symlink(
+        artifact_descriptor_path(raw_output_zip), "artifact descriptor"
+    )
     resolved_app_dir = resolve_app_dir(app_dir)
     output_zip = raw_output_zip.resolve()
-    desc_path = output_zip.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    desc_path = artifact_descriptor_path(output_zip)
     _reject_symlink(desc_path, "artifact descriptor")
     if _is_same_path(output_zip, desc_path):
         raise ValueError(
