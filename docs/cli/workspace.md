@@ -7,8 +7,8 @@
 ```bash
 cxas workspace up [--app-dir DIR] [--env ENV] [--project-id ID --location LOC] [--branch BRANCH] [--name NAME] [--team TEAM] [--ttl-days DAYS] [--env-file FILE | --no-env-file] [--no-write-env] [--allow-protected]
 cxas workspace list [--mine] [--team TEAM] [--include-ci] [--json] [--env ENV | --project-id ID --location LOC]
-cxas workspace down [NAME] [--branch BRANCH] [--pr NUM] [--force] [--yes] [--env ENV | --project-id ID --location LOC]
-cxas workspace cleanup [--team TEAM] [--all-users] [--include-ci] [--ci-ttl-hours HOURS] [--dry-run] [--yes] [--env ENV | --project-id ID --location LOC]
+cxas workspace down [NAME] [--branch BRANCH] [--pr NUM] [--force] [--yes] [--allow-protected] [--env ENV | --project-id ID --location LOC]
+cxas workspace cleanup [--team TEAM] [--all-users] [--include-ci] [--ci-ttl-hours HOURS] [--dry-run] [--yes] [--allow-protected] [--env ENV | --project-id ID --location LOC]
 ```
 
 ## Subcommands
@@ -60,6 +60,7 @@ Workspace resolution order is `--pr NUM`, then positional `name`, then `--branch
 | `--pr NUM` | — | Delete the `[CI] PR-<num>` ephemeral app. |
 | `--force` | `false` | Allow deleting a workspace owned by another user. |
 | `--yes`, `-y` | `false` | Skip interactive confirmation. |
+| `--allow-protected` | `false` | Allow deleting a workspace against a `protected: true` env. |
 
 ### `cxas workspace cleanup`
 
@@ -73,6 +74,7 @@ Deletes expired workspaces (and optionally orphaned `[CI] PR-*` apps older than 
 | `--ci-ttl-hours HOURS` | `24` | Age threshold (in hours) for `[CI] PR-*` apps. |
 | `--dry-run` | `false` | Print expired workspaces without deleting them. |
 | `--yes`, `-y` | `false` | Skip interactive confirmation. |
+| `--allow-protected` | `false` | Allow deleting expired workspaces against a `protected: true` env (skipped on `--dry-run`). |
 
 ## Examples
 

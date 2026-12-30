@@ -351,3 +351,29 @@ def test_update_app_sparse(
     assert app_arg.name == "projects/mock-project/locations/us/apps/test-app"
     assert app_arg.display_name == "Updated App Name"
     assert "display_name" in mask_arg.paths
+
+
+@patch("cxas_scrapi.core.apps.types.DeleteAppRequest")
+@patch("cxas_scrapi.core.apps.AgentServiceClient")
+def test_delete_app_forwards_etag(
+    mock_client_cls: typing.Any, mock_delete_app_req: typing.Any
+) -> None:
+    apps_client = Apps(
+        project_id="mock-project", location="us", creds=MagicMock()
+    )
+    mock_lro = MagicMock()
+    apps_client.client.delete_app.return_value = mock_lro
+
+    apps_client.delete_app(
+        app_name="projects/mock-project/locations/us/apps/test-app",
+        etag="etag-123",
+    )
+
+    mock_delete_app_req.assert_called_once_with(
+        name="projects/mock-project/locations/us/apps/test-app",
+        etag="etag-123",
+    )
+    apps_client.client.delete_app.assert_called_once_with(
+        request=mock_delete_app_req.return_value
+    )
+    mock_lro.result.assert_called_once()

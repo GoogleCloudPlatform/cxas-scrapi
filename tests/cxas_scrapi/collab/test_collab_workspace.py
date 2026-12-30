@@ -23,6 +23,7 @@ from unittest import mock
 
 import pytest
 import yaml
+from google.api_core import exceptions as gexc
 from google.cloud.ces_v1beta import types
 
 from cxas_scrapi.collab import workspace as ws
@@ -1633,3 +1634,388 @@ def test_workspace_up_stamps_source_env_and_preserves_additive_metadata(
 
     info = ws.workspace_info_from_app(_get_app(app_name))
     assert info.source_env == "dev"
+
+
+def test_delete_workspace_require_expired_refuses_renewed_app() -> None:
+    """require_expired=True refuses to unlock or delete a renewed workspace."""
+    now = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    past = ws.to_iso(now - datetime.timedelta(hours=2))
+    future = ws.to_iso(now + datetime.timedelta(days=7))
+    app_name = "projects/p/locations/us/apps/ws-renewed"
+
+    stale_app = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-renewed",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/renewed"}
+            ),
+            "cxas.expiry": json.dumps(past),
+        },
+    )
+    fresh_app = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-renewed",
+        locked=True,
+        etag="e2",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/renewed"}
+            ),
+            "cxas.expiry": json.dumps(future),
+            "cxas.lock": json.dumps(
+                {"by": "alice@example.com", "until": "2099-01-01T00:00:00Z"}
+            ),
+        },
+    )
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.return_value = fresh_app
+
+    stale_info = ws.workspace_info_from_app(stale_app)
+    with pytest.raises(ws.WorkspaceNotExpiredError, match="no longer expired"):
+        ws.delete_workspace(
+            fake_apps,
+            stale_info,
+            user="alice@example.com",
+            require_expired=True,
+            now=now,
+        )
+
+    fake_apps.client.update_app.assert_not_called()
+    fake_apps.delete_app.assert_not_called()
+
+
+def test_delete_workspace_require_expired_deletes_still_expired_app() -> None:
+    """require_expired=True succeeds when the fresh GetApp view is still expired."""
+    now = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    past = ws.to_iso(now - datetime.timedelta(hours=2))
+    app_name = "projects/p/locations/us/apps/ws-expired"
+
+    expired_app = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-expired",
+        locked=False,
+        etag="e1",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/expired"}
+            ),
+            "cxas.expiry": json.dumps(past),
+        },
+    )
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.return_value = expired_app
+
+    info = ws.workspace_info_from_app(expired_app)
+    result = ws.delete_workspace(
+        fake_apps,
+        info,
+        user="alice@example.com",
+        require_expired=True,
+        now=now,
+    )
+
+    assert result.name == app_name
+    fake_apps.delete_app.assert_called_once_with(
+        app_name=app_name, force=True, etag="e1"
+    )
+
+
+def test_delete_workspace_require_expired_validates_inside_release_lock() -> (
+    None
+):
+    """require_expired=True validates inside release_lock CAS and uses post-unlock etag."""
+    now = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    past = ws.to_iso(now - datetime.timedelta(hours=2))
+    future = ws.to_iso(now + datetime.timedelta(days=7))
+    app_name = "projects/p/locations/us/apps/ws-locked-expired"
+
+    locked_expired = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-locked",
+        locked=True,
+        etag="e1",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/locked"}
+            ),
+            "cxas.expiry": json.dumps(past),
+            "cxas.lock": json.dumps(
+                {"by": "alice@example.com", "until": "2099-01-01T00:00:00Z"}
+            ),
+        },
+    )
+    locked_renewed = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-locked",
+        locked=True,
+        etag="e2",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/locked"}
+            ),
+            "cxas.expiry": json.dumps(future),
+            "cxas.lock": json.dumps(
+                {"by": "alice@example.com", "until": "2099-01-01T00:00:00Z"}
+            ),
+        },
+    )
+    unlocked_still_expired = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-locked",
+        locked=False,
+        etag="e2",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/locked"}
+            ),
+            "cxas.expiry": json.dumps(past),
+        },
+    )
+
+    # Case 1: renewed before release_lock(force=True) -> raises inside CAS
+    # with zero update_app / delete_app calls (lock preserved!)
+    fake_apps_renewed = mock.MagicMock()
+    fake_apps_renewed.get_app.side_effect = [
+        locked_expired,  # delete_workspace initial GetApp
+        locked_renewed,  # release_lock internal GetApp sees renewal
+    ]
+
+    info = ws.workspace_info_from_app(locked_expired)
+    with pytest.raises(ws.WorkspaceNotExpiredError, match="no longer expired"):
+        ws.delete_workspace(
+            fake_apps_renewed,
+            info,
+            user="bob@example.com",
+            force=True,
+            require_expired=True,
+            now=now,
+        )
+    fake_apps_renewed.client.update_app.assert_not_called()
+    fake_apps_renewed.delete_app.assert_not_called()
+
+    # Case 2: still expired -> unlocks and forwards post-unlock etag from UpdateApp
+    fake_apps_expired = mock.MagicMock()
+    fake_apps_expired.get_app.side_effect = [
+        locked_expired,  # delete_workspace initial GetApp
+        locked_expired,  # release_lock internal GetApp
+    ]
+    fake_apps_expired.client.update_app.return_value = unlocked_still_expired
+
+    result = ws.delete_workspace(
+        fake_apps_expired,
+        info,
+        user="alice@example.com",
+        require_expired=True,
+        now=now,
+    )
+    assert result.name == app_name
+    fake_apps_expired.delete_app.assert_called_once_with(
+        app_name=app_name, force=True, etag="e2"
+    )
+
+
+def test_delete_workspace_require_expired_unlocks_and_deletes_locked_ci_pr_app() -> (
+    None
+):
+    """Locked [CI] PR-* app without cxas.expiry is deleted even when UpdateApp bumps update_time."""
+    now = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    old_update = now - datetime.timedelta(hours=48)
+    app_name = "projects/p/locations/us/apps/ci-42"
+
+    locked_ci = types.App(
+        name=app_name,
+        display_name="[CI] PR-42",
+        locked=True,
+        etag="e1",
+        update_time=old_update,
+        metadata={
+            "cxas.lock": json.dumps(
+                {"by": "ci-bot@example.com", "until": "2099-01-01T00:00:00Z"}
+            )
+        },
+    )
+    # Simulate CES bumping update_time to `now` on UpdateApp
+    unlocked_ci_bumped = types.App(
+        name=app_name,
+        display_name="[CI] PR-42",
+        locked=False,
+        etag="e2",
+        update_time=now,
+        metadata={},
+    )
+
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.side_effect = [locked_ci, locked_ci]
+    fake_apps.client.update_app.return_value = unlocked_ci_bumped
+
+    info = ws.workspace_info_from_app(locked_ci)
+    result = ws.delete_workspace(
+        fake_apps,
+        info,
+        user="alice@example.com",
+        force=True,
+        require_expired=True,
+        ci_ttl_hours=24.0,
+        now=now,
+    )
+    assert result.name == app_name
+    fake_apps.delete_app.assert_called_once_with(
+        app_name=app_name, force=True, etag="e2"
+    )
+
+    # Fail closed when UpdateApp returns an App without an etag: must NOT
+    # refetch via GetApp or call delete_app.
+    unlocked_no_etag = types.App(
+        name=app_name,
+        display_name="[CI] PR-42",
+        locked=False,
+        etag="",
+        update_time=now,
+        metadata={},
+    )
+    fake_apps_no_etag = mock.MagicMock()
+    fake_apps_no_etag.get_app.side_effect = [locked_ci, locked_ci]
+    fake_apps_no_etag.client.update_app.return_value = unlocked_no_etag
+
+    with pytest.raises(RuntimeError, match="Missing etag"):
+        ws.delete_workspace(
+            fake_apps_no_etag,
+            info,
+            user="alice@example.com",
+            force=True,
+            require_expired=True,
+            ci_ttl_hours=24.0,
+            now=now,
+        )
+    fake_apps_no_etag.delete_app.assert_not_called()
+    assert fake_apps_no_etag.get_app.call_count == 2
+
+
+def test_delete_workspace_require_expired_propagates_non_etag_failed_precondition_on_ci_pr_app() -> (
+    None
+):
+    """Non-etag FailedPrecondition after CI unlock must propagate instead of WorkspaceNotExpiredError."""
+    now = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    old_update = now - datetime.timedelta(hours=48)
+    app_name = "projects/p/locations/us/apps/ci-99"
+
+    locked_ci = types.App(
+        name=app_name,
+        display_name="[CI] PR-99",
+        locked=True,
+        etag="e1",
+        update_time=old_update,
+        metadata={
+            "cxas.lock": json.dumps(
+                {"by": "ci-bot@example.com", "until": "2099-01-01T00:00:00Z"}
+            )
+        },
+    )
+    unlocked_ci_bumped = types.App(
+        name=app_name,
+        display_name="[CI] PR-99",
+        locked=False,
+        etag="e2",
+        update_time=now,
+        metadata={},
+    )
+
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.side_effect = [
+        locked_ci,  # delete_workspace initial GetApp
+        locked_ci,  # release_lock internal GetApp
+        unlocked_ci_bumped,  # post-error GetApp still has etag="e2"
+    ]
+    fake_apps.client.update_app.return_value = unlocked_ci_bumped
+    fake_apps.delete_app.side_effect = gexc.FailedPrecondition(
+        "app has active deployments"
+    )
+
+    info = ws.workspace_info_from_app(locked_ci)
+    with pytest.raises(
+        gexc.FailedPrecondition, match="app has active deployments"
+    ):
+        ws.delete_workspace(
+            fake_apps,
+            info,
+            user="alice@example.com",
+            force=True,
+            require_expired=True,
+            ci_ttl_hours=24.0,
+            now=now,
+        )
+    fake_apps.delete_app.assert_called_once_with(
+        app_name=app_name, force=True, etag="e2"
+    )
+
+
+@pytest.mark.parametrize(
+    "conflict_exc",
+    [
+        gexc.Aborted("etag mismatch"),
+        gexc.FailedPrecondition("etag mismatch"),
+    ],
+    ids=["aborted", "failed-precondition"],
+)
+def test_delete_workspace_require_expired_etag_conflict_after_renewal(
+    conflict_exc: Exception,
+) -> None:
+    """DeleteApp etag conflict translates to WorkspaceNotExpiredError if concurrently renewed."""
+    now = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    past = ws.to_iso(now - datetime.timedelta(hours=2))
+    future = ws.to_iso(now + datetime.timedelta(days=7))
+    app_name = "projects/p/locations/us/apps/ws-race"
+
+    expired_app = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-race",
+        locked=False,
+        etag="e1",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/race"}
+            ),
+            "cxas.expiry": json.dumps(past),
+        },
+    )
+    renewed_app = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-race",
+        locked=False,
+        etag="e2",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/race"}
+            ),
+            "cxas.expiry": json.dumps(future),
+        },
+    )
+
+    # Case 1: concurrently renewed -> raises WorkspaceNotExpiredError
+    fake_apps_renewed = mock.MagicMock()
+    fake_apps_renewed.get_app.side_effect = [expired_app, renewed_app]
+    fake_apps_renewed.delete_app.side_effect = conflict_exc
+
+    with pytest.raises(ws.WorkspaceNotExpiredError, match="no longer expired"):
+        ws.delete_workspace(
+            fake_apps_renewed,
+            ws.workspace_info_from_app(expired_app),
+            user="alice@example.com",
+            require_expired=True,
+            now=now,
+        )
+
+    # Case 2: still expired on re-fetch -> re-raises original conflict error
+    fake_apps_still_expired = mock.MagicMock()
+    fake_apps_still_expired.get_app.side_effect = [expired_app, expired_app]
+    fake_apps_still_expired.delete_app.side_effect = conflict_exc
+
+    with pytest.raises(type(conflict_exc)):
+        ws.delete_workspace(
+            fake_apps_still_expired,
+            ws.workspace_info_from_app(expired_app),
+            user="alice@example.com",
+            require_expired=True,
+            now=now,
+        )

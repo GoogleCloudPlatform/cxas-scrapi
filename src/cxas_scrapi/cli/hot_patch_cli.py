@@ -30,6 +30,12 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from cxas_scrapi.collab.metadata import (
+    APP_ACCESS_ERRORS,
+    ConcurrentModificationError,
+    LockHeldError,
+)
+
 if TYPE_CHECKING:
     import argparse
     import contextlib
@@ -344,7 +350,12 @@ def run_hot_patch_cli(
         )
         render_hot_patch_report(report)
         return app_name
-    except AppConfigOverrideBlockedError as exc:
+    except (
+        AppConfigOverrideBlockedError,
+        ConcurrentModificationError,
+        LockHeldError,
+        *APP_ACCESS_ERRORS,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     except ScopedLintError as exc:

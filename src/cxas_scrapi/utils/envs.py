@@ -417,13 +417,16 @@ def _find_workspace_root(start_dir: Path) -> Path:
     ``start_dir`` itself is ``$HOME``.
     """
     current = start_dir.resolve()
-    home = Path.home().resolve()
+    try:
+        home: Path | None = Path.home().resolve()
+    except RuntimeError:
+        home = None
     primary_markers = (".git", ".active-project", ".agents")
     home_ambiguous_markers = (".claude", ".gemini")
     for candidate in (current, *current.parents):
         if any((candidate / m).exists() for m in primary_markers):
             return candidate
-        if (candidate != home or current == home) and any(
+        if (home is None or candidate != home or current == home) and any(
             (candidate / m).exists() for m in home_ambiguous_markers
         ):
             return candidate
@@ -1145,6 +1148,12 @@ def _load_env_chain(
 
     merged: dict[str, Any] = copy.deepcopy(parent_merged)
     merged.pop("extends", None)
+
+    if parent_merged.get("protected") and raw.get("protected") is False:
+        raise EnvError(
+            f"Env '{path}': cannot set 'protected: false' when extending "
+            f"protected env '{parent_ref}'."
+        )
 
     for scalar_key in (
         "protected",

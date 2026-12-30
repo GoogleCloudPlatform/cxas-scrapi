@@ -32,12 +32,14 @@ if TYPE_CHECKING:
 
 import pytest
 import yaml
+from google.api_core import exceptions as gexc
 from google.cloud.ces_v1beta import types
 
 from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.cli import lock_cli
 from cxas_scrapi.cli import main as main_cli
 from cxas_scrapi.collab.drift import DriftEntry, DriftReport
+from cxas_scrapi.collab.metadata import AppMetadataStore
 from cxas_scrapi.core.apps import Apps
 
 APP_NAME = "projects/test-proj/locations/us/apps/test-app"
@@ -3146,3 +3148,260 @@ def test_run_and_evals_report_snapshot_guard_protected_env(
         args_rep.func(args_rep)
     assert excinfo2.value.code == 1
     assert "protected" in capsys.readouterr().err.lower()
+
+
+def test_enforce_push_gates_expired_cxas_lock_vs_untracked_native_lock(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    past = (
+        datetime.datetime.now(datetime.timezone.utc)
+        - datetime.timedelta(hours=1)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expired_meta = {
+        "cxas.lock": json.dumps(
+            {"by": "bob@example.com", "until": past, "reason": "stale"}
+        )
+    }
+
+    # Expired cxas.lock with --with-lock passes (not misclassified as outside cxas).
+    cli_app._enforce_push_gates(
+        app_name=APP_NAME,
+        meta_store=None,
+        existing_meta=expired_meta,
+        is_natively_locked=True,
+        active_lock=None,
+        caller="alice@example.com",
+        with_lock=True,
+        on_console_diff="overwrite",
+    )
+
+    # Expired cxas.lock without --with-lock asks for --with-lock, not outside cxas.
+    with pytest.raises(SystemExit) as exc_expired:
+        cli_app._enforce_push_gates(
+            app_name=APP_NAME,
+            meta_store=None,
+            existing_meta=expired_meta,
+            is_natively_locked=True,
+            active_lock=None,
+            caller="alice@example.com",
+            with_lock=False,
+            on_console_diff="overwrite",
+        )
+    assert exc_expired.value.code == 1
+    err_expired = capsys.readouterr().err
+    assert "Pass --with-lock" in err_expired
+    assert "outside cxas" not in err_expired
+
+    # No cxas.lock and no cxas.lock_policy still fails as natively locked outside cxas.
+    with pytest.raises(SystemExit) as exc_untracked:
+        cli_app._enforce_push_gates(
+            app_name=APP_NAME,
+            meta_store=None,
+            existing_meta={},
+            is_natively_locked=True,
+            active_lock=None,
+            caller="alice@example.com",
+            with_lock=True,
+            on_console_diff="overwrite",
+        )
+    assert exc_untracked.value.code == 1
+    assert "natively locked outside cxas" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "api_error",
+    [
+        gexc.PermissionDenied("denied"),
+        gexc.ServiceUnavailable("unavailable"),
+    ],
+)
+def test_push_and_patch_exit_cleanly_on_existing_app_state_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api_error: Exception,
+) -> None:
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    app_dir = tmp_path / "agent"
+    app_dir.mkdir()
+    (app_dir / "app.json").write_text(
+        json.dumps({"displayName": "My App", "rootAgent": "root"}),
+        encoding="utf-8",
+    )
+    fake_apps = mock.MagicMock()
+    fake_apps.get_app.side_effect = api_error
+
+    with (
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        pytest.raises(SystemExit) as exc_push,
+    ):
+        cli_app.app_push(_push_args(app_dir))
+    assert exc_push.value.code == 1
+    assert "Failed to read existing app state" in capsys.readouterr().err
+    fake_apps.import_app.assert_not_called()
+
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target",
+            return_value=(mock.MagicMock(), APP_NAME),
+        ),
+        mock.patch(
+            "cxas_scrapi.cli.hot_patch_cli.run_hot_patch_cli"
+        ) as mock_patch_cli,
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=fake_apps),
+        pytest.raises(SystemExit) as exc_patch,
+    ):
+        cli_app.app_push(_push_args(app_dir, to=None, patch=True))
+    assert exc_patch.value.code == 1
+    assert "Failed to read existing app state" in capsys.readouterr().err
+    mock_patch_cli.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "raw_lock", ["", "{}", "false", "bad", '{"by":"bob","until":"bad"}']
+)
+@pytest.mark.parametrize("changed_before_acquire", [False, True])
+def test_push_refuses_unverifiable_native_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw_lock: str,
+    changed_before_acquire: bool,
+) -> None:
+    """Only a verifiable lease or managed policy can explain a native lock."""
+    monkeypatch.setenv("CXAS_USER", "alice")
+    app_dir = _make_app_dir(tmp_path)
+    state = {"locked": True, "metadata": {"cxas.lock": raw_lock}, "etag": "e2"}
+    apps = _make_stateful_apps(state)
+    if changed_before_acquire:
+        live = apps.get_app.side_effect
+        initial = types.App(name=APP_NAME, locked=False, etag="e1")
+        apps.get_app.side_effect = lambda name: (
+            initial if apps.get_app.call_count == 1 else live(name)
+        )
+    with (
+        mock.patch.object(cli_app, "Apps", return_value=apps),
+        mock.patch.object(cli_app, "record_last_push"),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cli_app.app_push(_push_args(app_dir, with_lock=True))
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    diagnostic = captured.err + captured.out
+    assert "outside cxas" in diagnostic
+    assert "cxas.lock" in diagnostic
+    assert "invalid" in diagnostic
+    assert "Traceback" not in diagnostic
+    apps.client.update_app.assert_not_called()
+    apps.import_app.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["diff", "acquire"])
+def test_patch_exits_cleanly_if_get_app_fails_after_initial_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    phase: str,
+) -> None:
+    monkeypatch.setenv("CXAS_USER", "alice")
+    app_dir = _make_app_dir(tmp_path)
+    (app_dir / "global_instruction.txt").write_text("updated", encoding="utf-8")
+    live = types.App(name=APP_NAME, display_name="My App", etag="e1")
+    apps = mock.MagicMock()
+    apps.get_app.return_value = live
+    client = mock.MagicMock()
+    if phase == "diff":
+        client.get_app.side_effect = gexc.PermissionDenied("denied")
+    else:
+        client.get_app.return_value = live
+        apps.get_app.side_effect = [live, gexc.ServiceUnavailable("busy")]
+    with (
+        mock.patch.object(cli_app, "Apps", return_value=apps),
+        mock.patch(
+            "cxas_scrapi.core.hot_patch.DirectCesControlPlane",
+            return_value=client,
+        ),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cli_app.app_push(
+            _push_args(app_dir, patch=True, with_lock=True, skip_lint=True)
+        )
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Error:" in err
+    assert ("403 denied" if phase == "diff" else "503 busy") in err
+    assert "Traceback" not in err
+    apps.client.update_app.assert_not_called()
+    client.client.update_app.assert_not_called()
+
+
+def test_patch_with_lock_exits_cleanly_on_concurrent_modification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("CXAS_USER", "alice")
+    app_dir = _make_app_dir(tmp_path)
+    (app_dir / "global_instruction.txt").write_text("updated", encoding="utf-8")
+    live = types.App(name=APP_NAME, display_name="My App", etag="e1")
+    apps = mock.MagicMock()
+    apps.get_app.return_value = live
+    apps.client.update_app.side_effect = gexc.Aborted("etag conflict")
+    client = mock.MagicMock()
+    client.get_app.return_value = live
+
+    orig_init = AppMetadataStore.__init__
+
+    def _fast_init(self: AppMetadataStore, *args: Any, **kwargs: Any) -> None:
+        kwargs["retry_backoff"] = 0.0
+        kwargs["max_retries"] = 2
+        orig_init(self, *args, **kwargs)
+
+    with (
+        mock.patch.object(AppMetadataStore, "__init__", _fast_init),
+        mock.patch.object(cli_app, "Apps", return_value=apps),
+        mock.patch(
+            "cxas_scrapi.core.hot_patch.DirectCesControlPlane",
+            return_value=client,
+        ),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cli_app.app_push(
+            _push_args(app_dir, patch=True, with_lock=True, skip_lint=True)
+        )
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Error:" in err
+    assert "Could not update metadata" in err
+    assert "Traceback" not in err
+    client.client.update_app.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "lease",
+    [
+        {"by": "alice"},
+        {"by": "alice", "until": None},
+        {"by": "alice", "until": ""},
+        {"by": "alice", "until": "2099-06-01T12:00:00"},
+    ],
+    ids=["missing-until", "null-until", "empty-until", "naive-future"],
+)
+def test_push_preserves_existing_owner_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lease: dict[str, Any]
+) -> None:
+    monkeypatch.setenv("CXAS_USER", "alice")
+    state = {
+        "locked": True,
+        "metadata": {"cxas.lock": json.dumps(lease)},
+        "etag": "e1",
+    }
+    apps = _make_stateful_apps(state)
+    with (
+        mock.patch.object(cli_app, "Apps", return_value=apps),
+        mock.patch.object(cli_app, "record_last_push"),
+    ):
+        cli_app.app_push(_push_args(_make_app_dir(tmp_path), with_lock=True))
+    apps.import_app.assert_called_once()
+    assert state["locked"] is True
+    assert json.loads(state["metadata"]["cxas.lock"]) == lease

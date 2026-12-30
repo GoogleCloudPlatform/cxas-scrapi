@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
+from google.api_core import exceptions as gexc
 from google.cloud.ces_v1beta import types
 
 from cxas_scrapi.cli import workspace_cli
@@ -67,6 +68,12 @@ def test_workspace_parser_subcommands() -> None:
     assert down_args.workspace_command == "down"
     assert down_args.pr == "42"
     assert down_args.yes is True
+    assert down_args.allow_protected is False
+
+    down_prot = parser.parse_args(
+        ["workspace", "down", "--pr", "42", "--allow-protected"]
+    )
+    assert down_prot.allow_protected is True
 
     # Alias `delete` also parses cleanly
     del_args = parser.parse_args(["workspace", "delete", "ws/alice/x", "--yes"])
@@ -86,6 +93,12 @@ def test_workspace_parser_subcommands() -> None:
     assert clean_args.all_users is True
     assert clean_args.include_ci is True
     assert clean_args.dry_run is True
+    assert clean_args.allow_protected is False
+
+    clean_prot = parser.parse_args(
+        ["workspace", "cleanup", "--allow-protected"]
+    )
+    assert clean_prot.allow_protected is True
 
 
 def test_workspace_list_down_and_cleanup_cli(
@@ -98,6 +111,7 @@ def test_workspace_list_down_and_cleanup_cli(
     ws_app = types.App(
         name=f"{APP_PREFIX}/ws-1",
         display_name="ws/alice/feat-1",
+        etag="e-ws-1",
         metadata={
             "cxas.workspace": json.dumps(
                 {"owner": "alice@example.com", "branch": "feat/1"}
@@ -113,6 +127,7 @@ def test_workspace_list_down_and_cleanup_cli(
     ci_app = types.App(
         name=f"{APP_PREFIX}/ci-42",
         display_name="[CI] PR-42",
+        etag="e-ci-42",
         metadata={},
         update_time=ws.utc_now() - datetime.timedelta(hours=48),
     )
@@ -697,6 +712,7 @@ def test_workspace_down_pr_matches_agent_suffix_and_cleanup_exits_nonzero_on_fai
     ci_app = types.App(
         name=f"{APP_PREFIX}/ci-42",
         display_name="[CI] PR-42 billing-agent",
+        etag="e-ci-42",
         metadata={},
         update_time=ws.utc_now() - datetime.timedelta(hours=48),
     )
@@ -751,3 +767,291 @@ def test_confirm_handles_eof_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     with mock.patch("builtins.input", side_effect=EOFError):
         assert workspace_cli._confirm("Delete?", assume_yes=False) is False
+
+
+def _setup_protected_prod_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".git").mkdir()
+    env_dir = tmp_path / "envs" / "prod"
+    env_dir.mkdir(parents=True)
+    (env_dir / "config.yaml").write_text(
+        "protected: true\ngcp:\n  project_id: test-proj\n  location: us\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    monkeypatch.delenv("CXAS_ALLOW_PROTECTED", raising=False)
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+
+
+def test_workspace_down_enforces_protected_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_protected_prod_env(tmp_path, monkeypatch)
+    ws_app = types.App(
+        name=f"{APP_PREFIX}/ws-1",
+        display_name="ws/alice/feat-1",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/1"}
+            )
+        },
+    )
+    fake_apps = mock.MagicMock()
+
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
+        ) as mock_apps_cls,
+        mock.patch.object(ws, "find_app", return_value=ws_app),
+        mock.patch.object(ws, "delete_workspace") as mock_delete,
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            workspace_cli.workspace_down_cmd(
+                argparse.Namespace(
+                    name="ws/alice/feat-1",
+                    branch=None,
+                    pr=None,
+                    force=False,
+                    yes=True,
+                    project_id=None,
+                    location=None,
+                    env="prod",
+                    allow_protected=False,
+                )
+            )
+        assert excinfo.value.code == 1
+        assert "protected env" in capsys.readouterr().err
+        mock_apps_cls.assert_not_called()
+        mock_delete.assert_not_called()
+
+        workspace_cli.workspace_down_cmd(
+            argparse.Namespace(
+                name="ws/alice/feat-1",
+                branch=None,
+                pr=None,
+                force=False,
+                yes=True,
+                project_id=None,
+                location=None,
+                env="prod",
+                allow_protected=True,
+            )
+        )
+        mock_apps_cls.assert_called_once()
+        mock_delete.assert_called_once_with(fake_apps, ws_app, force=False)
+
+
+def test_workspace_cleanup_enforces_protected_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_protected_prod_env(tmp_path, monkeypatch)
+    fake_apps = mock.MagicMock()
+
+    with (
+        mock.patch(
+            "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
+        ) as mock_apps_cls,
+        mock.patch.object(
+            ws, "expired_workspaces", return_value=[]
+        ) as mock_expired,
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            workspace_cli.workspace_cleanup_cmd(
+                argparse.Namespace(
+                    team=None,
+                    all_users=False,
+                    include_ci=False,
+                    ci_ttl_hours=24.0,
+                    dry_run=False,
+                    yes=True,
+                    project_id=None,
+                    location=None,
+                    env="prod",
+                    allow_protected=False,
+                )
+            )
+        assert excinfo.value.code == 1
+        assert "protected env" in capsys.readouterr().err
+        mock_apps_cls.assert_not_called()
+        mock_expired.assert_not_called()
+
+        workspace_cli.workspace_cleanup_cmd(
+            argparse.Namespace(
+                team=None,
+                all_users=False,
+                include_ci=False,
+                ci_ttl_hours=24.0,
+                dry_run=False,
+                yes=True,
+                project_id=None,
+                location=None,
+                env="prod",
+                allow_protected=True,
+            )
+        )
+        assert mock_apps_cls.call_count == 1
+        assert mock_expired.call_count == 1
+
+        workspace_cli.workspace_cleanup_cmd(
+            argparse.Namespace(
+                team=None,
+                all_users=False,
+                include_ci=False,
+                ci_ttl_hours=24.0,
+                dry_run=True,
+                yes=True,
+                project_id=None,
+                location=None,
+                env="prod",
+                allow_protected=False,
+            )
+        )
+        assert mock_apps_cls.call_count == 2
+        assert mock_expired.call_count == 2
+
+
+def test_workspace_cleanup_skips_workspace_extended_after_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Cleanup skips workspaces whose TTL was extended after listing."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    past = ws.to_iso(ws.utc_now() - datetime.timedelta(hours=3))
+    future = ws.to_iso(ws.utc_now() + datetime.timedelta(days=7))
+
+    ws_renewed_stale = types.App(
+        name=f"{APP_PREFIX}/ws-1",
+        display_name="ws/alice/feat-renewed",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/renewed"}
+            ),
+            "cxas.expiry": json.dumps(past),
+        },
+    )
+    ws_renewed_fresh = types.App(
+        name=f"{APP_PREFIX}/ws-1",
+        display_name="ws/alice/feat-renewed",
+        locked=True,
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/renewed"}
+            ),
+            "cxas.expiry": json.dumps(future),
+            "cxas.lock": json.dumps(
+                {"by": "alice@example.com", "until": "2099-01-01T00:00:00Z"}
+            ),
+        },
+    )
+    ws_expired = types.App(
+        name=f"{APP_PREFIX}/ws-2",
+        display_name="ws/alice/feat-expired",
+        etag="e-ws-2",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/expired"}
+            ),
+            "cxas.expiry": json.dumps(past),
+        },
+    )
+
+    fresh_by_name = {
+        ws_renewed_fresh.name: ws_renewed_fresh,
+        ws_expired.name: ws_expired,
+    }
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = [ws_renewed_stale, ws_expired]
+    fake_apps.get_app.side_effect = lambda app_name: fresh_by_name[app_name]
+
+    with mock.patch(
+        "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
+    ):
+        workspace_cli.workspace_cleanup_cmd(
+            argparse.Namespace(
+                team=None,
+                all_users=False,
+                include_ci=False,
+                ci_ttl_hours=24.0,
+                dry_run=False,
+                yes=True,
+                project_id="test-proj",
+                location="us",
+                env=None,
+            )
+        )
+
+    out = capsys.readouterr().out
+    assert "Skipped: Workspace 'ws/alice/feat-renewed'" in out
+    assert "is no longer expired" in out
+    assert "skipping deletion" not in out
+    assert "deleted 1/2 workspace(s) (1 skipped)" in out
+    fake_apps.client.update_app.assert_not_called()
+    fake_apps.delete_app.assert_called_once_with(
+        app_name=ws_expired.name, force=True, etag="e-ws-2"
+    )
+
+
+def test_workspace_cleanup_skips_etag_conflict_after_concurrent_renewal(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Cleanup skips cleanly (exit 0) when DeleteApp etag conflict is due to renewal."""
+    monkeypatch.setenv("CXAS_USER", "alice@example.com")
+    past = ws.to_iso(ws.utc_now() - datetime.timedelta(hours=3))
+    future = ws.to_iso(ws.utc_now() + datetime.timedelta(days=7))
+    app_name = f"{APP_PREFIX}/ws-race"
+
+    ws_expired = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-race",
+        etag="e1",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/race"}
+            ),
+            "cxas.expiry": json.dumps(past),
+        },
+    )
+    ws_renewed = types.App(
+        name=app_name,
+        display_name="ws/alice/feat-race",
+        etag="e2",
+        metadata={
+            "cxas.workspace": json.dumps(
+                {"owner": "alice@example.com", "branch": "feat/race"}
+            ),
+            "cxas.expiry": json.dumps(future),
+        },
+    )
+
+    fake_apps = mock.MagicMock()
+    fake_apps.list_apps.return_value = [ws_expired]
+    fake_apps.get_app.side_effect = [ws_expired, ws_renewed]
+    fake_apps.delete_app.side_effect = gexc.Aborted("etag mismatch")
+
+    with mock.patch(
+        "cxas_scrapi.cli.workspace_cli.Apps", return_value=fake_apps
+    ):
+        workspace_cli.workspace_cleanup_cmd(
+            argparse.Namespace(
+                team=None,
+                all_users=False,
+                include_ci=False,
+                ci_ttl_hours=24.0,
+                dry_run=False,
+                yes=True,
+                project_id="test-proj",
+                location="us",
+                env=None,
+            )
+        )
+
+    out = capsys.readouterr().out
+    assert "Skipped: Workspace 'ws/alice/feat-race'" in out
+    assert "deleted 0/1 workspace(s) (1 skipped)" in out

@@ -43,9 +43,11 @@ from cxas_scrapi.collab.drift import (
     record_last_push,
 )
 from cxas_scrapi.collab.metadata import (
+    APP_ACCESS_ERRORS,
     LAST_PUSH_KEY,
     LOCK_KEY,
     LOCK_POLICY_KEY,
+    MANAGED_POLICY,
     METADATA_PREFIX,
     AppMetadataStore,
     LockHeldError,
@@ -54,6 +56,7 @@ from cxas_scrapi.collab.metadata import (
     _to_iso,
     current_user,
     preserve_cxas_keys,
+    tracks_native_lock,
 )
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
@@ -974,7 +977,9 @@ def app_push(args: argparse.Namespace) -> str | None:
         patch_with_lock = bool(getattr(args, "with_lock", False)) or bool(
             env is not None and env.locked and not is_ephemeral
         )
-        existing_state = _safe_existing_app_state(gate_apps, patch_app_name)
+        existing_state = _read_existing_app_state_or_exit(
+            gate_apps, patch_app_name
+        )
         patch_meta_store = AppMetadataStore(
             patch_app_name, apps=gate_apps, user=caller
         )
@@ -1221,6 +1226,21 @@ def _safe_existing_app_state(
     )
 
 
+def _read_existing_app_state_or_exit(
+    apps_client: Apps | None,
+    app_name: str | None,
+) -> _ExistingAppState:
+    """Fetch existing app state, exiting cleanly on API/auth/I/O failures."""
+    try:
+        return _safe_existing_app_state(apps_client, app_name)
+    except APP_ACCESS_ERRORS as e:
+        print(
+            f"Error: Failed to read existing app state for {app_name}: {e}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def _inject_preserved_cxas_metadata(
     staged_dir: str,
     existing_meta: Mapping[str, str],
@@ -1425,7 +1445,7 @@ def _atomic_push_lock(
         finally:
 
             def _set_policy_lock(d: dict[str, Any]) -> None:
-                d[LOCK_POLICY_KEY] = "managed"
+                d[LOCK_POLICY_KEY] = MANAGED_POLICY
 
             try:
                 meta_store.update(
@@ -1487,7 +1507,7 @@ def _atomic_push_lock(
                     raise _LockOwnershipLost
                 if acquired_for_push:
                     d.pop(LOCK_KEY, None)
-                    d[LOCK_POLICY_KEY] = "managed"
+                    d[LOCK_POLICY_KEY] = MANAGED_POLICY
                 elif held_lock is not None:
                     d[LOCK_KEY] = held_lock
 
@@ -1531,16 +1551,12 @@ def _enforce_push_gates(
         print(f"Error: {err}", file=sys.stderr)
         sys.exit(1)
 
-    has_lock_policy = bool(_decode_cxas(existing_meta).get(LOCK_POLICY_KEY))
-    if (
-        app_name
-        and is_natively_locked
-        and active_lock is None
-        and not has_lock_policy
-    ):
+    decoded_meta = _decode_cxas(existing_meta)
+    if app_name and is_natively_locked and not tracks_native_lock(decoded_meta):
         print(
             f"Error: App '{app_name}' is natively locked outside cxas "
-            "(no cxas.lock metadata). Run `cxas app-unlock --force` first "
+            "(missing or invalid cxas.lock metadata). Run "
+            "`cxas app-unlock --force` first "
             "(or unlock in Cloud Console) before pushing.",
             file=sys.stderr,
         )
@@ -1658,7 +1674,9 @@ def _app_push(
     )
 
     caller = current_user()
-    existing_state = _safe_existing_app_state(apps_client, target_app_name)
+    existing_state = _read_existing_app_state_or_exit(
+        apps_client, target_app_name
+    )
     existing_meta = existing_state.metadata
     is_natively_locked = existing_state.native_locked
     active_lock = existing_state.active_lock
@@ -1979,7 +1997,7 @@ def _app_push(
                     )
 
                     def _set_new_policy_lock(d: dict[str, Any]) -> None:
-                        d[LOCK_POLICY_KEY] = "managed"
+                        d[LOCK_POLICY_KEY] = MANAGED_POLICY
 
                     try:
                         new_lock_store.update(

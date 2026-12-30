@@ -361,3 +361,145 @@ def test_policy_locked_distinguished_from_untracked_console_lock() -> None:
     assert "cxas.lock_policy" not in fake.metadata
     assert json.loads(fake.metadata["cxas.lock"])["by"] == "alice"
     assert store.lock_state()["policy_locked"] is False
+
+
+@pytest.mark.parametrize(
+    "lease",
+    [
+        {"by": "alice"},
+        {"by": "alice", "until": None},
+        {"by": "alice", "until": ""},
+        {"by": "alice", "until": "2099-06-01T12:00:00"},
+    ],
+    ids=["missing-until", "null-until", "empty-until", "naive-future"],
+)
+def test_active_owner_can_renew_legacy_lease(lease: dict[str, Any]) -> None:
+    fake = _FakeApps(metadata={"cxas.lock": json.dumps(lease)}, locked=True)
+    store = AppMetadataStore(APP_NAME, apps=fake, user="alice")
+    status = store.lock_state()
+    assert status["lock"] == lease
+    assert not status["stale"]
+    with pytest.raises(LockHeldError, match="alice"):
+        store.acquire_lock(user="bob")
+    assert not fake.writes
+    renewed = store.acquire_lock(user="alice")
+    assert renewed["by"] == "alice"
+    assert renewed["until"]
+    assert store.get_lock() == renewed
+
+
+@pytest.mark.parametrize(
+    ("metadata", "stale", "managed"),
+    [
+        (
+            {"cxas.lock": '{"by":"bob","until":"2000-01-01T00:00:00"}'},
+            True,
+            False,
+        ),
+        ({"cxas.lock_policy": json.dumps("managed")}, False, True),
+    ],
+    ids=["naive-past", "managed-policy"],
+)
+def test_acquire_replaces_expired_lease_or_managed_policy(
+    metadata: dict[str, str], stale: bool, managed: bool
+) -> None:
+    fake = _FakeApps(metadata=metadata, locked=True)
+    store = AppMetadataStore(APP_NAME, apps=fake, user="alice")
+    status = store.lock_state()
+    assert status["lock"] is None
+    assert status["stale"] is stale
+    assert status["policy_locked"] is managed
+    acquired = store.acquire_lock(user="alice")
+    assert store.get_lock() == acquired
+    assert acquired["by"] == "alice"
+    assert "cxas.lock_policy" not in fake.metadata
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"cxas.lock_policy": json.dumps("unknown")},
+        {"cxas.lock_policy": "true"},
+        {"cxas.lock": '{"by":" ","until":"2099-01-01T00:00:00Z"}'},
+        {"cxas.lock": '{"by":42}'},
+        {"cxas.lock": '{"by":"bob","until":"bad"}'},
+        {"cxas.lock": "null", "cxas.lock_policy": json.dumps("managed")},
+        {"cxas.lock": "{}", "cxas.lock_policy": json.dumps("managed")},
+    ],
+    ids=[
+        "unknown-policy",
+        "boolean-policy",
+        "blank-owner",
+        "non-string-owner",
+        "invalid-expiry",
+        "null-lease-with-policy",
+        "empty-lease-with-policy",
+    ],
+)
+def test_invalid_native_lock_is_neither_stale_nor_acquirable(
+    metadata: dict[str, str],
+) -> None:
+    fake = _FakeApps(metadata=metadata, locked=True)
+    store = AppMetadataStore(APP_NAME, apps=fake, user="alice")
+    status = store.lock_state()
+    assert status["native_locked"]
+    assert status["lock"] is None
+    assert not status["stale"]
+    assert not status["policy_locked"]
+    with pytest.raises(LockHeldError, match="outside cxas"):
+        store.acquire_lock(user="alice")
+    assert not fake.writes
+    assert fake.metadata == metadata
+
+
+def test_release_lock_validate_app_aborts_before_mutation_and_records_last_app() -> (
+    None
+):
+    future = (
+        datetime.datetime.now(datetime.timezone.utc)
+        + datetime.timedelta(minutes=30)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake = _FakeApps(
+        metadata={"cxas.lock": json.dumps({"by": "alice", "until": future})},
+        locked=True,
+    )
+    store = AppMetadataStore(APP_NAME, apps=fake, retry_backoff=0.0, user="bob")
+
+    def _reject(app: types.App) -> None:
+        raise ValueError(f"still active ({app.etag})")
+
+    with pytest.raises(ValueError, match="still active"):
+        store.release_lock("bob", force=True, validate_app=_reject)
+
+    assert not fake.writes
+    assert fake.locked is True
+    assert "cxas.lock" in fake.metadata
+
+    # When validation passes, release_lock unlocks and records updated last_app
+    seen_etags: list[str] = []
+    assert (
+        store.release_lock(
+            "bob",
+            force=True,
+            validate_app=lambda app: seen_etags.append(app.etag),
+        )
+        is True
+    )
+    assert seen_etags == ["etag-1"]
+    assert fake.locked is False
+    assert store.last_app is not None
+    assert store.last_app.etag == "etag-2"
+
+    # Fallback (non-atomic) unlock path also records final updated last_app
+    fake_legacy = _FakeApps(
+        metadata={"cxas.lock": json.dumps({"by": "alice", "until": future})},
+        locked=True,
+        reject_atomic_locked_write=True,
+    )
+    legacy_store = AppMetadataStore(
+        APP_NAME, apps=fake_legacy, retry_backoff=0.0, user="bob"
+    )
+    assert legacy_store.release_lock("bob", force=True) is True
+    assert fake_legacy.locked is False
+    assert legacy_store.last_app is not None
+    assert legacy_store.last_app.etag == fake_legacy.etag
