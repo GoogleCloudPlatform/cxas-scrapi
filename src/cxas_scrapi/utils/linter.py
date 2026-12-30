@@ -34,7 +34,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
@@ -745,7 +745,7 @@ class _RuleRunner:
         override: Severity | None,
     ) -> bool:
         res_file = self._normalize_result_file(result.file)
-        if res_file != rel:
+        if res_file and not PurePosixPath(rel).is_relative_to(res_file):
             if self.config.is_ignored(res_file):
                 return False
             res_override = self.config.get_severity_override(rule_obj, res_file)

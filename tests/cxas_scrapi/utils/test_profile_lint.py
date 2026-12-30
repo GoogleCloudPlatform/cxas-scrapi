@@ -2672,31 +2672,50 @@ def test_p005_fix_hint_matches_models_default_schema(tmp_path: Path) -> None:
     assert "(agent / guardrail / data_store)" not in p005[0].fix_suggestion
 
 
-def test_per_file_override_applies_to_absolute_result_paths_like_v003(
+@pytest.mark.parametrize(
+    ("rule_id", "pattern", "target_rel"),
+    [
+        ("V001", "app.json", "app.json"),
+        ("V002", "agents/a/a.json", "agents/a/a.json"),
+        ("V003", "tools/*", "tools/t/t.json"),
+    ],
+)
+def test_per_file_override_applies_to_parent_dir_and_absolute_result_paths(
     tmp_path: Path,
+    rule_id: str,
+    pattern: str,
+    target_rel: str,
 ) -> None:
-    """Rules emitting absolute result.file paths (like V003) still honour
-    relative per_file severity overrides in cxaslint.yaml."""
+    """Rules emitting parent dirs (V001 '.', V002 'agents/a') or absolute paths
+    (V003) still honour relative per_file severity overrides in cxaslint.yaml."""
     app_root = tmp_path
+    (app_root / "agents" / "a").mkdir(parents=True)
     (app_root / "tools" / "t").mkdir(parents=True)
     (app_root / "app.json").write_text(
-        json.dumps({"displayName": "App"}), encoding="utf-8"
+        json.dumps({"displayName": "App", "rootAgent": "a"}), encoding="utf-8"
+    )
+    (app_root / "agents" / "a" / "a.json").write_text(
+        json.dumps({"displayName": "a"}), encoding="utf-8"
     )
     (app_root / "tools" / "t" / "t.json").write_text(
-        json.dumps({"displayName": "t", "unknownBogusField": 123}),
-        encoding="utf-8",
+        json.dumps({"displayName": "t"}), encoding="utf-8"
     )
+    # Inject a bogus schema field into the target resource to trigger rule_id.
+    target_path = app_root / target_rel
+    doc = json.loads(target_path.read_text("utf-8"))
+    doc["unknownBogusField"] = 123
+    target_path.write_text(json.dumps(doc), encoding="utf-8")
     (app_root / "cxaslint.yaml").write_text(
         yaml.safe_dump(
-            {"per_file": {"tools/*": {"V003": "warning"}}}, sort_keys=False
+            {"per_file": {pattern: {rule_id: "warning"}}}, sort_keys=False
         ),
         encoding="utf-8",
     )
 
     rep = collect_lint_report(app_root)
-    v003 = [r for r in rep.results if r.rule_id == "V003"]
-    assert v003
-    assert all(r.severity.value == "warning" for r in v003)
+    hits = [r for r in rep.results if r.rule_id == rule_id]
+    assert hits
+    assert all(r.severity.value == "warning" for r in hits)
 
 
 def test_p003_catches_unquoted_token_in_extensionless_openapi_schema(

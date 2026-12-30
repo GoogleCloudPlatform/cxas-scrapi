@@ -97,8 +97,9 @@ _LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
 _CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
 _MODALITY_TYPE_KEYS: tuple[str, str] = ("modalityType", "modality_type")
 
-# Model values CES does not treat as a pinned GA model.
 _IDENT_CHAR = "[A-Za-z0-9_]"
+
+# Model values CES does not treat as a pinned GA model.
 _MODEL_ALIASES: frozenset[str] = frozenset({"default", "latest", "auto"})
 _DEPRECATED_MODEL_RE = re.compile(r"gemini-(?:1\.|2\.0)", re.IGNORECASE)
 
