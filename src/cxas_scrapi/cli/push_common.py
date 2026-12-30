@@ -41,6 +41,7 @@ from cxas_scrapi.utils.envs import (
     ResolvedRuntimeConfig,
     guard_env_var_conflict,
     guard_protected_mutation,
+    load_env,
     print_env_warnings,
     resolve_runtime_config,
 )
@@ -325,32 +326,51 @@ def _format_distribution_app_resource(
     return f"projects/{project_id}/locations/{location}/apps/{dist.app_id}"
 
 
+def _member_matches_env(member_env: str, env: ResolvedEnv) -> bool:
+    if member_env == env.name:
+        return True
+    resolved: ResolvedEnv | None = None
+    if member_env.strip():
+        try:
+            resolved = load_env(
+                member_env,
+                start_dir=env.project_root,
+                project_root=env.project_root,
+            )
+        except EnvError:
+            resolved = None
+    return resolved is not None and resolved.source_path == env.source_path
+
+
 def resolve_distribution_target(
     push_env: PushEnvContext,
     member: MemberSpec | None,
     args: argparse.Namespace,
     *,
-    has_explicit_target: bool,
+    has_explicit_id: bool,
+    has_explicit_display_name: bool,
     explicit_project_id: str | None,
     explicit_location: str | None,
 ) -> str | None:
     """Resolve an archive push target from ``env.distributions`` when active."""
     env = push_env.env
     if (
-        has_explicit_target
+        has_explicit_id
         or push_env.is_ephemeral
         or env is None
         or not env.distributions
         or env.app_id
     ):
         return push_env.identifier
+    if has_explicit_display_name:
+        return None
     if member is None:
         raise ValueError(
             f"Environment '{env.name}' uses 'distributions:' with no top-level "
             "'app_id', and the archive descriptor has no build 'member' "
             "metadata; pass --to or --app-name explicitly."
         )
-    if member.environment != env.name:
+    if not _member_matches_env(member.environment, env):
         raise ValueError(
             f"Archive was built for environment '{member.environment}', not "
             f"--env '{env.name}'; pass --to or --app-name to override."

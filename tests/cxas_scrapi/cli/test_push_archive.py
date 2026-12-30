@@ -3639,3 +3639,206 @@ def test_archive_push_catches_artifact_lock_runtime_error_cleanly(
     out = capsys.readouterr().out
     assert "failed to update" in out
     assert "simulated lock backend unavailable" in out
+
+
+def _write_local_and_folder_dist_envs(root: Path) -> None:
+    """Write folder ``prod``/``staging`` and local ``dev.local`` dist envs."""
+    for rel_path, ns in (
+        ("envs/prod/config.yaml", "acme-prod"),
+        ("envs/staging/config.yaml", "acme-staging"),
+        ("envs/.local/dev.local.yaml", "acme-dev"),
+    ):
+        target = root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            "namespace": ns,
+            "gcp": {"project_id": "env-proj", "location": "us"},
+            "distributions": {
+                "profile_1": {
+                    "app_id": "${namespace}-profile-1",
+                    "gcp": {"project_id": "dist-proj", "location": "eu"},
+                    "manifests": [
+                        "manifests/profiles/profile_1/identity.yaml",
+                        "manifests/profiles/profile_1/channel_policy.yaml",
+                    ],
+                    "deployments": {
+                        "web": {
+                            "deployment_id": "dep-web",
+                            "channel": "WEB",
+                            "modality": "TEXT",
+                        }
+                    },
+                }
+            },
+        }
+        target.write_text(
+            yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8"
+        )
+
+
+@pytest.mark.parametrize(
+    ("env_ref", "expected_canonical", "expected_app"),
+    [
+        pytest.param(
+            "dev",
+            "dev.local",
+            "projects/dist-proj/locations/eu/apps/acme-dev-profile-1",
+            id="local_sandbox_dev_local",
+        ),
+        pytest.param(
+            "envs/prod/config.yaml",
+            "prod",
+            "projects/dist-proj/locations/eu/apps/acme-prod-profile-1",
+            id="explicit_config_path",
+        ),
+    ],
+)
+def test_archive_push_env_distributions_matches_local_and_explicit_path_envs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env_ref: str,
+    expected_canonical: str,
+    expected_app: str,
+) -> None:
+    """Build+push matches canonical env names and legacy raw env refs."""
+    ws = make_distribution_workspace(tmp_path)
+    _write_local_and_folder_dist_envs(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Freshly built archive carries canonical resolved_env.name and pushes.
+    out_root = tmp_path / "dist_out"
+    reports = builder.build_all(
+        ws.core, ws.manifests, out_root, env_ref, package_zip=True
+    )
+    assert reports
+    assert all(r.environment == expected_canonical for r in reports)
+    zip_path = reports[0].zip_path
+    assert zip_path is not None
+    desc_path = artifact_descriptor_path(zip_path)
+    desc = ArtifactDescriptor.load_json(desc_path)
+    assert desc.member is not None
+    assert desc.member.environment == expected_canonical
+
+    client = RecordingAppsClient(imported_app_name=expected_app)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: client)
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env=env_ref,
+    )
+    assert app_mod.app_push(args) == expected_app
+    assert client.calls == [_import_call(expected_app, strategy=None)]
+
+    # 2. Pre-existing descriptor storing raw --env ref still resolves via
+    #    source_path comparison.
+    legacy_zip, _ = _make_member_archive(
+        tmp_path,
+        f"legacy_{expected_canonical}",
+        member=MemberSpec(profile_id="profile_1", environment=env_ref),
+    )
+    legacy_client = RecordingAppsClient(imported_app_name=expected_app)
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: legacy_client)
+    legacy_args = _archive_ns(
+        legacy_zip,
+        to=None,
+        app_name=None,
+        project_id=None,
+        location=None,
+        env=env_ref,
+    )
+    assert app_mod.app_push(legacy_args) == expected_app
+    assert legacy_client.calls == [_import_call(expected_app, strategy=None)]
+
+    # 3. Genuinely mismatched envs (both another real env and unknown) fail.
+    for wrong_env in ("staging", "nonexistent_env"):
+        bad_zip, _ = _make_member_archive(
+            tmp_path,
+            f"bad_{wrong_env}",
+            member=MemberSpec(profile_id="profile_1", environment=wrong_env),
+        )
+        bad_args = _archive_ns(
+            bad_zip,
+            to=None,
+            app_name=None,
+            project_id=None,
+            location=None,
+            env=env_ref,
+        )
+        _assert_app_push_rejected_before_api(
+            monkeypatch,
+            capsys,
+            bad_args,
+            f"built for environment '{wrong_env}', not --env '{expected_canonical}'",
+        )
+
+
+@pytest.mark.parametrize(
+    ("env_gcp", "expected_init"),
+    [
+        pytest.param(
+            {"project_id": "env-proj", "location": "us"},
+            ("env-proj", "us"),
+            id="matching_env_and_gecx_gcp",
+        ),
+        pytest.param(
+            None,
+            ("gecx-proj", "us-west1"),
+            id="env_without_top_level_gcp",
+        ),
+    ],
+)
+def test_archive_push_display_name_on_distributions_env_ignores_gecx_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_gcp: dict[str, str] | None,
+    expected_init: tuple[str, str],
+) -> None:
+    """--display-name without --to/--app-name creates a new app, never overwriting gecx-config."""
+    gecx_proj, gecx_loc = expected_init
+    _write_distributions_env(
+        tmp_path,
+        env_gcp=env_gcp,
+        gecx_config={
+            "gcp_project_id": gecx_proj,
+            "location": gecx_loc,
+            "deployed_app_id": "gecx-existing-app",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+
+    zip_path, raw_bytes = _make_member_archive(
+        tmp_path,
+        "scratch_brand",
+        member=MemberSpec(profile_id="brand_a", environment="prod"),
+    )
+    created_app = f"projects/{gecx_proj}/locations/{gecx_loc}/apps/new-scratch"
+    init_calls: list[tuple[str | None, str | None]] = []
+    client = RecordingAppsClient(imported_app_name=created_app)
+
+    def _capture_apps(
+        project_id: str | None = None, location: str | None = None
+    ) -> RecordingAppsClient:
+        init_calls.append((project_id, location))
+        return client
+
+    monkeypatch.setattr(app_mod, "Apps", _capture_apps)
+    args = _archive_ns(
+        zip_path,
+        to=None,
+        app_name=None,
+        display_name="Scratch Copy",
+        project_id=None,
+        location=None,
+        env="prod",
+    )
+    assert app_mod.app_push(args) == created_app
+    assert init_calls == [expected_init]
+    assert client.uploaded_zips == [raw_bytes]
+    assert client.calls == [
+        ("import_as_new_app", {"display_name": "Scratch Copy"})
+    ]
+    assert all(method != "import_app" for method, _ in client.calls)

@@ -553,3 +553,39 @@ def test_artifact_lock_subset_reentrancy_and_unheld_path_rejection(
         assert not _lock_is_free()
 
     assert _lock_is_free()
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or artifact_lock_mod._fcntl is None,
+    reason="POSIX symlink and flock semantics test",
+)
+def test_parent_dir_lock_symlinked_parent_does_not_spin(
+    tmp_path: Path,
+) -> None:
+    """Locking through a symlinked parent directory matches the real inode."""
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+
+    with artifact_lock_mod._parent_dir_lock(link_dir, [link_dir / "app.zip"]):
+        assert not _try_nonblocking_dir_flock(real_dir)
+
+    assert _try_nonblocking_dir_flock(real_dir)
+
+    # A FileNotFoundError raised by the locked body propagates once without
+    # triggering the parent-recreation retry loop.
+    body_runs = 0
+
+    def _enter_and_raise() -> None:
+        nonlocal body_runs
+        with artifact_lock_mod._parent_dir_lock(
+            link_dir, [link_dir / "app.zip"]
+        ):
+            body_runs += 1
+            raise FileNotFoundError("body_missing")
+
+    with pytest.raises(FileNotFoundError, match="body_missing"):
+        _enter_and_raise()
+    assert body_runs == 1
+    assert _try_nonblocking_dir_flock(real_dir)

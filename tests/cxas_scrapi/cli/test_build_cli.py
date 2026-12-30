@@ -30,6 +30,11 @@ from cxas_scrapi.cli import build_parser
 from cxas_scrapi.cli.build_cli import app_build, app_package
 from cxas_scrapi.cli.main import get_parser, main
 from cxas_scrapi.core import artifact_lock as artifact_lock_mod
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    ArtifactDescriptor,
+    artifact_descriptor_path,
+)
 from cxas_scrapi.utils.envs import ENV_ALLOW_PROTECTED_VAR, ENV_NAME_VAR
 from cxas_scrapi.utils.feature_flags import (
     ENV_EXPERIMENTAL_PROFILES,
@@ -1128,3 +1133,84 @@ def test_cli_build_and_package_catch_artifact_lock_runtime_error_cleanly(
     assert "Package Error:" in pkg_err
     assert "OS file locking requires" in pkg_err
     assert "Traceback" not in pkg_err
+
+
+@pytest.mark.parametrize(
+    ("env_ref", "expected_env_name"),
+    [
+        pytest.param("envs/prod/config.yaml", "prod", id="explicit_path"),
+        pytest.param("dev", "dev.local", id="local_sandbox"),
+    ],
+)
+def test_cli_build_records_canonical_resolved_env_name(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    env_ref: str,
+    expected_env_name: str,
+) -> None:
+    """Single and --all builds record canonical resolved_env.name in reports and artifacts."""
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    core, manifests = _setup_cli_workspace(tmp_path)
+    write_file(
+        core / "global_instruction.txt",
+        "Env=@@build.environment@@\n",
+    )
+    write_file(tmp_path / "envs/.local/dev.local.yaml", "env_vars: {}\n")
+    monkeypatch.chdir(tmp_path)
+
+    out_single = tmp_path / "single_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _build_argv(
+            core,
+            manifests,
+            out_single,
+            "--zip",
+            "--json",
+            env=env_ref,
+            profile="profile_1",
+            channel="WEB",
+        ),
+    )
+    main()
+    single_report = json.loads(capsys.readouterr().out)
+    assert single_report["environment"] == expected_env_name
+    assert f"Env={expected_env_name}\n" in (
+        out_single / "global_instruction.txt"
+    ).read_text(encoding="utf-8")
+    single_desc = ArtifactDescriptor.load_json(
+        artifact_descriptor_path(single_report["zip_path"])
+    )
+    assert single_desc.member is not None
+    assert single_desc.member.environment == expected_env_name
+    single_manifest = json.loads(
+        (out_single / BUILD_MANIFEST_FILENAME).read_text(encoding="utf-8")
+    )
+    assert single_manifest["member"]["environment"] == expected_env_name
+
+    out_all = tmp_path / "all_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _build_argv(
+            core,
+            manifests,
+            out_all,
+            "--all",
+            "--zip",
+            "--json",
+            env=env_ref,
+        ),
+    )
+    main()
+    all_reports = json.loads(capsys.readouterr().out)
+    assert all_reports
+    for report in all_reports:
+        assert report["environment"] == expected_env_name
+        desc = ArtifactDescriptor.load_json(
+            artifact_descriptor_path(report["zip_path"])
+        )
+        assert desc.member is not None
+        assert desc.member.environment == expected_env_name

@@ -90,13 +90,13 @@ def _thread_key_lock(key: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _os_fd_lock(path: Path, flags: int, mode: int = 0o777) -> Iterator[None]:
+def _os_fd_lock(path: Path, flags: int, mode: int = 0o777) -> Iterator[int]:
     fd = os.open(path, flags, mode)
     locked = False
     try:
         _flock_ex(fd)
         locked = True
-        yield
+        yield fd
     finally:
         try:
             if locked:
@@ -113,41 +113,67 @@ def sibling_lock_path(target: Path) -> Path:
     return target.with_name(f".{target.name}.lock")
 
 
-def _sibling_lock(target: Path) -> contextlib.AbstractContextManager[None]:
+def _is_current_inode(
+    fd: int, path: Path, *, follow_symlinks: bool = False
+) -> bool:
+    """Return False if ``path`` was removed or replaced after ``fd`` opened."""
+    try:
+        current = os.stat(path, follow_symlinks=follow_symlinks)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(os.fstat(fd), current)
+
+
+@contextlib.contextmanager
+def _sibling_lock(target: Path) -> Iterator[None]:
     lock = sibling_lock_path(target)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    return _os_fd_lock(lock, flags, mode=0o600)
+    while True:
+        with contextlib.ExitStack() as stack:
+            try:
+                fd = stack.enter_context(_os_fd_lock(lock, flags, mode=0o600))
+            except FileNotFoundError:
+                # The parent was pruned while this caller was waiting.
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                continue
+            # A previous holder may have unlinked the lock file while this
+            # caller waited; a lock on the orphaned inode excludes nobody.
+            # Windows cannot unlink a lock file that is still open.
+            if _fcntl is None or _is_current_inode(fd, lock):
+                yield
+                return
 
 
 @contextlib.contextmanager
 def _parent_dir_lock(
     parent: Path, fallback_paths: list[Path]
 ) -> Iterator[bool]:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     with _thread_key_lock(str(parent)):
-        if not parent.is_dir():
-            parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.ExitStack() as stack:
-            if _fcntl is None:
+        while True:
+            if not parent.is_dir():
+                parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.ExitStack() as stack:
                 # Windows cannot lock directories; use sibling lock files.
-                for path in fallback_paths:
-                    stack.enter_context(_sibling_lock(path))
-                yield False
-                return
-            try:
-                stack.enter_context(
-                    _os_fd_lock(
-                        parent,
-                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-                    )
-                )
-            except OSError as exc:
-                if exc.errno not in _DIR_LOCK_FALLBACK_ERRNOS:
-                    raise
-                for path in fallback_paths:
-                    stack.enter_context(_sibling_lock(path))
-                yield False
-                return
-            yield True
+                fd: int | None = None
+                if _fcntl is not None:
+                    try:
+                        fd = stack.enter_context(_os_fd_lock(parent, dir_flags))
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno not in _DIR_LOCK_FALLBACK_ERRNOS:
+                            raise
+                if fd is None:
+                    for path in fallback_paths:
+                        stack.enter_context(_sibling_lock(path))
+                    yield False
+                    return
+                # A previous holder may have removed or replaced the directory
+                # while this caller waited; retry on the current one.
+                if _is_current_inode(fd, parent, follow_symlinks=True):
+                    yield True
+                    return
 
 
 def _thread_held_sets() -> tuple[set[str], set[str]]:

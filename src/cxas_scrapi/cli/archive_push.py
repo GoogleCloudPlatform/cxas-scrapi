@@ -518,11 +518,10 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    has_explicit_target = bool(
-        getattr(args, "to", None)
-        or getattr(args, "app_name", None)
-        or getattr(args, "display_name", None)
+    has_explicit_id = bool(
+        getattr(args, "to", None) or getattr(args, "app_name", None)
     )
+    has_explicit_display_name = bool(getattr(args, "display_name", None))
     explicit_project_id = getattr(args, "project_id", None)
     explicit_location = getattr(args, "location", None)
 
@@ -538,7 +537,8 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
             push_env,
             prepared.verified.descriptor.member,
             args,
-            has_explicit_target=has_explicit_target,
+            has_explicit_id=has_explicit_id,
+            has_explicit_display_name=has_explicit_display_name,
             explicit_project_id=explicit_project_id,
             explicit_location=explicit_location,
         )

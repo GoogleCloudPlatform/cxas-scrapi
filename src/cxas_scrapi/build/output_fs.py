@@ -475,34 +475,24 @@ def _remove_stale_dir(path: Path, *, rmtree: bool) -> bool:
     return True
 
 
-def _cleanup_empty_profile_dir(
-    profile_dir: Path, removed_dirs: list[Path]
-) -> None:
+def _unlink_member_sibling_lock(member_dir: Path) -> None:
+    lock_file = sibling_lock_path(member_dir)
+    with contextlib.suppress(OSError):
+        if lock_file.is_file() and not lock_file.is_symlink():
+            lock_file.unlink()
+
+
+def _remove_profile_dir_if_empty(profile_dir: Path) -> bool:
     try:
-        entries = list(profile_dir.iterdir())
+        is_empty = not any(profile_dir.iterdir())
     except OSError as exc:
         logger.warning(
             "Failed to inspect profile output dir '%s': %s",
             profile_dir,
             exc,
         )
-        return
-    stale_lock_names = {sibling_lock_path(d).name for d in removed_dirs}
-    for entry in entries:
-        try:
-            is_stale_lock = (
-                entry.name in stale_lock_names
-                and entry.is_file()
-                and not entry.is_symlink()
-            )
-        except OSError:
-            return
-        if not is_stale_lock:
-            return
-    for entry in entries:
-        with contextlib.suppress(OSError):
-            entry.unlink()
-    _remove_stale_dir(profile_dir, rmtree=False)
+        return False
+    return is_empty and _remove_stale_dir(profile_dir, rmtree=False)
 
 
 def _prune_profile_dir(profile_dir: Path, active_targets: set[Path]) -> None:
@@ -511,13 +501,22 @@ def _prune_profile_dir(profile_dir: Path, active_targets: set[Path]) -> None:
         for d in iter_real_subdirs(profile_dir)
         if _is_stale_channel_dir(d, active_targets)
     ]
-    removed_dirs: list[Path] = []
     for member_dir in stale:
+        # Remove the lock file and emptied profile dir while holding the lock,
+        # so waiters detect the orphaned inode and never race a holder of a
+        # newer lock file or directory.
         with artifact_lock(member_dir):
-            if _remove_stale_dir(member_dir, rmtree=True):
-                removed_dirs.append(member_dir)
-    if removed_dirs:
-        _cleanup_empty_profile_dir(profile_dir, removed_dirs)
+            if not _remove_stale_dir(member_dir, rmtree=True):
+                continue
+            _unlink_member_sibling_lock(member_dir)
+            profile_removed = _remove_profile_dir_if_empty(profile_dir)
+        if os.name == "nt":
+            # Windows refuses to unlink an open file, so retry once released;
+            # that refusal also protects any lock file another caller has open.
+            _unlink_member_sibling_lock(member_dir)
+            profile_removed = _remove_profile_dir_if_empty(profile_dir)
+        if profile_removed:
+            return
 
 
 def prune_stale_build_outputs(

@@ -512,7 +512,7 @@ def build_app(
     tgt = BuildTarget(
         profile_id=profile_id,
         channel=channel,
-        environment=environment,
+        environment=resolved_env.name,
         out_dir=out,
         dep_slug=dep_slug,
         distribution=dist,
@@ -546,7 +546,7 @@ def build_all(
         environment, start_dir=start_dir, project_root=pinned_root
     )
     manifests, targets, dedupe_root = plan_build_targets(
-        mpath, out_root_path, environment, resolved_env
+        mpath, out_root_path, resolved_env.name, resolved_env
     )
     reports = _build_targets(
         core,
