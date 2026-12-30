@@ -580,3 +580,121 @@ def test_build_app_prebundled_without_python_lib_records_manifest_summary(
     assert manifest.python_lib.entrypoints == (
         (_CB_1_REL, pre_report.bundled_bytes[_CB_1_REL]),
     )
+
+
+def test_build_app_scopes_python_lib_validation_to_surviving_agents(
+    tmp_path: Path,
+) -> None:
+    beta_cb = "agents/beta_agent/before_model_callbacks/cb_beta/python_code.py"
+    core, manifests = _write_ws(
+        tmp_path / "ws_pruned",
+        {
+            "python_lib/common.py": "def ok(): return 'ok'\n",
+            "python_lib/beta_only.py": (
+                'LEGAL = "Beta Financial Corp"\n'
+                'def secret(ctx): return ctx.get_variable("profile_beta_only")\n'
+            ),
+            _CB_1_REL: "import python_lib.common\ndef run(): return python_lib.common.ok()\n",
+            beta_cb: "import python_lib.beta_only\ndef run(ctx): return python_lib.beta_only.secret(ctx)\n",
+            "agents/root_agent/root_agent.json": {"displayName": "root_agent"},
+            "agents/root_agent/instruction.txt": "Hi.",
+            "agents/beta_agent/beta_agent.json": {"displayName": "beta_agent"},
+            "agents/beta_agent/instruction.txt": "Beta.",
+            "app.json": {"displayName": "App", "rootAgent": "root_agent"},
+        },
+        {
+            "profiles/brand_a/identity.yaml": "profile_id: brand_a\ndisplay_name: Alpha Bank\n",
+            "profiles/brand_a/channel_policy.yaml": (
+                "profile_id: brand_a\nchannels:\n"
+                "  WEB:\n    supported_modalities: [TEXT]\n    disabled_agents: [beta_agent]\n"
+                "  VOICE_TELEPHONY:\n    supported_modalities: [AUDIO]\n"
+            ),
+            "profiles/brand_b/identity.yaml": (
+                "profile_id: brand_b\ndisplay_name: Beta Bank\n"
+                "profile_variables:\n  legal_entity: Beta Financial Corp\n"
+            ),
+            "profiles/brand_b/channel_policy.yaml": (
+                "profile_id: brand_b\nchannels:\n  WEB:\n    supported_modalities: [TEXT]\n"
+            ),
+        },
+    )
+    rep_a = _build_profile(
+        core, manifests, tmp_path / "dist_a_web", profile="brand_a"
+    )
+    assert rep_a.zip_path is not None
+
+    with pytest.raises(BuildError, match="undeclared profile variable"):
+        _build_profile(
+            core, manifests, tmp_path / "dist_b_web", profile="brand_b"
+        )
+
+    write_file(
+        core / "python_lib/beta_only.py",
+        'LEGAL = "Beta Financial Corp"\ndef secret(ctx): return LEGAL\n',
+    )
+    rep_a_pruned = _build_profile(
+        core, manifests, tmp_path / "dist_a_web_leak_ok", profile="brand_a"
+    )
+    assert rep_a_pruned.zip_path is not None
+
+    with pytest.raises(BuildError, match="leaked identity value"):
+        _build_profile(
+            core,
+            manifests,
+            tmp_path / "dist_a_voice_leak",
+            profile="brand_a",
+            channel="VOICE_TELEPHONY",
+        )
+
+
+def test_build_app_prebundled_without_python_lib_rejects_undeclared_brand_var(
+    tmp_path: Path,
+) -> None:
+    core, manifests = _make_python_lib_build_workspace(
+        tmp_path / "ws_prebundled_var"
+    )
+    write_file(
+        core / "python_lib/branding.py",
+        "def greet(ctx) -> str:\n"
+        '    return ctx.get_variable("profile_undeclared_prebundled")\n',
+    )
+    bundle_python_lib(core)
+    shutil.rmtree(core / "python_lib")
+    with pytest.raises(BuildError, match="undeclared profile variable"):
+        _build_profile(core, manifests, tmp_path / "dist_prebundled_var")
+
+
+@pytest.mark.parametrize(
+    "leaked_value",
+    ["Café Financial Corp", "O'Brien Bank"],
+    ids=["non_ascii", "quote_escaped"],
+)
+def test_build_app_prebundled_without_python_lib_rejects_escaped_identity_leak(
+    tmp_path: Path, leaked_value: str
+) -> None:
+    core, manifests = _make_python_lib_build_workspace(
+        tmp_path / "ws_prebundled_leak", display_name="Alpha Bank"
+    )
+    write_file(
+        manifests / "profiles/brand_y/identity.yaml",
+        yaml.safe_dump(
+            {
+                "profile_id": "brand_y",
+                "display_name": "Beta Bank",
+                "profile_variables": {"legal_entity": leaked_value},
+            }
+        ),
+    )
+    write_file(
+        manifests / "profiles/brand_y/channel_policy.yaml",
+        "profile_id: brand_y\nchannels:\n  WEB:\n    supported_modalities: [TEXT]\n",
+    )
+    write_file(
+        core / "python_lib/branding.py",
+        f'def greet(user: str) -> str: return "Welcome to {leaked_value}"\n',
+    )
+    bundle_python_lib(core)
+    shutil.rmtree(core / "python_lib")
+    assert leaked_value not in (core / _CB_1_REL).read_text("utf-8")
+    with pytest.raises(BuildError, match="leaked identity value"):
+        _build_profile(core, manifests, tmp_path / "dist_prebundled_leak")

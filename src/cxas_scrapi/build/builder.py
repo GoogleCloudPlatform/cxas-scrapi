@@ -287,7 +287,7 @@ def _bundle_staged_python_lib(
     *,
     native_python_env: bool,
     package_zip: bool,
-) -> list[Path]:
+) -> tuple[list[Path], list[tuple[str, str]]]:
     try:
         report = bundle_python_lib(
             ctx.staging_dir, native_python_env=native_python_env
@@ -304,7 +304,7 @@ def _bundle_staged_python_lib(
         if report.python_lib_present or report.bundled_bytes
         else None
     )
-    return list(report.python_lib_files)
+    return list(report.python_lib_files), list(report.bundled_sources)
 
 
 def _package_staged_zip(ctx: StagingContext, slug: str) -> Path:
@@ -335,7 +335,7 @@ def _run_staging_build(
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
         warnings.extend(render_single_file(fpath, ctx))
-    python_lib_files = _bundle_staged_python_lib(
+    python_lib_files, bundled_sources = _bundle_staged_python_lib(
         ctx,
         warnings,
         native_python_env=native_python_env,
@@ -343,7 +343,9 @@ def _run_staging_build(
     )
     # ``python_lib/`` ships inside bundled entrypoints, so validate it too.
     validate_final_app_configs(
-        ctx, extra_files=[*extra_files, *python_lib_files]
+        ctx,
+        extra_files=[*extra_files, *python_lib_files],
+        extra_sources=bundled_sources,
     )
     slug = write_deployment_manifest(ctx)
     write_utf8_lf(ctx.staging_dir / BUILD_MARKER_FILE, "cxas-build\n")

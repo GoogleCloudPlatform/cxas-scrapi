@@ -191,25 +191,38 @@ def _extract_brand_ref_from_node(node: ast.AST) -> str | None:
     return None
 
 
+def _check_source_brand_var_refs(
+    source: str, rel: str, declared_vars: set[str]
+) -> None:
+    try:
+        tree = ast.parse(source.removeprefix("\ufeff"), filename=rel)
+    except (SyntaxError, ValueError):
+        return
+    for node in ast.walk(tree):
+        ref = _extract_brand_ref_from_node(node)
+        if ref is not None and ref not in declared_vars:
+            raise BuildError(
+                f"{rel}: references undeclared profile variable '{ref}'."
+            )
+
+
 def check_python_brand_var_refs(
     staging_dir: Path,
     declared_vars: set[str],
     *,
     extra_files: Iterable[Path] = (),
+    extra_sources: Iterable[tuple[str, str]] = (),
 ) -> None:
     for py_path, rel in _iter_shipped_files(staging_dir, extra_files):
         if py_path.suffix.lower() != ".py":
             continue
         try:
-            tree = ast.parse(py_path.read_text("utf-8"), filename=str(py_path))
-        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            source = py_path.read_text("utf-8")
+        except (OSError, UnicodeDecodeError):
             continue
-        for node in ast.walk(tree):
-            ref = _extract_brand_ref_from_node(node)
-            if ref is not None and ref not in declared_vars:
-                raise BuildError(
-                    f"{rel}: references undeclared profile variable '{ref}'."
-                )
+        _check_source_brand_var_refs(source, rel, declared_vars)
+    for rel, source in extra_sources:
+        _check_source_brand_var_refs(source, rel, declared_vars)
 
 
 def _profile_identity_values(profile: ProfileIdentity) -> set[str]:
@@ -268,18 +281,26 @@ def _extract_file_strings(path: Path) -> list[str]:
     return strings
 
 
+def _check_strings_for_leaks(
+    strings: Iterable[str],
+    rel: str,
+    foreign_tokens: list[tuple[str, str]],
+) -> None:
+    materialized = list(strings)
+    for other_id, val in foreign_tokens:
+        if any(val in s for s in materialized):
+            raise BuildError(
+                f"{rel}: leaked identity value {val!r} "
+                f"from profile {other_id!r}."
+            )
+
+
 def _check_file_for_leaks(
     fpath: Path, rel: str, foreign_tokens: list[tuple[str, str]]
 ) -> None:
     if rel in _SKIP_LEAK_SCAN_FILES:
         return
-    strings = _extract_file_strings(fpath)
-    for other_id, val in foreign_tokens:
-        if any(val in s for s in strings):
-            raise BuildError(
-                f"{rel}: leaked identity value {val!r} "
-                f"from profile {other_id!r}."
-            )
+    _check_strings_for_leaks(_extract_file_strings(fpath), rel, foreign_tokens)
 
 
 def _iter_shipped_files(
@@ -306,9 +327,12 @@ def check_cross_profile_identity_leaks(
     profiles: Mapping[str, ProfileIdentity],
     *,
     extra_files: Iterable[Path] = (),
+    extra_sources: Iterable[tuple[str, str]] = (),
 ) -> None:
     foreign_tokens = _collect_foreign_identity_tokens(profile, profiles)
     if not foreign_tokens:
         return
     for fpath, rel in _iter_shipped_files(output_root, extra_files):
         _check_file_for_leaks(fpath, rel, foreign_tokens)
+    for rel, source in extra_sources:
+        _check_strings_for_leaks((source,), rel, foreign_tokens)

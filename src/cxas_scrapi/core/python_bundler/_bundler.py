@@ -54,13 +54,13 @@ ENTRYPOINT_ROOTS = ("agents", "guardrails", "tools")
 _INSTALLER = "_cxas_install_bundle"
 _MODULES = "_modules"
 # Lazy, stdlib-only meta-path finder: bundled packages keep real import
-# semantics; re-running the same block replaces its previous finder. The
-# origin deliberately has no ``<...>`` so ``linecache`` falls back to
-# ``get_source`` and tracebacks show bundled lines.
+# semantics; installation is lock-guarded, avoids meta_path churn on identical
+# re-runs, and evicts stale python_lib modules when bundled sources change.
+# Origin omits ``<...>`` so ``linecache`` falls back to ``get_source``.
 _BUNDLE_TEMPLATE = f"""\
 {BUNDLE_START_MARKER}
 def {_INSTALLER}():
-    import importlib.abc, importlib.util, sys
+    import importlib.abc, importlib.util, sys, threading
     {_MODULES} = {{
 {{modules}}
     }}
@@ -74,17 +74,42 @@ def {_INSTALLER}():
             return None
         def exec_module(self, module):
             module.__file__ = module.__spec__.origin
-            code = compile({_MODULES}[module.__name__][0], module.__file__,
+            module._cxas_src = {_MODULES}[module.__name__][0]
+            code = compile(module._cxas_src, module.__file__,
                            "exec", dont_inherit=True)
             exec(code, module.__dict__)
         def get_source(self, name):
             return {_MODULES}[name][0]
     _finder = _Finder()
     _finder._cxas_bundle = frozenset({_MODULES})
-    sys.meta_path[:] = [
-        f for f in sys.meta_path
-        if getattr(f, "_cxas_bundle", None) != _finder._cxas_bundle]
-    sys.meta_path.insert(0, _finder)
+    _finder._cxas_modules = {_MODULES}
+    _lock = sys.__dict__.setdefault("_cxas_bundle_lock", threading.Lock())
+    with _lock:
+        _stale = any(
+            _n in sys.modules
+            and getattr(sys.modules[_n], "_cxas_src", None) != _s
+            for _n, (_s, _) in {_MODULES}.items())
+        _same = [
+            f for f in sys.meta_path
+            if getattr(f, "_cxas_bundle", None) == _finder._cxas_bundle]
+        _obsolete = (
+            [f for f in sys.meta_path if hasattr(f, "_cxas_bundle")]
+            if _stale else _same)
+        if _stale or not any(
+            getattr(f, "_cxas_modules", None) == {_MODULES}
+            for f in _same):
+            sys.meta_path.insert(0, _finder)
+            for f in _obsolete:
+                try:
+                    sys.meta_path.remove(f)
+                except ValueError:
+                    pass
+        if _stale:
+            for _k in [
+                k for k in sys.modules
+                if k == "{PYTHON_LIB_DIR}"
+                or k.startswith("{PYTHON_LIB_DIR}.")]:
+                sys.modules.pop(_k, None)
 {_INSTALLER}()
 del {_INSTALLER}
 {BUNDLE_END_MARKER}
@@ -182,13 +207,14 @@ def _register_packages(
 
 def load_python_lib_modules(
     python_lib: Path,
-) -> tuple[ModuleTable, list[Path]]:
+) -> tuple[ModuleTable, list[Path], dict[str, Path]]:
     """Read and syntax-check ``python_lib/`` (every directory is a package).
 
-    Returns the module table and the sorted ``.py`` files it was built from.
+    Returns the module table, sorted ``.py`` files, and module-to-path map.
     """
     files = _walk_py_files(python_lib)
     modules: ModuleTable = {PYTHON_LIB_DIR: ("", True)}
+    module_paths: dict[str, Path] = {}
     for path in files:
         *dirs, stem = path.relative_to(python_lib).with_suffix("").parts
         pkg = [PYTHON_LIB_DIR, *dirs]
@@ -198,8 +224,10 @@ def load_python_lib_modules(
         src = _read_text(path, "Shared module")
         _compile_check(src, path, "Shared module")
         is_pkg = stem == "__init__"
-        modules[".".join(pkg if is_pkg else [*pkg, stem])] = (src, is_pkg)
-    return modules, files
+        mod_name = ".".join(pkg if is_pkg else [*pkg, stem])
+        modules[mod_name] = (src, is_pkg)
+        module_paths[mod_name] = path
+    return modules, files, module_paths
 
 
 def _resolve_relative_base(
@@ -237,6 +265,21 @@ def _import_targets(
     return [base, f"{base}.{imp.imported_name}"]
 
 
+def _is_empty_package_source(source: str) -> bool:
+    """Return True if ``source`` has only a docstring and ``__future__``."""
+    try:
+        tree = ast.parse(source.removeprefix("\ufeff"))
+    except (SyntaxError, ValueError):
+        return False
+    start = 1 if ast.get_docstring(tree, clean=False) is not None else 0
+    return all(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.level == 0
+        and stmt.module == "__future__"
+        for stmt in tree.body[start:]
+    )
+
+
 def _resolve_targets(
     targets: list[str],
     imp: RuntimeImport,
@@ -244,17 +287,13 @@ def _resolve_targets(
     where: str,
 ) -> list[str]:
     """Return existing modules from ``targets``, raising if unresolved."""
-    found: list[str] = []
-    missing: list[str] = []
-    for target in targets:
-        if target in modules:
-            found.append(target)
-        else:
-            missing.append(target)
+    found = [t for t in targets if t in modules]
+    missing = [t for t in targets if t not in modules]
     if not missing or imp.is_optional:
         return found
     # ``from pkg import name`` may be an attribute unless ``pkg`` is empty.
-    if missing == targets or modules[targets[0]] == ("", True):
+    base_src, base_is_pkg = modules.get(targets[0], ("", False))
+    if not found or (base_is_pkg and _is_empty_package_source(base_src)):
         raise PythonBundlerError(
             f"Unresolved shared Python import '{missing[0]}' in {where} "
             f"(line {imp.lineno})"
@@ -506,12 +545,12 @@ def bundle_entrypoint(
     *,
     strip_only: bool,
     env_files_present: bool = True,
-) -> int:
-    """Rewrite ``ep`` in place; return embedded bundle bytes (0 if none)."""
+) -> tuple[int, list[str], ModuleTable]:
+    """Rewrite ``ep`` in place; return ``(bytes, closure, modules)``."""
     original = _read_text(ep, "Entrypoint")
     content = strip_bundle(original)
     _compile_check(content, ep, "Entrypoint")
-    closure, modules = _entrypoint_closure(
+    closure, ep_modules = _entrypoint_closure(
         ep,
         content,
         modules,
@@ -521,8 +560,10 @@ def bundle_entrypoint(
     if strip_only or not closure:
         if content != original:
             ep.write_bytes(content.encode("utf-8"))
-        return 0
-    block = render_bundle(closure, modules).replace("\n", _newline_of(content))
+        return 0, closure, ep_modules
+    block = render_bundle(closure, ep_modules).replace(
+        "\n", _newline_of(content)
+    )
     size = len(block.encode("utf-8"))
     if size > MAX_BUNDLE_BYTES_PER_FILE:
         raise PythonBundlerError(
@@ -530,7 +571,7 @@ def bundle_entrypoint(
             f"{MAX_BUNDLE_BYTES_PER_FILE} bytes"
         )
     ep.write_bytes(insert_bundle(content, block).encode("utf-8"))
-    return size
+    return size, closure, ep_modules
 
 
 @dataclass(frozen=True)
@@ -541,6 +582,7 @@ class PythonBundleReport:
     native_python_env: bool
     bundled_bytes: dict[str, int] = field(default_factory=dict)
     python_lib_files: tuple[Path, ...] = ()
+    bundled_sources: tuple[tuple[str, str], ...] = ()
 
     def summary(self) -> PythonLibSummary:
         """The ``BuildManifest.python_lib`` record for this outcome."""
@@ -549,6 +591,38 @@ class PythonBundleReport:
             native_python_env=self.native_python_env,
             entrypoints=tuple(sorted(self.bundled_bytes.items())),
         )
+
+
+def _select_python_lib_files(
+    present: bool,
+    native_python_env: bool,
+    files: list[Path],
+    module_paths: dict[str, Path],
+    shipped_modules: set[str],
+) -> tuple[Path, ...]:
+    if not present:
+        return ()
+    if native_python_env:
+        return tuple(files)
+    return tuple(
+        sorted({module_paths[m] for m in shipped_modules if m in module_paths})
+    )
+
+
+def _record_bundled_sources(
+    rel_ep: str,
+    closure: list[str],
+    ep_modules: ModuleTable,
+    out: list[tuple[str, str]],
+    *,
+    present: bool,
+) -> None:
+    if present:
+        return
+    for mod in closure:
+        src = ep_modules[mod][0]
+        if src:
+            out.append((f"{rel_ep} ({mod})", src))
 
 
 def bundle_python_lib(
@@ -564,20 +638,46 @@ def bundle_python_lib(
     python_lib = app_dir / PYTHON_LIB_DIR
     _reject_symlink(python_lib)
     present = python_lib.is_dir()
-    modules, files = (
-        load_python_lib_modules(python_lib) if present else ({}, [])
-    )
+    modules: ModuleTable = {}
+    files: list[Path] = []
+    module_paths: dict[str, Path] = {}
+    if present:
+        modules, files, module_paths = load_python_lib_modules(python_lib)
     bundled: dict[str, int] = {}
+    shipped_modules: set[str] = set()
+    bundled_sources: list[tuple[str, str]] = []
     env_files_present = (app_dir / PYTHON_ENV_FILES_DIR).is_dir()
-    for ep in discover_entrypoints(app_dir):
-        if not present and PYTHON_LIB_DIR.encode() not in ep.read_bytes():
-            continue
-        size = bundle_entrypoint(
+    marker_bytes = PYTHON_LIB_DIR.encode()
+    entrypoints = [
+        ep
+        for ep in discover_entrypoints(app_dir)
+        if present or marker_bytes in ep.read_bytes()
+    ]
+    for ep in entrypoints:
+        size, closure, ep_modules = bundle_entrypoint(
             ep,
             modules,
             strip_only=native_python_env,
             env_files_present=env_files_present,
         )
+        shipped_modules.update(closure)
         if size:
-            bundled[ep.relative_to(app_dir).as_posix()] = size
-    return PythonBundleReport(present, native_python_env, bundled, tuple(files))
+            rel_ep = ep.relative_to(app_dir).as_posix()
+            bundled[rel_ep] = size
+            _record_bundled_sources(
+                rel_ep,
+                closure,
+                ep_modules,
+                bundled_sources,
+                present=present,
+            )
+    python_lib_files = _select_python_lib_files(
+        present, native_python_env, files, module_paths, shipped_modules
+    )
+    return PythonBundleReport(
+        present,
+        native_python_env,
+        bundled,
+        python_lib_files,
+        tuple(sorted(bundled_sources)),
+    )

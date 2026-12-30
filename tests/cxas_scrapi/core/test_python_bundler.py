@@ -17,12 +17,14 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import json
 import linecache
 import os
 import shutil
 import subprocess
 import sys
+import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -112,7 +114,8 @@ def test_bundle_report_and_block_layout(tmp_path: Path) -> None:
     )
     assert sorted(
         p.relative_to(app).as_posix() for p in report.python_lib_files
-    ) == sorted(PLIB)
+    ) == sorted(k for k in PLIB if k != "python_lib/unused.py")
+    assert report.bundled_sources == ()
     # Header (docstring + __future__) stays above the block.
     assert text.index("from __future__") < text.index(BUNDLE_START_MARKER)
     assert text.index(BUNDLE_END_MARKER) < text.index("import python_lib")
@@ -176,6 +179,9 @@ def test_native_python_env_strips_block_and_still_validates(
     bundle_python_lib(app)
     report = bundle_python_lib(app, native_python_env=True)
     assert report.summary() == PythonLibSummary(True, True, ())
+    assert sorted(
+        p.relative_to(app).as_posix() for p in report.python_lib_files
+    ) == sorted(PLIB)
     assert (app / CB_REL).read_text() == EP_SRC
     (app / CB_REL).write_text("import python_lib.missing\n")
     with pytest.raises(PythonBundlerError, match=r"python_lib\.missing"):
@@ -607,3 +613,206 @@ def test_malformed_embedded_bundle_without_python_lib_raises(
     )
     with pytest.raises(PythonBundlerError, match="Malformed CXAS bundle block"):
         bundle_python_lib(app)
+
+
+@pytest.mark.parametrize(
+    ("init_rel", "ep_src", "init_src"),
+    [
+        ("python_lib/__init__.py", "from python_lib import helprs\n", "\n"),
+        (
+            "python_lib/__init__.py",
+            "from python_lib import helprs\n",
+            '# Copyright 2026 Google LLC\n# Licensed under Apache 2.0.\n"""Shared lib."""\n',
+        ),
+        (
+            "python_lib/__init__.py",
+            "from python_lib import helprs\n",
+            "from __future__ import annotations\n",
+        ),
+        (
+            "python_lib/sub/__init__.py",
+            "from python_lib.sub import helprs\n",
+            "\n",
+        ),
+        (
+            "python_lib/sub/__init__.py",
+            "from python_lib.sub import helprs\n",
+            '# Copyright 2026 Google LLC\n"""Subpackage."""\nfrom __future__ import annotations\n',
+        ),
+    ],
+    ids=[
+        "root_newline",
+        "root_license_docstring",
+        "root_future_only",
+        "sub_newline",
+        "sub_license_docstring_future",
+    ],
+)
+def test_empty_init_variants_reject_unresolved_from_import(
+    tmp_path: Path, init_rel: str, ep_src: str, init_src: str
+) -> None:
+    app = _app(tmp_path, ep_src, **{init_rel: init_src})
+    with pytest.raises(
+        PythonBundlerError,
+        match=r"Unresolved shared Python import 'python_lib\.(sub\.)?helprs'",
+    ):
+        bundle_python_lib(app)
+
+
+@pytest.mark.parametrize(
+    ("init_rel", "ep_src", "init_src"),
+    [
+        (
+            "python_lib/__init__.py",
+            "from python_lib import EXPORT\n",
+            "EXPORT = 1\n",
+        ),
+        (
+            "python_lib/sub/__init__.py",
+            "from python_lib.sub import EXPORT\n",
+            "EXPORT = 1\n",
+        ),
+        (
+            "python_lib/sub/__init__.py",
+            "from python_lib.sub import fn\n",
+            "from .leaf import fn\n",
+        ),
+    ],
+    ids=["root_symbol", "sub_symbol", "sub_reexport"],
+)
+def test_non_empty_init_allows_symbol_and_reexport_from_import(
+    tmp_path: Path, init_rel: str, ep_src: str, init_src: str
+) -> None:
+    app = _app(
+        tmp_path,
+        ep_src,
+        **{
+            "python_lib/sub/leaf.py": "def fn(): return 1\n",
+            init_rel: init_src,
+        },
+    )
+    assert CB_REL in bundle_python_lib(app).bundled_bytes
+
+
+def _run_callback_batch(
+    barrier: threading.Barrier,
+    pairs: tuple[tuple[str, int], ...],
+    idx: int,
+) -> None:
+    barrier.wait()
+    for step in range(20):
+        src, expected = pairs[(idx + step) % len(pairs)]
+        ns: dict[str, Any] = {}
+        exec(src, ns)
+        assert ns["run"]() == expected
+
+
+@pytest.mark.usefixtures("isolated_python_lib")
+def test_concurrent_bundled_callbacks_preserve_meta_path_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    cb_a = "agents/root_agent/before_model_callbacks/cb_a/python_code.py"
+    cb_b = "agents/root_agent/before_model_callbacks/cb_b/python_code.py"
+    app = _write(
+        tmp_path / "app",
+        {
+            "python_lib/shared.py": "BASE = 10\n",
+            "python_lib/alpha.py": "from .shared import BASE\ndef val(): return BASE + 1\n",
+            "python_lib/beta.py": "from .shared import BASE\ndef val(): return BASE + 2\n",
+            cb_a: "import python_lib.alpha\ndef run(): return python_lib.alpha.val()\n",
+            cb_b: "import python_lib.beta\ndef run(): return python_lib.beta.val()\n",
+        },
+    )
+    bundle_python_lib(app)
+    src_a = (app / cb_a).read_text(encoding="utf-8")
+    src_b = (app / cb_b).read_text(encoding="utf-8")
+    shutil.rmtree(app / "python_lib")
+
+    n_threads = 8
+    barrier = threading.Barrier(n_threads)
+    pairs = ((src_a, 11), (src_b, 12))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_threads) as pool:
+        futures = [
+            pool.submit(_run_callback_batch, barrier, pairs, i)
+            for i in range(n_threads)
+        ]
+        for fut in futures:
+            fut.result()
+
+    finders = [f for f in sys.meta_path if hasattr(f, "_cxas_bundle")]
+    assert len(finders) == 2
+    assert len({f._cxas_bundle for f in finders}) == 2
+
+
+def test_updated_bundle_evicts_stale_and_same_build_pooled_preserves_siblings(
+    tmp_path: Path,
+) -> None:
+    cb_a = "agents/root_agent/before_model_callbacks/cb_a/python_code.py"
+    cb_b = "agents/root_agent/before_model_callbacks/cb_b/python_code.py"
+    pooled = _write(
+        tmp_path / "pooled",
+        {
+            "python_lib/a.py": "class MarkerA:\n    pass\n",
+            "python_lib/b.py": "class MarkerB:\n    pass\n",
+            cb_a: "import python_lib.a\ndef marker(): return python_lib.a.MarkerA\n",
+            cb_b: "import python_lib.b\ndef marker(): return python_lib.b.MarkerB\n",
+        },
+    )
+    bundle_python_lib(pooled)
+    shutil.rmtree(pooled / "python_lib")
+
+    consumer = "from .shared import VAL\ndef read(): return VAL\n"
+    ep_read = "import python_lib.consumer\ndef run(): return python_lib.consumer.read()\n"
+    v1 = _write(
+        tmp_path / "v1",
+        {
+            "python_lib/shared.py": 'VAL = "v1"\n',
+            "python_lib/consumer.py": consumer,
+            CB_REL: ep_read,
+        },
+    )
+    bundle_python_lib(v1)
+    shutil.rmtree(v1 / "python_lib")
+
+    v2 = _write(
+        tmp_path / "v2",
+        {
+            "python_lib/shared.py": 'VAL = "v2"\n',
+            "python_lib/consumer.py": consumer,
+            CB_REL: ep_read,
+        },
+    )
+    bundle_python_lib(v2)
+    shutil.rmtree(v2 / "python_lib")
+
+    paths_json = json.dumps(
+        [
+            os.fspath(pooled / cb_a),
+            os.fspath(pooled / cb_b),
+            os.fspath(v1 / CB_REL),
+            os.fspath(v2 / CB_REL),
+        ]
+    )
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import json, pathlib, sys\n"
+        "def _run(path):\n"
+        "    ns = {}\n"
+        "    exec(pathlib.Path(path).read_text('utf-8'), ns)\n"
+        "    return ns\n"
+        f"cb_a, cb_b, cb_v1, cb_v2 = json.loads({paths_json!r})\n"
+        "na1 = _run(cb_a)\n"
+        "mod_a, cls_a = sys.modules['python_lib.a'], na1['marker']()\n"
+        "nb1 = _run(cb_b)\n"
+        "mod_b = sys.modules['python_lib.b']\n"
+        "assert sys.modules['python_lib.a'] is mod_a\n"
+        "na2 = _run(cb_a)\n"
+        "assert sys.modules['python_lib.a'] is mod_a\n"
+        "assert sys.modules['python_lib.b'] is mod_b\n"
+        "assert na2['marker']() is cls_a\n"
+        "r1 = _run(cb_v1)['run']()\n"
+        "r2 = _run(cb_v2)['run']()\n"
+        "print(f'{r1},{r2}')\n",
+        encoding="utf-8",
+    )
+    assert _run_isolated(driver) == "v1,v2"

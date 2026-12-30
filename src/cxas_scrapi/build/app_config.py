@@ -463,7 +463,10 @@ def _validate_single_app_config(
 
 
 def validate_final_app_configs(
-    ctx: StagingContext, *, extra_files: Iterable[Path] = ()
+    ctx: StagingContext,
+    *,
+    extra_files: Iterable[Path] = (),
+    extra_sources: Iterable[tuple[str, str]] = (),
 ) -> None:
     paths = [
         c for f in APP_CONFIG_FILENAMES if (c := ctx.staging_dir / f).is_file()
@@ -484,11 +487,15 @@ def validate_final_app_configs(
         _validate_single_app_config(p, ctx)
     declared_vars = collect_declared_variable_names(paths)
     check_python_brand_var_refs(
-        ctx.staging_dir, declared_vars, extra_files=extra_files
+        ctx.staging_dir,
+        declared_vars,
+        extra_files=extra_files,
+        extra_sources=extra_sources,
     )
     check_cross_profile_identity_leaks(
         ctx.staging_dir,
         ctx.profile,
         ctx.manifests.profiles,
         extra_files=extra_files,
+        extra_sources=extra_sources,
     )
