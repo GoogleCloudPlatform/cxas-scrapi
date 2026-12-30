@@ -269,23 +269,15 @@ def collect_foreign_identity_tokens(
     ``profile``'s own injected identity values (``display_name``,
     ``legal_entity``, ``assistant_title``, ``urls``).
     """
-    own_values = _profile_identity_values(profile)
-    own_folded = (
-        {v.casefold() for v in own_values}
-        if case_insensitive_exempt
-        else frozenset()
-    )
+    fold = str.casefold if case_insensitive_exempt else str
+    own = {fold(v) for v in _profile_identity_values(profile)}
     return [
         (other_id, val)
         for other_id, other in sorted(profiles.items())
         if other_id != profile.profile_id
         for val in sorted(_profile_identity_values(other))
         if len(val) >= _MIN_LEAK_TOKEN_LEN
-        and not (
-            any(val.casefold() in own for own in own_folded)
-            if case_insensitive_exempt
-            else any(val in own for own in own_values)
-        )
+        and not any(fold(val) in o for o in own)
     ]
 
 

@@ -645,7 +645,6 @@ def build_context(
         all_tool_names=all_tool_names,
         all_tool_dirs={name: path.parent for name, path in tools.items()},
         options=config.options,
-        ignore_patterns=list(config.ignore),
         bypass_tool_prefixes=bypass_tool_prefixes,
         app_root=app_root,
         env_file=env_file,
@@ -725,6 +724,19 @@ class _RuleRunner:
                     continue
             self._check_file(rules, file_path, rel, content)
 
+    def _normalize_result_file(self, res_file: str) -> str:
+        path = Path(res_file)
+        if not path.is_absolute():
+            return res_file
+        try:
+            return (
+                path.resolve()
+                .relative_to(self.context.project_root.resolve())
+                .as_posix()
+            )
+        except ValueError:
+            return res_file
+
     def _apply_result_overrides(
         self,
         rule_obj: Rule,
@@ -732,7 +744,7 @@ class _RuleRunner:
         rel: str,
         override: Severity | None,
     ) -> bool:
-        res_file = result.file
+        res_file = self._normalize_result_file(result.file)
         if res_file != rel:
             if self.config.is_ignored(res_file):
                 return False

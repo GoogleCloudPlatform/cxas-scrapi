@@ -2670,3 +2670,90 @@ def test_p005_fix_hint_matches_models_default_schema(tmp_path: Path) -> None:
     )
     assert "modelSettings.model" in p005[0].fix_suggestion
     assert "(agent / guardrail / data_store)" not in p005[0].fix_suggestion
+
+
+def test_per_file_override_applies_to_absolute_result_paths_like_v003(
+    tmp_path: Path,
+) -> None:
+    """Rules emitting absolute result.file paths (like V003) still honour
+    relative per_file severity overrides in cxaslint.yaml."""
+    app_root = tmp_path
+    (app_root / "tools" / "t").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "App"}), encoding="utf-8"
+    )
+    (app_root / "tools" / "t" / "t.json").write_text(
+        json.dumps({"displayName": "t", "unknownBogusField": 123}),
+        encoding="utf-8",
+    )
+    (app_root / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {"per_file": {"tools/*": {"V003": "warning"}}}, sort_keys=False
+        ),
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(app_root)
+    v003 = [r for r in rep.results if r.rule_id == "V003"]
+    assert v003
+    assert all(r.severity.value == "warning" for r in v003)
+
+
+def test_p003_catches_unquoted_token_in_extensionless_openapi_schema(
+    tmp_path: Path,
+) -> None:
+    """Extensionless files under archive roots are scanned without requiring
+    valid YAML, so unquoted @@...@@ tags in OpenAPI schemas trigger P003."""
+    app_root = tmp_path / "app"
+    (app_root / "tools" / "api_tool" / "open_api_tool").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "App"}), encoding="utf-8"
+    )
+    (
+        app_root / "tools" / "api_tool" / "open_api_tool" / "open_api_schema"
+    ).write_text(
+        "openapi: 3.0.0\ninfo:\n  title: @@profile.missing@@\n",
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(app_root)
+    p003 = [r for r in rep.results if r.rule_id == "P003"]
+    assert len(p003) == 1
+    assert p003[0].file == "tools/api_tool/open_api_tool/open_api_schema"
+    assert "@@profile.missing@@" in p003[0].message
+
+
+def test_p001_flags_sister_url_ending_with_slash_in_deeper_path(
+    tmp_path: Path,
+) -> None:
+    """P001 applies identifier boundaries only to identifier edges, so a sister
+    URL ending in '/' still matches 'https://beta.example/help'."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    b2_id = manifests_dir / "profiles" / "brand_2" / "identity.yaml"
+    b2_doc = yaml.safe_load(b2_id.read_text("utf-8"))
+    b2_doc["profile_variables"] = {"urls": {"home": "https://beta.example/"}}
+    b2_id.write_text(yaml.safe_dump(b2_doc, sort_keys=False), encoding="utf-8")
+
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Visit https://beta.example/help for more info.\n", encoding="utf-8"
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="WEB",
+    )
+    p001 = [r for r in rep.results if r.rule_id == "P001"]
+    assert any("https://beta.example/" in r.message for r in p001)

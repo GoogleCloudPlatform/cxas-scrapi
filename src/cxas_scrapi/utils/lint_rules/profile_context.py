@@ -26,8 +26,6 @@ Resolution order for build manifests:
 from __future__ import annotations
 
 import contextlib
-import fnmatch
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -42,7 +40,6 @@ from cxas_scrapi.build.manifests import (
 )
 from cxas_scrapi.build.output_fs import collect_manifest_referenced_files
 from cxas_scrapi.build.tokens import BuildError
-from cxas_scrapi.core.app_tree import is_openapi_schema_document
 from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
 from cxas_scrapi.utils.envs import (
     ENVS_REL_DIR,
@@ -86,24 +83,6 @@ class DeploymentMetadata(NamedTuple):
     environment: str | None = None
 
 
-def _is_extensionless_openapi_file(path: Path) -> bool:
-    if path.suffix:
-        return False
-    text = read_text_safe(path)
-    if not text:
-        return False
-    stripped = text.lstrip()
-    try:
-        data = (
-            json.loads(text)
-            if stripped.startswith("{") and not stripped.startswith("{@")
-            else load_yaml_12(text)
-        )
-    except (ValueError, yaml.YAMLError):
-        return False
-    return is_openapi_schema_document(data)
-
-
 def _is_visible_rel_path(path: Path, base: Path) -> bool:
     return not any(
         part.startswith(".") or part == "__pycache__"
@@ -142,6 +121,8 @@ def _iter_shipped_app_files(app_root: Path) -> list[Path]:
     for path in _iter_archive_root_files(app_root):
         _add_shipped_path(path, root_res, by_rel)
     extra: set[Path] = set()
+    # Malformed manifests are reported by T013/V003 so lint does not pass
+    # silently when extra manifest-referenced paths cannot be resolved.
     with contextlib.suppress(BuildError, OSError):
         extra = collect_manifest_referenced_files(app_root)
     for path in sorted(extra):
@@ -149,32 +130,20 @@ def _iter_shipped_app_files(app_root: Path) -> list[Path]:
     return [by_rel[key] for key in sorted(by_rel)]
 
 
-def _is_ignored_by_context(path: Path, context: LintContext | None) -> bool:
-    if context is None or not context.ignore_patterns:
-        return False
-    rel = rel_path(path, context)
-    return any(fnmatch.fnmatch(rel, pat) for pat in context.ignore_patterns)
-
-
 def iter_app_text_files(
     app_root: Path,
     *,
     include_python: bool = True,
-    context: LintContext | None = None,
 ) -> Iterator[Path]:
     """Yield shipped text/config files inside ``app_root``.
 
     Restricts scanning to ``VALID_ARCHIVE_ROOTS`` and manifest-referenced
-    files (matching ``packaging.py`` / ``brand_variables.py``), includes
-    extensionless OpenAPI schemas, and respects ``cxaslint.yaml`` ``ignore``.
+    files (matching ``packaging.py`` / ``brand_variables.py``) and includes
+    shipped extensionless files (such as extensionless OpenAPI schemas).
     """
     suffixes = _ALL_TEXT_SUFFIXES if include_python else _RENDERED_TEXT_SUFFIXES
     for path in _iter_shipped_app_files(app_root):
-        if _is_ignored_by_context(path, context):
-            continue
-        if path.suffix.lower() in suffixes or _is_extensionless_openapi_file(
-            path
-        ):
+        if not path.suffix or path.suffix.lower() in suffixes:
             yield path
 
 

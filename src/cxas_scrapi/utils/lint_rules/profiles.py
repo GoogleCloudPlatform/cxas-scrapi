@@ -98,8 +98,15 @@ _CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
 _MODALITY_TYPE_KEYS: tuple[str, str] = ("modalityType", "modality_type")
 
 # Model values CES does not treat as a pinned GA model.
+_IDENT_CHAR = "[A-Za-z0-9_]"
 _MODEL_ALIASES: frozenset[str] = frozenset({"default", "latest", "auto"})
 _DEPRECATED_MODEL_RE = re.compile(r"gemini-(?:1\.|2\.0)", re.IGNORECASE)
+
+
+def _compile_token_pattern(tok: str) -> re.Pattern[str]:
+    pre = rf"(?<!{_IDENT_CHAR})" if re.match(_IDENT_CHAR, tok) else ""
+    post = rf"(?!{_IDENT_CHAR})" if re.search(rf"{_IDENT_CHAR}\Z", tok) else ""
+    return re.compile(f"{pre}{re.escape(tok)}{post}", re.IGNORECASE)
 
 
 def _iter_guardrail_dir_configs(entry: Path) -> Iterator[Path]:
@@ -190,18 +197,10 @@ class BrandTokenLeak(Rule):
         tokens = sister_tokens | explicit_tokens
         if not tokens:
             return []
-        patterns = {
-            tok: re.compile(
-                rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])",
-                re.IGNORECASE,
-            )
-            for tok in sorted(tokens)
-        }
+        patterns = {tok: _compile_token_pattern(tok) for tok in sorted(tokens)}
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
-        for path in iter_app_text_files(
-            app_root, include_python=True, context=context
-        ):
+        for path in iter_app_text_files(app_root, include_python=True):
             text = read_text_safe(path)
             for tok, pat in patterns.items():
                 m = pat.search(text)
@@ -286,9 +285,7 @@ class UnresolvedBuildTags(Rule):
     ) -> list[LintResult]:
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
-        for path in iter_app_text_files(
-            app_root, include_python=False, context=context
-        ):
+        for path in iter_app_text_files(app_root, include_python=False):
             rel = rel_path(path, context)
             for line_no, line in enumerate(
                 read_text_safe(path).splitlines(), 1
@@ -440,7 +437,7 @@ class PinnedGaModels(Rule):
         for path, slot, model in _model_slots(app_root):
             if model is None:
                 # No explicit model: CES applies its own default. Not flagged
-                # so plain apps keep linting clean; pin via env `models:`.
+                # so plain apps keep linting clean; pin via env models.default.
                 continue
             problem = _model_slot_problem(slot, model)
             if problem:

@@ -399,12 +399,8 @@ def _check_pruned_instruction_refs(
     disabled: dict[str, frozenset[str]],
     flag: _FlagFn,
     app_resource_name: str | None = None,
-    *,
-    context: LintContext | None = None,
 ) -> None:
-    for path in iter_app_text_files(
-        app_root, include_python=False, context=context
-    ):
+    for path in iter_app_text_files(app_root, include_python=False):
         if path.suffix.lower() not in INSTRUCTION_TEXT_SUFFIXES:
             continue
         _flag_instruction_text_refs(
@@ -507,7 +503,7 @@ class PrunedResourcesAbsent(Rule):
         )
         _check_pruned_config_refs(app_root, disabled, _flag, app_resource_name)
         _check_pruned_instruction_refs(
-            app_root, disabled, _flag, app_resource_name, context=context
+            app_root, disabled, _flag, app_resource_name
         )
         return results
 
