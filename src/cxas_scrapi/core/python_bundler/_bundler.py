@@ -55,7 +55,8 @@ _INSTALLER = "_cxas_install_bundle"
 _MODULES = "_modules"
 # Lazy, stdlib-only meta-path finder: bundled packages keep real import
 # semantics; installation is lock-guarded, avoids meta_path churn on identical
-# re-runs, and evicts stale python_lib modules when bundled sources change.
+# re-runs, and evicts stale python_lib modules when a bundled source changes or
+# a module turns into a package (or back).
 # Origin omits ``<...>`` so ``linecache`` falls back to ``get_source``.
 _BUNDLE_TEMPLATE = f"""\
 {BUNDLE_START_MARKER}
@@ -89,8 +90,9 @@ def {_INSTALLER}():
         _miss = object()
         _stale = any(
             (_m := sys.modules.get(_n, _miss)) is not _miss
-            and getattr(_m, "_cxas_src", None) != _s
-            for _n, (_s, _) in {_MODULES}.items())
+            and (getattr(_m, "_cxas_src", None) != _s
+                 or hasattr(_m, "__path__") != _p)
+            for _n, (_s, _p) in {_MODULES}.items())
         _same = [
             f for f in sys.meta_path
             if getattr(f, "_cxas_bundle", None) == _finder._cxas_bundle]
@@ -162,11 +164,21 @@ def _compile_check(src: str, path: Path, label: str) -> None:
         ) from exc
 
 
+def _read_bytes(path: Path, label: str) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise PythonBundlerError(
+            f"Cannot read {label} ({path}): {exc}"
+        ) from exc
+
+
 def _read_text(path: Path, label: str) -> str:
     """Read ``path`` as UTF-8 without newline translation (BOM dropped)."""
+    raw = _read_bytes(path, label)
     try:
-        return path.read_bytes().decode("utf-8").removeprefix("\ufeff")
-    except (OSError, UnicodeDecodeError) as exc:
+        return raw.decode("utf-8").removeprefix("\ufeff")
+    except UnicodeDecodeError as exc:
         raise PythonBundlerError(
             f"Cannot read {label} ({path}): {exc}"
         ) from exc
@@ -419,13 +431,20 @@ def insert_bundle(content: str, block: str) -> str:
     if at and not lines[at - 1].endswith(("\n", "\r")):
         lines[at - 1] += _newline_of(content)
     result = "".join([*lines[:at], block, *lines[at:]])
+    try:
+        spliced = ast.parse(result)
+    except (SyntaxError, ValueError) as exc:
+        # E.g. a backslash continuation right before the insertion point.
+        raise PythonBundlerError(
+            f"Cannot insert bundle block at line {at + 1}: {exc}"
+        ) from exc
     # Backstop: the installer must be a top-level def right after the marker.
     installer_lineno = at + 2
     if not any(
         isinstance(stmt, ast.FunctionDef)
         and stmt.name == _INSTALLER
         and stmt.lineno == installer_lineno
-        for stmt in ast.parse(result).body
+        for stmt in spliced.body
     ):
         raise PythonBundlerError(
             "Bundle block was not inserted as a top-level statement"
@@ -505,6 +524,16 @@ def discover_entrypoints(app_dir: Path) -> list[Path]:
     return sorted(dict.fromkeys(p.resolve() for p in found))
 
 
+def _load_embedded_modules(ep: Path) -> ModuleTable:
+    """Decode and syntax-check modules already embedded in ``ep``."""
+    insp = inspect_shared_bundle(ep)
+    if insp.error is not None:
+        raise PythonBundlerError(insp.error)
+    for name, (src, _) in insp.bundled_modules.items():
+        _compile_check(src, ep, f"Bundled module '{name}'")
+    return insp.bundled_modules
+
+
 def _entrypoint_closure(
     ep: Path,
     content: str,
@@ -521,10 +550,7 @@ def _entrypoint_closure(
     if not modules:
         if strip_only and env_files_present:
             return [], modules  # ``pythonEnvFiles/`` supplies the modules.
-        insp = inspect_shared_bundle(ep)
-        if insp.error is not None:
-            raise PythonBundlerError(insp.error)
-        modules = insp.bundled_modules
+        modules = _load_embedded_modules(ep)
     closure = compute_closure(content, modules, str(ep))
     if strip_only and closure and not env_files_present:
         raise PythonBundlerError(
@@ -615,7 +641,7 @@ def bundle_python_lib(
     env_files_present = (app_dir / PYTHON_ENV_FILES_DIR).is_dir()
     marker_bytes = PYTHON_LIB_DIR.encode()
     for ep in discover_entrypoints(app_dir):
-        if not present and marker_bytes not in ep.read_bytes():
+        if not present and marker_bytes not in _read_bytes(ep, "Entrypoint"):
             continue
         size, closure, embedded = bundle_entrypoint(
             ep,

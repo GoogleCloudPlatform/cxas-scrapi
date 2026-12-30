@@ -20,6 +20,7 @@ import ast
 import json
 import os
 import shutil
+import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -637,3 +638,56 @@ def test_non_empty_init_allows_symbol_and_reexport_from_import(
         },
     )
     assert CB_REL in bundle_python_lib(app).bundled_bytes
+
+
+@pytest.mark.parametrize(
+    "ep_src", ["import python_lib\n", "from python_lib import missing\n"]
+)
+@pytest.mark.parametrize("corrupt_src", ["def broken(:\n", "X = 1\x00\n"])
+def test_corrupt_embedded_module_without_python_lib_rejected(
+    tmp_path: Path, ep_src: str, corrupt_src: str
+) -> None:
+    orig = "EXPORT = 1\n"
+    app = _app(tmp_path, ep_src, **{"python_lib/__init__.py": orig})
+    bundle_python_lib(app)
+    shutil.rmtree(app / "python_lib")
+    ep = app / CB_REL
+    text = ep.read_text(encoding="utf-8")
+    assert ascii(orig) in text
+    ep.write_text(
+        text.replace(ascii(orig), ascii(corrupt_src), 1), encoding="utf-8"
+    )
+    with pytest.raises(PythonBundlerError, match="not valid Python"):
+        bundle_python_lib(app)
+
+
+@pytest.mark.parametrize(
+    "ep_src",
+    [
+        '"""doc"""\\\n; import python_lib.common\n',
+        "from __future__ import annotations\\\n; import python_lib.common\n",
+    ],
+)
+def test_backslash_continuation_after_header_rejected(
+    tmp_path: Path, ep_src: str
+) -> None:
+    app = _app(tmp_path, ep_src)
+    with pytest.raises(PythonBundlerError, match="Cannot insert bundle block"):
+        bundle_python_lib(app)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="chmod 0o000 requires non-root POSIX",
+)
+def test_unreadable_entrypoint_without_python_lib_rejected(
+    tmp_path: Path,
+) -> None:
+    app = _write(tmp_path / "app", {"agents/a/python_code.py": "import json\n"})
+    ep = app / "agents/a/python_code.py"
+    ep.chmod(0o000)
+    try:
+        with pytest.raises(PythonBundlerError, match="Cannot read Entrypoint"):
+            bundle_python_lib(app)
+    finally:
+        ep.chmod(0o644)

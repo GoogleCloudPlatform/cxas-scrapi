@@ -369,3 +369,53 @@ def test_updated_bundle_evicts_stale_and_same_build_pooled_preserves_siblings(
         encoding="utf-8",
     )
     assert _run_isolated(driver) == "v1,v2"
+
+
+def test_module_and_package_transition_with_identical_source_evicts_stale(
+    tmp_path: Path,
+) -> None:
+    v1 = _write_tree(
+        tmp_path / "v1",
+        {
+            "python_lib/foo.py": "",
+            CB_REL: "import python_lib.foo\n",
+        },
+    )
+    bundle_python_lib(v1)
+    shutil.rmtree(v1 / "python_lib")
+
+    v2 = _write_tree(
+        tmp_path / "v2",
+        {
+            "python_lib/foo/__init__.py": "",
+            "python_lib/foo/sub.py": 'VAL = "from_pkg_sub"\n',
+            CB_REL: (
+                "import python_lib.foo.sub\n"
+                "def run(): return python_lib.foo.sub.VAL\n"
+            ),
+        },
+    )
+    bundle_python_lib(v2)
+    shutil.rmtree(v2 / "python_lib")
+
+    paths_json = json.dumps([os.fspath(v1 / CB_REL), os.fspath(v2 / CB_REL)])
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import json, pathlib, sys\n"
+        "def _run(path):\n"
+        "    ns = {}\n"
+        "    exec(pathlib.Path(path).read_text('utf-8'), ns)\n"
+        "    return ns\n"
+        f"cb_v1, cb_v2 = json.loads({paths_json!r})\n"
+        "_run(cb_v1)\n"
+        "assert hasattr(sys.modules['python_lib.foo'], '__path__') is False\n"
+        "ns_v2 = _run(cb_v2)\n"
+        "assert hasattr(sys.modules['python_lib.foo'], '__path__') is True\n"
+        "assert ns_v2['run']() == 'from_pkg_sub'\n"
+        "_run(cb_v1)\n"
+        "assert hasattr(sys.modules['python_lib.foo'], '__path__') is False\n"
+        "assert 'python_lib.foo.sub' not in sys.modules\n"
+        "print('ok')\n",
+        encoding="utf-8",
+    )
+    assert _run_isolated(driver) == "ok"
