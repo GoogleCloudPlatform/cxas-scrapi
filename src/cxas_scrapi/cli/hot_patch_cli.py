@@ -30,7 +30,11 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from cxas_scrapi.collab.metadata import APP_ACCESS_ERRORS, LockHeldError
+from cxas_scrapi.collab.metadata import (
+    APP_ACCESS_ERRORS,
+    ConcurrentModificationError,
+    LockHeldError,
+)
 
 if TYPE_CHECKING:
     import argparse
@@ -348,6 +352,7 @@ def run_hot_patch_cli(
         return app_name
     except (
         AppConfigOverrideBlockedError,
+        ConcurrentModificationError,
         LockHeldError,
         *APP_ACCESS_ERRORS,
     ) as exc:

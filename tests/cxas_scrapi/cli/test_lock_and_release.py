@@ -39,6 +39,7 @@ from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.cli import lock_cli
 from cxas_scrapi.cli import main as main_cli
 from cxas_scrapi.collab.drift import DriftEntry, DriftReport
+from cxas_scrapi.collab.metadata import AppMetadataStore
 from cxas_scrapi.core.apps import Apps
 
 APP_NAME = "projects/test-proj/locations/us/apps/test-app"
@@ -3331,6 +3332,48 @@ def test_patch_exits_cleanly_if_get_app_fails_after_initial_read(
     assert ("403 denied" if phase == "diff" else "503 busy") in err
     assert "Traceback" not in err
     apps.client.update_app.assert_not_called()
+    client.client.update_app.assert_not_called()
+
+
+def test_patch_with_lock_exits_cleanly_on_concurrent_modification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("CXAS_USER", "alice")
+    app_dir = _make_app_dir(tmp_path)
+    (app_dir / "global_instruction.txt").write_text("updated", encoding="utf-8")
+    live = types.App(name=APP_NAME, display_name="My App", etag="e1")
+    apps = mock.MagicMock()
+    apps.get_app.return_value = live
+    apps.client.update_app.side_effect = gexc.Aborted("etag conflict")
+    client = mock.MagicMock()
+    client.get_app.return_value = live
+
+    orig_init = AppMetadataStore.__init__
+
+    def _fast_init(self: AppMetadataStore, *args: Any, **kwargs: Any) -> None:
+        kwargs["retry_backoff"] = 0.0
+        kwargs["max_retries"] = 2
+        orig_init(self, *args, **kwargs)
+
+    with (
+        mock.patch.object(AppMetadataStore, "__init__", _fast_init),
+        mock.patch.object(cli_app, "Apps", return_value=apps),
+        mock.patch(
+            "cxas_scrapi.core.hot_patch.DirectCesControlPlane",
+            return_value=client,
+        ),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cli_app.app_push(
+            _push_args(app_dir, patch=True, with_lock=True, skip_lint=True)
+        )
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Error:" in err
+    assert "Could not update metadata" in err
+    assert "Traceback" not in err
     client.client.update_app.assert_not_called()
 
 
