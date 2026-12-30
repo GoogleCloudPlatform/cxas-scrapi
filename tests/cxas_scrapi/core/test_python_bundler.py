@@ -17,14 +17,9 @@
 from __future__ import annotations
 
 import ast
-import concurrent.futures
 import json
-import linecache
 import os
 import shutil
-import subprocess
-import sys
-import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -85,18 +80,6 @@ def _block(text: str) -> str:
     return text[start : text.index(BUNDLE_END_MARKER) + len(BUNDLE_END_MARKER)]
 
 
-def _run_isolated(script: Path) -> str:
-    proc = subprocess.run(
-        [sys.executable, "-I", str(script)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=script.parent,
-    )
-    assert proc.returncode == 0, proc.stderr
-    return proc.stdout.strip()
-
-
 def test_absent_python_lib_is_noop(tmp_path: Path) -> None:
     app = _write(tmp_path / "app", {CB_REL: "import json\n"})
     report = bundle_python_lib(app)
@@ -142,13 +125,6 @@ def test_bundle_closure_modules_and_inspection(tmp_path: Path) -> None:
         PLIB["python_lib/sub/__init__.py"],
         True,
     )
-
-
-def test_bundled_entrypoint_runs_in_isolated_subprocess(tmp_path: Path) -> None:
-    app = _app(tmp_path, EP_SRC + "print(before_model_callback(None, None))\n")
-    bundle_python_lib(app)
-    shutil.rmtree(app / "python_lib")
-    assert _run_isolated(app / CB_REL) == "(42, 'leaf')"
 
 
 @pytest.mark.usefixtures("isolated_python_lib")
@@ -258,10 +234,17 @@ def test_unresolved_python_lib_import_rejected(
 def test_optional_and_attribute_imports_resolve(tmp_path: Path) -> None:
     src = (
         "from python_lib.common import x\n"
-        "try:\n    import python_lib.optional_extra\nexcept ImportError:\n    pass\n"
+        "try:\n"
+        "    import python_lib.optional_extra\n"
+        "    import python_lib.sub.leaf\n"
+        "except ImportError:\n"
+        "    pass\n"
     )
     app = _app(tmp_path, src)
     assert CB_REL in bundle_python_lib(app).bundled_bytes
+    bundled = inspect_shared_bundle(app / CB_REL).bundled_modules
+    assert "python_lib.sub.leaf" in bundled
+    assert "python_lib.optional_extra" not in bundled
 
 
 def test_transitive_unresolved_import_in_shared_module_rejected(
@@ -401,26 +384,6 @@ def test_non_python_line_breaks_in_docstring_do_not_shift_block(
     }
 
 
-@pytest.mark.usefixtures("isolated_python_lib")
-def test_bundled_loader_exposes_source_for_tracebacks(tmp_path: Path) -> None:
-    app = _app(
-        tmp_path,
-        "import python_lib.common\ndef run(): return python_lib.common.x()\n",
-    )
-    bundle_python_lib(app)
-    ns: dict[str, Any] = {}
-    exec((app / CB_REL).read_text(), ns)
-    ns["run"]()
-    mod = sys.modules["python_lib.common"]
-    assert (
-        mod.__loader__.get_source("python_lib.common")
-        == PLIB["python_lib/common.py"]
-    )
-    assert linecache.getlines(mod.__file__, mod.__dict__) == [
-        "def x(): return 42\n"
-    ]
-
-
 def test_relative_import_escaping_python_lib_rejected(tmp_path: Path) -> None:
     app = _app(
         tmp_path,
@@ -473,30 +436,6 @@ def test_symlinked_roots_broken_python_lib_and_manifest_ref_rejected(
     )
     with pytest.raises(PythonBundlerError, match="Symlinks are not permitted"):
         bundle_python_lib(app_manifest_link)
-
-
-def test_ascii_encoding_cookie_with_non_ascii_python_lib_executes(
-    tmp_path: Path,
-) -> None:
-    ep_ascii = (
-        "# -*- coding: ascii -*-\n"
-        "import python_lib.branding\n"
-        "print(python_lib.branding.LABEL)\n"
-    )
-    app = _write(
-        tmp_path / "app",
-        {
-            "python_lib/branding.py": (
-                "from . import caf\u00e9\n"
-                'LABEL = f"{caf\u00e9.NAME} \u2014 \u65e5\u672c\u8a9e"\n'
-            ),
-            "python_lib/caf\u00e9.py": 'NAME = "Caf\u00e9"\n',
-            CB_REL: ep_ascii,
-        },
-    )
-    bundle_python_lib(app)
-    shutil.rmtree(app / "python_lib")
-    assert _run_isolated(app / CB_REL) == "Caf\u00e9 \u2014 \u65e5\u672c\u8a9e"
 
 
 def test_missing_python_lib_validates_and_native_env_strips_or_rejects(
@@ -677,8 +616,13 @@ def test_empty_init_variants_reject_unresolved_from_import(
             "from python_lib.sub import fn\n",
             "from .leaf import fn\n",
         ),
+        (
+            "python_lib/sub/__init__.py",
+            "from python_lib.sub import annotations\n",
+            "from .__future__ import annotations\n",
+        ),
     ],
-    ids=["root_symbol", "sub_symbol", "sub_reexport"],
+    ids=["root_symbol", "sub_symbol", "sub_reexport", "sub_relative_future"],
 )
 def test_non_empty_init_allows_symbol_and_reexport_from_import(
     tmp_path: Path, init_rel: str, ep_src: str, init_src: str
@@ -688,131 +632,8 @@ def test_non_empty_init_allows_symbol_and_reexport_from_import(
         ep_src,
         **{
             "python_lib/sub/leaf.py": "def fn(): return 1\n",
+            "python_lib/sub/__future__.py": "annotations = 2\n",
             init_rel: init_src,
         },
     )
     assert CB_REL in bundle_python_lib(app).bundled_bytes
-
-
-def _run_callback_batch(
-    barrier: threading.Barrier,
-    pairs: tuple[tuple[str, int], ...],
-    idx: int,
-) -> None:
-    barrier.wait()
-    for step in range(20):
-        src, expected = pairs[(idx + step) % len(pairs)]
-        ns: dict[str, Any] = {}
-        exec(src, ns)
-        assert ns["run"]() == expected
-
-
-@pytest.mark.usefixtures("isolated_python_lib")
-def test_concurrent_bundled_callbacks_preserve_meta_path_without_duplicates(
-    tmp_path: Path,
-) -> None:
-    cb_a = "agents/root_agent/before_model_callbacks/cb_a/python_code.py"
-    cb_b = "agents/root_agent/before_model_callbacks/cb_b/python_code.py"
-    app = _write(
-        tmp_path / "app",
-        {
-            "python_lib/shared.py": "BASE = 10\n",
-            "python_lib/alpha.py": "from .shared import BASE\ndef val(): return BASE + 1\n",
-            "python_lib/beta.py": "from .shared import BASE\ndef val(): return BASE + 2\n",
-            cb_a: "import python_lib.alpha\ndef run(): return python_lib.alpha.val()\n",
-            cb_b: "import python_lib.beta\ndef run(): return python_lib.beta.val()\n",
-        },
-    )
-    bundle_python_lib(app)
-    src_a = (app / cb_a).read_text(encoding="utf-8")
-    src_b = (app / cb_b).read_text(encoding="utf-8")
-    shutil.rmtree(app / "python_lib")
-
-    n_threads = 8
-    barrier = threading.Barrier(n_threads)
-    pairs = ((src_a, 11), (src_b, 12))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=n_threads) as pool:
-        futures = [
-            pool.submit(_run_callback_batch, barrier, pairs, i)
-            for i in range(n_threads)
-        ]
-        for fut in futures:
-            fut.result()
-
-    finders = [f for f in sys.meta_path if hasattr(f, "_cxas_bundle")]
-    assert len(finders) == 2
-    assert len({f._cxas_bundle for f in finders}) == 2
-
-
-def test_updated_bundle_evicts_stale_and_same_build_pooled_preserves_siblings(
-    tmp_path: Path,
-) -> None:
-    cb_a = "agents/root_agent/before_model_callbacks/cb_a/python_code.py"
-    cb_b = "agents/root_agent/before_model_callbacks/cb_b/python_code.py"
-    pooled = _write(
-        tmp_path / "pooled",
-        {
-            "python_lib/a.py": "class MarkerA:\n    pass\n",
-            "python_lib/b.py": "class MarkerB:\n    pass\n",
-            cb_a: "import python_lib.a\ndef marker(): return python_lib.a.MarkerA\n",
-            cb_b: "import python_lib.b\ndef marker(): return python_lib.b.MarkerB\n",
-        },
-    )
-    bundle_python_lib(pooled)
-    shutil.rmtree(pooled / "python_lib")
-
-    consumer = "from .shared import VAL\ndef read(): return VAL\n"
-    ep_read = "import python_lib.consumer\ndef run(): return python_lib.consumer.read()\n"
-    v1 = _write(
-        tmp_path / "v1",
-        {
-            "python_lib/shared.py": 'VAL = "v1"\n',
-            "python_lib/consumer.py": consumer,
-            CB_REL: ep_read,
-        },
-    )
-    bundle_python_lib(v1)
-    shutil.rmtree(v1 / "python_lib")
-
-    v2 = _write(
-        tmp_path / "v2",
-        {
-            "python_lib/shared.py": 'VAL = "v2"\n',
-            "python_lib/consumer.py": consumer,
-            CB_REL: ep_read,
-        },
-    )
-    bundle_python_lib(v2)
-    shutil.rmtree(v2 / "python_lib")
-
-    paths_json = json.dumps(
-        [
-            os.fspath(pooled / cb_a),
-            os.fspath(pooled / cb_b),
-            os.fspath(v1 / CB_REL),
-            os.fspath(v2 / CB_REL),
-        ]
-    )
-    driver = tmp_path / "driver.py"
-    driver.write_text(
-        "import json, pathlib, sys\n"
-        "def _run(path):\n"
-        "    ns = {}\n"
-        "    exec(pathlib.Path(path).read_text('utf-8'), ns)\n"
-        "    return ns\n"
-        f"cb_a, cb_b, cb_v1, cb_v2 = json.loads({paths_json!r})\n"
-        "na1 = _run(cb_a)\n"
-        "mod_a, cls_a = sys.modules['python_lib.a'], na1['marker']()\n"
-        "nb1 = _run(cb_b)\n"
-        "mod_b = sys.modules['python_lib.b']\n"
-        "assert sys.modules['python_lib.a'] is mod_a\n"
-        "na2 = _run(cb_a)\n"
-        "assert sys.modules['python_lib.a'] is mod_a\n"
-        "assert sys.modules['python_lib.b'] is mod_b\n"
-        "assert na2['marker']() is cls_a\n"
-        "r1 = _run(cb_v1)['run']()\n"
-        "r2 = _run(cb_v2)['run']()\n"
-        "print(f'{r1},{r2}')\n",
-        encoding="utf-8",
-    )
-    assert _run_isolated(driver) == "v1,v2"

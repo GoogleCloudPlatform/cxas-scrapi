@@ -71,10 +71,11 @@ def {_INSTALLER}():
                     name, self, origin="cxas-bundle:" + name,
                     is_package={_MODULES}[name][1])
         def create_module(self, spec):
-            return None
+            module = type(sys)(spec.name)
+            module._cxas_src = {_MODULES}[spec.name][0]
+            return module
         def exec_module(self, module):
             module.__file__ = module.__spec__.origin
-            module._cxas_src = {_MODULES}[module.__name__][0]
             code = compile(module._cxas_src, module.__file__,
                            "exec", dont_inherit=True)
             exec(code, module.__dict__)
@@ -85,9 +86,10 @@ def {_INSTALLER}():
     _finder._cxas_modules = {_MODULES}
     _lock = sys.__dict__.setdefault("_cxas_bundle_lock", threading.Lock())
     with _lock:
+        _miss = object()
         _stale = any(
-            _n in sys.modules
-            and getattr(sys.modules[_n], "_cxas_src", None) != _s
+            (_m := sys.modules.get(_n, _miss)) is not _miss
+            and getattr(_m, "_cxas_src", None) != _s
             for _n, (_s, _) in {_MODULES}.items())
         _same = [
             f for f in sys.meta_path
@@ -106,7 +108,7 @@ def {_INSTALLER}():
                     pass
         if _stale:
             for _k in [
-                k for k in sys.modules
+                k for k in list(sys.modules)
                 if k == "{PYTHON_LIB_DIR}"
                 or k.startswith("{PYTHON_LIB_DIR}.")]:
                 sys.modules.pop(_k, None)
@@ -266,18 +268,9 @@ def _import_targets(
 
 
 def _is_empty_package_source(source: str) -> bool:
-    """Return True if ``source`` has only a docstring and ``__future__``."""
-    try:
-        tree = ast.parse(source.removeprefix("\ufeff"))
-    except (SyntaxError, ValueError):
-        return False
-    start = 1 if ast.get_docstring(tree, clean=False) is not None else 0
-    return all(
-        isinstance(stmt, ast.ImportFrom)
-        and stmt.level == 0
-        and stmt.module == "__future__"
-        for stmt in tree.body[start:]
-    )
+    """Return True when ``source`` has no statements beyond headers."""
+    tree = ast.parse(source)
+    return _header_end(tree)[0] == len(tree.body)
 
 
 def _resolve_targets(
@@ -385,7 +378,9 @@ def _header_end(tree: ast.Module) -> tuple[int, int]:
     while idx < len(body):
         stmt = body[idx]
         if not (
-            isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__"
+            isinstance(stmt, ast.ImportFrom)
+            and stmt.level == 0
+            and stmt.module == "__future__"
         ):
             break
         idx += 1
@@ -545,8 +540,8 @@ def bundle_entrypoint(
     *,
     strip_only: bool,
     env_files_present: bool = True,
-) -> tuple[int, list[str], ModuleTable]:
-    """Rewrite ``ep`` in place; return ``(bytes, closure, modules)``."""
+) -> tuple[int, list[str], list[tuple[str, str]]]:
+    """Rewrite ``ep`` in place; return ``(bytes, closure, embedded)``."""
     original = _read_text(ep, "Entrypoint")
     content = strip_bundle(original)
     _compile_check(content, ep, "Entrypoint")
@@ -560,7 +555,7 @@ def bundle_entrypoint(
     if strip_only or not closure:
         if content != original:
             ep.write_bytes(content.encode("utf-8"))
-        return 0, closure, ep_modules
+        return 0, closure, []
     block = render_bundle(closure, ep_modules).replace(
         "\n", _newline_of(content)
     )
@@ -571,7 +566,12 @@ def bundle_entrypoint(
             f"{MAX_BUNDLE_BYTES_PER_FILE} bytes"
         )
     ep.write_bytes(insert_bundle(content, block).encode("utf-8"))
-    return size, closure, ep_modules
+    embedded = (
+        []
+        if modules
+        else [(mod, src) for mod in closure if (src := ep_modules[mod][0])]
+    )
+    return size, closure, embedded
 
 
 @dataclass(frozen=True)
@@ -593,38 +593,6 @@ class PythonBundleReport:
         )
 
 
-def _select_python_lib_files(
-    present: bool,
-    native_python_env: bool,
-    files: list[Path],
-    module_paths: dict[str, Path],
-    shipped_modules: set[str],
-) -> tuple[Path, ...]:
-    if not present:
-        return ()
-    if native_python_env:
-        return tuple(files)
-    return tuple(
-        sorted({module_paths[m] for m in shipped_modules if m in module_paths})
-    )
-
-
-def _record_bundled_sources(
-    rel_ep: str,
-    closure: list[str],
-    ep_modules: ModuleTable,
-    out: list[tuple[str, str]],
-    *,
-    present: bool,
-) -> None:
-    if present:
-        return
-    for mod in closure:
-        src = ep_modules[mod][0]
-        if src:
-            out.append((f"{rel_ep} ({mod})", src))
-
-
 def bundle_python_lib(
     app_dir: Path, *, native_python_env: bool = False
 ) -> PythonBundleReport:
@@ -638,23 +606,18 @@ def bundle_python_lib(
     python_lib = app_dir / PYTHON_LIB_DIR
     _reject_symlink(python_lib)
     present = python_lib.is_dir()
-    modules: ModuleTable = {}
-    files: list[Path] = []
-    module_paths: dict[str, Path] = {}
-    if present:
-        modules, files, module_paths = load_python_lib_modules(python_lib)
+    modules, files, module_paths = (
+        load_python_lib_modules(python_lib) if present else ({}, [], {})
+    )
     bundled: dict[str, int] = {}
     shipped_modules: set[str] = set()
     bundled_sources: list[tuple[str, str]] = []
     env_files_present = (app_dir / PYTHON_ENV_FILES_DIR).is_dir()
     marker_bytes = PYTHON_LIB_DIR.encode()
-    entrypoints = [
-        ep
-        for ep in discover_entrypoints(app_dir)
-        if present or marker_bytes in ep.read_bytes()
-    ]
-    for ep in entrypoints:
-        size, closure, ep_modules = bundle_entrypoint(
+    for ep in discover_entrypoints(app_dir):
+        if not present and marker_bytes not in ep.read_bytes():
+            continue
+        size, closure, embedded = bundle_entrypoint(
             ep,
             modules,
             strip_only=native_python_env,
@@ -664,15 +627,17 @@ def bundle_python_lib(
         if size:
             rel_ep = ep.relative_to(app_dir).as_posix()
             bundled[rel_ep] = size
-            _record_bundled_sources(
-                rel_ep,
-                closure,
-                ep_modules,
-                bundled_sources,
-                present=present,
+            bundled_sources.extend(
+                (f"{rel_ep} ({mod})", src) for mod, src in embedded
             )
-    python_lib_files = _select_python_lib_files(
-        present, native_python_env, files, module_paths, shipped_modules
+    python_lib_files = (
+        tuple(files)
+        if native_python_env
+        else tuple(
+            sorted(
+                {module_paths[m] for m in shipped_modules & module_paths.keys()}
+            )
+        )
     )
     return PythonBundleReport(
         present,
