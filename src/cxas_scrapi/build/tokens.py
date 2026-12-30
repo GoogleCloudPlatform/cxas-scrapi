@@ -55,7 +55,6 @@ MODALITY_KIND = "Modality"
 _MODALITY_MARKER_RE = re.compile(
     r"\{@\s*(?:start|end)\s*modality", re.IGNORECASE
 )
-_CANONICAL_MODALITY_RE = re.compile(r"\{@(?:start|end)Modality")
 
 
 class BuildError(ValueError):
@@ -231,7 +230,7 @@ def _apply_modality_tag(
     line_no: int,
     line: str,
     match: re.Match[str],
-    path: Path,
+    path: Path | str,
 ) -> bool:
     if match.group(2) != MODALITY_KIND:
         return False
@@ -254,27 +253,25 @@ def _apply_modality_tag(
 
 def validate_modalities(content: str, path: Path | str) -> None:
     """Validate that ``{@startModality_*}`` / ``{@endModality_*}`` balance."""
-    if not _MODALITY_MARKER_RE.search(content):
-        return
     stack: list[str] = []
-    for line_no, line in enumerate(content.split("\n"), start=1):
-        if MODALITY_KIND not in line:
-            continue
-        if _CANONICAL_MODALITY_RE.search(TAG_RE.sub("", line)):
+    line_no, previous = 1, 0
+    for marker in _MODALITY_MARKER_RE.finditer(content):
+        start = marker.start()
+        line_no += content.count("\n", previous, start)
+        previous = start
+        begin = content.rfind("\n", 0, start) + 1
+        end = content.find("\n", start)
+        line = content[begin : None if end < 0 else end]
+        match = TAG_RE.match(content, start)
+        if not match or not _apply_modality_tag(
+            stack, line_no, line, match, path
+        ):
             raise BuildError(
                 f"{path}:{line_no}: Malformed modality tag on line: "
                 f"{line.strip()!r}."
             )
-        for match in TAG_RE.finditer(line):
-            _apply_modality_tag(stack, line_no, line, match, path)
     if stack:
         raise BuildError(f"{path}: Unbalanced modality tags remain: {stack}")
-    # Syntax/balance checks run first for clearer error messages; any
-    # modality tag (including case/spacing variants) fails closed until #614.
-    raise BuildError(
-        f"{path}: '{{@startModality_*}}' modality blocks are not supported "
-        "yet; fail closed until modality pruning is implemented."
-    )
 
 
 def build_identity_block(manifests: Manifests, profile_id: str) -> str:

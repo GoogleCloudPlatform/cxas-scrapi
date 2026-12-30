@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "KEY_VAR_DECLS_CAMEL",
+    "KEY_VAR_DECLS_SNAKE",
+    "PROFILE_VAR_PREFIX",
     "check_cross_profile_identity_leaks",
     "check_python_brand_var_refs",
     "collect_declared_variable_names",
@@ -44,8 +46,8 @@ __all__ = [
 ]
 
 KEY_VAR_DECLS_CAMEL = "variableDeclarations"
-_KEY_VAR_DECLS_SNAKE = "variable_declarations"
-_PROFILE_VAR_PREFIX = "profile_"
+KEY_VAR_DECLS_SNAKE = "variable_declarations"
+PROFILE_VAR_PREFIX = "profile_"
 _GET_VARIABLE_KWARGS: frozenset[str] = frozenset(
     {"key", "name", "variable_name"}
 )
@@ -100,8 +102,8 @@ def merge_brand_variable_declarations(
     if not brand_vars:
         return False
     decl_key = (
-        _KEY_VAR_DECLS_SNAKE
-        if _KEY_VAR_DECLS_SNAKE in data and KEY_VAR_DECLS_CAMEL not in data
+        KEY_VAR_DECLS_SNAKE
+        if KEY_VAR_DECLS_SNAKE in data and KEY_VAR_DECLS_CAMEL not in data
         else KEY_VAR_DECLS_CAMEL
     )
     raw_decls = data.get(decl_key)
@@ -140,7 +142,7 @@ def collect_declared_variable_names(app_paths: list[Path]) -> set[str]:
         data = read_config_data(p)
         if not isinstance(data, Mapping):
             continue
-        for key in (KEY_VAR_DECLS_CAMEL, _KEY_VAR_DECLS_SNAKE):
+        for key in (KEY_VAR_DECLS_CAMEL, KEY_VAR_DECLS_SNAKE):
             raw = data.get(key)
             if not isinstance(raw, list):
                 continue
@@ -183,7 +185,7 @@ def _extract_brand_ref_from_node(node: ast.AST) -> str | None:
     if (
         isinstance(arg, ast.Constant)
         and isinstance(arg.value, str)
-        and arg.value.startswith(_PROFILE_VAR_PREFIX)
+        and arg.value.startswith(PROFILE_VAR_PREFIX)
     ):
         return arg.value
     return None

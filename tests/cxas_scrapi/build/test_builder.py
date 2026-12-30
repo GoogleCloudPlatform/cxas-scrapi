@@ -107,11 +107,18 @@ def _snap_tree(root: Path) -> dict[str, bytes]:
     }
 
 
-def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
+@pytest.fixture
+def voice_report(tmp_path: Path) -> Any:
     ws, out1 = _ws(tmp_path), tmp_path / "out1"
     r1 = build_all(ws.core, ws.manifests, out1, "prod", package_zip=True)
     assert len(r1) == 3
-    p1v = out1 / "profile_1/voice_telephony"
+    assert r1[1].out_dir == out1 / "profile_1/voice_telephony"
+    return r1[1]
+
+
+def test_channel_settings(tmp_path: Path, voice_report: Any) -> None:
+    out1 = tmp_path / "out1"
+    p1v = voice_report.out_dir
     assert (p1v / "tools/active_tool").exists()
     aj = _rj(p1v / "app.json")
     assert aj["rootAgent"] == "custom_entry"
@@ -131,6 +138,10 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
         "nested": {"keep": 1, "replace": 2},
     }
     assert _rj(p1v / "environment.json") == env_e
+
+
+def test_rendered_voice_content(voice_report: Any) -> None:
+    p1v = voice_report.out_dir
     gr = _rj(p1v / "guardrails/profile_guardrail/profile_guardrail.json")
     assert (
         gr["llmPolicy"]["prompt"]
@@ -142,17 +153,26 @@ def test_build_all_tokens_deployments_and_determinism(tmp_path: Path) -> None:
     assert "URL: https://api.example.com/profile-1/prod/auth" in gi
     assert "Support: https://support.profile1.example.com" in gi
     assert "Routing: https://core.profile1.example.com" in gi
+
+
+def test_voice_deployment(voice_report: Any) -> None:
+    rv = voice_report
+    p1v = rv.out_dir
     dep = _ry(p1v / "deployments/voice-telephony.yaml")
     assert dep["profileId"] == "profile_1"
     assert dep["channelProfile"]["channelType"] == "GOOGLE_TELEPHONY_PLATFORM"
     assert dep["entryAgent"] == "custom_entry"
-    rv = r1[1]
     assert rv.channel == "VOICE_TELEPHONY"
     assert rv.zip_path is not None
     assert rv.zip_path.is_file()
     names = _zip_names(rv.zip_path)
     assert "agent/app.json" in names
     assert "agent/deployments/voice-telephony.yaml" not in names
+
+
+def test_voice_manifest_and_brand_variables(voice_report: Any) -> None:
+    rv = voice_report
+    p1v = rv.out_dir
     assert rv.manifest_path == p1v / BUILD_MANIFEST_FILENAME
     assert rv.manifest_path.is_file()
     bm = BuildManifest.load_json(rv.manifest_path)
@@ -416,9 +436,7 @@ def test_symlinks_and_output_dir_safety_guards(
     ]
 
 
-def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
-    tmp_path: Path,
-) -> None:
+def test_app_yml_voice_package(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     (ws.core / "app.json").unlink()
     yml = 'displayName: "@@profile.display_name@@"\nrootAgent: default_agent\n'
@@ -430,7 +448,9 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     assert staged["rootAgent"] == "custom_entry"
     assert staged["languageSettings"]["supportedLanguageCodes"] == ["en", "es"]
 
-    (ws.core / "app.yml").unlink()
+
+def test_text_only_yaml12_country_no(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     ws.w("app.json", '{"displayName":"Sample App","rootAgent":"default_agent"}')
     no_files = {
         "profiles/profile_no/identity.yaml": "profile_id: profile_no\ndisplay_name: Nordic\nprofile_variables:\n  lexicon:\n    account: Konto\n  urls:\n    support: https://support.nordic.example.com\nsettings:\n  languages: [en, no]\n",
@@ -448,6 +468,9 @@ def test_app_yml_unicode_binary_and_text_only_yaml12_country_no(
     assert dep_no["supportedLanguages"] == ["en", "no"]
     assert "[NO-no] disclosure: Norsk informasjon." in _rt(out_no / _GI)
 
+
+def test_unicode_app_and_binary_asset(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
     ws.w(_PY, "def active_tool() -> str:\n    return 'ok'\n")
     tricky = 'Acme "Prime" \\ Bank äöüß€\nLine 2'
     id_uni = {
@@ -995,7 +1018,7 @@ def test_undeclared_brand_variable_in_python_raises_build_error(
     _fail(ws, expected_var, "out_undeclared_brand")
 
 
-_A_PRUNE, _T_PRUNE = ["pruned_agent_display"], ["secret_tool_disabled"]
+_A_PRUNE, _T_PRUNE = ["nonexistent_agent"], ["nonexistent_tool"]
 _PRUNE_PATCHES = [
     {"disabled_agents": _A_PRUNE},
     {"disabled_tools": _T_PRUNE},
@@ -1004,15 +1027,15 @@ _PRUNE_PATCHES = [
 
 
 @pytest.mark.parametrize("patch", _PRUNE_PATCHES)
-def test_disabled_agents_or_tools_fail_closed(
+def test_unmatched_disabled_agents_or_tools_fail_closed_atomically(
     tmp_path: Path, patch: dict[str, list[str]]
 ) -> None:
     ws = _ws(tmp_path)
     ws.edit_m(_POL1, lambda d: d["channels"]["VOICE_TELEPHONY"].update(patch))
     o1, o2 = tmp_path / "fail_closed", tmp_path / "all_fail"
-    with pytest.raises(BuildError, match="pruning support"):
+    with pytest.raises(BuildError, match="unmatched"):
         ws.build(o1, ch="VOICE_TELEPHONY")
-    with pytest.raises(BuildError, match="pruning support"):
+    with pytest.raises(BuildError, match="unmatched"):
         build_all(ws.core, ws.manifests, o2, "prod")
     assert not o1.exists()
     assert not o2.exists()
@@ -1136,17 +1159,21 @@ def test_invalid_json_duplicate_keys_and_non_object_env_fail_fast(
     _fail(ws, match, "out_bad_json")
 
 
-def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ws, out_root, m = (
-        _ws(tmp_path),
-        tmp_path / "dist_stale",
-        ".cxas-build-output",
-    )
+@pytest.fixture
+def stale_ws(tmp_path: Path) -> _WS:
+    ws = _ws(tmp_path)
+    out_root = tmp_path / "dist_stale"
     build_all(ws.core, ws.manifests, out_root, "prod")
+    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
+    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    return ws
+
+
+def test_build_all_preserves_unrelated_files(
+    tmp_path: Path, stale_ws: _WS
+) -> None:
+    out_root = tmp_path / "dist_stale"
+    m = output_fs_mod.BUILD_MARKER_FILE
     user_root = _write(out_root / "user_notes/keep.txt", "keep")
     user_prof = _write(out_root / "profile_1/hand_notes/keep.txt", "keep")
     custom_var = _write(out_root / f"profile_1/custom_variant/{m}", "cxas\n")
@@ -1155,8 +1182,17 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     _write(outside / m, "cxas\n")
     _write(outside / "keep.txt", "keep")
     (sym_ch := out_root / "profile_1/sym_channel").symlink_to(outside)
-    ws.edit_m(_POL1, lambda d: d["channels"].pop("VOICE_TELEPHONY"))
-    (ws.manifests / "profiles/profile_2/channel_policy.yaml").unlink()
+    build_all(stale_ws.core, stale_ws.manifests, out_root, "prod")
+    assert all(p.is_file() for p in (custom_var, bk))
+    assert sym_ch.is_symlink()
+    assert all(
+        _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
+    )
+
+
+def test_failed_then_successful_rebuild(tmp_path: Path, stale_ws: _WS) -> None:
+    ws = stale_ws
+    out_root = tmp_path / "dist_stale"
     orig_gi = _rt(ws.core / _GI)
     ws.w(_GI, "@@profile.missing@@\n")
     with pytest.raises(BuildError, match="Unresolved"):
@@ -1171,12 +1207,19 @@ def test_build_all_prunes_stale_channel_and_profile_dirs_safely(
     assert not (out_root / "profile_1/voice_telephony").exists()
     assert not (out_root / "profile_2").exists()
     assert (out_root / "profile_1/digital_app").is_dir()
-    assert all(p.is_file() for p in (custom_var, bk))
-    assert sym_ch.is_symlink()
-    assert all(
-        _rt(p) == "keep" for p in (user_root, user_prof, outside / "keep.txt")
+
+
+def test_locked_channel_warning(
+    tmp_path: Path,
+    stale_ws: _WS,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws = stale_ws
+    out_root = tmp_path / "dist_stale"
+    _write(
+        out_root / "profile_1/web" / output_fs_mod.BUILD_MARKER_FILE, "cxas\n"
     )
-    _write(out_root / f"profile_1/web/{m}", "cxas\n")
     real_rm = output_fs_mod.shutil.rmtree
 
     def _fail_web(p: Path, *a: Any, **k: Any) -> None:
@@ -1813,10 +1856,11 @@ def test_sibling_environment_json_allows_literal_braces_in_strings(
     )
 
 
-def test_modality_blocks_fail_closed(tmp_path: Path) -> None:
+def test_balanced_modality_block_preserved(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
-    ws.w(_GI, "{@startModality_Voice}\nSay hi.\n{@endModality_Voice}\n")
-    _fail(ws, "not supported")
+    block = "{@startModality_Voice}\nSay hi.\n{@endModality_Voice}\n"
+    ws.w(_GI, block)
+    assert _rt(ws.build("out").out_dir / _GI).endswith(block)
 
 
 def test_distribution_zip_publication_atomic_across_brands(
@@ -2576,7 +2620,7 @@ def test_all_tombstoned_model_settings_omits_empty_dict_and_dedupes(
         )
 
 
-def test_inline_json_yaml_modality_tags_fail_closed_and_prose_passes(
+def test_json_modality_tags_and_prose_pass_through(
     tmp_path: Path,
 ) -> None:
     ws_prose = _ws(tmp_path)
@@ -2598,7 +2642,12 @@ def test_inline_json_yaml_modality_tags_fail_closed_and_prose_passes(
             "instruction": "{@startModality_Voice}\nHi\n{@endModality_Voice}",
         },
     )
-    _fail(ws_agent, "not supported", "out_inline_agent_modality")
+    out = ws_agent.build(tmp_path / "out_inline_agent_modality").out_dir
+    agent = _rj(out / "agents/default_agent/default_agent.json")
+    assert (
+        agent["instruction"]
+        == "{@startModality_Voice}\nHi\n{@endModality_Voice}"
+    )
 
     ws_app_root = tmp_path / "inline_app"
     ws_app_root.mkdir()
@@ -2613,16 +2662,33 @@ def test_inline_json_yaml_modality_tags_fail_closed_and_prose_passes(
             ),
         },
     )
-    _fail(ws_app, "not supported", "out_inline_app_modality")
+    out = ws_app.build(tmp_path / "out_inline_app_modality").out_dir
+    app = _rj(out / "app.json")
+    assert (
+        app["globalInstruction"]
+        == "{@startModality_Text}\nHi\n{@endModality_Text}"
+    )
 
 
 @pytest.mark.parametrize(
     "tag",
-    ["{@ startModality_x}", "{@startmodality_x}", "{@STARTModality_x}"],
+    [
+        "{@ startModality_x}",
+        "{@startmodality_x}",
+        "{@STARTModality_x}",
+        "{@STARTMODALITY_x}",
+        "{@\nstartModality_x}",
+    ],
 )
+@pytest.mark.parametrize("path", [_GI, "notes.yaml", "notes.json", "key.json"])
 def test_modality_tag_case_and_whitespace_variants_fail_closed(
-    tmp_path: Path, tag: str
+    tmp_path: Path, tag: str, path: str
 ) -> None:
     ws = _ws(tmp_path)
-    ws.w(_GI, f"{tag}\nSay hi.\n")
-    _fail(ws, "not supported")
+    if path == _GI:
+        ws.w(path, f"{tag}\nSay hi.\n")
+    elif path == "key.json":
+        ws.w(f"agents/default_agent/{path}", {tag: "note"})
+    else:
+        ws.w(f"agents/default_agent/{path}", {"note": tag})
+    _fail(ws, "Malformed modality")
