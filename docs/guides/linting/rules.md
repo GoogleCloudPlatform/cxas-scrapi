@@ -654,9 +654,9 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **P001 — brand-token-leak**
 
-    Prevents cross-profile text leaks in profile-based builds by scanning built text files (`.txt`, `.json`, `.yaml`, `.yml`, `.py`) for every sister profile's `display_name` and any token listed in the target profile's `lint.forbidden_tokens`.
+    Prevents cross-profile text leaks in profile-based builds by scanning shipped text/config files (`.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.py`, and extensionless OpenAPI schemas under archive roots and manifest-referenced paths) for sister profiles' identity values (`display_name`, `legal_entity`, `assistant_title`, `urls`, at least 4 characters and not contained in the target profile's own identity values) and any token listed in the target profile's `lint.forbidden_tokens`.
 
-    *Triggers:* A word-bounded match for a sister profile's `display_name` or an explicit `lint.forbidden_tokens` entry.
+    *Triggers:* An identifier-bounded match (treating `_` as part of an identifier) for a sister profile's identity value or an explicit `lint.forbidden_tokens` entry.
 
     *Fix:* Replace hardcoded profile text in `core/` with `@@profile.*@@` tokens or move profile-specific copy into the appropriate profile manifest.
 
@@ -676,7 +676,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **P003 — unresolved-build-tags**
 
-    Catches unrendered build placeholders or conditional directives left behind in built output.
+    Catches unrendered build placeholders or conditional directives left behind in built output across shipped rendered files (`.txt`, `.md`, `.json`, `.yaml`, `.yml`, and extensionless OpenAPI schemas; skips `.py` files, which `cxas build` does not render).
 
     *Triggers:* Any `@@...@@` token, unclosed `@@profile.*`/`@@env.*`/`@@routing.*`/`@@build.*` token, or `{@start/end(Channel|Profile|AgentEnabled|ToolEnabled)_...}` directive.
 
@@ -686,7 +686,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **P004 — pruned-resources-absent**
 
-    Verifies that agents and tools listed in `disabled_agents` / `disabled_tools` in `channel_policy.yaml` are completely removed from disk, `app.json`, `environment.json`, agent JSON configs, and `.txt` instructions. CES platform system tools (`end_session`, `customize_response`) are exempt from custom-tool pruning checks.
+    Verifies that agents and tools listed in `disabled_agents` / `disabled_tools` in `channel_policy.yaml` (whether bare IDs or path-prefixed like `agents/<id>` / `tools/<id>`) are completely removed from disk, `app.json`, `environment.json`, agent configs (including inline `instruction` strings), and `.txt`/`.md` instructions. CES platform system tools (`end_session`, `customize_response`) are exempt from custom-tool pruning checks.
 
     *Triggers:* A disabled agent or tool directory still exists, or is referenced in `app.json`, `environment.json`, an agent config, or an instruction file.
 
@@ -700,7 +700,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     *Triggers:* An explicit `modelSettings.model` value is an alias (`default`, `latest`, `auto`, or contains `latest`) or matches a deprecated `gemini-1.x` or `gemini-2.0` model.
 
-    *Fix:* Pin models in the env manifest `models:` block (`agent` / `guardrail` / `data_store`) or set each explicit `modelSettings.model` to a concrete GA model (or remove the field to use the CES default).
+    *Fix:* Update the explicit `modelSettings.model` to a concrete GA model (for example `gemini-2.5-flash`), or remove it so `models.default.{agent,guardrail,data_store}` (for agents, `llmPolicy` guardrails, and enabled data-store subconfigs) or the CES default applies. For `app.json`, you can also override `modelSettings` via `distributions.<brand>.deployments.<channel>.model_settings`.
 
     ---
 

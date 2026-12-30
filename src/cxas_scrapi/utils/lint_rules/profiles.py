@@ -36,6 +36,7 @@ import math
 import re
 from typing import TYPE_CHECKING, Any
 
+from cxas_scrapi.build.brand_variables import collect_foreign_identity_tokens
 from cxas_scrapi.build.template_engine import find_unrendered_conditionals
 from cxas_scrapi.build.tokens import find_dangling_tokens
 from cxas_scrapi.utils.lint_rules.profile_context import (
@@ -150,8 +151,9 @@ class BrandTokenLeak(Rule):
     target = "app_config"
     name = "brand-token-leak"
     description = (
-        "Built app must not contain a sister profile's display_name or a "
-        "token from this profile's lint.forbidden_tokens."
+        "Built app must not contain a sister profile's identity value "
+        "(display_name, legal_entity, assistant_title, urls) or a token "
+        "from this profile's lint.forbidden_tokens."
     )
     default_severity = Severity.ERROR
     experimental = True
@@ -176,13 +178,11 @@ class BrandTokenLeak(Rule):
         if manifests is None or profile_id is None:
             return []
         profile = manifests.profile(profile_id)
-        own_name = profile.display_name.casefold()
         sister_tokens = {
-            other.display_name
-            for other_id, other in manifests.profiles.items()
-            if other_id != profile_id
-            and other.display_name.strip()
-            and other.display_name.casefold() not in own_name
+            val
+            for _, val in collect_foreign_identity_tokens(
+                profile, manifests.profiles, case_insensitive_exempt=True
+            )
         }
         explicit_tokens = {
             t for t in profile.lint.forbidden_tokens if t.strip()
@@ -192,14 +192,16 @@ class BrandTokenLeak(Rule):
             return []
         patterns = {
             tok: re.compile(
-                rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])",
+                rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])",
                 re.IGNORECASE,
             )
             for tok in sorted(tokens)
         }
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
-        for path in iter_app_text_files(app_root):
+        for path in iter_app_text_files(
+            app_root, include_python=True, context=context
+        ):
             text = read_text_safe(path)
             for tok, pat in patterns.items():
                 m = pat.search(text)
@@ -284,7 +286,9 @@ class UnresolvedBuildTags(Rule):
     ) -> list[LintResult]:
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
-        for path in iter_app_text_files(app_root):
+        for path in iter_app_text_files(
+            app_root, include_python=False, context=context
+        ):
             rel = rel_path(path, context)
             for line_no, line in enumerate(
                 read_text_safe(path).splitlines(), 1
@@ -445,8 +449,10 @@ class PinnedGaModels(Rule):
                         file=rel_path(path, context),
                         message=problem + ".",
                         fix=(
-                            "Pin models in the env manifest `models:` block "
-                            "(agent / guardrail / data_store)."
+                            "Set `modelSettings.model` directly to a concrete "
+                            "GA model, or remove it to inherit "
+                            "`models.default.{agent,guardrail,data_store}` "
+                            "(or the CES default)."
                         ),
                     )
                 )

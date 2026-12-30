@@ -41,6 +41,7 @@ __all__ = [
     "check_cross_profile_identity_leaks",
     "check_python_brand_var_refs",
     "collect_declared_variable_names",
+    "collect_foreign_identity_tokens",
     "compute_brand_variables",
     "merge_brand_variable_declarations",
 ]
@@ -227,13 +228,15 @@ def check_python_brand_var_refs(
 
 def _profile_identity_values(profile: ProfileIdentity) -> set[str]:
     pv = profile.profile_variables
-    vals: set[str] = {profile.display_name}
+    vals: set[str] = set()
+    if profile.display_name.strip():
+        vals.add(profile.display_name)
     for attr in ("legal_entity", "assistant_title"):
         val = getattr(pv, attr, None)
-        if isinstance(val, str) and val:
+        if isinstance(val, str) and val.strip():
             vals.add(val)
     for url in pv.urls.values():
-        if url:
+        if isinstance(url, str) and url.strip():
             vals.add(url)
     return vals
 
@@ -254,18 +257,35 @@ def _collect_config_strings(node: Any, out: list[str]) -> None:
         _collect_config_strings(v, out)
 
 
-def _collect_foreign_identity_tokens(
+def collect_foreign_identity_tokens(
     profile: ProfileIdentity,
     profiles: Mapping[str, ProfileIdentity],
+    *,
+    case_insensitive_exempt: bool = False,
 ) -> list[tuple[str, str]]:
+    """Return ``(other_id, token)`` leak candidates from sister profiles.
+
+    Exempts tokens shorter than ``_MIN_LEAK_TOKEN_LEN`` or contained in any of
+    ``profile``'s own injected identity values (``display_name``,
+    ``legal_entity``, ``assistant_title``, ``urls``).
+    """
     own_values = _profile_identity_values(profile)
+    own_folded = (
+        {v.casefold() for v in own_values}
+        if case_insensitive_exempt
+        else frozenset()
+    )
     return [
         (other_id, val)
         for other_id, other in sorted(profiles.items())
         if other_id != profile.profile_id
         for val in sorted(_profile_identity_values(other))
         if len(val) >= _MIN_LEAK_TOKEN_LEN
-        and not any(val in own for own in own_values)
+        and not (
+            any(val.casefold() in own for own in own_folded)
+            if case_insensitive_exempt
+            else any(val in own for own in own_values)
+        )
     ]
 
 
@@ -329,7 +349,7 @@ def check_cross_profile_identity_leaks(
     extra_files: Iterable[Path] = (),
     extra_sources: Iterable[tuple[str, str]] = (),
 ) -> None:
-    foreign_tokens = _collect_foreign_identity_tokens(profile, profiles)
+    foreign_tokens = collect_foreign_identity_tokens(profile, profiles)
     if not foreign_tokens:
         return
     for fpath, rel in _iter_shipped_files(output_root, extra_files):

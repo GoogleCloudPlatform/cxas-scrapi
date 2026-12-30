@@ -386,6 +386,7 @@ class LintContext:
         default_factory=lambda: set(CES_PLATFORM_SYSTEM_TOOLS)
     )
     options: dict = field(default_factory=dict)
+    ignore_patterns: list[str] = field(default_factory=list)
     bypass_tool_prefixes: set = field(default_factory=set)
     app_root: Path | None = None
     env_file: Path | None = None

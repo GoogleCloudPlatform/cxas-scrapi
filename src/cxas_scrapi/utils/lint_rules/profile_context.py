@@ -25,6 +25,9 @@ Resolution order for build manifests:
 
 from __future__ import annotations
 
+import contextlib
+import fnmatch
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -37,6 +40,10 @@ from cxas_scrapi.build.manifests import (
     load_manifests,
     load_manifests_for_env,
 )
+from cxas_scrapi.build.output_fs import collect_manifest_referenced_files
+from cxas_scrapi.build.tokens import BuildError
+from cxas_scrapi.core.app_tree import is_openapi_schema_document
+from cxas_scrapi.core.packaging import VALID_ARCHIVE_ROOTS
 from cxas_scrapi.utils.envs import (
     ENVS_REL_DIR,
     EnvError,
@@ -55,9 +62,11 @@ if TYPE_CHECKING:
 
     from cxas_scrapi.utils.linter import LintContext
 
-_TEXT_SUFFIXES = (".txt", ".json", ".yaml", ".yml", ".py")
-# Build metadata written by `cxas build`; never pushed (not an archive root).
-_NON_APP_DIRS = frozenset({"deployments", "evals", "manifests"})
+INSTRUCTION_TEXT_SUFFIXES: frozenset[str] = frozenset({".txt", ".md"})
+_RENDERED_TEXT_SUFFIXES: frozenset[str] = INSTRUCTION_TEXT_SUFFIXES | frozenset(
+    CONFIG_EXTENSIONS
+)
+_ALL_TEXT_SUFFIXES: frozenset[str] = _RENDERED_TEXT_SUFFIXES | {".py"}
 
 FIELD_AGENTS: str = "agents"
 FIELD_TOOLS: str = "tools"
@@ -77,21 +86,95 @@ class DeploymentMetadata(NamedTuple):
     environment: str | None = None
 
 
-def _is_app_text_file(path: Path, app_root: Path) -> bool:
-    if not path.is_file() or path.suffix.lower() not in _TEXT_SUFFIXES:
+def _is_extensionless_openapi_file(path: Path) -> bool:
+    if path.suffix:
         return False
-    rel_parts = path.relative_to(app_root).parts
-    if rel_parts and rel_parts[0] in _NON_APP_DIRS:
+    text = read_text_safe(path)
+    if not text:
         return False
+    stripped = text.lstrip()
+    try:
+        data = (
+            json.loads(text)
+            if stripped.startswith("{") and not stripped.startswith("{@")
+            else load_yaml_12(text)
+        )
+    except (ValueError, yaml.YAMLError):
+        return False
+    return is_openapi_schema_document(data)
+
+
+def _is_visible_rel_path(path: Path, base: Path) -> bool:
     return not any(
-        part.startswith(".") or part == "__pycache__" for part in rel_parts
+        part.startswith(".") or part == "__pycache__"
+        for part in path.relative_to(base).parts
     )
 
 
-def iter_app_text_files(app_root: Path) -> Iterator[Path]:
-    """Yield text files inside ``app_root``, skipping build/hidden dirs."""
-    for path in sorted(app_root.rglob("*")):
-        if _is_app_text_file(path, app_root):
+def _iter_archive_root_files(app_root: Path) -> Iterator[Path]:
+    for root_name in sorted(VALID_ARCHIVE_ROOTS):
+        entry = app_root / root_name
+        if entry.is_file():
+            yield entry
+        elif entry.is_dir():
+            yield from (
+                p
+                for p in sorted(entry.rglob("*"))
+                if p.is_file() and _is_visible_rel_path(p, entry)
+            )
+
+
+def _add_shipped_path(
+    path: Path, root_res: Path, by_rel: dict[str, Path]
+) -> None:
+    if not path.is_file():
+        return
+    try:
+        rel_key = path.resolve().relative_to(root_res).as_posix()
+    except ValueError:
+        return
+    by_rel.setdefault(rel_key, path)
+
+
+def _iter_shipped_app_files(app_root: Path) -> list[Path]:
+    root_res = app_root.resolve()
+    by_rel: dict[str, Path] = {}
+    for path in _iter_archive_root_files(app_root):
+        _add_shipped_path(path, root_res, by_rel)
+    extra: set[Path] = set()
+    with contextlib.suppress(BuildError, OSError):
+        extra = collect_manifest_referenced_files(app_root)
+    for path in sorted(extra):
+        _add_shipped_path(path, root_res, by_rel)
+    return [by_rel[key] for key in sorted(by_rel)]
+
+
+def _is_ignored_by_context(path: Path, context: LintContext | None) -> bool:
+    if context is None or not context.ignore_patterns:
+        return False
+    rel = rel_path(path, context)
+    return any(fnmatch.fnmatch(rel, pat) for pat in context.ignore_patterns)
+
+
+def iter_app_text_files(
+    app_root: Path,
+    *,
+    include_python: bool = True,
+    context: LintContext | None = None,
+) -> Iterator[Path]:
+    """Yield shipped text/config files inside ``app_root``.
+
+    Restricts scanning to ``VALID_ARCHIVE_ROOTS`` and manifest-referenced
+    files (matching ``packaging.py`` / ``brand_variables.py``), includes
+    extensionless OpenAPI schemas, and respects ``cxaslint.yaml`` ``ignore``.
+    """
+    suffixes = _ALL_TEXT_SUFFIXES if include_python else _RENDERED_TEXT_SUFFIXES
+    for path in _iter_shipped_app_files(app_root):
+        if _is_ignored_by_context(path, context):
+            continue
+        if path.suffix.lower() in suffixes or _is_extensionless_openapi_file(
+            path
+        ):
             yield path
 
 

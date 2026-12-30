@@ -2290,3 +2290,383 @@ def test_uppercase_text_extensions_scanned_by_p001_p003_p004(
     )
     ids = {r.rule_id for r in rep.results}
     assert {"P001", "P003", "P004"}.issubset(ids)
+
+
+def test_p001_exempts_own_identity_values_and_short_or_underscore_sister_tokens(
+    tmp_path: Path,
+) -> None:
+    """P001 reuses brand_variables leak-token rules: own legal_entity /
+    assistant_title / urls exemptions, min 4-char length for sister tokens,
+    and '_' treated as an identifier character (not a word boundary)."""
+    manifests_dir = tmp_path / "manifests"
+    profiles = {
+        "brand_1": {
+            "profile_id": "brand_1",
+            "display_name": "Alpha Private",
+            "profile_variables": {
+                "legal_entity": "Alpha Private, a division of ParentBank",
+                "assistant_title": "ParentHelper Assistant",
+                "urls": {"support": "https://sharedportal.example/help"},
+            },
+        },
+        "sister_parent": {
+            "profile_id": "sister_parent",
+            "display_name": "ParentBank",
+            "profile_variables": {
+                "assistant_title": "ParentHelper",
+                "legal_entity": "Gamma Holdings LLC",
+                "urls": {"support": "https://sharedportal.example/help"},
+            },
+        },
+        "sister_us": {"profile_id": "sister_us", "display_name": "US"},
+        "sister_pro": {"profile_id": "sister_pro", "display_name": "Pro"},
+        "sister_core": {"profile_id": "sister_core", "display_name": "Core"},
+    }
+    for pid, doc in profiles.items():
+        pdir = manifests_dir / "profiles" / pid
+        pdir.mkdir(parents=True)
+        (pdir / "identity.yaml").write_text(
+            yaml.safe_dump(doc, sort_keys=False), encoding="utf-8"
+        )
+        (pdir / "channel_policy.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "profile_id": pid,
+                    "channels": {"WEB": {"supported_modalities": ["TEXT"]}},
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "core_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Alpha Private",
+                "rootAgent": "core_agent",
+                "modelSettings": {"model": "gemini-2.5-pro"},
+                "languageSettings": {"defaultLanguageCode": "en-US"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "core_agent" / "core_agent.json").write_text(
+        json.dumps({"displayName": "core_agent"}), encoding="utf-8"
+    )
+    (app_root / "agents" / "core_agent" / "instruction.txt").write_text(
+        "Legal: Alpha Private, a division of ParentBank.\n"
+        "Title: ParentHelper Assistant.\n"
+        "URL: https://sharedportal.example/help.\n"
+        "Locale: en-US, model: gemini-2.5-pro, agent: core_agent.\n",
+        encoding="utf-8",
+    )
+
+    clean = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="WEB",
+    )
+    assert not [r for r in clean.results if r.rule_id == "P001"]
+
+    # Real cross-brand leaks (standalone 'Core' and sister legal_entity) fire.
+    (app_root / "agents" / "core_agent" / "instruction.txt").write_text(
+        "Welcome to Core, operated by Gamma Holdings LLC.\n",
+        encoding="utf-8",
+    )
+    dirty = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="WEB",
+    )
+    p001 = [r for r in dirty.results if r.rule_id == "P001"]
+    msgs = " ".join(r.message for r in p001)
+    assert "Core" in msgs
+    assert "Gamma Holdings LLC" in msgs
+
+
+def test_p001_p003_ignore_unshipped_sibling_dirs_and_respect_cxaslint_config(
+    tmp_path: Path,
+) -> None:
+    """Unshipped sibling dirs (dist/, envs/, tests/) are never scanned, and
+    cxaslint.yaml `ignore` and `per_file` apply to P001/P003 findings."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    app_root = tmp_path
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "agents" / "ignored_agent").mkdir(parents=True)
+    (app_root / "agents" / "warn_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "childAgents": ["ignored_agent", "warn_agent"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Clean root instruction.\n", encoding="utf-8"
+    )
+    # Unshipped sibling dirs at repo root must NOT be scanned by P001/P003.
+    for sibling in ("dist/other", "envs/dev", "tests"):
+        sdir = app_root / sibling
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "fixture.yaml").write_text(
+            "name: Beta Bank\ntoken: '@@profile.missing@@'\n",
+            encoding="utf-8",
+        )
+    # Ignored agent via cxaslint.yaml `ignore`.
+    (app_root / "agents" / "ignored_agent" / "instruction.txt").write_text(
+        "Beta Bank and @@profile.missing@@\n", encoding="utf-8"
+    )
+    # Per-file overrides via cxaslint.yaml `per_file`.
+    (app_root / "agents" / "warn_agent" / "instruction.txt").write_text(
+        "Beta Bank and @@profile.missing@@\n", encoding="utf-8"
+    )
+    (app_root / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "ignore": ["agents/ignored_agent/*"],
+                "per_file": {
+                    "agents/warn_agent/*": {
+                        "P001": "off",
+                        "P003": "warning",
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="WEB",
+    )
+    p001 = [r for r in rep.results if r.rule_id == "P001"]
+    p003 = [r for r in rep.results if r.rule_id == "P003"]
+    assert not p001
+    assert len(p003) == 1
+    assert p003[0].file == "agents/warn_agent/instruction.txt"
+    assert p003[0].severity.value == "warning"
+
+
+def test_p004_bidirectional_prefixed_disabled_entries_and_system_tool_exemption(
+    tmp_path: Path,
+) -> None:
+    """Path-prefixed disabled_agents/disabled_tools (agents/<id>, tools/<id>)
+    match surviving bare dirs, config refs, and instructions, and exempt
+    tools/end_session and tools/customize_response."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    policy_path = manifests_dir / "profiles" / "brand_1" / "channel_policy.yaml"
+    policy_path.write_text(
+        yaml.safe_dump(
+            {
+                "profile_id": "brand_1",
+                "channels": {
+                    "VOICE_TELEPHONY": {
+                        "disabled_agents": ["agents/web_only_agent"],
+                        "disabled_tools": [
+                            "tools/disabled_tool",
+                            "tools/end_session",
+                            "tools/customize_response",
+                        ],
+                        "supported_modalities": ["AUDIO"],
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "agents" / "web_only_agent").mkdir(parents=True)
+    (app_root / "tools" / "disabled_tool").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "childAgents": ["web_only_agent"],
+                "tools": [
+                    "disabled_tool",
+                    "end_session",
+                    "customize_response",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Use {@TOOL: disabled_tool}, {@AGENT: web_only_agent}, "
+        "{@TOOL: end_session}, {@TOOL: customize_response}.\n",
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "web_only_agent" / "web_only_agent.json").write_text(
+        json.dumps({"displayName": "web_only_agent"}), encoding="utf-8"
+    )
+    (app_root / "tools" / "disabled_tool" / "disabled_tool.json").write_text(
+        json.dumps({"displayName": "disabled_tool"}), encoding="utf-8"
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="VOICE_TELEPHONY",
+    )
+    p004 = [r for r in rep.results if r.rule_id == "P004"]
+    # 2 surviving dirs + 2 agent config refs + 2 instruction refs = 6.
+    assert len(p004) == 6
+    msgs = " ".join(r.message for r in p004)
+    assert "web_only_agent" in msgs
+    assert "disabled_tool" in msgs
+    assert "end_session" not in msgs
+    assert "customize_response" not in msgs
+
+
+def test_p001_p003_p004_file_type_parity_with_file_renderer(
+    tmp_path: Path,
+) -> None:
+    """Scanned file types match file_renderer.py: .md and extensionless OpenAPI
+    schemas are scanned; P004 checks .md and inline agent instruction strings;
+    P003 skips .py files while P001 still scans .py."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "tools" / "api_tool" / "open_api_tool").mkdir(parents=True)
+    (app_root / "tools" / "py_tool" / "python_function").mkdir(parents=True)
+    (app_root / "schemas").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    # Inline instruction in agent config with disabled refs.
+    (app_root / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "instruction": "Call {@TOOL: disabled_tool} now.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Markdown instruction file with P001, P003, and P004 hits.
+    (app_root / "agents" / "root_agent" / "guide.md").write_text(
+        "# Guide\nBeta Bank @@profile.missing@@ {@AGENT: web_only_agent}\n",
+        encoding="utf-8",
+    )
+    # Extensionless OpenAPI schema inside tools/ (archive root).
+    (
+        app_root / "tools" / "api_tool" / "open_api_tool" / "open_api_schema"
+    ).write_text(
+        'openapi: "3.0.0"\ninfo:\n  title: "Beta Bank @@profile.missing@@"\n',
+        encoding="utf-8",
+    )
+    # Manifest-referenced extensionless OpenAPI schema outside archive roots.
+    (app_root / "tools" / "api_tool" / "api_tool.json").write_text(
+        json.dumps(
+            {
+                "displayName": "api_tool",
+                "openApiTool": {"openApiSchema": "schemas/petstore"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "schemas" / "petstore").write_text(
+        json.dumps(
+            {
+                "openapi": "3.0.0",
+                "info": {"title": "Beta Bank @@profile.missing@@"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Python file: P001 scans it, P003 skips it (render_single_file skips .py).
+    (
+        app_root / "tools" / "py_tool" / "python_function" / "python_code.py"
+    ).write_text(
+        'DOC = "Beta Bank @@profile.unrendered@@ {@startChannel_WEB}"\n',
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="VOICE_TELEPHONY",
+    )
+    p001_files = {r.file for r in rep.results if r.rule_id == "P001"}
+    p003_files = {r.file for r in rep.results if r.rule_id == "P003"}
+    p004_files = {r.file for r in rep.results if r.rule_id == "P004"}
+
+    assert {
+        "agents/root_agent/guide.md",
+        "tools/api_tool/open_api_tool/open_api_schema",
+        "schemas/petstore",
+        "tools/py_tool/python_function/python_code.py",
+    }.issubset(p001_files)
+    assert {
+        "agents/root_agent/guide.md",
+        "tools/api_tool/open_api_tool/open_api_schema",
+        "schemas/petstore",
+    }.issubset(p003_files)
+    assert "tools/py_tool/python_function/python_code.py" not in p003_files
+    assert {
+        "agents/root_agent/root_agent.json",
+        "agents/root_agent/guide.md",
+    }.issubset(p004_files)
+
+
+def test_p005_fix_hint_matches_models_default_schema(tmp_path: Path) -> None:
+    """P005 fix hint documents models.default.{agent,guardrail,data_store} and
+    direct modelSettings.model updates (never invalid top-level models.agent)."""
+    app_root = tmp_path / "app"
+    app_root.mkdir()
+    (app_root / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Test",
+                "modelSettings": {"model": "default"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(app_root)
+    p005 = [r for r in rep.results if r.rule_id == "P005"]
+    assert len(p005) == 1
+    assert (
+        "models.default.{agent,guardrail,data_store}" in p005[0].fix_suggestion
+    )
+    assert "modelSettings.model" in p005[0].fix_suggestion
+    assert "(agent / guardrail / data_store)" not in p005[0].fix_suggestion

@@ -22,10 +22,12 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cxas_scrapi.build.resource_pruning import matched_disabled_entries
 from cxas_scrapi.build.template_engine import matches_resource_ref
 from cxas_scrapi.utils.lint_rules.profile_context import (
     FIELD_AGENTS,
     FIELD_TOOLS,
+    INSTRUCTION_TEXT_SUFFIXES,
     find_app_config,
     find_resource_config,
     is_flat_config,
@@ -58,6 +60,11 @@ if TYPE_CHECKING:
     from cxas_scrapi.build.manifests import ChannelCapabilities
 
 _REF_IDENTITY_KEYS: tuple[str, ...] = (*DISPLAY_NAME_KEYS, "name")
+_GLOBAL_INSTRUCTION_KEYS: tuple[str, str] = (
+    "globalInstruction",
+    "global_instruction",
+)
+_FIELD_INSTRUCTION = "instruction"
 _FULL_RESOURCE_RE = re.compile(
     r"^projects/[^/]+/locations/[^/]+/apps/[^/]+/(agents|tools)/([^/]+)$"
 )
@@ -65,6 +72,28 @@ _INSTRUCTION_REF_RE = re.compile(
     r"\{@(AGENT|TOOL)[:\s]+([^}]+?)\s*\}", re.IGNORECASE
 )
 _FlagFn = Callable[[Path, str, int | None], None]
+
+
+def _extract_full_resource_id(value: str, collection: str) -> str | None:
+    m = _FULL_RESOURCE_RE.match(value)
+    if m and m.group(1) == collection:
+        return m.group(2)
+    return None
+
+
+def _is_system_tool(entry: str, app_resource_name: str | None) -> bool:
+    if matches_resource_ref(
+        entry,
+        CES_PLATFORM_SYSTEM_TOOLS,
+        FIELD_TOOLS,
+        app_resource_name=app_resource_name,
+    ):
+        return True
+    if app_resource_name is None:
+        return _extract_full_resource_id(entry, FIELD_TOOLS) in (
+            CES_PLATFORM_SYSTEM_TOOLS
+        )
+    return False
 
 
 def _match_ref_value(
@@ -75,14 +104,25 @@ def _match_ref_value(
 ) -> str | None:
     if not isinstance(ref, str) or not disabled_names:
         return None
-    if matches_resource_ref(
-        ref, disabled_names, collection, app_resource_name=app_resource_name
+    ref_ids = {ref}
+    if app_resource_name is None:
+        short = _extract_full_resource_id(ref, collection)
+        if short is not None:
+            ref_ids.add(short)
+    if matched_disabled_entries(
+        frozenset(ref_ids), disabled_names, collection, app_resource_name
     ):
         return ref.rsplit("/", 1)[-1]
     if app_resource_name is None:
-        m = _FULL_RESOURCE_RE.match(ref)
-        if m and m.group(1) == collection and m.group(2) in disabled_names:
-            return m.group(2)
+        disabled_shorts = frozenset(
+            s
+            for d in disabled_names
+            if (s := _extract_full_resource_id(d, collection)) is not None
+        )
+        if disabled_shorts and matched_disabled_entries(
+            frozenset(ref_ids), disabled_shorts, collection, None
+        ):
+            return ref.rsplit("/", 1)[-1]
     return None
 
 
@@ -189,37 +229,29 @@ def _check_pruned_resource_entries(
             )
 
 
-def _check_pruned_env_section(
-    env_json: Path,
-    section: Any,
+def _check_pruned_ref_collection(
+    cfg_path: Path,
+    refs: Any,
     kind: str,
     collection: str,
     disabled_names: frozenset[str],
     flag: _FlagFn,
     app_resource_name: str | None = None,
+    *,
+    msg_prefix: str = "References",
 ) -> None:
-    if isinstance(section, dict):
-        for res_name in sorted(k for k in section if isinstance(k, str)):
-            matched = _match_ref_value(
-                res_name, disabled_names, collection, app_resource_name
-            )
-            if matched is not None:
-                flag(
-                    env_json,
-                    f"environment.json references disabled {kind} '{matched}'.",
-                    None,
-                )
-    elif isinstance(section, list):
-        for item in section:
-            matched = _match_ref_item(
-                item, disabled_names, collection, app_resource_name
-            )
-            if matched is not None:
-                flag(
-                    env_json,
-                    f"environment.json references disabled {kind} '{matched}'.",
-                    None,
-                )
+    if isinstance(refs, list):
+        items = refs
+        matcher = _match_ref_item
+    elif isinstance(refs, dict):
+        items = sorted(k for k in refs if isinstance(k, str))
+        matcher = _match_ref_value
+    else:
+        return
+    for ref in items:
+        matched = matcher(ref, disabled_names, collection, app_resource_name)
+        if matched is not None:
+            flag(cfg_path, f"{msg_prefix} disabled {kind} '{matched}'.", None)
 
 
 def _check_pruned_env_json(
@@ -233,7 +265,7 @@ def _check_pruned_env_json(
         return
     env_data = load_config_dict(env_json) or {}
     for kind, section_key in (("agent", FIELD_AGENTS), ("tool", FIELD_TOOLS)):
-        _check_pruned_env_section(
+        _check_pruned_ref_collection(
             env_json,
             env_data.get(section_key),
             kind,
@@ -241,36 +273,8 @@ def _check_pruned_env_json(
             disabled[kind],
             flag,
             app_resource_name,
+            msg_prefix="environment.json references",
         )
-
-
-def _check_pruned_ref_collection(
-    agent_cfg: Path,
-    refs: Any,
-    kind: str,
-    collection: str,
-    disabled_names: frozenset[str],
-    flag: _FlagFn,
-    app_resource_name: str | None = None,
-) -> None:
-    if isinstance(refs, list):
-        for ref in refs:
-            matched = _match_ref_item(
-                ref, disabled_names, collection, app_resource_name
-            )
-            if matched is not None:
-                flag(
-                    agent_cfg, f"References disabled {kind} '{matched}'.", None
-                )
-    elif isinstance(refs, dict):
-        for key in sorted(k for k in refs if isinstance(k, str)):
-            matched = _match_ref_value(
-                key, disabled_names, collection, app_resource_name
-            )
-            if matched is not None:
-                flag(
-                    agent_cfg, f"References disabled {kind} '{matched}'.", None
-                )
 
 
 def _check_pruned_transfer_rules(
@@ -301,6 +305,30 @@ def _check_pruned_transfer_rules(
                 )
 
 
+def _flag_instruction_text_refs(
+    path: Path,
+    text: str,
+    disabled: dict[str, frozenset[str]],
+    flag: _FlagFn,
+    app_resource_name: str | None = None,
+    *,
+    with_line: bool = True,
+) -> None:
+    for m in _INSTRUCTION_REF_RE.finditer(text):
+        kind = m.group(1).lower()
+        ref_name = m.group(2).strip()
+        collection = FIELD_AGENTS if kind == "agent" else FIELD_TOOLS
+        matched = _match_ref_value(
+            ref_name, disabled[kind], collection, app_resource_name
+        )
+        if matched is not None:
+            flag(
+                path,
+                f"Instruction references disabled {kind} '{matched}'.",
+                line_of(text, m.start()) if with_line else None,
+            )
+
+
 def _check_pruned_config_refs(
     app_root: Path,
     disabled: dict[str, frozenset[str]],
@@ -309,7 +337,8 @@ def _check_pruned_config_refs(
 ) -> None:
     app_cfg = find_app_config(app_root)
     if app_cfg is not None:
-        root_agent = get_field(load_config_dict(app_cfg) or {}, ROOT_AGENT_KEYS)
+        app_data = load_config_dict(app_cfg) or {}
+        root_agent = get_field(app_data, ROOT_AGENT_KEYS)
         matched_root = _match_ref_value(
             root_agent, disabled["agent"], FIELD_AGENTS, app_resource_name
         )
@@ -318,6 +347,16 @@ def _check_pruned_config_refs(
                 app_cfg,
                 f"rootAgent references disabled agent '{matched_root}'.",
                 None,
+            )
+        global_instr = get_field(app_data, _GLOBAL_INSTRUCTION_KEYS)
+        if isinstance(global_instr, str):
+            _flag_instruction_text_refs(
+                app_cfg,
+                global_instr,
+                disabled,
+                flag,
+                app_resource_name,
+                with_line=False,
             )
     _check_pruned_env_json(app_root, disabled, flag, app_resource_name)
     for _, agent_cfg in iter_category_manifests(app_root, FIELD_AGENTS):
@@ -343,6 +382,16 @@ def _check_pruned_config_refs(
         _check_pruned_transfer_rules(
             agent_cfg, data, disabled["agent"], flag, app_resource_name
         )
+        inline_instr = data.get(_FIELD_INSTRUCTION)
+        if isinstance(inline_instr, str):
+            _flag_instruction_text_refs(
+                agent_cfg,
+                inline_instr,
+                disabled,
+                flag,
+                app_resource_name,
+                with_line=False,
+            )
 
 
 def _check_pruned_instruction_refs(
@@ -350,24 +399,17 @@ def _check_pruned_instruction_refs(
     disabled: dict[str, frozenset[str]],
     flag: _FlagFn,
     app_resource_name: str | None = None,
+    *,
+    context: LintContext | None = None,
 ) -> None:
-    for path in iter_app_text_files(app_root):
-        if path.suffix.lower() != ".txt":
+    for path in iter_app_text_files(
+        app_root, include_python=False, context=context
+    ):
+        if path.suffix.lower() not in INSTRUCTION_TEXT_SUFFIXES:
             continue
-        text = read_text_safe(path)
-        for m in _INSTRUCTION_REF_RE.finditer(text):
-            kind = m.group(1).lower()
-            ref_name = m.group(2).strip()
-            collection = FIELD_AGENTS if kind == "agent" else FIELD_TOOLS
-            matched = _match_ref_value(
-                ref_name, disabled[kind], collection, app_resource_name
-            )
-            if matched is not None:
-                flag(
-                    path,
-                    f"Instruction references disabled {kind} '{matched}'.",
-                    line_of(text, m.start()),
-                )
+        _flag_instruction_text_refs(
+            path, read_text_safe(path), disabled, flag, app_resource_name
+        )
 
 
 @rule("structure")
@@ -428,10 +470,6 @@ class PrunedResourcesAbsent(Rule):
         ):
             return setup_errors
 
-        disabled: dict[str, frozenset[str]] = {
-            "agent": frozenset(caps.disabled_agents),
-            "tool": frozenset(caps.disabled_tools) - CES_PLATFORM_SYSTEM_TOOLS,
-        }
         app_root = context.app_root or file_path.parent
         app_data = load_config_dict(file_path, content) or {}
         raw_app_name = app_data.get("name")
@@ -440,6 +478,14 @@ class PrunedResourcesAbsent(Rule):
             if isinstance(raw_app_name, str) and raw_app_name.strip()
             else None
         )
+        disabled: dict[str, frozenset[str]] = {
+            "agent": frozenset(caps.disabled_agents),
+            "tool": frozenset(
+                t
+                for t in caps.disabled_tools
+                if not _is_system_tool(t, app_resource_name)
+            ),
+        }
         results: list[LintResult] = []
 
         def _flag(path: Path, msg: str, line: int | None = None) -> None:
@@ -461,7 +507,7 @@ class PrunedResourcesAbsent(Rule):
         )
         _check_pruned_config_refs(app_root, disabled, _flag, app_resource_name)
         _check_pruned_instruction_refs(
-            app_root, disabled, _flag, app_resource_name
+            app_root, disabled, _flag, app_resource_name, context=context
         )
         return results
 

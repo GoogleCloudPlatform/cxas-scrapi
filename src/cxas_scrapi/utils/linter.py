@@ -645,6 +645,7 @@ def build_context(
         all_tool_names=all_tool_names,
         all_tool_dirs={name: path.parent for name, path in tools.items()},
         options=config.options,
+        ignore_patterns=list(config.ignore),
         bypass_tool_prefixes=bypass_tool_prefixes,
         app_root=app_root,
         env_file=env_file,
@@ -724,6 +725,26 @@ class _RuleRunner:
                     continue
             self._check_file(rules, file_path, rel, content)
 
+    def _apply_result_overrides(
+        self,
+        rule_obj: Rule,
+        result: LintResult,
+        rel: str,
+        override: Severity | None,
+    ) -> bool:
+        res_file = result.file
+        if res_file != rel:
+            if self.config.is_ignored(res_file):
+                return False
+            res_override = self.config.get_severity_override(rule_obj, res_file)
+            if (res_override or rule_obj.default_severity) == Severity.OFF:
+                return False
+            if res_override is not None:
+                result.severity = res_override
+        elif override is not None:
+            result.severity = override
+        return True
+
     def _check_file(
         self, rules: list[Rule], file_path: Path, rel: str, content: str
     ) -> None:
@@ -735,9 +756,10 @@ class _RuleRunner:
             if (override or rule_obj.default_severity) == Severity.OFF:
                 continue
             for result in rule_obj.check(file_path, content, self.context):
-                if override is not None:
-                    result.severity = override
-                self.report.add(result)
+                if self._apply_result_overrides(
+                    rule_obj, result, rel, override
+                ):
+                    self.report.add(result)
 
 
 def _target_files(discovery: Discovery) -> dict[str, dict[str, Path]]:

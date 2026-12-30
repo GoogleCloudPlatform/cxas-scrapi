@@ -60,6 +60,7 @@ __all__ = [
     "CHILD_AGENT_LIST_KEYS",
     "PruneResult",
     "iter_resource_entries",
+    "matched_disabled_entries",
     "prune_agent_config_refs",
     "prune_env_section",
     "prune_resource_dir",
@@ -106,12 +107,13 @@ def _read_raw_identity_ids(cfg: Path, col: str) -> set[str]:
     return set()
 
 
-def _matched_disabled_entries(
+def matched_disabled_entries(
     entry_ids: frozenset[str],
     disabled_set: frozenset[str],
     col: str,
     app_resource_name: str | None,
 ) -> frozenset[str]:
+    """Return ``disabled_set`` entries matching ``entry_ids`` either way."""
     matched: set[str] = set()
     for disabled_entry in disabled_set:
         direct = matches_resource_ref(
@@ -147,7 +149,7 @@ def _inspect_resource_entry(
     is_flat = cfg.parent == res_dir
     entry = cfg if is_flat else res_dir / entry_id
     raw_ids.update(_read_raw_identity_ids(cfg, col))
-    raw_matched = _matched_disabled_entries(
+    raw_matched = matched_disabled_entries(
         frozenset(raw_ids), disabled_set, col, app_name
     )
     entry_ident = read_entry_identities(
@@ -160,7 +162,7 @@ def _inspect_resource_entry(
         all_ids, matched, surviving = raw_ids, raw_matched, set()
     else:
         all_ids = {entry_id} | r_ids
-        matched = _matched_disabled_entries(
+        matched = matched_disabled_entries(
             frozenset(all_ids), disabled_set, col, app_name
         )
         surviving = all_ids
