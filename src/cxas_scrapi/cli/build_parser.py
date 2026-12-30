@@ -77,6 +77,16 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     parser_build.add_argument(
         "--json", action="store_true", help="Emit JSON build report(s)."
     )
+    parser_build.add_argument(
+        "--native-python-env",
+        action="store_true",
+        help=(
+            "Validate python_lib imports without embedding the inline bundle "
+            "block (strips any existing block) for apps using native "
+            "pythonEnvFiles/. Note: pythonEnvFiles/ is not included in --zip "
+            "archives and must be uploaded separately."
+        ),
+    )
     parser_build.set_defaults(func=app_build)
 
     parser_package = subparsers.add_parser(

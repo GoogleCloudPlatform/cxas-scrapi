@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -88,6 +89,10 @@ from cxas_scrapi.core.contracts import (
     write_utf8_lf,
 )
 from cxas_scrapi.core.packaging import package_app_archive
+from cxas_scrapi.core.python_bundler import (
+    PythonBundlerError,
+    bundle_python_lib,
+)
 from cxas_scrapi.utils.envs import EnvError, load_env
 
 if TYPE_CHECKING:
@@ -103,6 +108,8 @@ __all__ = [
     "build_all",
     "build_app",
 ]
+
+MAX_TOTAL_ARCHIVE_BYTES = 32 * 1024 * 1024
 
 
 class BuildReport(BaseModel):
@@ -258,11 +265,64 @@ def _prepare_staging_context(
     )
 
 
+def _check_zip_archive_size(zip_path: Path) -> None:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        total_bytes = sum(info.file_size for info in zf.infolist())
+    if total_bytes > MAX_TOTAL_ARCHIVE_BYTES:
+        raise BuildError(
+            f"Archive {zip_path.name} exceeds total archive budget: "
+            f"{total_bytes} bytes > {MAX_TOTAL_ARCHIVE_BYTES} bytes."
+        )
+
+
+def _check_staged_zip_sizes(staged_zips: list[tuple[Path, Path]]) -> None:
+    """Re-check distribution ZIPs, which also carry the build manifest."""
+    for stage_zip, _dest_zip in staged_zips:
+        _check_zip_archive_size(stage_zip)
+
+
+def _bundle_staged_python_lib(
+    ctx: StagingContext,
+    warnings: list[str],
+    *,
+    native_python_env: bool,
+    package_zip: bool,
+) -> tuple[list[Path], list[tuple[str, str]]]:
+    try:
+        report = bundle_python_lib(
+            ctx.staging_dir, native_python_env=native_python_env
+        )
+    except PythonBundlerError as exc:
+        raise BuildError(f"Shared Python bundling failed: {exc}") from exc
+    if native_python_env and package_zip:
+        warnings.append(
+            "pythonEnvFiles/ is not packaged into ZIP archives under "
+            "--native-python-env; upload pythonEnvFiles/ separately."
+        )
+    ctx.python_lib = (
+        report.summary()
+        if report.python_lib_present or report.bundled_bytes
+        else None
+    )
+    return list(report.python_lib_files), list(report.bundled_sources)
+
+
+def _package_staged_zip(ctx: StagingContext, slug: str) -> Path:
+    staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
+    try:
+        package_app_archive(ctx.staging_dir, staged_zip)
+    except (OSError, ValueError) as exc:
+        raise BuildError(f"Failed to package {staged_zip.name}: {exc}") from exc
+    _check_zip_archive_size(staged_zip)
+    return staged_zip
+
+
 def _run_staging_build(
     ctx: StagingContext,
     *,
     package_zip: bool,
     content_only_zip: bool = False,
+    native_python_env: bool = False,
 ) -> tuple[list[str], str, Path | None]:
     warnings: list[str] = []
     for root, dirs, files in os.walk(ctx.staging_dir):
@@ -275,20 +335,23 @@ def _run_staging_build(
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
         warnings.extend(render_single_file(fpath, ctx))
-    validate_final_app_configs(ctx, extra_files=extra_files)
+    python_lib_files, bundled_sources = _bundle_staged_python_lib(
+        ctx,
+        warnings,
+        native_python_env=native_python_env,
+        package_zip=package_zip,
+    )
+    # ``python_lib/`` ships inside bundled entrypoints, so validate it too.
+    validate_final_app_configs(
+        ctx,
+        extra_files=[*extra_files, *python_lib_files],
+        extra_sources=bundled_sources,
+    )
     slug = write_deployment_manifest(ctx)
     write_utf8_lf(ctx.staging_dir / BUILD_MARKER_FILE, "cxas-build\n")
     if not content_only_zip:
         write_build_manifest(ctx)
-    staged_zip: Path | None = None
-    if package_zip:
-        staged_zip = ctx.staging_dir / f"{ctx.profile.profile_id}_{slug}.zip"
-        try:
-            package_app_archive(ctx.staging_dir, staged_zip)
-        except (OSError, ValueError) as exc:
-            raise BuildError(
-                f"Failed to package {staged_zip.name}: {exc}"
-            ) from exc
+    staged_zip = _package_staged_zip(ctx, slug) if package_zip else None
     return warnings, slug, staged_zip
 
 
@@ -301,6 +364,7 @@ def _stage_target(
     *,
     package_zip: bool,
     content_only_zip: bool = False,
+    native_python_env: bool = False,
 ) -> StagedBuild:
     try:
         ctx = _prepare_staging_context(
@@ -310,6 +374,7 @@ def _stage_target(
             ctx,
             package_zip=package_zip,
             content_only_zip=content_only_zip,
+            native_python_env=native_python_env,
         )
     except BuildError as exc:
         # Report source paths, never the temporary staging dir.
@@ -422,6 +487,7 @@ def _build_targets(
     *,
     package_zip: bool = False,
     dedupe_out_root: Path | None = None,
+    native_python_env: bool = False,
 ) -> list[BuildReport]:
     """Validate and stage every target, then swap all into place.
 
@@ -451,6 +517,7 @@ def _build_targets(
                     staging_dir,
                     package_zip=package_zip,
                     content_only_zip=dedupe_root is not None,
+                    native_python_env=native_python_env,
                 )
             )
         staged_zips: list[tuple[Path, Path]] = []
@@ -464,6 +531,7 @@ def _build_targets(
             staged_zips = stage_distribution_zips(
                 staged_items, dedupe_root, zip_stage_dir
             )
+            _check_staged_zip_sizes(staged_zips)
         _commit_staged_targets(staged_items, swapped, dedupe_root, staged_zips)
     except BaseException:
         _cleanup_failed_build(swapped, staging_dirs, created)
@@ -488,6 +556,7 @@ def build_app(
     package_zip: bool = False,
     project_root: str | Path | None = None,
     deployment: str | None = None,
+    native_python_env: bool = False,
 ) -> BuildReport:
     """Build one CES app for ``(profile_id, channel, environment)``."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -524,6 +593,7 @@ def build_app(
         resolved_env,
         [tgt],
         package_zip=package_zip,
+        native_python_env=native_python_env,
     )[0]
 
 
@@ -535,6 +605,7 @@ def build_all(
     *,
     package_zip: bool = False,
     project_root: str | Path | None = None,
+    native_python_env: bool = False,
 ) -> list[BuildReport]:
     """Build every distribution or ``(profile_id, channel)`` pair for env."""
     core, mpath = resolve_input_dirs(core_dir, manifests_dir)
@@ -555,6 +626,7 @@ def build_all(
         targets,
         package_zip=package_zip,
         dedupe_out_root=dedupe_root,
+        native_python_env=native_python_env,
     )
     prune_stale_build_outputs(
         out_root_path, {tgt.out_dir.resolve() for tgt in targets}

@@ -37,6 +37,7 @@ from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     TOOL_NAME_CONTAINERS,
     TOOLSET_NAME_CONTAINERS,
+    ConfinedPathError,
     is_escaping_path_ref,
     iter_category_manifests,
     load_config_text,
@@ -170,7 +171,7 @@ def _try_resolve_existing(
     try:
         candidate = resolve_confined_path(root, rel, label=label)
         return candidate if candidate.is_file() else None
-    except OSError as exc:
+    except (OSError, ConfinedPathError) as exc:
         if ignore_name_too_long and exc.errno == errno.ENAMETOOLONG:
             return None
         raise

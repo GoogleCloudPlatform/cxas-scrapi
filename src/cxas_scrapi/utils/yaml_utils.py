@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -171,18 +172,31 @@ def iter_category_manifests(
     return manifests
 
 
+class ConfinedPathError(ValueError):
+    """``raw_rel`` cannot be safely resolved inside its app root.
+
+    ``errno`` carries the underlying OS error code when one caused the
+    failure (for example ``ENAMETOOLONG``), else ``None``.
+    """
+
+    def __init__(self, message: str, *, errno: int | None = None) -> None:
+        super().__init__(message)
+        self.errno = errno
+
+
 def _check_confined_symlink(
     path: Path, resolved_root: Path, raw_rel: str, ctx: str
 ) -> Path:
     try:
         target = path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
-        raise ValueError(
+        raise ConfinedPathError(
             f"Invalid symlink in referenced path '{raw_rel}'{ctx} "
-            "(broken or loop)."
+            "(broken or loop).",
+            errno=getattr(exc, "errno", None),
         ) from exc
     if not target.is_relative_to(resolved_root):
-        raise ValueError(
+        raise ConfinedPathError(
             f"Symlink in referenced path '{raw_rel}'{ctx} "
             "escapes app directory."
         )
@@ -192,11 +206,39 @@ def _check_confined_symlink(
 def _parse_confined_rel_parts(raw_rel: str, ctx: str) -> tuple[str, ...]:
     normalized = raw_rel.replace("\\", "/")
     posix = PurePosixPath(normalized)
-    if not normalized or is_escaping_path_ref(raw_rel) or ".." in posix.parts:
-        raise ValueError(
+    if (
+        not normalized
+        or "\x00" in raw_rel
+        or is_escaping_path_ref(raw_rel)
+        or ".." in posix.parts
+    ):
+        raise ConfinedPathError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
     return tuple(part for part in posix.parts if part not in ("", "."))
+
+
+def _unresolvable(raw_rel: str, ctx: str, exc: Exception) -> ConfinedPathError:
+    return ConfinedPathError(
+        f"Referenced path '{raw_rel}'{ctx} could not be resolved: {exc}",
+        errno=getattr(exc, "errno", None),
+    )
+
+
+def _resolve_or_raise(path: Path, raw_rel: str, ctx: str) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise _unresolvable(raw_rel, ctx, exc) from exc
+
+
+def _is_symlink_or_raise(path: Path, raw_rel: str, ctx: str) -> bool:
+    try:
+        return stat.S_ISLNK(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise _unresolvable(raw_rel, ctx, exc) from exc
 
 
 def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
@@ -204,17 +246,27 @@ def resolve_confined_path(root: Path, raw_rel: str, *, label: str = "") -> Path:
 
     Allows symlinks whose fully resolved targets stay inside ``root`` and
     rejects broken symlinks, symlink loops, and symlinks escaping ``root``.
+    Raises :class:`ConfinedPathError` (a ``ValueError``).
     """
     ctx = f" in '{label}'" if label else ""
     parts = _parse_confined_rel_parts(raw_rel, ctx)
-    resolved_root = root.resolve()
+    resolved_root = _resolve_or_raise(root, raw_rel, ctx)
+    try:
+        resolved_root.stat()
+    except OSError as exc:
+        # A missing root is tolerated unless it is a broken/looping symlink.
+        if not isinstance(exc, FileNotFoundError) or _is_symlink_or_raise(
+            root, raw_rel, ctx
+        ):
+            raise _unresolvable(raw_rel, ctx, exc) from exc
     cur = resolved_root
     for part in parts:
         cur = cur / part
-        if cur.is_symlink():
+        if _is_symlink_or_raise(cur, raw_rel, ctx):
             _check_confined_symlink(cur, resolved_root, raw_rel, ctx)
-    if not cur.resolve().is_relative_to(resolved_root):
-        raise ValueError(
+    resolved = _resolve_or_raise(cur, raw_rel, ctx)
+    if not resolved.is_relative_to(resolved_root):
+        raise ConfinedPathError(
             f"Referenced path '{raw_rel}'{ctx} escapes app directory."
         )
     return cur
@@ -299,5 +351,6 @@ class UniqueKeyYaml12SafeLoader(Yaml12SafeLoader):
     def construct_mapping(
         self, node: yaml.MappingNode, deep: bool = False
     ) -> dict[Any, Any]:
-        self._check_mapping_node(node, deep=deep)
+        if isinstance(node, yaml.MappingNode):
+            self._check_mapping_node(node, deep=deep)
         return super().construct_mapping(node, deep=deep)
