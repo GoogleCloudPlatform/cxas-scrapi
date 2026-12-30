@@ -45,14 +45,10 @@ from cxas_scrapi.utils.linter import (
     rule,
 )
 from cxas_scrapi.utils.yaml_utils import (
+    CHILD_AGENTS_KEYS,
     TOOL_AND_TOOLSET_CATEGORIES,
+    get_field,
     load_config_dict,
-)
-
-# S020: where a flat OpenAPI schema under tools/ should move to.
-_TOOLS_SCHEMA_FIX = (
-    "Move it to a schema directory such as schemas/ and update the "
-    "referencing openApiSchema path."
 )
 
 
@@ -241,9 +237,7 @@ class ChildAgentReferences(Rule):
             return []
 
         results = []
-        child_agents = as_list(
-            agent_config.get("childAgents") or agent_config.get("child_agents")
-        )
+        child_agents = as_list(get_field(agent_config, CHILD_AGENTS_KEYS))
         valid_agents = context.all_agent_names | context.all_agent_display_names
         for child_name in child_agents:
             if isinstance(child_name, str) and child_name not in valid_agents:
@@ -347,6 +341,9 @@ class StrictToolPathLayout(Rule):
     def check(
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
+        app_root = context.resolve_app_root(file_path) or context.app_dir
+        if not file_path.is_dir() and file_path.parent == app_root / "tools":
+            return []
         tool_name = file_path.name if file_path.is_dir() else file_path.stem
         config_data, target_path = context.get_resource_config(
             "tools", file_path
@@ -878,11 +875,13 @@ class EvalResourceDirCasing(Rule):
         return results
 
 
-def _toolsets_referencing(app_root: Path, schema: Path) -> list[str]:
-    """Names of directory-form toolsets whose openApiSchema is ``schema``."""
+def _resources_referencing(
+    subdir: str, app_root: Path, schema: Path
+) -> list[str]:
+    """Names of directory-form resources whose openApiSchema is ``schema``."""
     names: list[str] = []
-    for name, mpath in iter_category_manifests(app_root, "toolsets"):
-        if mpath.parent == app_root / "toolsets":
+    for name, mpath in iter_category_manifests(app_root, subdir):
+        if mpath.parent == app_root / subdir:
             continue
         data = load_config_dict(mpath)
         ref = extract_openapi_schema_file_ref(data) if data else None
@@ -898,15 +897,15 @@ def _toolsets_referencing(app_root: Path, schema: Path) -> list[str]:
 
 
 def _schema_placement_fix(subdir: str, app_root: Path, schema: Path) -> str:
-    if subdir == "tools":
-        return _TOOLS_SCHEMA_FIX
+    kind = "tool" if subdir == "tools" else "toolset"
     dirs = ", ".join(
-        f"toolsets/{n}/" for n in _toolsets_referencing(app_root, schema)
+        f"{subdir}/{n}/"
+        for n in _resources_referencing(subdir, app_root, schema)
     )
+    fallback = f"{subdir}/<{kind}_name>/"
     return (
-        "Move it into the referencing toolset's directory "
-        f"({dirs or 'toolsets/<toolset_name>/'}) and update the "
-        "openApiSchema path."
+        f"Move it into the referencing {kind}'s directory "
+        f"({dirs or fallback}) and update the openApiSchema path."
     )
 
 
@@ -918,7 +917,8 @@ class OpenApiSchemaInResourceDir(Rule):
     name = "openapi-schema-in-resource-dir"
     description = (
         "OpenAPI/Swagger schema documents must not sit directly under tools/ "
-        "or toolsets/ (tools: schemas/; toolsets: toolsets/<toolset_name>/)"
+        "or toolsets/ (move into tools/<tool_name>/ or "
+        "toolsets/<toolset_name>/)"
     )
     default_severity = Severity.ERROR
     target = "app_config"

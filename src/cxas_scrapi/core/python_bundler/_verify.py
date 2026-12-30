@@ -24,7 +24,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    BuildManifest,
+)
 from cxas_scrapi.core.python_bundler._bundler import (
+    PYTHON_ENV_FILES_DIR,
     PYTHON_LIB_DIR,
     ModuleTable,
     PythonBundlerError,
@@ -68,11 +73,27 @@ def _first_python_lib_import_line(source: str) -> int | None:
     )
 
 
+def _is_native_python_env(app_dir: Path) -> bool:
+    """Return True when ``app_dir`` was built with ``--native-python-env``."""
+    manifest_path = app_dir / BUILD_MANIFEST_FILENAME
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return False
+    try:
+        manifest = BuildManifest.load_json(manifest_path)
+    except (OSError, ValueError):
+        return False
+    return bool(manifest.python_lib and manifest.python_lib.native_python_env)
+
+
 def _check_without_local_lib(
-    ep: Path, insp: SharedBundleInspection, source: str
+    ep: Path,
+    insp: SharedBundleInspection,
+    source: str,
+    *,
+    env_files_present: bool,
 ) -> list[SharedPythonIssue]:
-    """No ``python_lib/`` on disk: only the bundle can satisfy imports."""
-    if insp.has_bundle:
+    """No ``python_lib/`` on disk: bundle or ``pythonEnvFiles/`` satisfies."""
+    if insp.has_bundle or env_files_present:
         return []
     line = _first_python_lib_import_line(source)
     if line is None:
@@ -90,7 +111,12 @@ def _check_without_local_lib(
 
 
 def _check_against_local_lib(
-    ep: Path, insp: SharedBundleInspection, modules: ModuleTable, source: str
+    ep: Path,
+    insp: SharedBundleInspection,
+    modules: ModuleTable,
+    source: str,
+    *,
+    native_env_ready: bool,
 ) -> list[SharedPythonIssue]:
     """Compare the bundle with what ``cxas build`` would emit today."""
     try:
@@ -102,7 +128,7 @@ def _check_against_local_lib(
             )
         ]
     if not insp.has_bundle:
-        if not expected:
+        if not expected or native_env_ready:
             return []
         return [
             SharedPythonIssue(
@@ -116,12 +142,9 @@ def _check_against_local_lib(
     if expected_table == insp.bundled_modules:
         return []
     changed = sorted(
-        set(expected_table) ^ set(insp.bundled_modules)
-        | {
-            name
-            for name in set(expected_table) & set(insp.bundled_modules)
-            if expected_table[name][0] != insp.bundled_modules[name][0]
-        }
+        name
+        for name in set(expected_table) | set(insp.bundled_modules)
+        if expected_table.get(name) != insp.bundled_modules.get(name)
     )
     return [
         SharedPythonIssue(
@@ -134,7 +157,12 @@ def _check_against_local_lib(
 
 
 def _check_entrypoint(
-    ep: Path, insp: SharedBundleInspection, modules: ModuleTable | None
+    ep: Path,
+    insp: SharedBundleInspection,
+    modules: ModuleTable | None,
+    *,
+    env_files_present: bool,
+    native_env_ready: bool,
 ) -> list[SharedPythonIssue]:
     if insp.error is not None:
         return [SharedPythonIssue(ep, insp.error)]
@@ -152,8 +180,12 @@ def _check_entrypoint(
                 )
             ]
     if modules is None:
-        return _check_without_local_lib(ep, insp, insp.source)
-    return _check_against_local_lib(ep, insp, modules, insp.source)
+        return _check_without_local_lib(
+            ep, insp, insp.source, env_files_present=env_files_present
+        )
+    return _check_against_local_lib(
+        ep, insp, modules, insp.source, native_env_ready=native_env_ready
+    )
 
 
 def verify_shared_python(app_dir: Path) -> list[SharedPythonIssue]:
@@ -161,12 +193,22 @@ def verify_shared_python(app_dir: Path) -> list[SharedPythonIssue]:
     python_lib = app_dir / PYTHON_LIB_DIR
     modules: ModuleTable | None = None
     try:
-        if python_lib.is_dir():
+        if python_lib.is_symlink() or python_lib.is_dir():
             modules, _ = load_python_lib_modules(python_lib)
         entrypoints = discover_entrypoints(app_dir)
     except PythonBundlerError as exc:
         return [SharedPythonIssue(app_dir, str(exc), "Fix the reported file.")]
+    env_files_present = (app_dir / PYTHON_ENV_FILES_DIR).is_dir()
+    native_env_ready = env_files_present and _is_native_python_env(app_dir)
     issues: list[SharedPythonIssue] = []
     for ep in entrypoints:
-        issues.extend(_check_entrypoint(ep, inspect_shared_bundle(ep), modules))
+        issues.extend(
+            _check_entrypoint(
+                ep,
+                inspect_shared_bundle(ep),
+                modules,
+                env_files_present=env_files_present,
+                native_env_ready=native_env_ready,
+            )
+        )
     return issues

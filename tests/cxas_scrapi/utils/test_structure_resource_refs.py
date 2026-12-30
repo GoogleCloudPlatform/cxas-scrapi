@@ -24,6 +24,7 @@ from cxas_scrapi.utils.lint_rules.structure import (
     CallbackFileReferences,
     ChildAgentReferences,
     StrictAgentPathLayout,
+    StrictToolPathLayout,
     ToolFileReferences,
     ToolsetFileReferences,
 )
@@ -423,8 +424,11 @@ def test_s020_flags_flat_openapi_schema_in_resource_dirs_via_run_rules(
     for _, message, fix in s020:
         assert "OpenAPI schema" in message
         assert (
-            "schemas/" if "'tools/" in message else "toolsets/<toolset_name>/"
+            "tools/search/"
+            if "'tools/" in message
+            else "toolsets/<toolset_name>/"
         ) in fix
+        assert "schemas/" not in fix
         assert "openApiSchema" in fix
     api_rules = {
         r.rule_id for r in report.results if Path(r.file).name == "api.yaml"
@@ -500,3 +504,90 @@ def test_s020_ignores_non_config_extensions_in_tools_dir(
     report = _run_structure_rules(tmp_path)
 
     assert [r.file for r in report.results if r.rule_id == "S020"] == []
+
+
+def test_s020_unreferenced_flat_tool_schema_suggests_tool_dir(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.json").write_text(json.dumps({"displayName": "App"}))
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "orphan_api.yaml").write_text(
+        "openapi: 3.0.0\ninfo:\n  title: Orphan\npaths: {}\n"
+    )
+
+    report = _run_structure_rules(tmp_path)
+    s020 = [r for r in report.results if r.rule_id == "S020"]
+    assert len(s020) == 1
+    assert "tools/<tool_name>/" in (s020[0].fix_suggestion or "")
+    assert "schemas/" not in (s020[0].fix_suggestion or "")
+
+
+def test_s006_skips_flat_tool_manifest_and_passes_default_lint(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.yaml").write_text(
+        "display_name: Demo\nroot_agent: root_agent\n"
+    )
+    agent_dir = tmp_path / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "root_agent.yaml").write_text(
+        "displayName: root_agent\n"
+        "instruction: agents/root_agent/instruction.txt\n"
+        "tools:\n  - lookup\n  - end_session\n"
+    )
+    (agent_dir / "instruction.txt").write_text("Help the user.\n")
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    flat_manifest = tools_dir / "lookup.yaml"
+    flat_manifest.write_text(
+        "displayName: lookup\n"
+        "pythonFunction:\n"
+        "  name: lookup\n"
+        "  pythonCode: lookup.py\n"
+    )
+    (tools_dir / "lookup.py").write_text(
+        'def lookup() -> dict:\n    """Look up data."""\n    return {}\n'
+    )
+
+    assert (
+        StrictToolPathLayout().check(
+            flat_manifest, flat_manifest.read_text(), _make_context(tmp_path)
+        )
+        == []
+    )
+    report = _run_structure_rules(tmp_path)
+    assert [r for r in report.results if r.rule_id == "S006"] == []
+    assert [r for r in report.results if r.rule_id == "S012"] == []
+
+
+def test_s007_flags_multi_parent_via_snake_case_child_agents(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.yaml").write_text(
+        "display_name: Demo\nroot_agent: parent_a\n"
+    )
+    for name, children in (
+        ("parent_a", ["shared_child"]),
+        ("parent_b", ["shared_child"]),
+        ("shared_child", []),
+    ):
+        agent_dir = tmp_path / "agents" / name
+        agent_dir.mkdir(parents=True)
+        child_block = (
+            "child_agents:\n" + "".join(f"  - {c}\n" for c in children)
+            if children
+            else ""
+        )
+        (agent_dir / f"{name}.yaml").write_text(
+            f"display_name: {name}\n"
+            f"instruction: agents/{name}/instruction.txt\n"
+            f"{child_block}"
+        )
+        (agent_dir / "instruction.txt").write_text(f"Role for {name}.\n")
+
+    report = _run_structure_rules(tmp_path)
+    s007 = [r for r in report.results if r.rule_id == "S007"]
+    assert len(s007) == 1
+    assert "parent_a" in s007[0].message
+    assert "parent_b" in s007[0].message

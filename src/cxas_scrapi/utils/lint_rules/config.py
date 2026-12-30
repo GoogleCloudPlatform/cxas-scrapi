@@ -44,6 +44,7 @@ from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
     DISPLAY_NAME_KEYS,
     MODEL_SETTINGS_KEYS,
+    YAML_EXTENSIONS,
     get_field,
     load_config_dict,
     load_config_text,
@@ -104,14 +105,23 @@ class MissingRequiredFields(Rule):
             return []
 
         results = []
-        for field_name in ["name", "displayName"]:
-            if field_name not in data:
-                results.append(
-                    self.make_result(
-                        file=rel,
-                        message=f"Missing required field: '{field_name}'",
-                    )
+        if (
+            file_path.suffix.lower() not in YAML_EXTENSIONS
+            and "name" not in data
+        ):
+            results.append(
+                self.make_result(
+                    file=rel,
+                    message="Missing required field: 'name'",
                 )
+            )
+        if not any(key in data for key in DISPLAY_NAME_KEYS):
+            results.append(
+                self.make_result(
+                    file=rel,
+                    message="Missing required field: 'displayName'",
+                )
+            )
         return results
 
 

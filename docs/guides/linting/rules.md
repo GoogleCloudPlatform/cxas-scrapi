@@ -478,7 +478,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | S012 | `tool-file-references` | Error | Tool JSON references `pythonCode` or `openApiSchema` files that don't exist |
     | S013 | `toolset-file-references` | Error | Toolset JSON references `openApiSchema` files that don't exist |
     | S014 | `eval-resource-dir-casing` | Error | Evaluation expectation and dataset directories must use camelCase (`evaluationExpectations/` and `evaluationDatasets/`) |
-    | S020 | `openapi-schema-in-resource-dir` | Error | OpenAPI schema file placed directly under `tools/` or `toolsets/` instead of a schema directory |
+    | S020 | `openapi-schema-in-resource-dir` | Error | OpenAPI schema file placed directly under `tools/` or `toolsets/` instead of a resource subdirectory |
 
     These rules are similar to I009 and I013 but operate at a higher level, cross-referencing the agent JSON config against the local file system.
 
@@ -502,7 +502,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **S011 — agent-resource-references**
 
-    Validates that every guardrail in `<agent>.json` `guardrails`, every toolset in `<agent>.json` `toolsets`, and any explicit `instruction` file path in `<agent>.json` exist on disk. Like `cxas push`/`cxas build`, the `instruction` path is resolved app-root-first and then relative to the agent's own directory (so `instruction.txt` next to `<agent>.json` is accepted).
+    Validates that every guardrail in `<agent>.json` `guardrails`, every toolset in `<agent>.json` `toolsets`, and any explicit `instruction` file path in `<agent>.json` exist on disk. Like `cxas push`/`cxas build`, `S011` resolves the `instruction` path app-root-first and then relative to the agent's own directory (so `instruction.txt` next to `<agent>.json` satisfies `S011`, though default-on `S005` still requires the `agents/<agent>/` prefix unless disabled or overridden).
 
     ---
 
@@ -534,7 +534,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     *Triggers:* A flat `.json`/`.yaml`/`.yml` file in `tools/` or `toolsets/` (not in a resource subdirectory) that parses as an OpenAPI/Swagger document.
 
-    *Fix:* For `tools/`, move the file to a schema directory such as `schemas/`; for `toolsets/`, move it into the referencing toolset's directory (`toolsets/<toolset_name>/`, as S013 requires). Then update the referencing `openApiSchema` path.
+    *Fix:* Move the file into the referencing resource's directory (`tools/<tool_name>/` for `tools/`, or `toolsets/<toolset_name>/` for `toolsets/`, as S013 requires) and update the referencing `openApiSchema` path.
 
 === "V — Schema"
 

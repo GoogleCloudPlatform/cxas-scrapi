@@ -27,6 +27,7 @@ from cxas_scrapi.utils.lint_rules.config import (
     AppRootAgentValidation,
     AppVariableDefaultsAndEnvVars,
     InvalidJson,
+    MissingRequiredFields,
     RootAgentMissingEndSession,
     ToolAndToolsetEnvVars,
 )
@@ -948,3 +949,31 @@ def test_a003_ignores_non_string_tool_entries(tmp_path: Path) -> None:
         )
         == []
     )
+
+
+def test_a002_yaml_accepts_display_name_and_optional_name(
+    tmp_path: Path, context: LintContext
+) -> None:
+    rule = MissingRequiredFields()
+
+    app_yaml = tmp_path / "app.yaml"
+    app_yaml.write_text("display_name: My App\n", encoding="utf-8")
+    assert rule.check(app_yaml, app_yaml.read_text(), context) == []
+
+    app_yml = tmp_path / "app.yml"
+    app_yml.write_text("displayName: My App\n", encoding="utf-8")
+    assert rule.check(app_yml, app_yml.read_text(), context) == []
+
+    app_yaml_missing = tmp_path / "app.yaml"
+    app_yaml_missing.write_text("description: No name\n", encoding="utf-8")
+    missing_results = rule.check(
+        app_yaml_missing, app_yaml_missing.read_text(), context
+    )
+    assert [r.rule_id for r in missing_results] == ["A002"]
+    assert "displayName" in missing_results[0].message
+
+    app_json = tmp_path / "app.json"
+    app_json.write_text(json.dumps({"displayName": "My App"}), encoding="utf-8")
+    json_results = rule.check(app_json, app_json.read_text(), context)
+    assert [r.rule_id for r in json_results] == ["A002"]
+    assert "name" in json_results[0].message

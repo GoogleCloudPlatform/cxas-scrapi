@@ -37,6 +37,7 @@ from cxas_scrapi.core.app_tree import (
 )
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
+    CHILD_AGENTS_KEYS,
     CONFIG_EXTENSIONS,
     DISPLAY_NAME_KEYS,
     MODEL_SETTINGS_KEYS,
@@ -317,7 +318,7 @@ def build_agent_graph(
         model = configured_model(agent_config)
         if model:
             agent_models[parent_name] = model
-        for child_ref in as_list(agent_config.get("childAgents")):
+        for child_ref in as_list(get_field(agent_config, CHILD_AGENTS_KEYS)):
             if not isinstance(child_ref, str):
                 continue
             child_name = (

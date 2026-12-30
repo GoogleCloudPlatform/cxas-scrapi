@@ -37,6 +37,7 @@ APP_CONFIG_FILENAMES: tuple[str, ...] = tuple(
 # be referenced OpenAPI schemas rather than resources.
 TOOL_AND_TOOLSET_CATEGORIES: tuple[str, ...] = ("tools", "toolsets")
 # ``(camelCase, snake_case)`` spellings of config keys read via ``get_field``.
+CHILD_AGENTS_KEYS: tuple[str, str] = ("childAgents", "child_agents")
 DISPLAY_NAME_KEYS: tuple[str, str] = ("displayName", "display_name")
 MODEL_SETTINGS_KEYS: tuple[str, str] = ("modelSettings", "model_settings")
 TOOL_NAME_CONTAINERS: tuple[str, ...] = (

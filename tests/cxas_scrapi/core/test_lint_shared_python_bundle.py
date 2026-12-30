@@ -298,6 +298,40 @@ def test_non_utf8_entrypoint_and_symlink_in_python_lib_error(
     assert "Symlinks are not permitted" in rep.results[0].message
 
 
+def test_broken_symlink_at_python_lib_rejected(
+    tmp_path: Path, run_c025: RunC025
+) -> None:
+    app = _make_app(tmp_path, **{CB_REL: CB_SRC})
+    os.symlink(tmp_path / "nonexistent_dir", app / "python_lib")
+    rep = run_c025(app)
+    assert [r.severity for r in rep.results] == [Severity.ERROR]
+    assert "Symlinks are not permitted" in rep.results[0].message
+
+
+def test_native_python_env_with_python_env_files_passes_and_validates(
+    tmp_path: Path, run_c025: RunC025
+) -> None:
+    app = _make_app(
+        tmp_path / "native_with_lib",
+        **{
+            CB_REL: CB_SRC,
+            "python_lib/helpers.py": HELPERS_SRC,
+            "pythonEnvFiles/requirements.txt": "",
+        },
+    )
+    bundle_python_lib(app, native_python_env=True)
+    # Without build manifest, local python_lib/ without bundle still warns.
+    assert [r.severity for r in run_c025(app).results] == [Severity.WARNING]
+
+    # With pythonEnvFiles/ and no python_lib/, C025 accepts native env layout.
+    shutil.rmtree(app / "python_lib")
+    assert run_c025(app).results == []
+
+    # Without pythonEnvFiles/ and without python_lib/, C025 errors.
+    shutil.rmtree(app / "pythonEnvFiles")
+    assert [r.severity for r in run_c025(app).results] == [Severity.ERROR]
+
+
 def test_cxaslint_severity_override_and_off(
     tmp_path: Path, run_c025: RunC025
 ) -> None:
@@ -396,10 +430,21 @@ def test_cli_e2e_build_then_lint(tmp_path: Path) -> None:
     out_native = tmp_path / "dist_native"
     r_native = _cli([*build_args, str(out_native), "--native-python-env"])
     assert r_native.returncode == 0, r_native.stderr
+    assert _lint_json(out_native) == (0, [])
+    # Missing import in native-python-env app with python_lib/ still errors.
+    native_cb = out_native / CB_REL.replace("root/", "root_agent/")
+    orig_cb = native_cb.read_text()
+    native_cb.write_text("import python_lib.missing\n")
     code, findings = _lint_json(out_native)
-    assert (code, [f["severity"] for f in findings]) == (0, ["warning"])
+    assert (code, [f["severity"] for f in findings]) == (1, ["error"])
+    native_cb.write_text(orig_cb)
+    # Built native-python-env app shipping pythonEnvFiles/ without python_lib/.
+    shutil.rmtree(out_native / "python_lib")
+    assert _lint_json(out_native) == (0, [])
+    # Source core dir (no build manifest) with python_lib/ still warns.
     code, findings = _lint_json(core)
     assert (code, [f["severity"] for f in findings]) == (0, ["warning"])
     shutil.rmtree(core / "python_lib")
+    shutil.rmtree(core / "pythonEnvFiles")
     code, findings = _lint_json(core)
     assert (code, [f["severity"] for f in findings]) == (1, ["error"])
