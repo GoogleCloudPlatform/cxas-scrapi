@@ -779,10 +779,12 @@ class _RuleRunner:
             )
             if res_override is not None:
                 override = res_override
-            elif not (
+            elif rule_obj.target == APP_CONFIG_TARGET and not (
                 PurePosixPath(rel_posix).is_relative_to(res_file)
                 or PurePosixPath(res_file).is_relative_to(rel_posix)
             ):
+                # Whole-app rules are only dispatched on app.json, so its
+                # override must not apply to findings in other files.
                 override = self.config.get_severity_override(rule_obj, res_file)
         elif self.config.is_ignored(rel_posix):
             return False

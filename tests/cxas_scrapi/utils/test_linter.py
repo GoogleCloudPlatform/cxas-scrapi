@@ -2009,3 +2009,83 @@ def test_apply_result_overrides_normalizes_windows_backslashes(
         Severity.WARNING,
     )
     assert parent_res.severity == Severity.WARNING
+
+
+def test_t008_dispatch_file_per_file_off_and_reported_file_override(
+    tmp_path: Path,
+) -> None:
+    """T008 dispatched on ``python_code.py`` and reporting on ``t.json`` honours
+    a ``per_file`` ``off`` on the dispatch file, while an explicit override on
+    the reported ``t.json`` takes precedence."""
+    (tmp_path / "agents" / "root_agent").mkdir(parents=True)
+    (tmp_path / "tools" / "t" / "python_function").mkdir(parents=True)
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps({"displayName": "root_agent", "tools": []}),
+        encoding="utf-8",
+    )
+    (tmp_path / "tools" / "t" / "t.json").write_text(
+        json.dumps(
+            {
+                "displayName": "t",
+                "pythonFunction": {
+                    "pythonCode": "tools/t/python_function/python_code.py"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (
+        tmp_path / "tools" / "t" / "python_function" / "python_code.py"
+    ).write_text("def run():\n    return {}\n", encoding="utf-8")
+
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "per_file": {
+                    "tools/*/python_function/python_code.py": {"T008": "off"}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    config = LintConfig.load(tmp_path)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        build_context(tmp_path, config, discovery),
+        discovery,
+        report,
+        specific_rules={"T008"},
+    )
+    assert not [r for r in report.results if r.rule_id == "T008"]
+
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "per_file": {
+                    "tools/*/python_function/python_code.py": {"T008": "off"},
+                    "tools/t/t.json": {"T008": "error"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    config2 = LintConfig.load(tmp_path)
+    report2 = LintReport()
+    run_rules(
+        build_registry(),
+        config2,
+        build_context(tmp_path, config2, discovery),
+        discovery,
+        report2,
+        specific_rules={"T008"},
+    )
+    t008 = [r for r in report2.results if r.rule_id == "T008"]
+    assert len(t008) == 1
+    assert t008[0].severity == Severity.ERROR
