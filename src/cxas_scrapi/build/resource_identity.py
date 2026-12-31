@@ -44,6 +44,7 @@ from cxas_scrapi.core.app_tree import (
 )
 from cxas_scrapi.utils.yaml_utils import (
     CONFIG_EXTENSIONS,
+    DISPLAY_NAME_KEYS,
     Yaml12SafeLoader,
     load_yaml_12,
 )
@@ -54,7 +55,6 @@ if TYPE_CHECKING:
     from cxas_scrapi.build.context import ConfigMap
 
 __all__ = [
-    "DISPLAY_NAME_KEYS",
     "NAME_KEYS",
     "RESOURCE_ID_KEYS",
     "IdentitySnapshot",
@@ -76,7 +76,6 @@ IdentitySnapshot: TypeAlias = tuple[
     tuple[tuple[str, Any], ...],
 ]
 
-DISPLAY_NAME_KEYS = ("displayName", "display_name")
 RESOURCE_ID_KEYS: tuple[str, ...] = ("name", *DISPLAY_NAME_KEYS)
 NAME_KEYS = frozenset({"name"})
 _IDENTITY_KEYS = frozenset(RESOURCE_ID_KEYS)

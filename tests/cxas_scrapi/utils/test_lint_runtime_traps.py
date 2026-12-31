@@ -420,6 +420,31 @@ def test_a014_a015_a016_and_s009_config_and_guardrail_rules(
     assert GuardrailRe2QuantifierSpacing().check(bad_cf_dir, "", ctx) == []
 
 
+def test_a016_matches_attached_guardrails_by_snake_case_display_name(
+    tmp_path: Path,
+) -> None:
+    # YAML guardrails keyed by ``display_name`` (dir names differ) must still
+    # count as attached when ``app.yaml`` references the display name.
+    display_names = [f"Policy {i:02d}" for i in range(11)]
+    for i, disp in enumerate(display_names):
+        gdir = tmp_path / "guardrails" / f"g{i:02d}"
+        gdir.mkdir(parents=True)
+        (gdir / f"g{i:02d}.yaml").write_text(
+            f"display_name: {disp}\nenabled: true\n"
+            "llm_policy:\n  prompt: Check it\n"
+        )
+    app_file = tmp_path / "app.yaml"
+    app_file.write_text(
+        "name: demo\nguardrails:\n"
+        + "".join(f"  - {disp}\n" for disp in display_names)
+    )
+    ctx = _ctx(tmp_path)
+    results = LlmPolicyGuardrailLimit().check(
+        app_file, app_file.read_text(), ctx
+    )
+    assert [r.rule_id for r in results] == ["A016"]
+
+
 def test_sample_support_agent_passes_all_runtime_trap_rules() -> None:
     repo_root = Path(__file__).resolve().parents[3]
     template_root = (

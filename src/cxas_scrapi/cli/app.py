@@ -90,6 +90,7 @@ from cxas_scrapi.utils.envs import (
     snapshot_overridden_app_values,
 )
 from cxas_scrapi.utils.feature_flags import is_profiles_enabled
+from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 if TYPE_CHECKING:
     from cxas_scrapi.cli.archive_push import (
@@ -2228,10 +2229,8 @@ def app_lint(args: argparse.Namespace) -> None:
 
 
 def _has_app_manifest(directory: Path) -> bool:
-    """Return True if `directory` directly contains `app.json` or `app.yaml`."""
-    return (directory / "app.json").is_file() or (
-        directory / "app.yaml"
-    ).is_file()
+    """Return True if `directory` directly contains `app.{json,yaml,yml}`."""
+    return any((directory / name).is_file() for name in APP_CONFIG_FILENAMES)
 
 
 def _lint_app_dir(
@@ -2265,7 +2264,7 @@ def _lint_app_dir(
         print(f"ERROR: No app.json or app.yaml found in {target_dir}")
         print(
             "Pass --app-dir pointing directly to the app directory "
-            "containing app.json or app.yaml."
+            "containing app.json, app.yaml, or app.yml."
         )
         sys.exit(1)
 
@@ -2320,7 +2319,8 @@ def _lint_app_dir(
         if not json_output:
             print(f"ERROR: No app directory found under {app_dir}")
             print(
-                "Ensure the directory contains app.json/app.yaml and agents/. "
+                "Ensure the directory contains app.{json,yaml,yml} and "
+                "agents/. "
                 "Use --app-dir to specify the app location."
             )
         else:

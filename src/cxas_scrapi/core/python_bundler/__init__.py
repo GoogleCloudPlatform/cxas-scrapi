@@ -25,6 +25,10 @@ from cxas_scrapi.core.python_bundler._bundler import (
     bundle_python_lib,
     inspect_shared_bundle,
 )
+from cxas_scrapi.core.python_bundler._verify import (
+    SharedPythonIssue,
+    verify_shared_python,
+)
 
 __all__ = [
     "BUNDLE_END_MARKER",
@@ -34,6 +38,8 @@ __all__ = [
     "PythonBundleReport",
     "PythonBundlerError",
     "SharedBundleInspection",
+    "SharedPythonIssue",
     "bundle_python_lib",
     "inspect_shared_bundle",
+    "verify_shared_python",
 ]

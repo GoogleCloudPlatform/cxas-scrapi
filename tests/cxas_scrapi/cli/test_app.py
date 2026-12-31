@@ -2160,6 +2160,43 @@ def test_lint_app_dir_resolves_relative_target_dir(
     assert not report.errors
 
 
+def test_app_lint_recognizes_app_yml_manifest_and_ancestor_cxaslint(
+    tmp_path: Path,
+    capsys: typing.Any,
+) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    assert not cli_app._has_app_manifest(empty_dir)
+
+    (tmp_path / "cxaslint.yaml").write_text(
+        "app_dir: cxas_app/YamlApp\nrules:\n  A001: warning\n  V002: off\n",
+        encoding="utf-8",
+    )
+    nested_app = tmp_path / "cxas_app" / "YamlApp"
+    agent_dir = nested_app / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (nested_app / "app.yml").write_text(
+        "displayName: Yaml App\nrootAgent: root_agent\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "root_agent.json").write_text("{bad json", encoding="utf-8")
+    (agent_dir / "instruction.txt").write_text(
+        "<role>Assistant</role>\n", encoding="utf-8"
+    )
+    assert cli_app._has_app_manifest(nested_app)
+
+    args = argparse.Namespace(app_dir=str(nested_app))
+    with (
+        mock.patch("cxas_scrapi.utils.lint_rules.schema.json_format.ParseDict"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli_app.app_lint(args)
+
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "Lint PASSED (no errors)." in out
+
+
 def test_app_push_lint_discovers_gecx_config_root_evals(
     mock_apps_client: typing.Any,
     tmp_path: typing.Any,
