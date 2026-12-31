@@ -40,17 +40,23 @@ from cxas_scrapi.build.brand_variables import (
     collect_foreign_identity_tokens,
     extract_file_strings,
 )
+from cxas_scrapi.build.forbidden_tokens_guardrail import (
+    FORBIDDEN_TOKENS_GUARDRAIL_REL,
+    resolved_forbidden_tokens,
+)
 from cxas_scrapi.build.template_engine import find_unrendered_conditionals
 from cxas_scrapi.build.tokens import find_dangling_tokens
 from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, is_build_output
-from cxas_scrapi.utils.lint_rules.profile_context import (
-    FIELD_AGENTS,
-    FIELD_DISABLED,
+from cxas_scrapi.utils.app_layout import (
+    AGENTS_DIRNAME,
     FIELD_MODEL,
-    FIELD_TOOLS,
+    TOOLS_DIRNAME,
     find_app_config,
-    find_resource_config,
-    is_flat_config,
+    iter_data_store_model_holders,
+    iter_guardrail_configs,
+    iter_guardrail_model_holders,
+)
+from cxas_scrapi.utils.lint_rules.profile_context import (
     iter_app_text_files,
     line_of,
     read_deployment_metadata,
@@ -70,20 +76,16 @@ from cxas_scrapi.utils.linter import (
     rule,
 )
 from cxas_scrapi.utils.yaml_utils import (
-    CONFIG_EXTENSIONS,
-    DATA_STORE_SUBCONFIG_KEYS,
-    DATA_STORE_TOOL_KEYS,
-    LLM_POLICY_KEYS,
-    MODALITY_CONFIGS_KEYS,
     MODEL_SETTINGS_KEYS,
-    get_field,
     iter_category_manifests,
     load_config_dict,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterable, Iterator, Mapping
     from pathlib import Path
+
+    from cxas_scrapi.build.manifests import Manifests, ProfileIdentity
 
 __all__ = [
     "AgentToolCountCap",
@@ -94,13 +96,6 @@ __all__ = [
     "UnresolvedBuildTags",
     "resolve_profile_context_checked",
 ]
-
-_LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
-    "llmPromptSecurity",
-    "llm_prompt_security",
-)
-_CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
-_MODALITY_TYPE_KEYS: tuple[str, str] = ("modalityType", "modality_type")
 
 # Latin, Greek, and Cyrillic only: CJK/kana/Hangul text has no word spaces.
 _IDENT_CHAR = r"[0-9A-Za-z_\u00C0-\u024F\u0370-\u052F\u1E00-\u1FFF]"
@@ -131,32 +126,43 @@ def _find_token(
     return None
 
 
-def _iter_guardrail_dir_configs(entry: Path) -> Iterator[Path]:
-    preferred = find_resource_config(entry)
-    if preferred is not None:
-        yield preferred
-        return
-    for path in sorted(entry.iterdir()):
-        if (
-            not path.name.startswith(".")
-            and path.is_file()
-            and path.suffix.lower() in CONFIG_EXTENSIONS
-        ):
-            yield path
+def _app_rel_posix(path: Path, app_root_res: Path) -> str | None:
+    try:
+        return path.resolve().relative_to(app_root_res).as_posix()
+    except ValueError:
+        return None
 
 
-def _iter_guardrail_configs(app_root: Path) -> Iterator[Path]:
-    """Yield guardrail config files under ``app_root/guardrails/``."""
-    base = app_root / "guardrails"
-    if not base.is_dir():
-        return
-    for entry in sorted(base.iterdir()):
-        if entry.name.startswith("."):
-            continue
-        if is_flat_config(entry):
-            yield entry
-        elif entry.is_dir():
-            yield from _iter_guardrail_dir_configs(entry)
+def _scan_file_for_brand_leaks(
+    rule_obj: Rule,
+    path: Path,
+    profile_id: str,
+    patterns: Mapping[str, re.Pattern[str]],
+    context: LintContext,
+) -> list[LintResult]:
+    strings = extract_file_strings(path)
+    results: list[LintResult] = []
+    for tok, pat in patterns.items():
+        hit = _find_token(pat, strings)
+        if hit is not None:
+            found, line = hit
+            results.append(
+                rule_obj.make_result(
+                    file=rel_path(path, context),
+                    line=line,
+                    message=(
+                        f"Profile '{profile_id}' app contains "
+                        f"forbidden token '{tok}' "
+                        f"(found '{found}')."
+                    ),
+                    fix=(
+                        "Template the text with @@profile.*@@ tokens "
+                        "in core/ or move it into the right profile's "
+                        "manifests."
+                    ),
+                )
+            )
+    return results
 
 
 def _parse_positive_int(raw: Any, default: int) -> int:
@@ -170,6 +176,45 @@ def _parse_positive_int(raw: Any, default: int) -> int:
     except (TypeError, ValueError, OverflowError):
         return default
     return val if val > 0 else default
+
+
+def _build_brand_leak_patterns(
+    profile: ProfileIdentity, manifests: Manifests
+) -> dict[str, re.Pattern[str]]:
+    sister_tokens = {
+        val
+        for _, val in collect_foreign_identity_tokens(
+            profile, manifests.profiles, case_insensitive_exempt=True
+        )
+    }
+    explicit_tokens = {t for t in profile.lint.forbidden_tokens if t.strip()}
+    tokens = sister_tokens | explicit_tokens
+    return {tok: _compile_token_pattern(tok) for tok in sorted(tokens)}
+
+
+def _scan_app_for_brand_leaks(
+    rule_obj: Rule,
+    app_root: Path,
+    profile_id: str,
+    patterns: Mapping[str, re.Pattern[str]],
+    context: LintContext,
+    *,
+    skip_rel: str | None,
+) -> list[LintResult]:
+    app_root_res = app_root.resolve()
+    results: list[LintResult] = []
+    for path in iter_app_text_files(app_root, include_python=True):
+        if (
+            skip_rel is not None
+            and _app_rel_posix(path, app_root_res) == skip_rel
+        ):
+            continue
+        results.extend(
+            _scan_file_for_brand_leaks(
+                rule_obj, path, profile_id, patterns, context
+            )
+        )
+    return results
 
 
 @rule("structure")
@@ -207,44 +252,18 @@ class BrandTokenLeak(Rule):
         if manifests is None or profile_id is None:
             return []
         profile = manifests.profile(profile_id)
-        sister_tokens = {
-            val
-            for _, val in collect_foreign_identity_tokens(
-                profile, manifests.profiles, case_insensitive_exempt=True
-            )
-        }
-        explicit_tokens = {
-            t for t in profile.lint.forbidden_tokens if t.strip()
-        }
-        tokens = sister_tokens | explicit_tokens
-        if not tokens:
+        patterns = _build_brand_leak_patterns(profile, manifests)
+        if not patterns:
             return []
-        patterns = {tok: _compile_token_pattern(tok) for tok in sorted(tokens)}
         app_root = context.app_root or file_path.parent
-        results: list[LintResult] = []
-        for path in iter_app_text_files(app_root, include_python=True):
-            strings = extract_file_strings(path)
-            for tok, pat in patterns.items():
-                hit = _find_token(pat, strings)
-                if hit is not None:
-                    found, line = hit
-                    results.append(
-                        self.make_result(
-                            file=rel_path(path, context),
-                            line=line,
-                            message=(
-                                f"Profile '{profile_id}' app contains "
-                                f"forbidden token '{tok}' "
-                                f"(found '{found}')."
-                            ),
-                            fix=(
-                                "Template the text with @@profile.*@@ tokens "
-                                "in core/ or move it into the right profile's "
-                                "manifests."
-                            ),
-                        )
-                    )
-        return results
+        skip_rel = (
+            FORBIDDEN_TOKENS_GUARDRAIL_REL.as_posix()
+            if resolved_forbidden_tokens(profile)
+            else None
+        )
+        return _scan_app_for_brand_leaks(
+            self, app_root, profile_id, patterns, context, skip_rel=skip_rel
+        )
 
 
 @rule("structure")
@@ -272,9 +291,9 @@ class AgentToolCountCap(Rule):
         app_root = context.app_root or file_path.parent
         results: list[LintResult] = []
         for agent_name, agent_cfg in iter_category_manifests(
-            app_root, FIELD_AGENTS
+            app_root, AGENTS_DIRNAME
         ):
-            tools = (load_config_dict(agent_cfg) or {}).get(FIELD_TOOLS)
+            tools = (load_config_dict(agent_cfg) or {}).get(TOOLS_DIRNAME)
             if isinstance(tools, list) and len(tools) > max_tools:
                 results.append(
                     self.make_result(
@@ -362,83 +381,45 @@ class UnresolvedBuildTags(Rule):
         return results
 
 
-def _extract_model_value(holder: Any) -> Any:
+def _iter_holder_models(holder: Any) -> Iterator[Any]:
     if not isinstance(holder, dict):
-        return None
-    ms = get_field(holder, MODEL_SETTINGS_KEYS)
-    if not isinstance(ms, dict):
-        return None
-    return ms.get(FIELD_MODEL)
-
-
-def _iter_guardrail_model_slots(
-    app_root: Path,
-) -> Iterator[tuple[Path, str, Any]]:
-    for gr_cfg in _iter_guardrail_configs(app_root):
-        data = load_config_dict(gr_cfg) or {}
-        sec = get_field(data, _LLM_PROMPT_SECURITY_KEYS)
-        custom = (
-            get_field(sec, _CUSTOM_POLICY_KEYS)
-            if isinstance(sec, dict)
-            else None
-        )
-        for label, policy in (
-            ("guardrail llmPolicy", get_field(data, LLM_POLICY_KEYS)),
-            ("guardrail llmPromptSecurity.customPolicy", custom),
-        ):
-            if isinstance(policy, dict):
-                yield gr_cfg, label, _extract_model_value(policy)
-
-
-def _iter_modality_config_slots(
-    tool_cfg: Path, cfg: Any
-) -> Iterator[tuple[Path, str, Any]]:
-    if not isinstance(cfg, dict):
         return
-    modality = get_field(cfg, _MODALITY_TYPE_KEYS) or "?"
-    for key_pair in DATA_STORE_SUBCONFIG_KEYS:
-        sub = get_field(cfg, key_pair)
-        if isinstance(sub, dict) and sub.get(FIELD_DISABLED) is not True:
-            yield (
-                tool_cfg,
-                f"data store {modality} {key_pair[0]}",
-                _extract_model_value(sub),
-            )
+    for ms_key in MODEL_SETTINGS_KEYS:
+        ms = holder.get(ms_key)
+        if isinstance(ms, dict) and FIELD_MODEL in ms:
+            yield ms[FIELD_MODEL]
 
 
-def _iter_data_store_model_slots(
-    app_root: Path,
+def _iter_nested_model_slots(
+    paths: Iterable[Path],
+    holders_of: Callable[
+        [Mapping[str, Any]], Iterator[tuple[str, dict[str, Any]]]
+    ],
 ) -> Iterator[tuple[Path, str, Any]]:
-    for _, tool_cfg in iter_category_manifests(app_root, FIELD_TOOLS):
-        ds = get_field(load_config_dict(tool_cfg) or {}, DATA_STORE_TOOL_KEYS)
-        if not isinstance(ds, dict):
-            continue
-        modality_configs = get_field(ds, MODALITY_CONFIGS_KEYS)
-        if not isinstance(modality_configs, list):
-            continue
-        for cfg in modality_configs:
-            yield from _iter_modality_config_slots(tool_cfg, cfg)
+    for cfg_path in paths:
+        for label, holder in holders_of(load_config_dict(cfg_path) or {}):
+            for model in _iter_holder_models(holder):
+                yield cfg_path, label, model
 
 
 def _model_slots(app_root: Path) -> Iterator[tuple[Path, str, Any]]:
     """Yields (file, slot, model_value) for CES-applied slots."""
     app_cfg = find_app_config(app_root)
     if app_cfg is not None:
-        yield (
-            app_cfg,
-            "app modelSettings",
-            _extract_model_value(load_config_dict(app_cfg) or {}),
-        )
+        for model in _iter_holder_models(load_config_dict(app_cfg) or {}):
+            yield app_cfg, "app modelSettings", model
     for agent_name, agent_cfg in iter_category_manifests(
-        app_root, FIELD_AGENTS
+        app_root, AGENTS_DIRNAME
     ):
-        yield (
-            agent_cfg,
-            f"agent '{agent_name}' modelSettings",
-            _extract_model_value(load_config_dict(agent_cfg) or {}),
-        )
-    yield from _iter_guardrail_model_slots(app_root)
-    yield from _iter_data_store_model_slots(app_root)
+        for model in _iter_holder_models(load_config_dict(agent_cfg) or {}):
+            yield agent_cfg, f"agent '{agent_name}' modelSettings", model
+    yield from _iter_nested_model_slots(
+        iter_guardrail_configs(app_root), iter_guardrail_model_holders
+    )
+    yield from _iter_nested_model_slots(
+        (p for _, p in iter_category_manifests(app_root, TOOLS_DIRNAME)),
+        iter_data_store_model_holders,
+    )
 
 
 def _model_slot_problem(slot: str, model: Any) -> str | None:
@@ -483,10 +464,10 @@ class PinnedGaModels(Rule):
                         file=rel_path(path, context),
                         message=problem + ".",
                         fix=(
-                            "Set `modelSettings.model` directly to a concrete "
-                            "GA model, or remove it to inherit "
-                            "`models.default.{agent,guardrail,data_store}` "
-                            "(or the CES default)."
+                            "Pin via `models.{agent,guardrail,data_store}` "
+                            "or `models.default.{agent,guardrail,data_store}`, "
+                            "set `modelSettings.model` to a concrete GA model, "
+                            "or remove it to use the CES default."
                         ),
                     )
                 )

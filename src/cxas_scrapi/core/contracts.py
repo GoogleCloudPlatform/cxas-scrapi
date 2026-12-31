@@ -40,6 +40,9 @@ __all__ = [
     "BUILD_MANIFEST_FILENAME",
     "BUILD_MARKER_FILE",
     "CONTRACT_SCHEMA_VERSION",
+    "MANIFEST_LOCKED_KEY",
+    "MANIFEST_LOCK_POLICY_KEY",
+    "MANIFEST_MODEL_PINS_KEY",
     "ArtifactDescriptor",
     "BuildManifest",
     "MemberSpec",
@@ -129,6 +132,10 @@ _CONTRACT_MAJOR_VERSION = CONTRACT_SCHEMA_VERSION.split(".", 1)[0]
 ARTIFACT_DESCRIPTOR_SUFFIX = ".artifact.json"
 BUILD_MANIFEST_FILENAME = ".cxas-build-manifest.json"
 BUILD_MARKER_FILE = ".cxas-build-output"
+MANIFEST_LOCK_POLICY_KEY = "lock_policy"
+# Key inside serialized ``lock_policy`` JSON object holding the boolean.
+MANIFEST_LOCKED_KEY = "locked"
+MANIFEST_MODEL_PINS_KEY = "model_pins"
 
 
 def artifact_descriptor_path(zip_path: Path | str) -> Path:
@@ -265,6 +272,40 @@ class PythonLibSummary:
         )
 
 
+def _parse_manifest_deployments(raw_deps: Any) -> tuple[str, ...]:
+    if raw_deps is None:
+        return ()
+    if isinstance(raw_deps, list) and all(
+        isinstance(d, str) and d for d in raw_deps
+    ):
+        return tuple(raw_deps)
+    raise ValueError(
+        "Build manifest 'deployments' must be a list of non-empty strings."
+    )
+
+
+def _parse_manifest_lock_policy(raw_policy: Any) -> bool | None:
+    if raw_policy is None:
+        return None
+    if not isinstance(raw_policy, dict) or not isinstance(
+        raw_policy.get(MANIFEST_LOCKED_KEY), bool
+    ):
+        raise ValueError(
+            f"Build manifest '{MANIFEST_LOCK_POLICY_KEY}' must be an object "
+            f"with a boolean '{MANIFEST_LOCKED_KEY}' field."
+        )
+    return raw_policy[MANIFEST_LOCKED_KEY]
+
+
+def _validate_manifest_deployments_tuple(deployments: Any) -> None:
+    if not isinstance(deployments, tuple) or any(
+        not isinstance(d, str) or not d for d in deployments
+    ):
+        raise ValueError(
+            "Build manifest 'deployments' must be a tuple of non-empty strings."
+        )
+
+
 @dataclass(frozen=True)
 class BuildManifest(_JsonContract):
     """Deterministic manifest emitted by ``cxas build`` into each member dir."""
@@ -276,8 +317,10 @@ class BuildManifest(_JsonContract):
     artifact_path: str | None = None
     deployments: tuple[str, ...] = ()
     python_lib: PythonLibSummary | None = None
+    model_pins: dict[str, str] | None = None
+    lock_policy: bool | None = None
 
-    def __post_init__(self) -> None:
+    def _validate_core_fields(self) -> None:
         _validate_schema_version(self.schema_version, context="Build manifest")
         if self.deduped is not None and not isinstance(self.deduped, bool):
             raise ValueError("Build manifest 'deduped' must be a boolean.")
@@ -287,13 +330,27 @@ class BuildManifest(_JsonContract):
                 raise ValueError(
                     f"Build manifest '{opt_str}' must be a non-empty string."
                 )
-        if not isinstance(self.deployments, tuple) or any(
-            not isinstance(d, str) or not d for d in self.deployments
+        _validate_manifest_deployments_tuple(self.deployments)
+
+    def __post_init__(self) -> None:
+        self._validate_core_fields()
+        if self.lock_policy is not None and not isinstance(
+            self.lock_policy, bool
         ):
             raise ValueError(
-                "Build manifest 'deployments' must be a tuple of non-empty "
-                "strings."
+                f"Build manifest '{MANIFEST_LOCK_POLICY_KEY}' must be a "
+                "boolean."
             )
+        if self.model_pins is not None:
+            if not isinstance(self.model_pins, dict) or not all(
+                isinstance(k, str) and k and isinstance(v, str) and v
+                for k, v in self.model_pins.items()
+            ):
+                raise ValueError(
+                    f"Build manifest '{MANIFEST_MODEL_PINS_KEY}' must be a "
+                    "dict of non-empty strings."
+                )
+            object.__setattr__(self, "model_pins", dict(self.model_pins))
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -310,24 +367,19 @@ class BuildManifest(_JsonContract):
             payload["deployments"] = list(self.deployments)
         if self.python_lib is not None:
             payload["python_lib"] = self.python_lib.to_dict()
+        if self.model_pins is not None:
+            payload[MANIFEST_MODEL_PINS_KEY] = dict(self.model_pins)
+        if self.lock_policy is not None:
+            payload[MANIFEST_LOCK_POLICY_KEY] = {
+                MANIFEST_LOCKED_KEY: self.lock_policy
+            }
         return payload
 
     @classmethod
     def from_dict(cls, data: Any) -> BuildManifest:
         if not isinstance(data, dict):
             raise ValueError("Build manifest root must be a JSON object.")
-        raw_deps = data.get("deployments")
-        if raw_deps is None:
-            deployments: tuple[str, ...] = ()
-        elif isinstance(raw_deps, list) and all(
-            isinstance(d, str) and d for d in raw_deps
-        ):
-            deployments = tuple(raw_deps)
-        else:
-            raise ValueError(
-                "Build manifest 'deployments' must be a list of non-empty "
-                "strings."
-            )
+        deployments = _parse_manifest_deployments(data.get("deployments"))
         raw_python_lib = data.get("python_lib")
         return cls(
             schema_version=_validate_schema_version(
@@ -342,6 +394,10 @@ class BuildManifest(_JsonContract):
                 None
                 if raw_python_lib is None
                 else PythonLibSummary.from_dict(raw_python_lib)
+            ),
+            model_pins=data.get(MANIFEST_MODEL_PINS_KEY),
+            lock_policy=_parse_manifest_lock_policy(
+                data.get(MANIFEST_LOCK_POLICY_KEY)
             ),
         )
 

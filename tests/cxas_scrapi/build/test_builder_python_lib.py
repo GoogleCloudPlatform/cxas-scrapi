@@ -563,6 +563,14 @@ def test_build_app_rejects_undeclared_brand_var_in_python_lib(
     )
     with pytest.raises(BuildError, match="undeclared profile variable"):
         _build_profile(core, manifests, tmp_path / "dist_undeclared")
+    write_file(
+        core / "python_lib/branding.py",
+        "def greet(ctx) -> str:\n"
+        '    p = ctx.get_variable("profile")\n'
+        '    return p["lexicon"]["missing_key"]\n',
+    )
+    with pytest.raises(BuildError, match=r"profile\.lexicon\.missing_key"):
+        _build_profile(core, manifests, tmp_path / "dist_undeclared_nested")
 
 
 def test_build_app_prebundled_without_python_lib_records_manifest_summary(

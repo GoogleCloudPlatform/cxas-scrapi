@@ -175,7 +175,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     | C011 | `state-none-assignment` | Warning | Session state keys should not be assigned `None` (callbacks and tools) |
     | C012 | `after-model-unreturned-response` | Error | `after_model_callback` mutates or constructs `LlmResponse` without returning it |
     | C018 | `callback-llm-response-traps` | Error | Catches `Part.from_text(partial=...)`, `Part.from_end_session(session_escalated=...)`, `partial=True` hazards, and empty `parts=[]` |
-    | C019 | `sandbox-typing-and-imports` | Error | Unimported `typing` annotations, blocked sandbox HTTP/process imports, or `ThreadPoolExecutor` + `tools.*` (callbacks and tools) |
+    | C019 | `sandbox-typing-and-imports` | Error | Unimported `typing` annotations, blocked sandbox HTTP/process imports, or `ThreadPoolExecutor` + `tools.*` (callbacks, tools, `python_lib/`, and bundled `_modules`) |
     | C025 | `shared-python-bundle-integrity` | Error | Validates `python_lib/` syntax and CXAS bundle blocks in entrypoints (experimental; requires `CXAS_EXPERIMENTAL_PROFILES=1`) |
 
     ---
@@ -251,6 +251,16 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     Invalid Python syntax means the callback file can't be loaded. The platform silently fails to register callbacks with syntax errors.
 
     *Fix:* Fix the syntax error. Run `python -m py_compile python_code.py` locally to check.
+
+    ---
+
+    **C019 — sandbox-typing-and-imports**
+
+    Catches CES Python sandbox load and runtime hazards across callbacks, Python tools, shared `python_lib/` source modules, and inline `CXAS BUNDLE` `_modules` tables embedded in built entrypoints.
+
+    *Triggers:* An unimported legacy `typing` annotation (e.g. `Optional`, `Dict`, `List`, `Any`) without `from __future__ import annotations`, a blocked sandbox import (`requests`, `httpx`, `aiohttp`, `urllib3`, `urllib.request`, `socket`, `subprocess`), or `ThreadPoolExecutor` combined with synchronous `tools.*` calls.
+
+    *Fix:* Import the annotation from `typing` (or use Python 3.10+ built-in generics / `from __future__ import annotations`), replace blocked HTTP clients with `from ces_requests import ces_requests`, and use `await asyncio.gather(async_tools.<name>(...), ...)` instead of `ThreadPoolExecutor`.
 
     ---
 
@@ -654,7 +664,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **P001 — brand-token-leak**
 
-    Prevents cross-profile text leaks in profile-based builds by scanning shipped text/config files (`.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.py`, and extensionless OpenAPI schemas under archive roots and manifest-referenced paths) for sister profiles' identity values (`display_name`, `legal_entity`, `assistant_title`, `urls`, at least 4 characters and not contained in the target profile's own identity values) and any token listed in the target profile's `lint.forbidden_tokens`.
+    Prevents cross-profile text leaks in profile-based builds by scanning shipped text/config files (`.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.py`, and extensionless OpenAPI schemas under archive roots and manifest-referenced paths) for sister profiles' identity values (`display_name`, `legal_entity`, `assistant_title`, `urls`, at least 4 characters and not contained in the target profile's own identity values) and any token listed in the target profile's `lint.forbidden_tokens`. When `lint.enforce_runtime_guardrail: true` is enabled on the profile, the build-synthesized `guardrails/profile_forbidden_tokens/profile_forbidden_tokens.json` file is exempt from `P001` (when `false`, it is scanned like any other file).
 
     *Triggers:* An identifier-bounded match (treating `_` as part of an identifier) for a sister profile's identity value or an explicit `lint.forbidden_tokens` entry.
 

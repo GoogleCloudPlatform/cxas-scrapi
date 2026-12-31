@@ -32,10 +32,14 @@ Catches silent CES platform traps documented in Chapters 3-7 and Appendix A:
 
 import ast
 import re
-import warnings
 from pathlib import Path
 
 from cxas_scrapi.utils.lint_rules.callbacks import _resolve_cb_type
+from cxas_scrapi.utils.lint_rules.sandbox_traps import (
+    CallbackSandboxTypingAndImports,
+    PythonLibSandboxTypingAndImports,
+    ToolSandboxTypingAndImports,
+)
 from cxas_scrapi.utils.linter import (
     LintContext,
     LintResult,
@@ -43,7 +47,7 @@ from cxas_scrapi.utils.linter import (
     Severity,
     rule,
 )
-from cxas_scrapi.utils.python_ast import is_type_checking_guard
+from cxas_scrapi.utils.python_ast import parse_ast
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     DISPLAY_NAME_KEYS,
@@ -51,42 +55,29 @@ from cxas_scrapi.utils.yaml_utils import (
     load_config_dict,
 )
 
+__all__ = [
+    "LLM_POLICY_GUARDRAIL_LIMIT",
+    "VARIABLE_COUNT_WARNING_LIMIT",
+    "AfterModelUnreturnedResponse",
+    "AsyncToolMissingInactivityTimeout",
+    "CallbackLlmResponseTraps",
+    "CallbackSandboxTypingAndImports",
+    "CallbackStateNoneAssignment",
+    "CesJinjaSubsetSyntax",
+    "GuardrailRe2QuantifierSpacing",
+    "LlmPolicyGuardrailLimit",
+    "PythonLibSandboxTypingAndImports",
+    "ToolEntryMustBeFirstDef",
+    "ToolReturnDictAnnotation",
+    "ToolSandboxTypingAndImports",
+    "ToolStateNoneAssignment",
+    "VariableCountLimit",
+]
+
 VARIABLE_COUNT_WARNING_LIMIT = 95
 LLM_POLICY_GUARDRAIL_LIMIT = 10
 
 _DICT_RETURN_NAMES = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
-
-_TYPING_ANNOTATION_NAMES = frozenset(
-    {
-        "Any",
-        "Callable",
-        "Dict",
-        "Final",
-        "Iterable",
-        "Iterator",
-        "List",
-        "Literal",
-        "Mapping",
-        "MutableMapping",
-        "Optional",
-        "Sequence",
-        "Set",
-        "Tuple",
-        "Union",
-    }
-)
-
-_BLOCKED_SANDBOX_MODULES = frozenset(
-    {
-        "aiohttp",
-        "httpx",
-        "requests",
-        "socket",
-        "subprocess",
-        "urllib.request",
-        "urllib3",
-    }
-)
 
 _PARTIAL_TTS_TAG_RE = re.compile(
     r"<\s*(?:warm|empathetic|calm|clear|positive|sympathetic|enthusiasm|"
@@ -111,15 +102,6 @@ _JINJA_DICT_SUBSCRIPT_RE = re.compile(
 _JINJA_COMMENT_RE = re.compile(r"\{#[\s\S]*?#\}")
 
 _RE2_SPACED_QUANTIFIER_RE = re.compile(r"(?<!\\)\{(\d+),\s+(\d*)\}")
-
-
-def _parse_ast(content: str) -> ast.Module | None:
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            return ast.parse(content)
-    except SyntaxError:
-        return None
 
 
 def _line_of(text: str, offset: int) -> int:
@@ -163,7 +145,7 @@ class ToolEntryMustBeFirstDef(Rule):
     ) -> list[LintResult]:
         if file_path.suffix != ".py":
             return []
-        tree = _parse_ast(content)
+        tree = parse_ast(content)
         if tree is None:
             return []
 
@@ -213,7 +195,7 @@ class ToolReturnDictAnnotation(Rule):
     ) -> list[LintResult]:
         if file_path.suffix != ".py":
             return []
-        tree = _parse_ast(content)
+        tree = parse_ast(content)
         if tree is None:
             return []
 
@@ -273,7 +255,7 @@ def _is_state_expr(node: ast.AST, state_aliases: set[str]) -> bool:
 def _check_state_none_assignments(
     rule_obj: Rule, rel: str, content: str
 ) -> list[LintResult]:
-    tree = _parse_ast(content)
+    tree = parse_ast(content)
     if tree is None:
         return []
 
@@ -456,7 +438,7 @@ class AfterModelUnreturnedResponse(Rule):
             or _resolve_cb_type(file_path) != "after_model_callbacks"
         ):
             return []
-        tree = _parse_ast(content)
+        tree = parse_ast(content)
         if tree is None:
             return []
 
@@ -595,7 +577,7 @@ class CallbackLlmResponseTraps(Rule):
     ) -> list[LintResult]:
         if file_path.suffix != ".py":
             return []
-        tree = _parse_ast(content)
+        tree = parse_ast(content)
         if tree is None:
             return []
 
@@ -736,221 +718,6 @@ class CallbackLlmResponseTraps(Rule):
                                 )
                             )
         return results
-
-
-# ── Sandbox Typing & Blocked Imports (C019 across callbacks & tools) ─────
-
-
-def _check_sandbox_typing_and_imports(
-    rule_obj: Rule, rel: str, content: str
-) -> list[LintResult]:
-    tree = _parse_ast(content)
-    if tree is None:
-        return []
-
-    results: list[LintResult] = []
-    has_future_annotations = False
-    defined_names: set[str] = set()
-    uses_thread_pool = False
-
-    def _walk_runtime(nodes: list[ast.stmt]) -> None:
-        nonlocal has_future_annotations, uses_thread_pool
-        for stmt in nodes:
-            if isinstance(stmt, ast.If) and is_type_checking_guard(stmt.test):
-                continue
-            if isinstance(stmt, ast.Import):
-                for alias in stmt.names:
-                    bound = (
-                        alias.asname
-                        if alias.asname
-                        else alias.name.split(".")[0]
-                    )
-                    defined_names.add(bound)
-                    if (
-                        alias.name in _BLOCKED_SANDBOX_MODULES
-                        or alias.name.split(".")[0] in _BLOCKED_SANDBOX_MODULES
-                    ):
-                        results.append(
-                            rule_obj.make_result(
-                                file=rel,
-                                line=stmt.lineno,
-                                message=(
-                                    f"Importing '{alias.name}' is blocked or "
-                                    "unsupported in the CES Python sandbox"
-                                ),
-                                fix=(
-                                    "Use 'from ces_requests import "
-                                    "ces_requests' for outbound HTTP calls."
-                                ),
-                            )
-                        )
-            elif isinstance(stmt, ast.ImportFrom):
-                mod = stmt.module or ""
-                if mod == "__future__" and any(
-                    a.name == "annotations" for a in stmt.names
-                ):
-                    has_future_annotations = True
-                for alias in stmt.names:
-                    if alias.name != "*":
-                        defined_names.add(alias.asname or alias.name)
-                    if alias.name == "ThreadPoolExecutor":
-                        uses_thread_pool = True
-                    full = f"{mod}.{alias.name}" if mod else alias.name
-                    if (
-                        mod in _BLOCKED_SANDBOX_MODULES
-                        or mod.split(".")[0] in _BLOCKED_SANDBOX_MODULES
-                        or full in _BLOCKED_SANDBOX_MODULES
-                    ):
-                        results.append(
-                            rule_obj.make_result(
-                                file=rel,
-                                line=stmt.lineno,
-                                message=(
-                                    f"Importing from '{mod}' is blocked or "
-                                    "unsupported in the CES Python sandbox"
-                                ),
-                                fix=(
-                                    "Use 'from ces_requests import "
-                                    "ces_requests' for outbound HTTP calls."
-                                ),
-                            )
-                        )
-            elif isinstance(
-                stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-            ):
-                defined_names.add(stmt.name)
-            elif isinstance(stmt, ast.Assign):
-                for t in stmt.targets:
-                    if isinstance(t, ast.Name):
-                        defined_names.add(t.id)
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(
-                stmt.target, ast.Name
-            ):
-                defined_names.add(stmt.target.id)
-
-            for child_attr in ("body", "orelse", "finalbody"):
-                child_list = getattr(stmt, child_attr, None)
-                if isinstance(child_list, list) and not isinstance(
-                    stmt, (ast.FunctionDef, ast.AsyncFunctionDef)
-                ):
-                    _walk_runtime(child_list)
-
-    _walk_runtime(tree.body)
-
-    if not has_future_annotations:
-        missing_typing: dict[str, int] = {}
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            ann_nodes: list[ast.expr] = [
-                a.annotation
-                for a in (
-                    node.args.posonlyargs
-                    + node.args.args
-                    + node.args.kwonlyargs
-                )
-                if a.annotation is not None
-            ]
-            if node.args.vararg and node.args.vararg.annotation:
-                ann_nodes.append(node.args.vararg.annotation)
-            if node.args.kwarg and node.args.kwarg.annotation:
-                ann_nodes.append(node.args.kwarg.annotation)
-            if node.returns is not None:
-                ann_nodes.append(node.returns)
-            for ann in ann_nodes:
-                for sub in ast.walk(ann):
-                    if (
-                        isinstance(sub, ast.Name)
-                        and sub.id in _TYPING_ANNOTATION_NAMES
-                        and sub.id not in defined_names
-                    ):
-                        missing_typing.setdefault(sub.id, sub.lineno)
-        for tname, lineno in sorted(
-            missing_typing.items(), key=lambda kv: kv[1]
-        ):
-            results.append(
-                rule_obj.make_result(
-                    file=rel,
-                    line=lineno,
-                    message=(
-                        f"Annotation '{tname}' is not imported — raises "
-                        "NameError when CES loads the Python module"
-                    ),
-                    fix=(
-                        f"Add 'from typing import {tname}' or use Python 3.10+ "
-                        "built-in generics (dict, list, str | None)."
-                    ),
-                )
-            )
-
-    if not uses_thread_pool:
-        uses_thread_pool = any(
-            isinstance(n, ast.Attribute) and n.attr == "ThreadPoolExecutor"
-            for n in ast.walk(tree)
-        )
-    if uses_thread_pool:
-        for n in ast.walk(tree):
-            if (
-                isinstance(n, ast.Attribute)
-                and isinstance(n.value, ast.Name)
-                and n.value.id == "tools"
-                and n.attr not in ("items", "keys", "values", "get", "update")
-            ):
-                results.append(
-                    rule_obj.make_result(
-                        file=rel,
-                        line=n.lineno,
-                        message=(
-                            "Using synchronous 'tools.*' with "
-                            "ThreadPoolExecutor fails in the CES sandbox"
-                        ),
-                        fix=(
-                            "Use 'await asyncio.gather(async_tools."
-                            f"{n.attr}(...), ...)' instead."
-                        ),
-                    )
-                )
-                break
-
-    return results
-
-
-@rule("callbacks")
-class CallbackSandboxTypingAndImports(Rule):
-    id = "C019"
-    name = "sandbox-typing-and-imports"
-    description = (
-        "Checks CES sandbox unimported typing annotations, blocked HTTP/"
-        "process modules, and ThreadPoolExecutor + tools.* usage"
-    )
-    default_severity = Severity.ERROR
-
-    def check(
-        self, file_path: Path, content: str, context: LintContext
-    ) -> list[LintResult]:
-        if file_path.suffix != ".py":
-            return []
-        rel = str(file_path.relative_to(context.project_root))
-        return _check_sandbox_typing_and_imports(self, rel, content)
-
-
-@rule("tools")
-class ToolSandboxTypingAndImports(Rule):
-    id = "C019"
-    name = "sandbox-typing-and-imports"
-    description = (
-        "Checks CES sandbox unimported typing annotations, blocked HTTP/"
-        "process modules, and ThreadPoolExecutor + tools.* usage"
-    )
-    default_severity = Severity.ERROR
-
-    def check(
-        self, file_path: Path, content: str, context: LintContext
-    ) -> list[LintResult]:
-        if file_path.suffix != ".py":
-            return []
-        rel = str(file_path.relative_to(context.project_root))
-        return _check_sandbox_typing_and_imports(self, rel, content)
 
 
 # ── Instruction CES Jinja Subset Syntax (I020) ───────────────────────────

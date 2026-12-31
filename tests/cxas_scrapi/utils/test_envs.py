@@ -2134,3 +2134,88 @@ class TestBuildSchemaExtensions:
     ) -> None:
         with pytest.raises(EnvError, match="Pinned project_root"):
             load_env("prod", project_root=tmp_path / "does_not_exist")
+
+    def test_models_direct_pins_merge_tombstones_and_coexist_with_defaults(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        base_models = {
+            "agent": "gemini-2.5-pro",
+            "guardrail": "gemini-2.5-flash-lite",
+            "data_store": "gemini-2.5-flash",
+            "default": {"agent": {"temperature": 0.2}},
+        }
+        _write_yaml(
+            tmp_path / "envs" / "base" / "config.yaml", {"models": base_models}
+        )
+        _write_yaml(
+            tmp_path / "envs" / "child" / "config.yaml",
+            {
+                "extends": "base",
+                "models": {"agent": "gemini-3-flash", "data_store": None},
+            },
+        )
+        base_env = load_env("base")
+        child_env = load_env("child")
+        assert base_env is not None
+        assert child_env is not None
+        assert base_env.models == base_models
+        assert child_env.models == {
+            **base_models,
+            "agent": "gemini-3-flash",
+            "data_store": None,
+        }
+
+    @pytest.mark.parametrize(
+        ("slot", "bad_value"),
+        [
+            ("agent", True),
+            ("agent", 42),
+            ("agent", {"model": "gemini-2.5-flash"}),
+            ("agent", ""),
+            ("agent", "   "),
+            ("guardrail", False),
+            ("guardrail", []),
+            ("data_store", "  \t  "),
+            ("data_store", 3.14),
+        ],
+    )
+    def test_models_direct_pins_reject_invalid_values(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        slot: str,
+        bad_value: Any,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        _write_yaml(
+            tmp_path / "envs" / "bad_pin" / "config.yaml",
+            {"models": {slot: bad_value}},
+        )
+        with pytest.raises(EnvError, match=rf"models\.{slot}"):
+            load_env("bad_pin")
+
+    def test_locked_configured_tracks_explicit_and_inherited_locked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git").mkdir()
+        cases = (
+            ("unset", {"gcp": {"project_id": "p"}}, (False, False)),
+            ("explicit_false", {"locked": False}, (False, True)),
+            ("explicit_true", {"locked": True}, (True, True)),
+            ("inherited_true", {"extends": "explicit_true"}, (True, True)),
+            (
+                "overridden_false",
+                {"extends": "explicit_true", "locked": False},
+                (False, True),
+            ),
+        )
+        for name, cfg, _ in cases:
+            _write_yaml(tmp_path / "envs" / name / "config.yaml", cfg)
+        for name, _, expected in cases:
+            env = load_env(name)
+            assert env is not None
+            assert (env.locked, env.locked_configured) == expected

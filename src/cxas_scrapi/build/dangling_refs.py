@@ -24,6 +24,7 @@ from cxas_scrapi.build.app_config import KEY_ROOT_AGENT, KEY_ROOT_AGENT_SNAKE
 from cxas_scrapi.build.brand_variables import (
     KEY_VAR_DECLS_CAMEL,
     KEY_VAR_DECLS_SNAKE,
+    PROFILE_VAR_NAME,
     PROFILE_VAR_PREFIX,
 )
 from cxas_scrapi.build.resource_identity import RESOURCE_ID_KEYS
@@ -251,7 +252,9 @@ def _walk_var_decls(
         is_profile_var = (
             isinstance(item, Mapping)
             and isinstance(name := item.get("name"), str)
-            and name.startswith(PROFILE_VAR_PREFIX)
+            and (
+                name == PROFILE_VAR_NAME or name.startswith(PROFILE_VAR_PREFIX)
+            )
         )
         if not is_profile_var:
             _walk_node(

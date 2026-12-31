@@ -27,10 +27,14 @@ from google.auth.exceptions import GoogleAuthError
 
 from cxas_scrapi.cli.app import (
     atomic_push_lock,
-    decode_cxas_keys,
     enforce_push_gates,
     fetch_existing_app_state,
     resolve_push_target,
+)
+from cxas_scrapi.cli.app_lock import (
+    is_managed_policy_lock,
+    resolve_archive_lock_intent,
+    resolve_governed_lock_policy,
 )
 from cxas_scrapi.cli.archive_verify import (
     DEPLOYMENTS_SEGMENT,
@@ -51,10 +55,12 @@ from cxas_scrapi.cli.push_common import (
 )
 from cxas_scrapi.collab.drift import record_last_push
 from cxas_scrapi.collab.metadata import (
+    LOCK_POLICY_KEY,
     AppMetadataStore,
     ConcurrentModificationError,
     LockHeldError,
     current_user,
+    decode_cxas_keys,
 )
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import ArtifactDescriptor
@@ -353,6 +359,7 @@ def _restore_post_import_metadata(
     active_push_lock: _CxasPayload | None,
     caller: str,
     create_version: bool,
+    strip_lock_policy: bool = False,
 ) -> tuple[str | None, AppMetadataStore | None]:
     effective_app = app_name or target_app_name
     effective_store = _resolve_post_store(
@@ -367,6 +374,8 @@ def _restore_post_import_metadata(
             was_natively_locked=existing_state.native_locked,
         )
         desired_meta = decode_cxas_keys(staged_meta)
+        if strip_lock_policy:
+            desired_meta.pop(LOCK_POLICY_KEY, None)
     _restore_archive_metadata(
         effective_store,
         effective_app,
@@ -389,6 +398,7 @@ def _complete_archive_upload(
     clear_ephemeral_lock: Callable[[], None],
     caller: str,
     want_locked: bool,
+    strip_lock_policy: bool = False,
 ) -> None:
     effective_app, effective_store = _restore_post_import_metadata(
         apps_client,
@@ -400,6 +410,7 @@ def _complete_archive_upload(
         active_push_lock=active_push_lock,
         caller=caller,
         create_version=prepared.create_version,
+        strip_lock_policy=strip_lock_policy,
     )
     try:
         if prepared.create_version or prepared.deployment is not None:
@@ -428,6 +439,7 @@ def push_archive(
     display_name: str | None = None,
     args: argparse.Namespace | None = None,
     env: ResolvedEnv | None = None,
+    governed_desired_lock: bool | None = None,
 ) -> str | None:
     """Upload a verified ``.zip`` archive verbatim and update its descriptor."""
     if prepared.deployment is not None:
@@ -437,9 +449,9 @@ def push_archive(
             concrete_version=prepared.pin_version,
             create_version=prepared.create_version,
         )
-    is_ephemeral = bool(getattr(args, "_ci_test_ephemeral", False))
-    env_locked = bool(getattr(env, "locked", False)) and not is_ephemeral
-    want_locked = bool(getattr(args, "with_lock", False)) or env_locked
+    want_locked, desired_lock = resolve_archive_lock_intent(
+        args, env, governed_desired_lock=governed_desired_lock
+    )
     with_lock = want_locked and bool(target_app_name)
     on_console_diff = (
         getattr(args, "on_console_diff", None) or _DEFAULT_ON_CONSOLE_DIFF
@@ -451,6 +463,16 @@ def push_archive(
         if target_app_name
         else None
     )
+    is_managed_unlock = bool(
+        desired_lock is False
+        and target_app_name
+        and is_managed_policy_lock(
+            existing_state.metadata,
+            native_locked=existing_state.native_locked,
+            active_lock=existing_state.active_lock,
+        )
+    )
+    strip_lock_policy = desired_lock is False
     enforce_push_gates(
         app_name=target_app_name,
         meta_store=meta_store,
@@ -461,14 +483,25 @@ def push_archive(
         with_lock=with_lock,
         on_console_diff=on_console_diff,
         app_exists=existing_state.exists,
+        allow_managed_unlock=is_managed_unlock,
     )
+    if (
+        desired_lock is False
+        and target_app_name
+        and existing_state.active_lock is not None
+        and existing_state.active_lock.get("by") == caller
+    ):
+        print(
+            f"Keeping caller's active cxas app-lock lease on {target_app_name}."
+        )
     _print_member_banner(prepared, target_app_name or display_name)
     with atomic_push_lock(
         meta_store=meta_store,
-        with_lock=with_lock,
+        with_lock=with_lock or is_managed_unlock,
         was_natively_locked=existing_state.native_locked,
         active_lock=existing_state.active_lock,
         caller=caller,
+        unlock_on_success=is_managed_unlock,
     ) as (ignore_app_lock, active_push_lock, clear_ephemeral_lock):
 
         def _restore_on_warnings(imported_app: str | None) -> None:
@@ -482,6 +515,7 @@ def push_archive(
                 active_push_lock=active_push_lock,
                 caller=caller,
                 create_version=False,
+                strip_lock_policy=strip_lock_policy,
             )
 
         app_name = upload_app_bytes(
@@ -506,6 +540,7 @@ def push_archive(
             clear_ephemeral_lock=clear_ephemeral_lock,
             caller=caller,
             want_locked=want_locked,
+            strip_lock_policy=strip_lock_policy,
         )
     return app_name
 
@@ -533,6 +568,17 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
     archive = args.archive
     try:
         prepared = prepare_archive_push(archive, args)
+        governed_desired_lock: bool | None = None
+        if getattr(args, "governed_lock", False):
+            try:
+                governed_desired_lock = resolve_governed_lock_policy(
+                    prepared.verified.app_content,
+                    env=push_env.env,
+                    is_ephemeral=push_env.is_ephemeral,
+                )
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(1)
         identifier = resolve_distribution_target(
             push_env,
             prepared.verified.descriptor.member,
@@ -555,6 +601,7 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
             display_name=display_name,
             args=args,
             env=push_env.env,
+            governed_desired_lock=governed_desired_lock,
         )
     except ARCHIVE_PUSH_ERRORS as e:
         print(f"Failed to push app: {e}")

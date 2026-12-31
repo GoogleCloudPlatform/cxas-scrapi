@@ -15,8 +15,15 @@
 """Unit tests for deterministic runtime-trap lint rules (PR 3)."""
 
 import json
+import shutil
 from pathlib import Path
 
+from cxas_scrapi.core.python_bundler import (
+    BUNDLE_END_MARKER,
+    BUNDLE_START_MARKER,
+    bundle_python_lib,
+    inspect_shared_bundle_source,
+)
 from cxas_scrapi.utils.lint_rules.runtime_traps import (
     AfterModelUnreturnedResponse,
     AsyncToolMissingInactivityTimeout,
@@ -26,6 +33,7 @@ from cxas_scrapi.utils.lint_rules.runtime_traps import (
     CesJinjaSubsetSyntax,
     GuardrailRe2QuantifierSpacing,
     LlmPolicyGuardrailLimit,
+    PythonLibSandboxTypingAndImports,
     ToolEntryMustBeFirstDef,
     ToolReturnDictAnnotation,
     ToolSandboxTypingAndImports,
@@ -37,6 +45,7 @@ from cxas_scrapi.utils.linter import (
     LintConfig,
     LintContext,
     LintReport,
+    Severity,
     build_context,
     build_registry,
     run_rules,
@@ -476,3 +485,196 @@ def test_sample_support_agent_passes_all_runtime_trap_rules() -> None:
     }
     run_rules(reg, cfg, ctx, discovery, report, specific_rules=pr3_rules)
     assert report.results == [], [str(r) for r in report.results]
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _pylib_app(root: Path, files: dict[str, str | dict[str, object]]) -> Path:
+    base: dict[str, str | dict[str, object]] = {
+        "app.json": {"displayName": "Demo", "rootAgent": "root_agent"},
+        "agents/root_agent/root_agent.json": '{"displayName":"root_agent","tools":["end_session"]}',
+        "agents/root_agent/instruction.txt": "<role>Assistant</role>\n",
+        **files,
+    }
+    for rel, body in base.items():
+        _write(root / rel, json.dumps(body) if isinstance(body, dict) else body)
+    return root
+
+
+def _run_c019(root: Path, app_dir: Path | None = None) -> LintReport:
+    cfg = LintConfig.load(root)
+    disc = Discovery(app_dir or root, root / "evals")
+    ctx, rep = build_context(root, cfg, disc), LintReport()
+    run_rules(build_registry(), cfg, ctx, disc, rep, specific_rules={"C019"})
+    return rep
+
+
+def _bsrc(
+    mods: dict[str, tuple[str, bool]], tail: str = "", pre: str = ""
+) -> str:
+    return f"{pre}{BUNDLE_START_MARKER}\ndef _cxas_install_bundle():\n    _modules = {mods!r}\n{BUNDLE_END_MARKER}\n{tail}"
+
+
+_BAD_HTTP = "import requests\ndef fetch(ids: List[str]) -> Optional[str]:\n    return None\n"
+_BAD_POOL = "import subprocess\nfrom concurrent.futures import ThreadPoolExecutor\ndef run_all() -> dict:\n    with ThreadPoolExecutor() as pool:\n        pool.submit(tools.lookup, {})\n    return {}\n"
+_CLEAN_PY = "from __future__ import annotations\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import requests\n    from typing import List, Optional\ndef normalize(items: List[str]) -> Optional[str]:\n    return items[0] if items else None\n"
+_CONS_PY = "from . import requests\nfrom ces_requests import ces_requests\ndef call() -> dict[str, bool]:\n    return {'ok': requests.ok()}\n"
+_RUN_PY = "from concurrent.futures import ThreadPoolExecutor\ndef go() -> dict:\n    with ThreadPoolExecutor() as pool:\n        pool.submit(tools.fetch_order, {})\n    return {}\n"
+
+
+def test_c019_lints_raw_and_clean_core_python_lib_modules(
+    tmp_path: Path,
+) -> None:
+    bad_core, clean_core = tmp_path / "bad_core", tmp_path / "clean_core"
+    _pylib_app(
+        bad_core,
+        {
+            "python_lib/http_client.py": _BAD_HTTP,
+            "python_lib/subpkg/__init__.py": "",
+            "python_lib/subpkg/helper.py": _BAD_POOL,
+        },
+    )
+    by_file: dict[str, list[str]] = {}
+    for res in _run_c019(tmp_path, bad_core).results:
+        assert (res.rule_id, res.severity) == ("C019", Severity.ERROR)
+        by_file.setdefault(res.file, []).append(res.message)
+    http_m = "\n".join(by_file["bad_core/python_lib/http_client.py"])
+    help_m = "\n".join(by_file["bad_core/python_lib/subpkg/helper.py"])
+    assert all(t in http_m for t in ("requests", "List", "Optional"))
+    assert all(t in help_m for t in ("subprocess", "ThreadPoolExecutor"))
+
+    _pylib_app(
+        clean_core,
+        {
+            "python_lib/clean.py": _CLEAN_PY,
+            "python_lib/subpkg/__init__.py": "",
+            "python_lib/subpkg/requests.py": "def ok() -> bool: return True\n",
+            "python_lib/subpkg/consumer.py": _CONS_PY,
+        },
+    )
+    assert _run_c019(tmp_path, clean_core).results == []
+
+
+def test_c019_catches_violations_inside_bundled_callback_and_tool(
+    tmp_path: Path,
+) -> None:
+    cb_rel = "agents/root_agent/before_model_callbacks/cb_1/python_code.py"
+    tool_rel = "tools/lookup/python_function/python_code.py"
+    files: dict[str, str | dict[str, object]] = {
+        "python_lib/shared_bad.py": _BAD_HTTP,
+        "python_lib/subpkg/__init__.py": "",
+        "python_lib/subpkg/runner.py": _RUN_PY,
+        cb_rel: "from python_lib.shared_bad import fetch\ndef before_model_callback(c, r):\n    return fetch([])\n",
+        tool_rel: "from python_lib.subpkg.runner import go\ndef lookup() -> dict:\n    return go()\n",
+    }
+    _pylib_app(tmp_path, files)
+    bundle_python_lib(tmp_path)
+    shutil.rmtree(tmp_path / "python_lib")
+
+    res = _run_c019(tmp_path).results
+    cb_f = [r for r in res if r.file == cb_rel]
+    tl_f = [r for r in res if r.file == tool_rel]
+    assert (bool(cb_f), all(r.line is None for r in cb_f)) == (True, True)
+    cb_txt = "\n".join(r.message for r in cb_f)
+    exp = (
+        "[bundled module 'python_lib.shared_bad' line 1]",
+        "requests",
+        "[bundled module 'python_lib.shared_bad' line 2]",
+        "List",
+        "Optional",
+    )
+    assert all(tok in cb_txt for tok in exp)
+    assert (len(tl_f), tl_f[0].line) == (1, None)
+    assert (
+        "[bundled module 'python_lib.subpkg.runner' line 4]" in tl_f[0].message
+    )
+    assert "ThreadPoolExecutor" in tl_f[0].message
+
+
+def test_c019_direct_bundled_source_and_clean_bundle(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    cb_m = {
+        "python_lib": ("", True),
+        "python_lib.bad": ("import httpx\n", False),
+    }
+    bad = _bsrc(cb_m, "def before_model_callback(c, r):\n    return None\n")
+    cb = _write(
+        tmp_path / "agents/root/before_model_callbacks/cb_1/python_code.py", bad
+    )
+    res = CallbackSandboxTypingAndImports().check(cb, bad, ctx)
+    assert (len(res), res[0].line) == (1, None)
+    assert "[bundled module 'python_lib.bad' line 1]" in res[0].message
+    assert "httpx" in res[0].message
+
+    ok_m = {
+        "python_lib": ("", True),
+        "python_lib.ok": ("def ping() -> dict: return {}\n", False),
+    }
+    clean = _bsrc(ok_m, "def ok() -> dict:\n    return {}\n")
+    tf = _write(tmp_path / "tools/ok/python_function/python_code.py", clean)
+    assert ToolSandboxTypingAndImports().check(tf, clean, ctx) == []
+
+
+def test_c019_handles_malformed_bundles_and_null_bytes_gracefully(
+    tmp_path: Path,
+) -> None:
+    ctx = _ctx(tmp_path)
+    rules = (
+        CallbackSandboxTypingAndImports(),
+        ToolSandboxTypingAndImports(),
+        PythonLibSandboxTypingAndImports(),
+    )
+    bads = (
+        f"{BUNDLE_START_MARKER}\n_modules = {{1: (\n{BUNDLE_END_MARKER}\n",
+        f"{BUNDLE_START_MARKER}\n_modules = [1, 2]\n{BUNDLE_END_MARKER}\n",
+        f"{BUNDLE_START_MARKER}\ndef ok(): return 1\n",
+        f"{BUNDLE_START_MARKER}\n_modules = {{'a': ('x\\x00y', False)}}\n{BUNDLE_END_MARKER}\n",
+        "def broken():\n    x = '\x00'\n",
+    )
+    for src in bads:
+        py = _write(tmp_path / "python_lib/edge.py", src)
+        for rule in rules:
+            assert rule.check(py, src, ctx) == []
+
+
+def test_inspect_shared_bundle_source_handles_bom_and_malformed() -> None:
+    mods = {"python_lib": ("", True), "python_lib.mod": ("X = 1\n", False)}
+    r = inspect_shared_bundle_source(
+        _bsrc(mods, "X = 2\n", "\ufeff"), path=Path("ep.py")
+    )
+    assert (r.has_bundle, r.error, r.bundled_modules) == (True, None, mods)
+
+    p = inspect_shared_bundle_source("X = 1\n")
+    assert (p.has_bundle, p.bundled_modules, p.error) == (False, {}, None)
+
+    for raw in (
+        f"{BUNDLE_START_MARKER}\n_modules = {{1: (\n{BUNDLE_END_MARKER}\n",
+        f"{BUNDLE_START_MARKER}\n\x00\n{BUNDLE_END_MARKER}\n",
+    ):
+        b = inspect_shared_bundle_source(raw)
+        assert (b.has_bundle, b.bundled_modules, b.error is not None) == (
+            True,
+            {},
+            True,
+        )
+
+
+def test_c019_catches_blocked_imports_in_functions_except_and_match(
+    tmp_path: Path,
+) -> None:
+    _pylib_app(
+        tmp_path,
+        {
+            "python_lib/lazy_http.py": "def fetch() -> dict:\n    import requests\n    return {}\n",
+            "python_lib/except_http.py": "try:\n    from ces_requests import ces_requests\nexcept ImportError:\n    import requests\n",
+            "python_lib/match_http.py": "def pick(mode: str) -> None:\n    match mode:\n        case 'a':\n            import httpx\n",
+        },
+    )
+    by_file = {r.file: r.message for r in _run_c019(tmp_path).results}
+    assert "requests" in by_file.get("python_lib/lazy_http.py", "")
+    assert "requests" in by_file.get("python_lib/except_http.py", "")
+    assert "httpx" in by_file.get("python_lib/match_http.py", "")

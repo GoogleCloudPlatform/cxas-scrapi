@@ -49,6 +49,7 @@ METADATA_PREFIX = "cxas."
 
 LOCK_KEY = "lock"
 LOCK_POLICY_KEY = "lock_policy"
+LOCK_POLICY_MANAGED = "managed"
 LAST_PUSH_KEY = "last_push"
 PARENT_KEY = "parent"
 TEAM_KEY = "team"
@@ -114,7 +115,8 @@ def _full_key(key: str) -> str:
     return key if key.startswith(METADATA_PREFIX) else METADATA_PREFIX + key
 
 
-def _decode_cxas(metadata: typing.Mapping[str, str]) -> dict[str, Any]:
+def decode_cxas_keys(metadata: typing.Mapping[str, str]) -> dict[str, Any]:
+    """Decode ``cxas.*`` metadata entries (stripping the ``cxas.`` prefix)."""
     return {
         k[len(METADATA_PREFIX) :]: _decode(v)
         for k, v in metadata.items()
@@ -314,7 +316,7 @@ class AppMetadataStore:
         for attempt in range(self.max_retries):
             app = self._fetch()
             raw = dict(app.metadata)
-            current = _decode_cxas(raw)
+            current = decode_cxas_keys(raw)
             pre_lock = current.get(LOCK_KEY)
             if check_lock:
                 held = self._active_lock(pre_lock)
@@ -425,7 +427,7 @@ class AppMetadataStore:
 
     def all(self) -> dict[str, Any]:
         """Returns all ``cxas.*`` values (prefix stripped, decoded)."""
-        return _decode_cxas(self._fetch().metadata)
+        return decode_cxas_keys(self._fetch().metadata)
 
     def get(self, key: str, default: Any = None) -> Any:
         raw = self._fetch().metadata
@@ -475,7 +477,7 @@ class AppMetadataStore:
     def lock_state(self) -> dict[str, Any]:
         """Full lock picture in one read."""
         app = self._fetch()
-        cxas = _decode_cxas(app.metadata)
+        cxas = decode_cxas_keys(app.metadata)
         raw = cxas.get(LOCK_KEY)
         active = self._active_lock(raw)
         native = bool(app.locked)
@@ -567,7 +569,7 @@ class AppMetadataStore:
 
         def _on_app(app: types.App) -> None:
             nonlocal had_lock
-            cxas_meta = _decode_cxas(app.metadata)
+            cxas_meta = decode_cxas_keys(app.metadata)
             had_lock = (
                 bool(app.locked)
                 or (LOCK_KEY in cxas_meta)

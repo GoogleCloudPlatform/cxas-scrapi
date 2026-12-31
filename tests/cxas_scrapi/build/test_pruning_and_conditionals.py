@@ -1054,9 +1054,15 @@ def test_url_with_disabled_segment_not_flagged(ws: _WS) -> None:
     url = "https://api.example.com/tools/secret_tool_dir"
     ws.w("evaluations/e.json", f'{{"url":"{url}"}}')
     ws.w("evaluations/e.yaml", f"url: {url}\n")
+    _lexicon(ws, tool_ref="tools/secret_tool_dir")
     out = ws.build("out_url", ch=_VOICE).out_dir
     assert _rj(out / "evaluations/e.json")["url"] == url
     assert _ry(out / "evaluations/e.yaml")["url"] == url
+    decls = _rj(out / "app.json")["variableDeclarations"]
+    prof = next(d for d in decls if d["name"] == "profile")
+    assert prof["schema"]["default"]["lexicon"]["tool_ref"] == (
+        "tools/secret_tool_dir"
+    )
 
 
 def test_conditional_branches_render_across_file_types(ws: _WS) -> None:

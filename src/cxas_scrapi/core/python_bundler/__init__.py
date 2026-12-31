@@ -24,6 +24,7 @@ from cxas_scrapi.core.python_bundler._bundler import (
     SharedBundleInspection,
     bundle_python_lib,
     inspect_shared_bundle,
+    inspect_shared_bundle_source,
 )
 from cxas_scrapi.core.python_bundler._verify import (
     SharedPythonIssue,
@@ -41,5 +42,6 @@ __all__ = [
     "SharedPythonIssue",
     "bundle_python_lib",
     "inspect_shared_bundle",
+    "inspect_shared_bundle_source",
     "verify_shared_python",
 ]

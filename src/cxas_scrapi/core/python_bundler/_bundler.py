@@ -486,34 +486,53 @@ def insert_bundle(content: str, block: str) -> str:
     return result
 
 
-def inspect_shared_bundle(path: Path) -> SharedBundleInspection:
-    """Report bundle presence and bundled module sources for ``path``."""
+def _parse_bundle_modules(block_text: str) -> ModuleTable:
+    """Parse and validate the ``_modules`` literal inside a bundle block."""
+    table = next(
+        n.value
+        for n in ast.walk(ast.parse(block_text))
+        if isinstance(n, ast.Assign)
+        and getattr(n.targets[0], "id", None) == _MODULES
+    )
+    raw_modules = ast.literal_eval(table)
+    if not isinstance(raw_modules, dict):
+        raise TypeError(f"{_MODULES} must be a dict")
+    return {
+        str(k): (str(src), bool(is_pkg))
+        for k, (src, is_pkg) in raw_modules.items()
+    }
+
+
+def inspect_shared_bundle_source(
+    source: str, *, path: Path | None = None
+) -> SharedBundleInspection:
+    """Report bundle presence and bundled module sources for ``source``."""
+    clean_source = source.removeprefix("\ufeff")
+    lines = _split_lines(clean_source)
     try:
-        lines = _split_lines(_read_text(path, "Entrypoint"))
         span = _find_block(lines)
     except PythonBundlerError as exc:
         return SharedBundleInspection(error=str(exc))
-    source = "".join(lines)
     if span is None:
-        return SharedBundleInspection(source=source)
+        return SharedBundleInspection(source=clean_source)
     try:
-        table = next(
-            n.value
-            for n in ast.walk(ast.parse("".join(lines[span[0] : span[1] + 1])))
-            if isinstance(n, ast.Assign)
-            and getattr(n.targets[0], "id", None) == _MODULES
-        )
-        raw_modules = ast.literal_eval(table)
-        if not isinstance(raw_modules, dict):
-            raise TypeError(f"{_MODULES} must be a dict")
-        modules: ModuleTable = {
-            str(k): (str(src), bool(is_pkg))
-            for k, (src, is_pkg) in raw_modules.items()
-        }
+        modules = _parse_bundle_modules("".join(lines[span[0] : span[1] + 1]))
     except (SyntaxError, ValueError, TypeError, StopIteration) as exc:
-        msg = f"Malformed CXAS bundle block in {path}: {exc}"
-        return SharedBundleInspection(has_bundle=True, source=source, error=msg)
-    return SharedBundleInspection(True, modules, source)
+        where = f" in {path}" if path is not None else ""
+        msg = f"Malformed CXAS bundle block{where}: {exc}"
+        return SharedBundleInspection(
+            has_bundle=True, source=clean_source, error=msg
+        )
+    return SharedBundleInspection(True, modules, clean_source)
+
+
+def inspect_shared_bundle(path: Path) -> SharedBundleInspection:
+    """Report bundle presence and bundled module sources for ``path``."""
+    try:
+        source = _read_text(path, "Entrypoint")
+    except PythonBundlerError as exc:
+        return SharedBundleInspection(error=str(exc))
+    return inspect_shared_bundle_source(source, path=path)
 
 
 def _resolve_manifest_py_ref(

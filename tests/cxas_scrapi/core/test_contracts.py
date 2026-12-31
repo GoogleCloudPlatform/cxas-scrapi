@@ -32,6 +32,9 @@ from cxas_scrapi.core import contracts as contracts_mod
 from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     CONTRACT_SCHEMA_VERSION,
+    MANIFEST_LOCK_POLICY_KEY,
+    MANIFEST_LOCKED_KEY,
+    MANIFEST_MODEL_PINS_KEY,
     ArtifactDescriptor,
     BuildManifest,
     MemberSpec,
@@ -422,3 +425,74 @@ def test_build_manifest_python_lib_round_trips_sorted_entrypoints() -> None:
 def test_python_lib_summary_rejects_malformed_payloads(raw: Any) -> None:
     with pytest.raises(ValueError, match="python_lib"):
         PythonLibSummary.from_dict(raw)
+
+
+def test_build_manifest_model_pins_and_lock_policy_round_trip(
+    tmp_path: Path,
+) -> None:
+    member = MemberSpec(profile_id="b", channel="WEB", environment="prod")
+    expected_pins = {"agent": "gemini-3-flash", "guardrail": "gemini-2.5-flash"}
+    input_pins = dict(expected_pins)
+    manifest = BuildManifest(
+        member=member, model_pins=input_pins, lock_policy=True
+    )
+    input_pins["agent"] = "mutated-outside"
+    assert (manifest.model_pins, manifest.lock_policy) == (expected_pins, True)
+    assert copy.deepcopy(manifest) == manifest
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        assert pickle.loads(pickle.dumps(manifest, protocol=proto)) == manifest
+
+    payload = manifest.to_dict()
+    assert payload[MANIFEST_MODEL_PINS_KEY] == expected_pins
+    assert payload[MANIFEST_LOCK_POLICY_KEY] == {MANIFEST_LOCKED_KEY: True}
+    payload[MANIFEST_MODEL_PINS_KEY]["agent"] = "mutated-dict"
+    assert manifest.model_pins["agent"] == "gemini-3-flash"
+
+    out_path = tmp_path / BUILD_MANIFEST_FILENAME
+    manifest.save_json(out_path)
+    assert BuildManifest.load_json(out_path) == manifest
+
+    unlocked = BuildManifest(member=member, lock_policy=False)
+    unlocked_payload = unlocked.to_dict()
+    assert MANIFEST_MODEL_PINS_KEY not in unlocked_payload
+    assert unlocked_payload[MANIFEST_LOCK_POLICY_KEY] == {
+        MANIFEST_LOCKED_KEY: False
+    }
+    assert BuildManifest.from_dict(unlocked_payload) == unlocked
+
+
+@pytest.mark.parametrize(
+    ("key", "bad_val", "init_kw"),
+    [
+        (MANIFEST_MODEL_PINS_KEY, ["gemini-2.5-flash"], "model_pins"),
+        (MANIFEST_MODEL_PINS_KEY, "gemini-2.5-flash", "model_pins"),
+        (MANIFEST_MODEL_PINS_KEY, {"agent": 123}, "model_pins"),
+        (MANIFEST_MODEL_PINS_KEY, {"agent": ""}, "model_pins"),
+        (MANIFEST_MODEL_PINS_KEY, {"": "gemini-2.5-flash"}, "model_pins"),
+        (MANIFEST_LOCK_POLICY_KEY, True, None),
+        (MANIFEST_LOCK_POLICY_KEY, ["locked"], None),
+        (MANIFEST_LOCK_POLICY_KEY, {}, None),
+        (MANIFEST_LOCK_POLICY_KEY, {MANIFEST_LOCKED_KEY: "true"}, None),
+        (MANIFEST_LOCK_POLICY_KEY, {MANIFEST_LOCKED_KEY: 1}, None),
+        (MANIFEST_LOCK_POLICY_KEY, {MANIFEST_LOCKED_KEY: True}, "lock_policy"),
+        (MANIFEST_LOCK_POLICY_KEY, 1, "lock_policy"),
+        (MANIFEST_LOCK_POLICY_KEY, "true", "lock_policy"),
+    ],
+)
+def test_build_manifest_rejects_invalid_model_pins_and_lock_policy(
+    key: str, bad_val: Any, init_kw: str | None
+) -> None:
+    base = {
+        "schema_version": CONTRACT_SCHEMA_VERSION,
+        "member": {"profile_id": "b", "environment": "prod"},
+        key: bad_val,
+    }
+    if init_kw != "lock_policy":
+        with pytest.raises(ValueError, match=key):
+            BuildManifest.from_dict(base)
+    if init_kw is not None:
+        with pytest.raises(ValueError, match=key):
+            BuildManifest(
+                member=MemberSpec(profile_id="b", environment="prod"),
+                **{init_kw: bad_val},
+            )

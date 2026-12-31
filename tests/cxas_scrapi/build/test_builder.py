@@ -182,8 +182,8 @@ def test_voice_manifest_and_brand_variables(voice_report: Any) -> None:
         "VOICE_TELEPHONY",
         "prod",
     )
-    assert rv.brand_variables["profile_display_name"] == "Profile One"
-    assert rv.brand_variables["profile_channel"] == "VOICE_TELEPHONY"
+    assert rv.brand_variables["profile"]["display_name"] == "Profile One"
+    assert rv.brand_variables["profile"]["channel"] == "VOICE_TELEPHONY"
 
 
 def test_build_all_determinism_across_mtimes(tmp_path: Path) -> None:
@@ -661,7 +661,7 @@ def test_env_app_block_parity_across_json_yaml_yml_and_anchors(
     assert merged["timeZoneSettings"] == {"timeZone": "Europe/Oslo"}
     assert merged["audioProcessingConfig"] == {"inactivityTimeout": "300s"}
     decls = merged["variableDeclarations"]
-    non_profile = [d for d in decls if not d["name"].startswith("profile_")]
+    non_profile = [d for d in decls if d["name"] != "profile"]
     exp_d = {"name": "country", "schema": {"type": "STRING", "default": "NO"}}
     assert non_profile == [exp_d]
 
@@ -809,7 +809,7 @@ def test_global_instruction_identity_block_and_verbatim_template_syntax(
     )
     blk = f'blocks:\n  profile_1:\n    US:\n      en:\n        disclosure: "{v_blk}"\n'
     ws.m("locales/content_blocks.yaml", blk)
-    raw_py = 'F_STR = f"v=@@profile.tone_guidelines@@"\nRF_STR = rf"v=@@profile.tone_guidelines@@"\nB_LIT = b"v=@@profile.tone_guidelines@@"\ndef helper(context) -> str:\n    # @@profile.display_name@@ and {@startChannel_VOICE_TELEPHONY}\n    return f"{context.get_variable(\'profile_display_name\')}"\n'
+    raw_py = 'F_STR = f"v=@@profile.tone_guidelines@@"\nRF_STR = rf"v=@@profile.tone_guidelines@@"\nB_LIT = b"v=@@profile.tone_guidelines@@"\ndef helper(context) -> str:\n    # @@profile.display_name@@ and {@startChannel_VOICE_TELEPHONY}\n    return f"{context.get_variable(\'profile\')[\'display_name\']}"\n'
     files = {
         _GI: "HEADER\n@@profile.identity_block@@\nBody for @@profile.display_name@@\nFOOTER\n",
         f"agents/default_agent/{_GI}": "Nested body for @@profile.display_name@@\n",
@@ -960,32 +960,51 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
     _put(
         ws,
         {
-            "app.json": '{"displayName":"@@profile.display_name@@","rootAgent":"default_agent","variableDeclarations":[{"name":"API_KEY","description":"User secret","schema":{"type":"STRING","default":"$env_var"}},{"name":["unhashable"],"schema":{"type":"STRING"}},{"name":"profile_display_name","description":"stale","schema":{"type":"STRING","default":"stale"}}]}',
-            _PY: 'def fn(context):\n    return context.get_variable("profile_display_name"), context.variables["profile_lexicon_account"], context.variables.get("profile_channel")\n',
+            "app.json": '{"displayName":"@@profile.display_name@@","rootAgent":"default_agent","variableDeclarations":[{"name":"API_KEY","description":"User secret","schema":{"type":"STRING","default":"$env_var"}},{"name":["unhashable"],"schema":{"type":"STRING"}},{"name":"profile","description":"Build-injected profile runtime configuration.","schema":{"type":"OBJECT","default":{"display_name":"stale"}}}]}',
+            _PY: (
+                "def fn(context, dyn_key: str, cond: bool):\n"
+                '    p = context.get_variable("profile") or {}\n'
+                '    lex = p.get("lexicon", {})\n'
+                '    ok = (p["display_name"], lex["account"], p[dyn_key], p.get(dyn_key))\n'
+                '    direct = context.variables["profile"]["urls"]["support"]\n'
+                '    ch = context.variables.get("profile", {}).get("channel")\n'
+                "    def inner(p):\n"
+                '        return p["shadowed_key"]\n'
+                "    if cond:\n"
+                '        p = {"reassigned": 1}\n'
+                '    return ok, direct, ch, inner({"shadowed_key": 1}), p["reassigned"]\n'
+            ),
         },
     )
     rep = ws.build("out_brand_json", ch="VOICE_TELEPHONY")
     decls = _rj(rep.out_dir / "app.json")["variableDeclarations"]
+    profile_decls = [d for d in decls if d["name"] == "profile"]
+    assert len(profile_decls) == 1
+    assert not any(
+        isinstance(d["name"], str) and d["name"].startswith("profile_")
+        for d in decls
+    )
+    exp_profile = {
+        "id": "profile_1",
+        "display_name": "Profile One",
+        "assistant_title": "Profile One Assistant",
+        "legal_entity": "Profile One Corp",
+        "tone_guidelines": "Helpful and concise.",
+        "channel": "VOICE_TELEPHONY",
+        "environment": "prod",
+        "lexicon": {"account": "Checking Account"},
+        "urls": {"support": "https://support.profile1.example.com"},
+    }
+    assert profile_decls[0] == {
+        "name": "profile",
+        "description": "Build-injected profile runtime configuration.",
+        "schema": {"type": "OBJECT", "default": exp_profile},
+    }
     by_name = {
         d["name"]: d["schema"] for d in decls if isinstance(d["name"], str)
     }
-    exp = {
-        "API_KEY": "$env_var",
-        "profile_id": "profile_1",
-        "profile_display_name": "Profile One",
-        "profile_assistant_title": "Profile One Assistant",
-        "profile_legal_entity": "Profile One Corp",
-        "profile_tone_guidelines": "Helpful and concise.",
-        "profile_channel": "VOICE_TELEPHONY",
-        "profile_environment": "prod",
-        "profile_lexicon_account": "Checking Account",
-        "profile_urls_support": "https://support.profile1.example.com",
-    }
-    assert {k: by_name[k] for k in exp} == {
-        k: {"type": "STRING", "default": v} for k, v in exp.items()
-    }
-    assert rep.brand_variables["profile_display_name"] == "Profile One"
-    assert rep.brand_variables["profile_lexicon_account"] == "Checking Account"
+    assert by_name["API_KEY"] == {"type": "STRING", "default": "$env_var"}
+    assert rep.brand_variables == {"profile": exp_profile}
     (ws.core / "app.json").unlink()
     ws.w(
         "app.yaml",
@@ -996,16 +1015,41 @@ def test_brand_variables_injected_into_app_json_and_yaml_preserving_user_vars(
         d["name"]: d["schema"]["default"]
         for d in _ry(out_y / "app.yaml")["variableDeclarations"]
     }
-    assert yv["profile_channel"] == "DIGITAL_APP"
-    assert yv["profile_urls_support"] == "https://support.profile1.example.com"
+    assert list(yv) == ["profile"]
+    assert yv["profile"]["channel"] == "DIGITAL_APP"
+    assert (
+        yv["profile"]["urls"]["support"]
+        == "https://support.profile1.example.com"
+    )
 
 
 _UNDECLARED_CASES = [
     ('context.get_variable("profile_nonexistent")', "profile_nonexistent"),
+    ('context.get_variable("profile_display_name")', "profile' OBJECT"),
     ('context.get_variable(key="profile_kw_missing")', "profile_kw_missing"),
     ('context.get_variable(variable_name="profile_vn")', "profile_vn"),
     ('context.variables["profile_missing"]', "profile_missing"),
     ('context.variables.get("profile_unknown")', "profile_unknown"),
+    (
+        'context.get_variable("profile")["lexicon"]["missing"]',
+        r"profile\.lexicon\.missing",
+    ),
+    (
+        'context.variables.get("profile", {}).get("typo")',
+        r"profile\.typo",
+    ),
+    (
+        '(context.get_variable("profile") or {})["typo"]',
+        r"profile\.typo",
+    ),
+    (
+        'context.get_variable(key="profile")["urls"]["missing"]',
+        r"profile\.urls\.missing",
+    ),
+    (
+        'context.get_variable("profile")["display_name"]["sub"]',
+        r"profile\.display_name\.sub.*not an object",
+    ),
 ]
 
 
@@ -1016,6 +1060,200 @@ def test_undeclared_brand_variable_in_python_raises_build_error(
     ws = _ws(tmp_path)
     ws.w(_PY, f"def fn(context):\n    return {expr}\n")
     _fail(ws, expected_var, "out_undeclared_brand")
+
+
+_LOCAL_BAD_CASES = [
+    (
+        'def fn(c):\n    p = c.get_variable("profile")\n    return p["typo"]\n',
+        r"profile\.typo",
+    ),
+    (
+        'def fn(c):\n    p = c.variables["profile"]\n'
+        '    lex = p.get("lexicon", {})\n    return lex["missing"]\n',
+        r"profile\.lexicon\.missing",
+    ),
+    (
+        'def fn(c):\n    p = c.get_variable("profile") or {}\n'
+        '    return p.get("typo")\n',
+        r"profile\.typo",
+    ),
+    (
+        'def fn(ctx):\n    a = ctx.get_variable("profile")\n'
+        '    b = a\n    c = b\n    d = c\n    return d["dispaly_name"]\n',
+        r"profile\.dispaly_name",
+    ),
+]
+
+
+@pytest.mark.parametrize(("body", "expected"), _LOCAL_BAD_CASES)
+def test_profile_object_local_binding_invalid_key_fails(
+    tmp_path: Path, body: str, expected: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_PY, body)
+    _fail(ws, expected, "out_local_bad_key")
+
+
+def _dist_env(ws: Any) -> None:
+    dep = {
+        "deployment_id": "dep-web",
+        "channel": "DIGITAL_APP",
+        "modality": "TEXT",
+    }
+    dists = {
+        p: {
+            "app_id": f"${{namespace}}-{p}",
+            "manifests": [
+                f"manifests/profiles/{p}/{f}"
+                for f in ("identity.yaml", "channel_policy.yaml")
+            ],
+            "deployments": {"digital_app": dep},
+        }
+        for p in ("profile_1", "profile_2")
+    }
+    ws.env_prod(namespace="acme", distributions=dists)
+
+
+def test_distribution_profile_var_omits_channel_and_allows_known_keys(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_GI, "Hello @@profile.display_name@@\n")
+    _dist_env(ws)
+    rep = ws.build("out_dist_ok", ch="DIGITAL_APP")
+    assert "channel" not in rep.brand_variables["profile"]
+    decls = _rj(rep.out_dir / "app.json")["variableDeclarations"]
+    prof_decl = next(d for d in decls if d["name"] == "profile")
+    assert "channel" not in prof_decl["schema"]["default"]
+
+    ws.w(_PY, 'def fn(c):\n    return c.get_variable("profile")["channel"]\n')
+    assert ws.build("out_dist_ch_ok", ch="DIGITAL_APP").out_dir.is_dir()
+
+
+_USER_PROFILE_DECLS = [
+    {"name": "profile", "description": "User", "schema": {"type": "OBJECT"}},
+    {"name": "profile", "schema": {"type": "STRING"}},
+]
+
+
+@pytest.mark.parametrize("user_decl", _USER_PROFILE_DECLS)
+def test_user_declared_profile_variable_is_rejected(
+    tmp_path: Path, user_decl: dict[str, Any]
+) -> None:
+    ws = _ws(tmp_path)
+    app = {
+        "displayName": "@@profile.display_name@@",
+        "rootAgent": "default_agent",
+        "variableDeclarations": [user_decl],
+    }
+    ws.w("app.json", app)
+    _fail(ws, r"profile.*reserved", "out_reserved_profile")
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected_var"),
+    [
+        ('get_variable("profile_display_name")', "profile' OBJECT"),
+        ('get_variable("profile")["typo"]', r"profile\.typo"),
+        ('context.state["profile_display_name"]', "profile' OBJECT"),
+        ('context.state.get("profile", {})["typo"]', r"profile\.typo"),
+    ],
+)
+def test_undeclared_brand_var_in_bare_get_variable_and_state_raises(
+    tmp_path: Path, expr: str, expected_var: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_PY, f"def fn(context):\n    return {expr}\n")
+    _fail(ws, expected_var, "out_undeclared_state_or_global")
+
+
+def test_user_declared_profile_variable_rejected_in_snake_case_sibling(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    app = {
+        "displayName": "@@profile.display_name@@",
+        "rootAgent": "default_agent",
+        "variableDeclarations": [],
+        "variable_declarations": [
+            {"name": "profile", "schema": {"type": "STRING"}}
+        ],
+    }
+    ws.w("app.json", app)
+    _fail(ws, r"profile.*reserved", "out_reserved_snake_sibling")
+
+
+_SAFE_PROFILE_PY = (
+    'def fn(context):\n    p = context.get_variable("profile") or {}\n'
+    '    a, b = p.get("legal_entity", "Fallback"), p.get("channel") == "web"\n'
+    '    c = ""\n    if "legal_entity" in p:\n        c = p["legal_entity"]\n'
+    '    try:\n        d = p["legal_entity"]\n    except KeyError:\n        d = ""\n'
+    '    try:\n        e = p["assistant_title"]\n    except LookupError:\n        e = ""\n'
+    '    try:\n        f = p["tone_guidelines"]\n    except Exception:\n        f = ""\n'
+    '    p["greeting"] = "hi"\n    p.setdefault("sd_key", 1)\n'
+    '    p.update({"upd_dict": 2}, upd_kw=3)\n'
+    '    lex = p.get("lexicon", {})\n'
+    '    h = lex.get("missing") or "x"\n'
+    '    i = lex.get("only_in_brand_2") or "x"\n'
+    '    j = lex["only_in_brand_2"] if "only_in_brand_2" in lex else "x"\n'
+    '    try:\n        k = lex["only_in_brand_2"]\n    except KeyError:\n        k = "x"\n'
+    '    return a, b, c, d, e, f, p["greeting"], p["sd_key"], p["upd_dict"], p["upd_kw"], h, i, j, k\n'
+)
+
+
+def test_profile_optional_keys_safe_reads_local_writes_and_typos(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_GI, "Hello @@profile.display_name@@\n")
+    opt = ("legal_entity", "assistant_title", "tone_guidelines")
+    ws.edit_m(
+        _ID1, lambda d: [d["profile_variables"].pop(k, None) for k in opt]
+    )
+    id2 = "profiles/profile_2/identity.yaml"
+    ws.edit_m(
+        id2,
+        lambda d: d["profile_variables"]["lexicon"].update(
+            only_in_brand_2="Partner Term"
+        ),
+    )
+    _dist_env(ws)
+    ws.w(_PY, _SAFE_PROFILE_PY)
+    assert ws.build("out_safe_reads", ch="DIGITAL_APP").out_dir.is_dir()
+    bad_cases = (
+        ('p["dispaly_name"]', r"profile\.dispaly_name"),
+        ('p.get("dispaly_name", "x")', r"profile\.dispaly_name"),
+        (
+            'p["dispaly_name"] if "dispaly_name" in p else ""',
+            r"profile\.dispaly_name",
+        ),
+        (
+            'p.get("lexicon", {})["never_defined_in_any_brand"]',
+            r"profile\.lexicon\.never_defined_in_any_brand",
+        ),
+    )
+    for idx, (expr, match) in enumerate(bad_cases):
+        ws.w(
+            _PY,
+            f'def fn(c):\n    p = c.get_variable("profile")\n    return {expr}\n',
+        )
+        _fail(ws, match, f"out_bad_{idx}", ch="DIGITAL_APP")
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'other = {"n": 1}\n    p["lexicon"].update(other)\n    return p["lexicon"]["n"]',
+        'p["lexicon"] = {"n": 1}\n    return p["lexicon"]["n"]',
+    ],
+    ids=["dynamic_update", "container_reassign"],
+)
+def test_profile_dynamic_container_mutations_skip_missing_key_check(
+    tmp_path: Path, snippet: str
+) -> None:
+    ws = _ws(tmp_path)
+    ws.w(_PY, f'def fn(c):\n    p = c.get_variable("profile")\n    {snippet}\n')
+    assert ws.build("out_dyn_mut").out_dir.is_dir()
 
 
 _A_PRUNE, _T_PRUNE = ["nonexistent_agent"], ["nonexistent_tool"]

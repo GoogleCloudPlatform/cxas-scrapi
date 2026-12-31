@@ -31,8 +31,8 @@ from cxas_scrapi.utils.env_types import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-ALLOWED_MODELS_KEYS = frozenset({"default"})
 ALLOWED_MODEL_TARGET_KEYS = frozenset({"agent", "guardrail", "data_store"})
+ALLOWED_MODELS_KEYS = frozenset({"default"}) | ALLOWED_MODEL_TARGET_KEYS
 ALLOWED_DISTRIBUTION_KEYS = frozenset(
     {"app_id", "gcp", "env_vars", "manifests", "deployments"}
 )
@@ -112,24 +112,11 @@ def validate_env_vars_mapping(
     scan_secret_like_keys(raw_vars, prefix=prefix, warnings_out=warnings_out)
 
 
-def validate_models_raw(models_raw: Any, path: Path) -> None:
-    """Validate ``models:`` (``default.{agent,guardrail,data_store}``)."""
-    if not isinstance(models_raw, dict):
-        raise EnvError(f"Env '{path}': 'models' must be a mapping.")
-    unknown = sorted(set(models_raw.keys()) - ALLOWED_MODELS_KEYS)
-    if unknown:
-        raise EnvError(
-            f"Env '{path}': unsupported key(s) in 'models': "
-            f"{', '.join(unknown)}. Allowed: "
-            f"{', '.join(sorted(ALLOWED_MODELS_KEYS))}."
-        )
-    default_raw = models_raw.get("default")
-    if default_raw is None:
-        return
+def _validate_models_default(default_raw: Any, path: Path) -> None:
     if not isinstance(default_raw, dict):
         raise EnvError(f"Env '{path}': 'models.default' must be a mapping.")
     unknown_targets = sorted(
-        set(default_raw.keys()) - ALLOWED_MODEL_TARGET_KEYS
+        str(k) for k in (set(default_raw.keys()) - ALLOWED_MODEL_TARGET_KEYS)
     )
     if unknown_targets:
         raise EnvError(
@@ -143,6 +130,31 @@ def validate_models_raw(models_raw: Any, path: Path) -> None:
                 f"Env '{path}': 'models.default.{target}' must be a mapping "
                 "or null."
             )
+
+
+def validate_models_raw(models_raw: Any, path: Path) -> None:
+    """Validate ``models:`` direct pins and ``default.*`` soft defaults."""
+    if not isinstance(models_raw, dict):
+        raise EnvError(f"Env '{path}': 'models' must be a mapping.")
+    unknown = sorted(
+        str(k) for k in (set(models_raw.keys()) - ALLOWED_MODELS_KEYS)
+    )
+    if unknown:
+        raise EnvError(
+            f"Env '{path}': unsupported key(s) in 'models': "
+            f"{', '.join(unknown)}. Allowed: "
+            f"{', '.join(sorted(ALLOWED_MODELS_KEYS))}."
+        )
+    for slot in sorted(ALLOWED_MODEL_TARGET_KEYS):
+        val = models_raw.get(slot)
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise EnvError(
+                f"Env '{path}': 'models.{slot}' must be a non-empty string "
+                "or null."
+            )
+    default_raw = models_raw.get("default")
+    if default_raw is not None:
+        _validate_models_default(default_raw, path)
 
 
 def _validate_manifests_list(

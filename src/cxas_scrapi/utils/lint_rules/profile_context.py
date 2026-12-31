@@ -49,7 +49,6 @@ from cxas_scrapi.utils.envs import (
     load_env,
 )
 from cxas_scrapi.utils.yaml_utils import (
-    APP_CONFIG_FILENAMES,
     CONFIG_EXTENSIONS,
     load_yaml_12,
 )
@@ -64,11 +63,6 @@ _RENDERED_TEXT_SUFFIXES: frozenset[str] = INSTRUCTION_TEXT_SUFFIXES | frozenset(
     CONFIG_EXTENSIONS
 )
 _ALL_TEXT_SUFFIXES: frozenset[str] = _RENDERED_TEXT_SUFFIXES | {".py"}
-
-FIELD_AGENTS: str = "agents"
-FIELD_TOOLS: str = "tools"
-FIELD_MODEL: str = "model"
-FIELD_DISABLED: str = "disabled"
 
 ProfileContextResult = tuple[
     Manifests | None, str | None, str | None, str | None
@@ -153,39 +147,6 @@ def read_text_safe(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return ""
-
-
-def find_app_config(app_root: Path) -> Path | None:
-    """Return the preferred ``app.{json,yaml,yml}`` under ``app_root``."""
-    return next(
-        (
-            cand
-            for name in APP_CONFIG_FILENAMES
-            if (cand := app_root / name).is_file()
-        ),
-        None,
-    )
-
-
-def find_resource_config(res_dir: Path) -> Path | None:
-    """Find ``<res_dir>/<res_dir.name>.{json,yaml,yml}`` (preferring JSON)."""
-    return next(
-        (
-            cand
-            for suffix in CONFIG_EXTENSIONS
-            if (cand := res_dir / f"{res_dir.name}{suffix}").is_file()
-        ),
-        None,
-    )
-
-
-def is_flat_config(entry: Path) -> bool:
-    """Return True when ``entry`` is a flat JSON/YAML config file."""
-    return (
-        entry.is_file()
-        and entry.suffix.lower() in CONFIG_EXTENSIONS
-        and bool(entry.stem)
-    )
 
 
 def rel_path(path: Path, context: LintContext) -> str:

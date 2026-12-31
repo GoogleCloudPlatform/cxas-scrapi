@@ -14,12 +14,14 @@
 
 """Lint discovery: locates the app root and its lintable files."""
 
+import os
 from pathlib import Path
 
 from cxas_scrapi.core.app_tree import (
     is_flat_openapi_schema,
     iter_flat_config_files,
 )
+from cxas_scrapi.core.python_bundler import PYTHON_LIB_DIR
 from cxas_scrapi.utils.lint_context import (
     configured_model,
     find_app_root,
@@ -72,6 +74,40 @@ def _agent_callbacks(agent_dir: Path) -> list[tuple[str, str, Path]]:
             seen.add(code)
             found.append((cb_type, d.name, code))
     return found
+
+
+def _is_confined_py_file(path: Path, resolved_root: Path) -> bool:
+    """Return True for non-hidden ``.py`` files inside ``resolved_root``."""
+    if path.name.startswith(".") or path.suffix.lower() != ".py":
+        return False
+    if not path.is_symlink():
+        return path.is_file()
+    try:
+        return path.resolve().is_relative_to(resolved_root) and path.is_file()
+    except OSError:
+        return False
+
+
+def _walk_python_lib_files(
+    py_lib_dir: Path, resolved_root: Path
+) -> dict[str, Path]:
+    """Collect confined ``.py`` files under ``py_lib_dir`` in POSIX order."""
+    found: list[tuple[str, Path]] = []
+    for dirpath, dirs, files in os.walk(py_lib_dir, followlinks=False):
+        kept = [
+            d
+            for d in sorted(dirs)
+            if d != "__pycache__" and not d.startswith(".")
+        ]
+        dirs.clear()
+        dirs.extend(kept)
+        parent = Path(dirpath)
+        found.extend(
+            (candidate.relative_to(py_lib_dir).as_posix(), candidate)
+            for name in files
+            if _is_confined_py_file(candidate := parent / name, resolved_root)
+        )
+    return dict(sorted(found))
 
 
 class Discovery:
@@ -287,3 +323,17 @@ class Discovery:
 
     def discover_evaluation_datasets(self) -> dict[str, Path]:
         return self._discover_resource_dirs("evaluationDatasets")
+
+    def discover_python_lib(self) -> dict[str, Path]:
+        """Return ``{rel_posix_path: path}`` for ``python_lib/**/*.py``."""
+        if not self.app_root:
+            return {}
+        py_lib_dir = self.app_root / PYTHON_LIB_DIR
+        if not py_lib_dir.is_dir():
+            return {}
+        resolved_root = py_lib_dir.resolve()
+        if py_lib_dir.is_symlink() and not resolved_root.is_relative_to(
+            self.app_root.resolve()
+        ):
+            return {}
+        return _walk_python_lib_files(py_lib_dir, resolved_root)

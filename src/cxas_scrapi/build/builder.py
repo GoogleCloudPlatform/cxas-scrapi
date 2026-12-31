@@ -48,6 +48,9 @@ from cxas_scrapi.build.file_renderer import (
     extract_app_resource_name,
     render_single_file,
 )
+from cxas_scrapi.build.forbidden_tokens_guardrail import (
+    synthesize_forbidden_tokens_guardrail,
+)
 from cxas_scrapi.build.manifest_writer import (
     write_build_manifest,
     write_deployment_manifest,
@@ -57,6 +60,7 @@ from cxas_scrapi.build.manifests import (
     load_manifests,
     load_manifests_for_env,
 )
+from cxas_scrapi.build.model_pins import apply_model_pins, extract_model_pins
 from cxas_scrapi.build.output_fs import (
     BUILD_MARKER_FILE,
     collect_manifest_referenced_files,
@@ -93,6 +97,7 @@ from cxas_scrapi.core.python_bundler import (
     PythonBundlerError,
     bundle_python_lib,
 )
+from cxas_scrapi.utils.app_layout import FIELD_MODEL
 from cxas_scrapi.utils.envs import EnvError, load_env
 
 if TYPE_CHECKING:
@@ -242,6 +247,9 @@ def _prepare_staging_context(
             app_resource_name=renderer.app_resource_name,
         )
     env_lbl = str(resolved_env.source_path)
+    model_pins = extract_model_pins(
+        resolved_env, render_text=renderer.render_string
+    )
     return StagingContext(
         core_dir=core_dir,
         staging_dir=staging_dir,
@@ -262,6 +270,7 @@ def _prepare_staging_context(
         ),
         expected_resource_ids=expected_ids,
         surviving_agents=agents_res.surviving_ids,
+        model_pins=model_pins,
     )
 
 
@@ -317,6 +326,17 @@ def _package_staged_zip(ctx: StagingContext, slug: str) -> Path:
     return staged_zip
 
 
+def _deployment_sets_model(ctx: StagingContext) -> bool:
+    if ctx.deployment is None or not ctx.deployment.model_settings:
+        return False
+    rendered = ctx.renderer.render_config(
+        ctx.deployment.model_settings,
+        f"{ctx.env_source_label}: deployment.model_settings",
+    )
+    raw = rendered.get(FIELD_MODEL)
+    return isinstance(raw, str) and bool(raw.strip())
+
+
 def _run_staging_build(
     ctx: StagingContext,
     *,
@@ -335,6 +355,12 @@ def _run_staging_build(
     extra_files = sorted(collect_manifest_referenced_files(ctx.staging_dir))
     for fpath in extra_files:
         warnings.extend(render_single_file(fpath, ctx))
+    synthesize_forbidden_tokens_guardrail(ctx.staging_dir, ctx.profile)
+    apply_model_pins(
+        ctx.staging_dir,
+        ctx.model_pins,
+        pin_app=not _deployment_sets_model(ctx),
+    )
     python_lib_files, bundled_sources = _bundle_staged_python_lib(
         ctx,
         warnings,

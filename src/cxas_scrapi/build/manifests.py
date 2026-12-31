@@ -43,6 +43,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -219,6 +220,7 @@ class ProfileLintConfig(_StrictModel):
     # Brand tokens that must never leak into this profile's built bundle
     # (consumed by lint rule P001 ``brand-token-leak``).
     forbidden_tokens: list[str] = Field(default_factory=list)
+    enforce_runtime_guardrail: StrictBool = False
 
 
 class ProfileIdentity(_StrictModel):
