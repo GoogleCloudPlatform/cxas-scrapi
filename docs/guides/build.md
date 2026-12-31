@@ -52,7 +52,7 @@ When `lint.enforce_runtime_guardrail: true` is set with non-empty `lint.forbidde
 
 ### `profiles/<brand>/channel_policy.yaml`
 
-Platform-owned channel capabilities, agent/tool pruning, API routing, and supported ISO-3166 alpha-2 countries:
+Platform-owned channel capabilities, optional per-channel `deployment_id`, agent/tool pruning, API routing, and supported ISO-3166 alpha-2 countries:
 
 ```yaml
 profile_id: profile_1
@@ -62,10 +62,13 @@ channels:
   WEB: { supported_modalities: ["TEXT"], deeplink_widgets: true }
   VOICE_TELEPHONY:
     entry_agent: voice_entry
+    deployment_id: dep-voice
     disabled_agents: [web_only_agent]
     disabled_tools: [rich_card_tool]
     supported_modalities: ["AUDIO"]
 ```
+
+When `deployment_id` is set on a channel policy (or on a `distributions.<brand>.deployments.<key>` entry, which takes precedence), `cxas build` records it in `member.deployment_id` inside `.cxas-build-manifest.json` and `.artifact.json`. On `cxas push --archive ... --deployment <id>`, the CLI cross-checks `--deployment` against `descriptor.member.deployment_id` and fails closed before upload if they disagree.
 
 ### `envs/<name>/config.yaml`
 
@@ -96,6 +99,7 @@ overrides:
 distributions:
   profile_1:
     app_id: "${namespace}-profile-1"
+    draft_member: web
     gcp: { project_id: profile1-prod-project, location: us }
     env_vars: { brand_tier: enterprise }
     manifests:
@@ -322,3 +326,40 @@ built apps for missing, stale, or malformed bundle blocks and is gated behind
 `CXAS_EXPERIMENTAL_PROFILES=1`. `C019` (`sandbox-typing-and-imports`) also
 lints `python_lib/` source files directly and inspects bundled `_modules`
 inside `CXAS BUNDLE` blocks in callbacks and Python tools.
+
+When running local callback tests against raw source (`cxas test-callbacks --app-dir core/`), `CallbackEvals` temporarily puts `<app_dir>` on `sys.path` when `<app_dir>/python_lib/` exists and restores `sys.path` and `sys.modules["python_lib*"]` afterward.
+
+## Syncing Deployments (`--sync-deployments`)
+
+> Experimental: `--sync-deployments` and `cxas init --template` / `--no-input` require `CXAS_EXPERIMENTAL_PROFILES=1`.
+
+CES `ExportApp` / `ImportApp` ZIPs omit `Deployment` resources (`deployments/` is never packed into `ImportApp` ZIPs). Pass `--sync-deployments` on `cxas pull` or `cxas push` to sync deployments via the Deployments API:
+
+```bash
+cxas pull my-ces-app --target-dir ./pulled --sync-deployments
+cxas push --app-dir ./pulled/my-ces-app --to my-ces-app --sync-deployments
+cxas push --env prod --app-dir dist/prod --sync-deployments
+cxas push --archive dist/prod/profile_1.zip --env prod --create-version --sync-deployments
+```
+
+- `cxas pull --sync-deployments` exports live deployments to `deployments/<id>.yaml` (stripping volatile `name`/`createTime`/`updateTime`/`etag`) while preserving `cxas build` channel-metadata YAMLs.
+- `cxas push --env <env> --app-dir <dist> --sync-deployments` (with `distributions:`) verifies all archive SHA-256 digests and fans out concrete immutable `AppVersion`s (never `versions/-`), deduplicating identical SHAs and uploading `draft_member` last.
+- `cxas push --archive <brand>.zip --env <env> --create-version --sync-deployments` (or concrete `--app-version`) preflights full brand coverage (incompatible with `--deployment`) and pins every brand deployment.
+- Plain `cxas push --app-dir <dir> --sync-deployments` syncs `deployments/*.yaml` via `create_deployment` / `update_deployment`, skipping build-metadata YAMLs (incompatible with `--patch`).
+
+## Raw Core Source Guards (`--force`)
+
+`cxas pull --overwrite`, `cxas push --patch`, `cxas watch`, and `cxas workspace up` fail closed before API calls or disk edits if the target lacks a regular `.cxas-build-output` marker and sits beside `manifests/profiles/` or contains unresolved `@@...@@` / `{@start...}` template markers. Run `cxas build` first or pass `--force`.
+
+## Starter Onboarding (`cxas init --template multibrand`)
+
+Scaffolds a ready-to-build two-brand (`brand_alpha`, `brand_beta`) workspace (`core/`, `envs/{dev,prod}/`, `manifests/`, `README.md`):
+
+```bash
+cxas init --template multibrand --target-dir ./my-multibrand-app
+cxas build --core-dir ./my-multibrand-app/core --manifests-dir ./my-multibrand-app/manifests --env dev --out ./my-multibrand-app/dist --all --zip
+cxas lint --app-dir ./my-multibrand-app/dist/brand_alpha/digital-app
+cxas push --env dev --app-dir ./my-multibrand-app/dist --sync-deployments
+```
+
+Pass `--force` to overwrite existing files or `--no-input` in CI to fail instead of prompting.

@@ -16,6 +16,7 @@
 """Utility for running tests for CES agent callbacks."""
 
 import glob
+import importlib
 import io
 import logging
 import os
@@ -23,7 +24,8 @@ import sys
 import tempfile
 import time
 import typing
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -31,6 +33,38 @@ import pytest
 from cxas_scrapi.core.agents import Agents
 
 logger = logging.getLogger(__name__)
+_PYTHON_LIB_PACKAGE = "python_lib"
+
+
+@contextmanager
+def _python_lib_import_context(
+    app_dir: str | Path | None,
+) -> typing.Iterator[None]:
+    """Expose ``<app_dir>/python_lib`` for callback imports and clean up."""
+    if app_dir is None or not (Path(app_dir) / _PYTHON_LIB_PACKAGE).is_dir():
+        yield
+        return
+
+    abs_app_dir = os.path.abspath(str(app_dir))
+    saved_modules = {
+        name: sys.modules.pop(name)
+        for name in tuple(sys.modules)
+        if name.partition(".")[0] == _PYTHON_LIB_PACKAGE
+    }
+    added_app_dir = abs_app_dir not in sys.path
+    if added_app_dir:
+        sys.path.insert(0, abs_app_dir)
+    importlib.invalidate_caches()
+    try:
+        yield
+    finally:
+        if added_app_dir and abs_app_dir in sys.path:
+            sys.path.remove(abs_app_dir)
+        for name in tuple(sys.modules):
+            if name.partition(".")[0] == _PYTHON_LIB_PACKAGE:
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
+        importlib.invalidate_caches()
 
 
 class CallbackEvals:
@@ -215,6 +249,7 @@ class CallbackEvals:
                     cur_callback_type,
                     log_file,
                     pytest_args,
+                    app_dir=app_dir,
                 )
             )
 
@@ -346,6 +381,7 @@ class CallbackEvals:
         callback_type: str,
         log_file: str | None = None,
         pytest_args: list[str] | None = None,
+        app_dir: str | Path | None = None,
     ) -> list[dict]:
         """Runs the test for the given callback content and test content."""
 
@@ -354,7 +390,10 @@ class CallbackEvals:
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write("--- Starting callback tests ---\n")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            _python_lib_import_context(app_dir),
+        ):
             epoch = time.time()
             callback_path = os.path.join(temp_dir, "python_code.py")
 

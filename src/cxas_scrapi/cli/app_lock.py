@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     from cxas_scrapi.utils.envs import ResolvedEnv
 
-_ZIP_READ_ERRORS: tuple[type[BaseException], ...] = (
+ZIP_READ_ERRORS: tuple[type[BaseException], ...] = (
     zipfile.BadZipFile,
     zipfile.LargeZipFile,
     zlib.error,
@@ -45,7 +45,9 @@ _ZIP_READ_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 __all__ = [
+    "ZIP_READ_ERRORS",
     "is_managed_policy_lock",
+    "read_in_zip_build_manifest_json",
     "require_archive_lock_policy",
     "resolve_archive_lock_intent",
     "resolve_governed_lock_policy",
@@ -80,14 +82,23 @@ def _select_build_manifest_entry(zf: zipfile.ZipFile) -> zipfile.ZipInfo | None:
     return min(found, key=lambda x: x.filename) if found else None
 
 
-def require_archive_lock_policy(app_content: bytes) -> bool:
-    """Return ``lock_policy.locked`` from the archive build manifest."""
+def read_in_zip_build_manifest_json(app_content: bytes) -> Any:
+    """Read and JSON-decode the root build manifest from archive ZIP bytes."""
     try:
         with zipfile.ZipFile(io.BytesIO(app_content)) as zf:
-            e = _select_build_manifest_entry(zf)
-            manifest = json.loads(zf.read(e).decode("utf-8-sig")) if e else None
-    except _ZIP_READ_ERRORS as exc:
+            entry = _select_build_manifest_entry(zf)
+            return (
+                json.loads(zf.read(entry).decode("utf-8-sig"))
+                if entry is not None
+                else None
+            )
+    except ZIP_READ_ERRORS as exc:
         raise ValueError(f"Invalid archive ZIP: {exc}") from exc
+
+
+def require_archive_lock_policy(app_content: bytes) -> bool:
+    """Return ``lock_policy.locked`` from the archive build manifest."""
+    manifest = read_in_zip_build_manifest_json(app_content)
     pol = (
         manifest.get(ct.MANIFEST_LOCK_POLICY_KEY)
         if isinstance(manifest, dict)

@@ -23,11 +23,14 @@ from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
+import yaml
 from google.cloud.ces_v1beta import types
 
 from cxas_scrapi.cli import workspace_cli
 from cxas_scrapi.cli.main import get_parser
 from cxas_scrapi.collab import workspace as ws
+from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
+from tests.cxas_scrapi.cli.cli_helpers import make_raw_core_dir
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -751,3 +754,42 @@ def test_confirm_handles_eof_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     with mock.patch("builtins.input", side_effect=EOFError):
         assert workspace_cli._confirm("Delete?", assume_yes=False) is False
+
+
+def test_workspace_up_cmd_raw_core_guard_env_force_and_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    p = get_parser()
+    assert not p.parse_args(["workspace", "up"]).force
+    assert p.parse_args(["workspace", "up", "--force"]).force
+    core = make_raw_core_dir(tmp_path)
+    (tmp_path / ".git").mkdir()
+    dev = tmp_path / "envs/dev/config.yaml"
+    dev.parent.mkdir(parents=True)
+    cfg = {"gcp": {"project_id": "p", "location": "us"}, "app_dir": "core"}
+    dev.write_text(yaml.safe_dump(cfg), "utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    r_args = (f"{APP_PREFIX}/ws-1", "ws/a/f", True, "a@e.com", "f/1", "core")
+    res = ws.WorkspaceUpResult(*r_args, "2026-12-08T00:00:00Z", tmp_path / "e")
+    base = ["workspace", "up", "--app-dir", str(core)]
+    explicit = [*base, "--project-id", "p", "--location", "us"]
+    tgt = "cxas_scrapi.collab.workspace.workspace_up"
+    for argv in (explicit, ["workspace", "up", "--env", "dev"]):
+        with (
+            mock.patch(tgt, return_value=res) as m_up,
+            pytest.raises(SystemExit) as exc,
+        ):
+            workspace_cli.workspace_up_cmd(p.parse_args(argv))
+        err = capsys.readouterr().err
+        assert (exc.value.code, "cxas build" in err) == (1, True)
+        m_up.assert_not_called()
+    for argv, mk in (([*explicit, "--force"], False), (explicit, True)):
+        if mk:
+            (core / BUILD_MARKER_FILE).write_text("compiled\n", "utf-8")
+        with mock.patch(tgt, return_value=res) as m_ok:
+            workspace_cli.workspace_up_cmd(p.parse_args(argv))
+        m_ok.assert_called_once()
+        assert "Workspace created:" in capsys.readouterr().out

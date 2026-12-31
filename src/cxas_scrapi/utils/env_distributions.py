@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 ALLOWED_MODEL_TARGET_KEYS = frozenset({"agent", "guardrail", "data_store"})
 ALLOWED_MODELS_KEYS = frozenset({"default"}) | ALLOWED_MODEL_TARGET_KEYS
 ALLOWED_DISTRIBUTION_KEYS = frozenset(
-    {"app_id", "gcp", "env_vars", "manifests", "deployments"}
+    {"app_id", "gcp", "env_vars", "manifests", "deployments", "draft_member"}
 )
 ALLOWED_DEPLOYMENT_KEYS = frozenset(
     {"deployment_id", "channel", "modality", "model_settings"}
@@ -77,6 +77,7 @@ class DistributionConfig:
     deployments: dict[str, DistributionDeploymentConfig] = field(
         default_factory=dict
     )
+    draft_member: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize distribution config to a plain dict."""
@@ -91,6 +92,8 @@ class DistributionConfig:
             data["gcp"] = self.gcp.to_dict()
         if self.env_vars:
             data["env_vars"] = copy.deepcopy(self.env_vars)
+        if self.draft_member is not None:
+            data["draft_member"] = self.draft_member
         return data
 
 
@@ -213,9 +216,53 @@ def _validate_distribution_deployment_raw(
         )
 
 
+def _resolve_draft_member(
+    raw_draft: Any,
+    deployments: dict[str, DistributionDeploymentConfig] | None,
+    *,
+    path: Path,
+    prefix: str,
+) -> str | None:
+    if raw_draft is None:
+        return None
+    if not isinstance(raw_draft, str) or not raw_draft.strip():
+        raise EnvError(
+            f"Env '{path}': '{prefix}.draft_member' must be a "
+            "non-empty string or null."
+        )
+    draft_member = raw_draft.strip()
+    if deployments is not None and draft_member not in deployments:
+        known = ", ".join(sorted(deployments))
+        raise EnvError(
+            f"Env '{path}': '{prefix}.draft_member' ({draft_member!r}) "
+            f"must match a declared deployment key (known: {known})."
+        )
+    return draft_member
+
+
+def _check_unique_deployment_ids(
+    deployments: dict[str, DistributionDeploymentConfig],
+    *,
+    leaf_path: Path,
+    prefix: str,
+) -> None:
+    seen: dict[str, str] = {}
+    for ch_key, dep_cfg in deployments.items():
+        if dep_cfg.deployment_id in seen:
+            raise EnvError(
+                f"Env '{leaf_path}': '{prefix}.deployments' declares "
+                f"duplicate deployment_id {dep_cfg.deployment_id!r} on "
+                f"'{seen[dep_cfg.deployment_id]}' and '{ch_key}'."
+            )
+        seen[dep_cfg.deployment_id] = ch_key
+
+
 def _validate_dist_manifests_and_deployments(
     dist_raw: dict[str, Any], path: Path, prefix: str
 ) -> None:
+    _resolve_draft_member(
+        dist_raw.get("draft_member"), None, path=path, prefix=prefix
+    )
     if "manifests" in dist_raw and dist_raw["manifests"] is not None:
         _validate_manifests_list(
             dist_raw["manifests"],
@@ -420,6 +467,16 @@ def build_distribution_configs(
                 f"Env '{leaf_path}': 'distributions.{brand}.deployments' must "
                 "contain at least one deployment."
             )
+        dist_prefix = f"distributions.{brand}"
+        _check_unique_deployment_ids(
+            deployments, leaf_path=leaf_path, prefix=dist_prefix
+        )
+        draft_member = _resolve_draft_member(
+            dist_raw.get("draft_member"),
+            deployments,
+            path=leaf_path,
+            prefix=dist_prefix,
+        )
         env_vars = dist_raw.get("env_vars") or {}
         result[brand] = DistributionConfig(
             app_id=app_id,
@@ -427,5 +484,6 @@ def build_distribution_configs(
             env_vars=copy.deepcopy(env_vars),
             manifests=manifests,
             deployments=deployments,
+            draft_member=draft_member,
         )
     return result

@@ -1,0 +1,40 @@
+description: Development multi-brand environment
+namespace: multibrand-dev
+gcp:
+  project_id: example-project
+  location: us
+env_vars:
+  api: "https://dev.api.example.com/{profile_slug}/{service}"
+distributions:
+  brand_alpha:
+    app_id: "${namespace}-brand-alpha"
+    draft_member: digital_app
+    manifests:
+      - manifests/profiles/brand_alpha/identity.yaml
+      - manifests/profiles/brand_alpha/channel_policy.yaml
+      - manifests/locales/content_blocks.yaml
+    deployments:
+      digital_app:
+        deployment_id: dep-alpha-digital
+        channel: DIGITAL_APP
+        modality: TEXT
+      voice_telephony:
+        deployment_id: dep-alpha-voice
+        channel: VOICE_TELEPHONY
+        modality: AUDIO
+  brand_beta:
+    app_id: "${namespace}-brand-beta"
+    draft_member: digital_app
+    manifests:
+      - manifests/profiles/brand_beta/identity.yaml
+      - manifests/profiles/brand_beta/channel_policy.yaml
+      - manifests/locales/content_blocks.yaml
+    deployments:
+      digital_app:
+        deployment_id: dep-beta-digital
+        channel: DIGITAL_APP
+        modality: TEXT
+      voice_telephony:
+        deployment_id: dep-beta-voice
+        channel: VOICE_TELEPHONY
+        modality: AUDIO

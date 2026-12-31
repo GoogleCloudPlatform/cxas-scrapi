@@ -103,7 +103,12 @@ class Deployments(Apps):
         cls, kwargs: dict[str, Any], mask_paths: list[str] | None = None
     ) -> types.ChannelProfile.WebWidgetConfig | None:
         """Helper to build WebWidgetConfig and update mask paths."""
-        wwc_fields = ["modality", "theme", "web_widget_title"]
+        wwc_fields = [
+            "modality",
+            "theme",
+            "web_widget_title",
+            "security_settings",
+        ]
         has_wwc_update = any(k in kwargs for k in wwc_fields)
 
         if not has_wwc_update:
@@ -138,10 +143,29 @@ class Deployments(Apps):
                     "channel_profile.web_widget_config.web_widget_title"
                 )
 
+        cls._apply_widget_security_settings(
+            wwc, kwargs.pop("security_settings", None), mask_paths
+        )
+
         return wwc
 
+    @staticmethod
+    def _apply_widget_security_settings(
+        wwc: types.ChannelProfile.WebWidgetConfig,
+        security_settings: dict[str, Any] | None,
+        mask_paths: list[str] | None = None,
+    ) -> None:
+        if security_settings is None:
+            return
+        sec_cls = types.ChannelProfile.WebWidgetConfig.SecuritySettings
+        wwc.security_settings = sec_cls(**security_settings)
+        if mask_paths is not None:
+            mask_paths.append(
+                "channel_profile.web_widget_config.security_settings"
+            )
+
     @classmethod
-    def _validate_noise_suppression_level(
+    def validate_noise_suppression_level(
         cls, noise_suppression_level: str | None
     ) -> str | None:
         """Validates and normalizes noise suppression level."""
@@ -425,6 +449,47 @@ class Deployments(Apps):
         )
         return self.client.get_deployment(request=request)
 
+    def _build_experiment_config(
+        self,
+        traffic_split: dict[str, int],
+        release_state: str = "RUNNING",
+        allocation_ids: dict[str, str] | None = None,
+    ) -> types.ExperimentConfig:
+        """Build and validate an ``ExperimentConfig`` from ``traffic_split``."""
+        if len(traffic_split) < 2:
+            raise ValueError("Traffic split requires at least two versions.")
+        if not hasattr(types, "ExperimentConfig"):
+            raise NotImplementedError(
+                "traffic_split requires ExperimentConfig which is "
+                "not available in the current API schema."
+            )
+        versions_client = Versions(app_name=self.app_name, creds=self.creds)
+        existing_version_names = [
+            v.name for v in versions_client.list_versions()
+        ]
+        experiment_config = types.ExperimentConfig()
+        version_release = types.ExperimentConfig.VersionRelease()
+        version_release.state = types.ExperimentConfig.State[release_state]
+        for version, split in traffic_split.items():
+            v_name = (
+                version
+                if version.startswith("projects/")
+                else f"{self.app_name}/versions/{version}"
+            )
+            if v_name not in existing_version_names:
+                valid = [v.split("/")[-1] for v in existing_version_names]
+                raise ValueError(
+                    f"Version {v_name} does not exist. Valid versions: {valid}"
+                )
+            alloc = types.ExperimentConfig.VersionRelease.TrafficAllocation()
+            if allocation_ids and v_name in allocation_ids:
+                alloc.id = allocation_ids[v_name]
+            alloc.app_version = v_name
+            alloc.traffic_percentage = split
+            version_release.traffic_allocations.append(alloc)
+        experiment_config.version_release = version_release
+        return experiment_config
+
     def create_deployment(
         self,
         deployment_id: str,
@@ -446,6 +511,10 @@ class Deployments(Apps):
         phone_number_type: PhoneNumberType | str | None = None,
         country_code: int | None = None,
         telephony_region: str | None = None,
+        profile_id: str | None = None,
+        security_settings: dict[str, Any] | None = None,
+        release_state: str = "RUNNING",
+        allocation_ids: dict[str, str] | None = None,
     ) -> types.Deployment:
         """Creates a new deployment with specified configuration.
 
@@ -514,6 +583,8 @@ class Deployments(Apps):
             types.common.ChannelProfile.ChannelType, channel_type.value
         )
 
+        if profile_id is not None:
+            channel_profile.profile_id = profile_id
         channel_profile.disable_dtmf = disable_dtmf
         channel_profile.disable_barge_in_control = disable_barge_in_control
 
@@ -524,14 +595,16 @@ class Deployments(Apps):
 
         if noise_suppression_level:
             channel_profile.noise_suppression_level = (
-                self._validate_noise_suppression_level(noise_suppression_level)
+                self.validate_noise_suppression_level(noise_suppression_level)
             )
 
         if channel_type == self.ChannelType.WEB_UI:
-            wwc_kwargs = {
+            wwc_kwargs: dict[str, Any] = {
                 "modality": modality or self.Modality.CHAT_AND_VOICE,
                 "theme": theme or self.Theme.LIGHT,
             }
+            if security_settings is not None:
+                wwc_kwargs["security_settings"] = security_settings
             if web_widget_title:
                 wwc_kwargs["web_widget_title"] = web_widget_title
 
@@ -560,43 +633,11 @@ class Deployments(Apps):
         deployment.channel_profile = channel_profile
 
         if traffic_split is not None:
-            if len(traffic_split) < 2:
-                raise ValueError(
-                    "Traffic split requires at least two versions."
-                )
-            if hasattr(types, "ExperimentConfig"):
-                versions_client = Versions(
-                    app_name=self.app_name, creds=self.creds
-                )
-                existing_versions = versions_client.list_versions()
-                existing_version_names = [v.name for v in existing_versions]
-
-                experiment_config = types.ExperimentConfig()
-                version_release = types.ExperimentConfig.VersionRelease()
-                version_release.state = types.ExperimentConfig.State.RUNNING
-                for version, split in traffic_split.items():
-                    v_name = version
-                    if not v_name.startswith("projects/"):
-                        v_name = f"{self.app_name}/versions/{version}"
-
-                    if v_name not in existing_version_names:
-                        raise ValueError(
-                            f"Version {v_name} does not exist. Valid versions: "
-                            f"{[v.split('/')[-1] for v in existing_version_names]}"  # noqa: E501
-                        )
-
-                    allocation = types.ExperimentConfig.VersionRelease.TrafficAllocation()  # noqa: E501
-                    allocation.app_version = v_name
-                    allocation.traffic_percentage = split
-                    version_release.traffic_allocations.append(allocation)
-
-                experiment_config.version_release = version_release
-                deployment.experiment_config = experiment_config
-            else:
-                raise NotImplementedError(
-                    "traffic_split requires ExperimentConfig which is "
-                    "not available in the current API schema."
-                )
+            deployment.experiment_config = self._build_experiment_config(
+                traffic_split,
+                release_state=release_state,
+                allocation_ids=allocation_ids,
+            )
 
         if use_telephony_rest_fallback and gtc_dict is not None:
             return self._create_deployment_with_telephony_rest(
@@ -655,6 +696,8 @@ class Deployments(Apps):
         mask_paths = []
 
         channel_profile_fields = [
+            "profile_id",
+            "security_settings",
             "channel_type",
             "modality",
             "theme",
@@ -671,6 +714,10 @@ class Deployments(Apps):
 
         if has_channel_profile_update:
             channel_profile = types.ChannelProfile()
+
+            if "profile_id" in kwargs:
+                channel_profile.profile_id = kwargs.pop("profile_id")
+                mask_paths.append("channel_profile.profile_id")
 
             if "channel_type" in kwargs:
                 channel_type = kwargs.pop("channel_type")
@@ -703,7 +750,7 @@ class Deployments(Apps):
                 noise_level = kwargs.pop("noise_suppression_level")
                 if noise_level:
                     channel_profile.noise_suppression_level = (
-                        self._validate_noise_suppression_level(noise_level)
+                        self.validate_noise_suppression_level(noise_level)
                     )
                 mask_paths.append("channel_profile.noise_suppression_level")
 
@@ -713,46 +760,16 @@ class Deployments(Apps):
 
             deployment.channel_profile = channel_profile
 
+        release_state = kwargs.pop("release_state", "RUNNING")
+        allocation_ids = kwargs.pop("allocation_ids", None)
         traffic_split = kwargs.pop("traffic_split", None)
         if traffic_split is not None:
-            if len(traffic_split) < 2:
-                raise ValueError(
-                    "Traffic split requires at least two versions."
-                )
-            if hasattr(types, "ExperimentConfig"):
-                versions_client = Versions(
-                    app_name=self.app_name, creds=self.creds
-                )
-                existing_versions = versions_client.list_versions()
-                existing_version_names = [v.name for v in existing_versions]
-
-                experiment_config = types.ExperimentConfig()
-                version_release = types.ExperimentConfig.VersionRelease()
-                version_release.state = types.ExperimentConfig.State.RUNNING
-                for version, split in traffic_split.items():
-                    v_name = version
-                    if not v_name.startswith("projects/"):
-                        v_name = f"{self.app_name}/versions/{version}"
-
-                    if v_name not in existing_version_names:
-                        raise ValueError(
-                            f"Version {v_name} does not exist. Valid versions: "
-                            f"{[v.split('/')[-1] for v in existing_version_names]}"  # noqa: E501
-                        )
-
-                    allocation = types.ExperimentConfig.VersionRelease.TrafficAllocation()  # noqa: E501
-                    allocation.app_version = v_name
-                    allocation.traffic_percentage = split
-                    version_release.traffic_allocations.append(allocation)
-
-                experiment_config.version_release = version_release
-                deployment.experiment_config = experiment_config
-                mask_paths.append("experiment_config")
-            else:
-                raise NotImplementedError(
-                    "traffic_split requires ExperimentConfig which is "
-                    "not available in the current API schema."
-                )
+            deployment.experiment_config = self._build_experiment_config(
+                traffic_split,
+                release_state=release_state,
+                allocation_ids=allocation_ids,
+            )
+            mask_paths.append("experiment_config")
         elif "app_version" in kwargs:
             # If promoting a new version without a traffic split,
             # clear any existing experiment

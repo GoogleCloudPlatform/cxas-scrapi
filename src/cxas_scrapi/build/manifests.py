@@ -50,7 +50,7 @@ from pydantic import (
 )
 
 from cxas_scrapi.build.tokens import BuildError
-from cxas_scrapi.core.deployments import Deployments
+from cxas_scrapi.core.contracts import CHANNEL_PROFILE_TYPES
 from cxas_scrapi.utils.yaml_utils import load_yaml_12
 
 if TYPE_CHECKING:
@@ -139,20 +139,6 @@ class BuildChannel(str, enum.Enum):
     DIGITAL_APP = "DIGITAL_APP"
     WEB = "WEB"
     API = "API"
-
-
-# Channel name (manifest key) -> CES deployment ChannelProfile type.
-CHANNEL_PROFILE_TYPES: dict[str, str] = {
-    BuildChannel.VOICE_TELEPHONY.value: (
-        Deployments.ChannelType.GOOGLE_TELEPHONY_PLATFORM.value
-    ),
-    BuildChannel.CONTACT_CENTER.value: (
-        Deployments.ChannelType.CONTACT_CENTER_AS_A_SERVICE.value
-    ),
-    BuildChannel.DIGITAL_APP.value: Deployments.ChannelType.WEB_UI.value,
-    BuildChannel.WEB.value: Deployments.ChannelType.WEB_UI.value,
-    BuildChannel.API.value: Deployments.ChannelType.API.value,
-}
 
 
 class ManifestError(BuildError):
@@ -246,6 +232,7 @@ class ChannelCapabilities(_StrictModel):
     """What a single channel of a profile may do."""
 
     entry_agent: _NonBlankStr | None = None
+    deployment_id: _NonBlankStr | None = None
     disabled_agents: list[str] = Field(default_factory=list)
     disabled_tools: list[str] = Field(default_factory=list)
     supported_modalities: list[str] = Field(default_factory=lambda: ["TEXT"])

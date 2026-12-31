@@ -27,14 +27,20 @@ from typing import TYPE_CHECKING
 
 from cxas_scrapi.core.artifact_lock import artifact_lock
 from cxas_scrapi.core.contracts import (
+    DEPLOYMENTS_SEGMENT,
+    VERSIONS_SEGMENT,
     ArtifactDescriptor,
     artifact_descriptor_path,
     is_build_output,
+    is_valid_ces_app_name,
+    validate_pinnable_app_version,
 )
 from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
 
 if TYPE_CHECKING:
     import argparse
+
+    from cxas_scrapi.core.contracts import MemberSpec
 
 __all__ = [
     "DEPLOYMENTS_SEGMENT",
@@ -42,6 +48,7 @@ __all__ = [
     "PreparedArchivePush",
     "VerifiedArchive",
     "build_output_lock_dirs",
+    "check_member_deployment_match",
     "check_target_ownership",
     "load_verified_archive",
     "normalize_deployment_arg",
@@ -51,13 +58,8 @@ __all__ = [
     "validate_push_flags",
 ]
 
-DEPLOYMENTS_SEGMENT = "/deployments/"
-VERSIONS_SEGMENT = "/versions/"
 _PROJECTS_PREFIX = "projects/"
 _CXAS_METADATA_MARKER = b"cxas."
-_DRAFT_VERSION_SUFFIX = f"{VERSIONS_SEGMENT}-"
-_DRAFT_VERSION_LITERALS: tuple[str, ...] = ("-", "versions/-")
-_CES_APP_SEGMENTS: tuple[str, str, str] = ("projects", "locations", "apps")
 _UNSUPPORTED_ARCHIVE_VALUE_FLAGS: tuple[tuple[str, str, str], ...] = (
     (
         "app_dir",
@@ -235,17 +237,6 @@ def load_verified_archive(archive: str) -> VerifiedArchive:
     )
 
 
-def _is_valid_ces_app_name(prefix: str) -> bool:
-    """Return ``True`` for ``projects/<p>/locations/<l>/apps/<a>``."""
-    parts = prefix.split("/")
-    return (
-        len(parts) == 6
-        and tuple(parts[::2]) == _CES_APP_SEGMENTS
-        and all(parts)
-        and not any(c.isspace() for c in prefix)
-    )
-
-
 def _is_valid_resource_or_id(value: str, segment: str) -> bool:
     """Return ``True`` for a bare ID or ``<app><segment><leaf_id>``."""
     if segment not in value:
@@ -256,46 +247,11 @@ def _is_valid_resource_or_id(value: str, segment: str) -> bool:
         )
     prefix, leaf_id = value.rsplit(segment, 1)
     return (
-        _is_valid_ces_app_name(prefix)
+        is_valid_ces_app_name(prefix)
         and bool(leaf_id)
         and "/" not in leaf_id
         and not any(c.isspace() for c in leaf_id)
     )
-
-
-def validate_pinnable_app_version(app_version: str | None) -> str:
-    """Return ``app_version`` when it names a concrete immutable version."""
-    normalized = (app_version or "").strip()
-    if not normalized:
-        raise ValueError(
-            "Cannot pin --deployment without a concrete app_version "
-            "(pass --create-version, a non-empty --app-version "
-            "'<app>/versions/<version_id>', or provide an artifact descriptor "
-            "with a concrete app_version)."
-        )
-    if normalized in _DRAFT_VERSION_LITERALS or normalized.endswith(
-        _DRAFT_VERSION_SUFFIX
-    ):
-        raise ValueError(
-            f"Refusing to pin --deployment to draft version '{normalized}'; "
-            "CES serves the mutable draft at 'versions/-'. Pass "
-            "--create-version to create a concrete immutable version first."
-        )
-    if VERSIONS_SEGMENT not in normalized and "/" not in normalized:
-        raise ValueError(
-            f"app_version '{normalized}' must be a full "
-            "'<app>/versions/<version_id>' resource name (pass "
-            "--create-version or --app-version with a full resource name)."
-        )
-    if VERSIONS_SEGMENT not in normalized or not _is_valid_resource_or_id(
-        normalized, VERSIONS_SEGMENT
-    ):
-        raise ValueError(
-            f"Invalid app_version '{normalized}': expected "
-            "'<app>/versions/<version_id>' with a single non-empty "
-            "concrete version ID."
-        )
-    return normalized
 
 
 def normalize_deployment_arg(deployment: str) -> str:
@@ -311,6 +267,28 @@ def normalize_deployment_arg(deployment: str) -> str:
             "deployment ID or '<app>/deployments/<id>' resource name."
         )
     return normalized
+
+
+def check_member_deployment_match(
+    member: MemberSpec | None,
+    deployment: str | None,
+) -> None:
+    """Reject ``--deployment`` targets that disagree with archive ``member``."""
+    if member is None or member.deployment_id is None or deployment is None:
+        return
+    expected_id = member.deployment_id.strip().rsplit(DEPLOYMENTS_SEGMENT, 1)[
+        -1
+    ]
+    target_id = deployment.strip().rsplit(DEPLOYMENTS_SEGMENT, 1)[-1]
+    if expected_id != target_id:
+        channel_info = (
+            f" channel '{member.channel}'" if member.channel is not None else ""
+        )
+        raise ValueError(
+            f"Archive for profile '{member.profile_id}'{channel_info} was "
+            f"built for deployment '{member.deployment_id}', but "
+            f"--deployment targets '{target_id}'."
+        )
 
 
 def check_target_ownership(
@@ -363,6 +341,7 @@ class PreparedArchivePush:
     deployment: str | None
     create_version: bool
     app_version: str | None = None
+    sync_deployments: bool = False
     pin_version: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -379,7 +358,7 @@ class PreparedArchivePush:
         pin_version = normalized_app_version
         if (
             pin_version is None
-            and normalized_deployment is not None
+            and (normalized_deployment is not None or self.sync_deployments)
             and not self.create_version
         ):
             pin_version = validate_pinnable_app_version(
@@ -401,20 +380,7 @@ def _validate_unsupported_archive_flags(args: argparse.Namespace) -> None:
             raise ValueError(f"{flag} cannot be used with --archive{detail}")
 
 
-def _validate_archive_flag_combinations(
-    args: argparse.Namespace,
-    *,
-    has_deployment: bool,
-    has_app_version: bool,
-) -> None:
-    if has_app_version:
-        if not has_deployment:
-            raise ValueError("--app-version requires --deployment.")
-        if getattr(args, "create_version", False):
-            raise ValueError(
-                "--app-version cannot be combined with --create-version."
-            )
-    _validate_unsupported_archive_flags(args)
+def _validate_archive_targets(args: argparse.Namespace) -> None:
     targets = (
         ("--to", getattr(args, "to", None)),
         ("--app-name", getattr(args, "app_name", None)),
@@ -429,6 +395,28 @@ def _validate_archive_flag_combinations(
             raise ValueError(
                 f"{flag} must be a non-empty app resource name or display name."
             )
+
+
+def _validate_archive_flag_combinations(
+    args: argparse.Namespace,
+    *,
+    has_deployment: bool,
+    has_app_version: bool,
+) -> None:
+    has_sync_deployments = bool(getattr(args, "sync_deployments", False))
+    if has_sync_deployments and has_deployment:
+        raise ValueError(
+            "--sync-deployments cannot be combined with --deployment."
+        )
+    if has_app_version:
+        if not (has_deployment or has_sync_deployments):
+            raise ValueError("--app-version requires --deployment.")
+        if getattr(args, "create_version", False):
+            raise ValueError(
+                "--app-version cannot be combined with --create-version."
+            )
+    _validate_unsupported_archive_flags(args)
+    _validate_archive_targets(args)
 
 
 def _first_archive_only_flag(args: argparse.Namespace) -> str | None:
@@ -478,6 +466,9 @@ def validate_local_deployment_target(
     deployment = prepared.deployment
     if deployment is None:
         return
+    check_member_deployment_match(
+        prepared.verified.descriptor.member, deployment
+    )
     target_ident = (
         identifier
         if identifier is not None
@@ -508,4 +499,5 @@ def prepare_archive_push(
         deployment=getattr(args, "deployment", None),
         create_version=bool(getattr(args, "create_version", False)),
         app_version=getattr(args, "app_version", None),
+        sync_deployments=bool(getattr(args, "sync_deployments", False)),
     )

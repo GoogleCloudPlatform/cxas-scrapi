@@ -21,6 +21,13 @@ import re
 import string
 from typing import TYPE_CHECKING, Any
 
+from cxas_scrapi.core.contracts import (
+    BUILD_TAG_RE as TAG_RE,
+)
+from cxas_scrapi.core.contracts import (
+    BUILD_TOKEN_RE as _TOKEN_RE,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
@@ -47,9 +54,6 @@ _ALLOWED_ENV_TEMPLATE_VARS = frozenset(
 )
 _SERVICE_PLACEHOLDER = "{service}"
 _ENV_TOKEN_PREFIX = "env."
-# ``{@start<Kind>_<arg>}`` / ``{@end<Kind>_<arg>}`` block tags.
-TAG_RE = re.compile(r"\{@(start|end)([A-Z][A-Za-z0-9]*)_([^}\r\n]+)\}")
-_TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
 _TOKEN_PREFIXES = ("@@profile.", "@@env.", "@@routing.", "@@build.")
 MODALITY_KIND = "Modality"
 _MODALITY_MARKER_RE = re.compile(

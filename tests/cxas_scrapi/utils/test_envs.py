@@ -54,6 +54,10 @@ from cxas_scrapi.utils.envs import (
     snapshot_overridden_app_values,
     validate_env,
 )
+from tests.cxas_scrapi.cli.cli_helpers import (
+    two_channel_deployments,
+    write_dist_env,
+)
 
 
 def _write_yaml(path: Path, data: dict[str, Any]) -> Path:
@@ -2219,3 +2223,67 @@ class TestBuildSchemaExtensions:
             env = load_env(name)
             assert env is not None
             assert (env.locked, env.locked_configured) == expected
+
+    def test_distribution_draft_member_and_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        write_dist_env(tmp_path, "base", {"brand_a": ("dep-d", "dep-v")})
+        ov = {"brand_a": {"draft_member": "voice_telephony"}}
+        cl = {"brand_a": {"draft_member": None}}
+        cfgs = (
+            (
+                "inherited",
+                {"extends": "base", "namespace": "acme-i"},
+                "digital_app",
+            ),
+            (
+                "overridden",
+                {"extends": "base", "namespace": "acme-o", "distributions": ov},
+                "voice_telephony",
+            ),
+            (
+                "cleared",
+                {"extends": "base", "namespace": "acme-c", "distributions": cl},
+                None,
+            ),
+        )
+        for name, cfg, _ in cfgs:
+            _write_yaml(tmp_path / f"envs/{name}/config.yaml", cfg)
+        for name, exp in (
+            ("base", "digital_app"),
+            *((n, e) for n, _, e in cfgs),
+        ):
+            e = load_env(name)
+            assert e is not None
+            d = e.to_dict()["distributions"]["brand_a"]
+            assert (
+                e.distributions["brand_a"].draft_member,
+                d.get("draft_member"),
+            ) == (
+                exp,
+                exp,
+            )
+            assert ("draft_member" in d) is (exp is not None)
+        bad = (
+            (
+                {"draft_member": "missing"},
+                "draft_member.*must match a declared",
+            ),
+            ({"draft_member": "   "}, "draft_member.*non-empty string"),
+            ({"draft_member": 123}, "draft_member.*non-empty string"),
+            (
+                {"deployments": two_channel_deployments("dup", "dup")},
+                "duplicate deployment_id 'dup'",
+            ),
+        )
+        base_d = {
+            "app_id": "a",
+            "manifests": ["m.yaml"],
+            "deployments": two_channel_deployments(),
+        }
+        for patch_d, match in bad:
+            cfg = {"distributions": {"brand_a": {**base_d, **patch_d}}}
+            _write_yaml(tmp_path / "envs/bad/config.yaml", cfg)
+            with pytest.raises(EnvError, match=match):
+                load_env("bad")
