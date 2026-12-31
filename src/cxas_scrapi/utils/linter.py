@@ -34,12 +34,13 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
 from cxas_scrapi.utils.feature_flags import is_profiles_enabled
 from cxas_scrapi.utils.lint_context import (
+    CES_PLATFORM_SYSTEM_TOOLS,
     RESOURCE_CATEGORIES,
     LintContext,
     ToolsetResolution,
@@ -57,6 +58,7 @@ from cxas_scrapi.utils.lint_discovery import Discovery
 from cxas_scrapi.utils.yaml_utils import load_config_dict
 
 __all__ = [
+    "CES_PLATFORM_SYSTEM_TOOLS",
     "SINGLE_RESOURCE_RULES",
     "Discovery",
     "LintConfig",
@@ -316,9 +318,18 @@ def rule(
     return decorator
 
 
+def _is_rule_active(rule_obj: Rule) -> bool:
+    """Return True when a rule is active under current feature flags."""
+    return not rule_obj.experimental or is_profiles_enabled()
+
+
 def get_registered_rules() -> dict[str, list[Rule]]:
-    """Return all auto-registered rules, keyed by category."""
-    return dict(_RULE_REGISTRY)
+    """Return all active auto-registered rules, keyed by category."""
+    return {
+        cat: active
+        for cat, rules in _RULE_REGISTRY.items()
+        if (active := [r for r in rules if _is_rule_active(r)])
+    }
 
 
 def reset_registry() -> None:
@@ -351,12 +362,18 @@ class RuleRegistry:
 
     def get(self, rule_id: str) -> Rule | None:
         for (rid, _cat), r in self._rules.items():
-            if rid == rule_id:
+            if rid == rule_id and _is_rule_active(r):
                 return r
         return None
 
     def all_rules(self) -> list[Rule]:
-        return sorted(self._rules.values(), key=lambda r: (r.id, r.category))
+        return [
+            r
+            for r in sorted(
+                self._rules.values(), key=lambda r: (r.id, r.category)
+            )
+            if _is_rule_active(r)
+        ]
 
     def rules_for_category(self, category: str) -> list[Rule]:
         return [r for r in self.all_rules() if r.category == category]
@@ -390,8 +407,6 @@ class RuleRegistry:
             rules = [r for r in self.all_rules() if r.models]
         else:
             rules = self.all_rules()
-        if not is_profiles_enabled():
-            rules = [r for r in rules if not r.experimental]
 
         for r in rules:
             if r.category != current_cat:
@@ -473,14 +488,23 @@ class LintConfig:
 
         return config
 
-    def get_severity_override(
+    def get_per_file_severity_override(
         self, rule_obj: Rule, file_path: str = ""
     ) -> Severity | None:
-        """Return an explicit configured severity override, or None."""
+        """Return an explicit ``per_file`` severity override, or None."""
         for pattern, overrides in self.per_file.items():
             if fnmatch.fnmatch(file_path, pattern):  # noqa: SIM102
                 if rule_obj.id in overrides:
                     return Severity.from_str(overrides[rule_obj.id])
+        return None
+
+    def get_severity_override(
+        self, rule_obj: Rule, file_path: str = ""
+    ) -> Severity | None:
+        """Return an explicit configured severity override, or None."""
+        per_file = self.get_per_file_severity_override(rule_obj, file_path)
+        if per_file is not None:
+            return per_file
 
         if rule_obj.id in self.rules:
             return self.rules[rule_obj.id]
@@ -497,6 +521,13 @@ class LintConfig:
             return override
 
         return rule_obj.default_severity
+
+    def may_apply_to_any_file(self, rule_obj: Rule) -> bool:
+        """Whether a rule is on globally or configured in any ``per_file``."""
+        return self.get_severity(rule_obj) != Severity.OFF or any(
+            overrides and rule_obj.id in overrides
+            for overrides in self.per_file.values()
+        )
 
     def is_ignored(self, file_path: str) -> bool:
         """Check if a file matches any ignore pattern."""
@@ -542,6 +573,9 @@ def load_structured_config(
     return data if isinstance(data, dict) else None
 
 
+# ``Rule.target`` of rules dispatched once per app, on the app config file.
+APP_CONFIG_TARGET = "app_config"
+
 # Maps CLI per-resource flags to their schema rule IDs.
 SINGLE_RESOURCE_RULES = {
     "agent": "V002",
@@ -565,6 +599,9 @@ def build_registry() -> RuleRegistry:
     then copy those into a ``RuleRegistry`` for config-aware lookups.
     """
     import cxas_scrapi.utils.lint_rules  # noqa: F401,PLC0415
+
+    if is_profiles_enabled():
+        import cxas_scrapi.utils.lint_rules.profiles  # noqa: F401,PLC0415
 
     registry = RuleRegistry()
     for _category, rules in get_registered_rules().items():
@@ -673,7 +710,7 @@ def _should_run(
     specific_rules: set[str] | None,
     model_only: bool,
 ) -> bool:
-    if rule_obj.experimental and not is_profiles_enabled():
+    if not _is_rule_active(rule_obj):
         return False
     if specific_rules and rule_obj.id not in specific_rules:
         return False
@@ -696,15 +733,66 @@ class _RuleRunner:
             return
         for file_path in files.values():
             rel = str(file_path.relative_to(self.context.project_root))
+            active_rules = rules
             if self.config.is_ignored(rel):
-                continue
+                # Whole-app rules still report on files that are not ignored.
+                active_rules = [
+                    r for r in rules if r.target == APP_CONFIG_TARGET
+                ]
+                if not active_rules:
+                    continue
             content = ""
             if file_path.is_file():
                 try:
                     content = file_path.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
-            self._check_file(rules, file_path, rel, content)
+            self._check_file(active_rules, file_path, rel, content)
+
+    def _normalize_result_file(self, res_file: str) -> str:
+        path = Path(res_file)
+        if not path.is_absolute():
+            return res_file.replace("\\", "/")
+        root = self.context.project_root
+        # Prefer the unresolved path so a symlinked config keeps its own name.
+        if not path.is_relative_to(root):
+            path, root = path.resolve(), root.resolve()
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            return res_file
+
+    def _apply_result_overrides(
+        self,
+        rule_obj: Rule,
+        result: LintResult,
+        rel: str,
+        override: Severity | None,
+    ) -> bool:
+        rel_posix = rel.replace("\\", "/")
+        res_file = self._normalize_result_file(result.file)
+        if res_file and res_file != rel_posix:
+            if self.config.is_ignored(res_file):
+                return False
+            res_override = self.config.get_per_file_severity_override(
+                rule_obj, res_file
+            )
+            if res_override is not None:
+                override = res_override
+            elif rule_obj.target == APP_CONFIG_TARGET and not (
+                PurePosixPath(rel_posix).is_relative_to(res_file)
+                or PurePosixPath(res_file).is_relative_to(rel_posix)
+            ):
+                # Whole-app rules are only dispatched on app.json, so its
+                # override must not apply to findings in other files.
+                override = self.config.get_severity_override(rule_obj, res_file)
+        elif self.config.is_ignored(rel_posix):
+            return False
+        if (override or rule_obj.default_severity) == Severity.OFF:
+            return False
+        if override is not None:
+            result.severity = override
+        return True
 
     def _check_file(
         self, rules: list[Rule], file_path: Path, rel: str, content: str
@@ -713,19 +801,20 @@ class _RuleRunner:
         for rule_obj in rules:
             if not rule_obj.is_applicable_for_model(file_model):
                 continue
-            override = self.config.get_severity_override(rule_obj, rel)
-            if (override or rule_obj.default_severity) == Severity.OFF:
+            if not self.config.may_apply_to_any_file(rule_obj):
                 continue
+            override = self.config.get_severity_override(rule_obj, rel)
             for result in rule_obj.check(file_path, content, self.context):
-                if override is not None:
-                    result.severity = override
-                self.report.add(result)
+                if self._apply_result_overrides(
+                    rule_obj, result, rel, override
+                ):
+                    self.report.add(result)
 
 
 def _target_files(discovery: Discovery) -> dict[str, dict[str, Path]]:
     """Files per ``Rule.target`` for target-dispatched rules."""
     files: dict[str, dict[str, Path]] = {
-        "app_config": {},
+        APP_CONFIG_TARGET: {},
         "instruction": _instruction_files(discovery),
         "agent_config": discovery.discover_agent_configs(),
         "tool_config": discovery.discover_tool_configs(),
@@ -737,7 +826,7 @@ def _target_files(discovery: Discovery) -> dict[str, dict[str, Path]]:
     }
     app_cfg = discovery.discover_app_config()
     if app_cfg:
-        files["app_config"] = {"app": app_cfg}
+        files[APP_CONFIG_TARGET] = {"app": app_cfg}
     return files
 
 

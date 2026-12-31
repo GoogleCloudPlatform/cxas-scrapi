@@ -2119,6 +2119,74 @@ def _run_single_resource_rules(
             _run_rule(a019, cfg_file, cfg_file.read_text(encoding="utf-8"))
 
 
+def _fail_lint_setup(target: str, message: str, *, json_output: bool) -> None:
+    """Emit a profile lint setup error and exit with status 1."""
+    if json_output:
+        print(
+            json.dumps(
+                [
+                    {
+                        "file": target,
+                        "severity": "error",
+                        "rule_id": "SETUP",
+                        "message": message,
+                    }
+                ]
+            )
+        )
+    else:
+        print(f"ERROR: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _configure_lint_profile_context(
+    context: Any,
+    *,
+    manifests_dir: str | None = None,
+    profile: str | None = None,
+    channel: str | None = None,
+    json_output: bool = False,
+) -> None:
+    """Populate and pre-validate profile/channel lint context once."""
+    if not is_profiles_enabled():
+        return
+    if manifests_dir is not None:
+        stripped = manifests_dir.strip()
+        if not stripped:
+            _fail_lint_setup(
+                str(context.app_root or context.app_dir),
+                "Manifests directory must be a non-empty path.",
+                json_output=json_output,
+            )
+        try:
+            context.manifests_dir = Path(stripped).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Overlong path, symlink loop (Python < 3.13), or NUL byte.
+            _fail_lint_setup(
+                str(context.app_root or context.app_dir),
+                f"Invalid manifests directory {stripped!r}: {exc}",
+                json_output=json_output,
+            )
+    else:
+        context.manifests_dir = None
+    context.profile_id = profile
+    context.channel = channel
+    if all(
+        v is None
+        for v in (context.manifests_dir, context.profile_id, context.channel)
+    ):
+        return
+    from cxas_scrapi.utils.lint_rules.profiles import (  # noqa: PLC0415
+        resolve_profile_context_checked,
+    )
+
+    _, _, _, ctx_err = resolve_profile_context_checked(context)
+    if not ctx_err:
+        return
+    target = str(context.manifests_dir or context.app_root or context.app_dir)
+    _fail_lint_setup(target, ctx_err, json_output=json_output)
+
+
 def app_lint(args: argparse.Namespace) -> None:
     """Handles the 'lint' command."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
@@ -2224,6 +2292,9 @@ def app_lint(args: argparse.Namespace) -> None:
         specific_rules=specific_rules,
         validate_only=getattr(args, "validate_only", False),
         registry=registry,
+        manifests_dir=getattr(args, "manifests_dir", None),
+        profile=getattr(args, "profile", None),
+        channel=getattr(args, "channel", None),
     )
     report.print_and_exit(json_output, show_fixes)
 
@@ -2247,6 +2318,9 @@ def _lint_app_dir(
     specific_rules: set[str] | None = None,
     validate_only: bool = False,
     registry: "RuleRegistry | None" = None,
+    manifests_dir: str | None = None,
+    profile: str | None = None,
+    channel: str | None = None,
 ) -> "LintReport":
     """Run offline lint discovery and rule execution against `target_dir`."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
@@ -2347,6 +2421,13 @@ def _lint_app_dir(
         discovery,
         model_override=model_override,
         env_file=resolved_env_file,
+    )
+    _configure_lint_profile_context(
+        context,
+        manifests_dir=manifests_dir,
+        profile=profile,
+        channel=channel,
+        json_output=json_output,
     )
 
     if not json_output:

@@ -20,6 +20,7 @@ import typing
 from pathlib import Path
 
 import pytest
+import yaml
 
 from cxas_scrapi.core.app_tree import is_openapi_schema_file
 from cxas_scrapi.utils.lint_context import (
@@ -36,6 +37,7 @@ from cxas_scrapi.utils.linter import (
     Rule,
     RuleRegistry,
     Severity,
+    _RuleRunner,
     build_context,
     build_registry,
     get_toolset_tools,
@@ -210,12 +212,14 @@ def test_rule_decorator_deduplication() -> None:
     _REGISTERED_IDS.discard(("XDUP001", "test_dedup"))
 
 
-def test_reset_registry() -> None:
+def test_reset_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """reset_registry() clears all registered rules."""
     from cxas_scrapi.utils.linter import (  # noqa: PLC0415
         _REGISTERED_IDS,
         _RULE_REGISTRY,
     )
+
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
 
     # Ensure there are rules registered
     registry = build_registry()
@@ -250,10 +254,16 @@ def test_reset_registry() -> None:
     registry_restored = build_registry()
     restored_rules = registry_restored.all_rules()
     assert len(restored_rules) == initial_count
-    assert len(restored_rules) == 112  # noqa: PLR2004
-    assert {"V008", "S014", "A019", "S020", "C025"} <= {
-        r.id for r in restored_rules
-    }
+    assert len(restored_rules) == 111  # noqa: PLR2004
+    assert {"V008", "S014", "A019", "S020"} <= {r.id for r in restored_rules}
+
+    # Dynamic toggle to experimental profiles ON exposes C025 and P001-P006.
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    exp_rules = build_registry().all_rules()
+    assert len(exp_rules) == 118  # noqa: PLR2004
+    assert "C025" in {r.id for r in exp_rules}
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
+    assert len(build_registry().all_rules()) == 111  # noqa: PLR2004
 
 
 # ── LintConfig ───────────────────────────────────────────────────────────
@@ -596,11 +606,26 @@ def test_discovery_filtering(tmp_path: typing.Any) -> None:
 # ── Runner ───────────────────────────────────────────────────────────────
 
 
-def test_build_registry_all_rules() -> None:
-    registry = build_registry()
-    all_rules = registry.all_rules()
-    assert {"V008", "S014", "A019", "S020", "C025"} <= {r.id for r in all_rules}
-    assert len(all_rules) == 112  # noqa: PLR2004
+def test_build_registry_all_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
+    ga_registry = build_registry()
+    ga_rules = ga_registry.all_rules()
+    assert {"V008", "S014", "A019", "S020"} <= {r.id for r in ga_rules}
+    assert len(ga_rules) == 111  # noqa: PLR2004
+    for pid in ("C025", "P001", "P002", "P003", "P004", "P005", "P006"):
+        assert ga_registry.get(pid) is None
+
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    profiles_registry = build_registry()
+    assert len(profiles_registry.all_rules()) == 118  # noqa: PLR2004
+    for pid in ("C025", "P001", "P002", "P003", "P004", "P005", "P006"):
+        assert profiles_registry.get(pid) is not None
+
+    # Disabling the flag dynamically hides experimental rules on an existing registry.
+    monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
+    assert len(profiles_registry.all_rules()) == 111  # noqa: PLR2004
+    for pid in ("C025", "P001", "P002", "P003", "P004", "P005", "P006"):
+        assert profiles_registry.get(pid) is None
 
 
 def test_build_context(tmp_path: typing.Any) -> None:
@@ -1689,3 +1714,378 @@ def test_flat_openapi_schema_classified_consistently_across_linter_and_env_vars(
     assert set(discovery.discover_tools()) == {"lookup"}
     assert set(discovery.discover_tool_configs()) == {"lookup"}
     assert set(scan_category_manifests(tmp_path, "tools")) == {"lookup"}
+
+
+def _make_app_with_deprecated_models(app_root: Path) -> None:
+    agent_dir = app_root / "agents" / "root_agent"
+    agent_dir.mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Demo",
+                "rootAgent": "root_agent",
+                "modelSettings": {"model": "default"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (agent_dir / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "modelSettings": {"model": "gemini-1.5-pro"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_app_config_rule_per_file_off_on_app_json_still_checks_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    _make_app_with_deprecated_models(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump({"per_file": {"app.json": {"P005": "off"}}}),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"P005"},
+    )
+    assert [r.file for r in report.results] == [
+        "agents/root_agent/root_agent.json"
+    ]
+
+
+def test_app_config_rule_global_off_with_per_file_opt_in_fires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    _make_app_with_deprecated_models(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rules": {"P005": "off"},
+                "per_file": {"agents/*": {"P005": "error"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"P005"},
+    )
+    assert [r.file for r in report.results] == [
+        "agents/root_agent/root_agent.json"
+    ]
+    assert report.results[0].severity == Severity.ERROR
+
+
+def test_app_config_rule_ignore_app_json_still_checks_other_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
+    _make_app_with_deprecated_models(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump({"ignore": ["app.json"]}),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"P005"},
+    )
+    assert [r.file for r in report.results] == [
+        "agents/root_agent/root_agent.json"
+    ]
+
+
+def _make_app_with_missing_tool_code(tmp_path: Path) -> None:
+    (tmp_path / "tools" / "legacy_tool").mkdir(parents=True)
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "App"}), encoding="utf-8"
+    )
+    (tmp_path / "tools" / "legacy_tool" / "legacy_tool.json").write_text(
+        json.dumps(
+            {
+                "displayName": "legacy_tool",
+                "pythonFunction": {
+                    "pythonCode": "tools/legacy_tool/missing.py"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_s012_child_file_preserves_parent_dir_per_file_downgrade(
+    tmp_path: Path,
+) -> None:
+    """S012 runs on dir ``tools/legacy_tool`` and emits child file
+    ``tools/legacy_tool/legacy_tool.json``; per_file downgrade on the parent
+    dir must still apply."""
+    _make_app_with_missing_tool_code(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {"per_file": {"tools/legacy_tool": {"S012": "warning"}}}
+        ),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S012"},
+    )
+    s012 = [r for r in report.results if r.rule_id == "S012"]
+    assert len(s012) == 1
+    assert s012[0].severity == Severity.WARNING
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "tools/legacy_tool*",
+        "tools/legacy_tool",
+        "tools/legacy_tool/legacy_tool.json",
+        "tools/legacy_tool/*",
+    ],
+)
+def test_s012_global_off_with_per_file_reenable_fires(
+    tmp_path: Path, pattern: str
+) -> None:
+    """Global ``rules: {S012: off}`` plus ``per_file`` re-enable on a parent
+    dir, glob, or child file still reports S012."""
+    _make_app_with_missing_tool_code(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rules": {"S012": "off"},
+                "per_file": {pattern: {"S012": "warning"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S012"},
+    )
+    s012 = [r for r in report.results if r.rule_id == "S012"]
+    assert len(s012) == 1
+    assert s012[0].severity == Severity.WARNING
+
+
+def test_s012_dir_level_off_suppresses_unless_child_overrides(
+    tmp_path: Path,
+) -> None:
+    """Directory-level ``per_file`` ``off`` suppresses child-file S012 findings
+    unless the child file itself specifies an override."""
+    _make_app_with_missing_tool_code(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump({"per_file": {"tools/legacy_tool": {"S012": "off"}}}),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S012"},
+    )
+    assert not [r for r in report.results if r.rule_id == "S012"]
+
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "per_file": {
+                    "tools/legacy_tool": {"S012": "off"},
+                    "tools/legacy_tool/legacy_tool.json": {"S012": "warning"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    config2 = LintConfig.load(tmp_path)
+    report2 = LintReport()
+    run_rules(
+        build_registry(),
+        config2,
+        build_context(tmp_path, config2, discovery),
+        discovery,
+        report2,
+        specific_rules={"S012"},
+    )
+    s012 = [r for r in report2.results if r.rule_id == "S012"]
+    assert len(s012) == 1
+    assert s012[0].severity == Severity.WARNING
+
+
+def test_apply_result_overrides_normalizes_windows_backslashes(
+    tmp_path: Path,
+) -> None:
+    """Windows-style backslash paths in ``rel`` preserve parent/child per_file
+    overrides."""
+    config = LintConfig(
+        rules={"S012": Severity.OFF},
+        per_file={"tools/legacy_tool": {"S012": "warning"}},
+    )
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+        app_root=tmp_path,
+    )
+    runner = _RuleRunner(config, ctx, LintReport())
+    s012_rule = build_registry().get("S012")
+    assert s012_rule is not None
+
+    child_res = LintResult(
+        file="tools/legacy_tool/legacy_tool.json",
+        rule_id="S012",
+        severity=Severity.ERROR,
+        message="missing",
+    )
+    assert runner._apply_result_overrides(
+        s012_rule,
+        child_res,
+        r"tools\legacy_tool",
+        Severity.WARNING,
+    )
+    assert child_res.severity == Severity.WARNING
+
+    parent_res = LintResult(
+        file="tools/legacy_tool",
+        rule_id="S012",
+        severity=Severity.ERROR,
+        message="missing",
+    )
+    assert runner._apply_result_overrides(
+        s012_rule,
+        parent_res,
+        r"tools\legacy_tool\legacy_tool.json",
+        Severity.WARNING,
+    )
+    assert parent_res.severity == Severity.WARNING
+
+
+def test_t008_dispatch_file_per_file_off_and_reported_file_override(
+    tmp_path: Path,
+) -> None:
+    """T008 dispatched on ``python_code.py`` and reporting on ``t.json`` honours
+    a ``per_file`` ``off`` on the dispatch file, while an explicit override on
+    the reported ``t.json`` takes precedence."""
+    (tmp_path / "agents" / "root_agent").mkdir(parents=True)
+    (tmp_path / "tools" / "t" / "python_function").mkdir(parents=True)
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "App", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps({"displayName": "root_agent", "tools": []}),
+        encoding="utf-8",
+    )
+    (tmp_path / "tools" / "t" / "t.json").write_text(
+        json.dumps(
+            {
+                "displayName": "t",
+                "pythonFunction": {
+                    "pythonCode": "tools/t/python_function/python_code.py"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (
+        tmp_path / "tools" / "t" / "python_function" / "python_code.py"
+    ).write_text("def run():\n    return {}\n", encoding="utf-8")
+
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "per_file": {
+                    "tools/*/python_function/python_code.py": {"T008": "off"}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    config = LintConfig.load(tmp_path)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        build_context(tmp_path, config, discovery),
+        discovery,
+        report,
+        specific_rules={"T008"},
+    )
+    assert not [r for r in report.results if r.rule_id == "T008"]
+
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "per_file": {
+                    "tools/*/python_function/python_code.py": {"T008": "off"},
+                    "tools/t/t.json": {"T008": "error"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    config2 = LintConfig.load(tmp_path)
+    report2 = LintReport()
+    run_rules(
+        build_registry(),
+        config2,
+        build_context(tmp_path, config2, discovery),
+        discovery,
+        report2,
+        specific_rules={"T008"},
+    )
+    t008 = [r for r in report2.results if r.rule_id == "T008"]
+    assert len(t008) == 1
+    assert t008[0].severity == Severity.ERROR

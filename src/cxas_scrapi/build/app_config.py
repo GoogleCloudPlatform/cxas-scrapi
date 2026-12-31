@@ -46,7 +46,13 @@ from cxas_scrapi.build.template_engine import (
 )
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import is_openapi_schema_document
-from cxas_scrapi.utils.yaml_utils import APP_CONFIG_FILENAMES
+from cxas_scrapi.utils.yaml_utils import (
+    APP_CONFIG_FILENAMES,
+    DATA_STORE_SUBCONFIG_KEYS,
+    DATA_STORE_TOOL_KEYS,
+    LLM_POLICY_KEYS,
+    MODALITY_CONFIGS_KEYS,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -67,13 +73,6 @@ KEY_ROOT_AGENT = "rootAgent"
 KEY_ROOT_AGENT_SNAKE = "root_agent"
 _KEY_MODEL_SETTINGS = "modelSettings"
 _KEY_MODEL_SETTINGS_SNAKE = "model_settings"
-_LLM_POLICY_KEYS = ("llmPolicy", "llm_policy")
-_DATA_STORE_TOOL_KEYS = ("dataStoreTool", "data_store_tool")
-_MODALITY_CONFIGS_KEYS = ("modalityConfigs", "modality_configs")
-_DATA_STORE_SUBCONFIG_KEYS = (
-    ("rewriterConfig", "rewriter_config"),
-    ("summarizationConfig", "summarization_config"),
-)
 _KEY_DISABLED = "disabled"
 _KEY_AUDIO_PROCESSING_CONFIG = "audioProcessingConfig"
 _KEY_SYNTHESIZE_SPEECH_CONFIGS = "synthesizeSpeechConfigs"
@@ -336,14 +335,14 @@ def _get_mapping_field(data: ConfigMap, keys: tuple[str, ...]) -> Any:
 
 def _collect_data_store_model_containers(ds_tool: ConfigMap) -> list[ConfigMap]:
     """Return enabled rewriter/summarization dicts under ``modalityConfigs``."""
-    mod_configs = _get_mapping_field(ds_tool, _MODALITY_CONFIGS_KEYS)
+    mod_configs = _get_mapping_field(ds_tool, MODALITY_CONFIGS_KEYS)
     if not isinstance(mod_configs, list):
         return []
     containers: list[ConfigMap] = []
     for mc in mod_configs:
         if not isinstance(mc, dict):
             continue
-        for cfg_keys in _DATA_STORE_SUBCONFIG_KEYS:
+        for cfg_keys in DATA_STORE_SUBCONFIG_KEYS:
             sub_cfg = _get_mapping_field(mc, cfg_keys)
             if (
                 isinstance(sub_cfg, dict)
@@ -357,9 +356,9 @@ def _model_defaults_targets(data: ConfigMap, top: str) -> list[ConfigMap]:
     if top == AGENTS_DIR:
         return [data]
     if top == _GUARDRAILS_DIRNAME:
-        policy = _get_mapping_field(data, _LLM_POLICY_KEYS)
+        policy = _get_mapping_field(data, LLM_POLICY_KEYS)
         return [policy] if isinstance(policy, dict) else []
-    ds_tool = _get_mapping_field(data, _DATA_STORE_TOOL_KEYS)
+    ds_tool = _get_mapping_field(data, DATA_STORE_TOOL_KEYS)
     return (
         _collect_data_store_model_containers(ds_tool)
         if isinstance(ds_tool, dict)

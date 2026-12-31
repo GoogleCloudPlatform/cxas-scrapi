@@ -41,7 +41,9 @@ __all__ = [
     "check_cross_profile_identity_leaks",
     "check_python_brand_var_refs",
     "collect_declared_variable_names",
+    "collect_foreign_identity_tokens",
     "compute_brand_variables",
+    "extract_file_strings",
     "merge_brand_variable_declarations",
 ]
 
@@ -227,13 +229,15 @@ def check_python_brand_var_refs(
 
 def _profile_identity_values(profile: ProfileIdentity) -> set[str]:
     pv = profile.profile_variables
-    vals: set[str] = {profile.display_name}
+    vals: set[str] = set()
+    if profile.display_name.strip():
+        vals.add(profile.display_name)
     for attr in ("legal_entity", "assistant_title"):
         val = getattr(pv, attr, None)
-        if isinstance(val, str) and val:
+        if isinstance(val, str) and val.strip():
             vals.add(val)
     for url in pv.urls.values():
-        if url:
+        if isinstance(url, str) and url.strip():
             vals.add(url)
     return vals
 
@@ -254,22 +258,36 @@ def _collect_config_strings(node: Any, out: list[str]) -> None:
         _collect_config_strings(v, out)
 
 
-def _collect_foreign_identity_tokens(
+def collect_foreign_identity_tokens(
     profile: ProfileIdentity,
     profiles: Mapping[str, ProfileIdentity],
+    *,
+    case_insensitive_exempt: bool = False,
 ) -> list[tuple[str, str]]:
-    own_values = _profile_identity_values(profile)
+    """Return ``(other_id, token)`` leak candidates from sister profiles.
+
+    Exempts tokens shorter than ``_MIN_LEAK_TOKEN_LEN`` or contained in any of
+    ``profile``'s own injected identity values (``display_name``,
+    ``legal_entity``, ``assistant_title``, ``urls``).
+    """
+    fold = str.casefold if case_insensitive_exempt else str
+    own = {fold(v) for v in _profile_identity_values(profile)}
     return [
         (other_id, val)
         for other_id, other in sorted(profiles.items())
         if other_id != profile.profile_id
         for val in sorted(_profile_identity_values(other))
         if len(val) >= _MIN_LEAK_TOKEN_LEN
-        and not any(val in own for own in own_values)
+        and not any(fold(val) in o for o in own)
     ]
 
 
-def _extract_file_strings(path: Path) -> list[str]:
+def extract_file_strings(path: Path) -> list[str]:
+    """Return the raw text of ``path``, then any parsed config strings.
+
+    Parsed keys and values expose text hidden by JSON/YAML escapes. Returns an
+    empty list when the file is unreadable.
+    """
     try:
         raw_text = path.read_text("utf-8")
     except (OSError, UnicodeDecodeError):
@@ -300,7 +318,7 @@ def _check_file_for_leaks(
 ) -> None:
     if rel in _SKIP_LEAK_SCAN_FILES:
         return
-    _check_strings_for_leaks(_extract_file_strings(fpath), rel, foreign_tokens)
+    _check_strings_for_leaks(extract_file_strings(fpath), rel, foreign_tokens)
 
 
 def _iter_shipped_files(
@@ -329,7 +347,7 @@ def check_cross_profile_identity_leaks(
     extra_files: Iterable[Path] = (),
     extra_sources: Iterable[tuple[str, str]] = (),
 ) -> None:
-    foreign_tokens = _collect_foreign_identity_tokens(profile, profiles)
+    foreign_tokens = collect_foreign_identity_tokens(profile, profiles)
     if not foreign_tokens:
         return
     for fpath, rel in _iter_shipped_files(output_root, extra_files):

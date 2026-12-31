@@ -169,6 +169,8 @@ ignore:
 
 Use `**` to match any number of path components, and `*` to match within a single path component.
 
+Ignoring `app.json` hides findings reported on `app.json` itself. Rules that scan the whole app (such as `P001`–`P006`) still report findings in other files that are not ignored.
+
 ### `per_file`
 
 **Type:** dict  
@@ -187,6 +189,8 @@ per_file:
 ```
 
 Per-file overrides take precedence over both the top-level `rules` and the rule's `default_severity`.
+
+Overrides match the file a finding is reported on. For rules that scan the whole app (such as `P001`–`P006`), an `app.json` entry only affects findings in `app.json`, and a rule that is `off` in `rules` can be enabled for selected files here.
 
 ---
 

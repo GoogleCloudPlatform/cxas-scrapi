@@ -636,3 +636,78 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
     *Triggers:* A tool writes more than `max_flat_variables` (default 2) declared non-OBJECT variables.
 
     *Fix:* Move them into one OBJECT variable, declared with `properties` and a `default`, and write the whole object from that tool. Tune the threshold with `options: V106: max_flat_variables: N`, or exclude names with `ignore: [...]`.
+
+=== "P — Profile-Based Build"
+
+    Rules in the `P` category validate apps built by `cxas build` and are gated behind `CXAS_EXPERIMENTAL_PROFILES=1` (along with the `--manifests-dir`, `--profile`, and `--channel` flags on `cxas lint`). `P001` and `P004` use build profile context: profile, channel, and environment are read from `deployments/*.yaml` (or overridden with `--profile`/`--channel`), and manifests resolve in order `--manifests-dir` -> `envs/<name>/config.yaml` (or `envs/.local/<name>.yaml`) `distributions:` -> `manifests/profiles/` under the app, project root, or nearest ancestor. Without profile context those two rules are skipped cleanly.
+
+    | ID | Name | Default | Description |
+    |----|------|---------|-------------|
+    | P001 | `brand-token-leak` | Error | Built app contains a sister profile's `display_name` or a token from `lint.forbidden_tokens` |
+    | P002 | `agent-tool-count-cap` | Warning | Agent references more than `max_tools` tools (default 20) |
+    | P003 | `unresolved-build-tags` | Error | Built app contains unresolved `@@...@@` placeholders or `{@start/end...}` conditional tags |
+    | P004 | `pruned-resources-absent` | Error | Channel-disabled agents or tools are still present or referenced in the built app |
+    | P005 | `pinned-ga-models` | Error | Explicit model slot uses an alias (`default`, `latest`, `auto`) or a deprecated `gemini-1.x` / `2.0` model |
+    | P006 | `unreachable-agent` | Warning | Agent under `agents/` is not reachable from `app.json` `rootAgent` via `childAgents` or `transferRules` |
+
+    ---
+
+    **P001 — brand-token-leak**
+
+    Prevents cross-profile text leaks in profile-based builds by scanning shipped text/config files (`.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.py`, and extensionless OpenAPI schemas under archive roots and manifest-referenced paths) for sister profiles' identity values (`display_name`, `legal_entity`, `assistant_title`, `urls`, at least 4 characters and not contained in the target profile's own identity values) and any token listed in the target profile's `lint.forbidden_tokens`.
+
+    *Triggers:* An identifier-bounded match (treating `_` as part of an identifier) for a sister profile's identity value or an explicit `lint.forbidden_tokens` entry.
+
+    *Fix:* Replace hardcoded profile text in `core/` with `@@profile.*@@` tokens or move profile-specific copy into the appropriate profile manifest.
+
+    ---
+
+    **P002 — agent-tool-count-cap**
+
+    Large tool lists degrade tool-selection accuracy and latency. Flags any agent whose `tools` list exceeds `max_tools`.
+
+    *Triggers:* `len(agent["tools"]) > max_tools` (default: `20`).
+
+    *Fix:* Split responsibilities across sub-agents or group related tools into toolsets.
+
+    *Configurable:* Set `options.P002.max_tools` in `cxaslint.yaml`.
+
+    ---
+
+    **P003 — unresolved-build-tags**
+
+    Catches unrendered build placeholders or conditional directives left behind in built output across shipped rendered files (`.txt`, `.md`, `.json`, `.yaml`, `.yml`, and extensionless OpenAPI schemas; skips `.py` files, which `cxas build` does not render). Runs on built outputs (directories containing `.cxas-build-output`, `.cxas-build-manifest.json`, or `deployments/*.yaml` profile metadata) or when explicit `--manifests-dir` / `--profile` / `--channel` flags are supplied, and skips raw `core/` source trees.
+
+    *Triggers:* Any `@@...@@` token, unclosed `@@profile.*`/`@@env.*`/`@@routing.*`/`@@build.*` token, or `{@start/end(Channel|Profile|AgentEnabled|ToolEnabled)_...}` directive.
+
+    *Fix:* Verify the placeholder key exists in the profile, policy, or environment manifest and rebuild with `cxas build`.
+
+    ---
+
+    **P004 — pruned-resources-absent**
+
+    Verifies that agents and tools listed in `disabled_agents` / `disabled_tools` in `channel_policy.yaml` (whether bare IDs or path-prefixed like `agents/<id>` / `tools/<id>`) are completely removed from disk, `app.json`, `environment.json`, agent configs (including inline `instruction` strings), and `.txt`/`.md` instructions. CES platform system tools (`end_session`, `customize_response`) are exempt from custom-tool pruning checks.
+
+    *Triggers:* A disabled agent or tool directory still exists, or is referenced in `app.json`, `environment.json`, an agent config, or an instruction file.
+
+    *Fix:* Rebuild with `cxas build`, remove the stale reference from `core/`, or guard it with `{@startAgentEnabled_*}` / `{@startToolEnabled_*}`.
+
+    ---
+
+    **P005 — pinned-ga-models**
+
+    Ensures explicit model fields across the three CES-applied slots (`app.json` & agent `modelSettings`, LLM guardrail `llmPolicy` / `llmPromptSecurity.customPolicy`, and enabled data-store `rewriterConfig` / `summarizationConfig`) are pinned to concrete, non-deprecated GA models (such as `gemini-2.5-flash` or `gemini-3.5-flash`).
+
+    *Triggers:* An explicit `modelSettings.model` value is an alias (`default`, `latest`, `auto`, or contains `latest`) or matches a deprecated `gemini-1.x` or `gemini-2.0` model.
+
+    *Fix:* Update the explicit `modelSettings.model` to a concrete GA model (for example `gemini-2.5-flash`), or remove it so `models.default.{agent,guardrail,data_store}` (for agents, `llmPolicy` guardrails, and enabled data-store subconfigs) or the CES default applies. For `app.json`, you can also override `modelSettings` via `distributions.<brand>.deployments.<channel>.model_settings`.
+
+    ---
+
+    **P006 — unreachable-agent**
+
+    Walks the agent graph starting from `app.json` `rootAgent` via `childAgents` and `transferRules` to verify every agent manifest under `agents/` is reachable. Primarily catches grandchild or subtree agents left orphaned after channel pruning removes an intermediate agent.
+
+    *Triggers:* An agent manifest under `agents/` cannot be reached from `rootAgent` through any chain of `childAgents` or `transferRules`.
+
+    *Fix:* Reference the agent from a reachable agent's `childAgents` or `transferRules`, or add it to `disabled_agents` in `channel_policy.yaml`.
