@@ -40,10 +40,9 @@ from cxas_scrapi.build.brand_variables import (
     collect_foreign_identity_tokens,
     extract_file_strings,
 )
-from cxas_scrapi.build.output_fs import BUILD_MARKER_FILE
 from cxas_scrapi.build.template_engine import find_unrendered_conditionals
 from cxas_scrapi.build.tokens import find_dangling_tokens
-from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
+from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME, is_build_output
 from cxas_scrapi.utils.lint_rules.profile_context import (
     FIELD_AGENTS,
     FIELD_DISABLED,
@@ -103,7 +102,8 @@ _LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
 _CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
 _MODALITY_TYPE_KEYS: tuple[str, str] = ("modalityType", "modality_type")
 
-_IDENT_CHAR = r"\w"
+# Latin, Greek, and Cyrillic only: CJK/kana/Hangul text has no word spaces.
+_IDENT_CHAR = r"[0-9A-Za-z_\u00C0-\u024F\u0370-\u052F\u1E00-\u1FFF]"
 
 # Model values CES does not treat as a pinned GA model.
 _MODEL_ALIASES: frozenset[str] = frozenset({"default", "latest", "auto"})
@@ -291,7 +291,7 @@ class AgentToolCountCap(Rule):
 
 def _is_built_or_profile_target(app_root: Path, context: LintContext) -> bool:
     if (
-        (app_root / BUILD_MARKER_FILE).is_file()
+        is_build_output(app_root)
         or (app_root / BUILD_MANIFEST_FILENAME).is_file()
         or context.manifests_dir is not None
         or context.profile_id is not None

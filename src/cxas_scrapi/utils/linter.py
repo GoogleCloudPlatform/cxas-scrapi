@@ -792,13 +792,6 @@ class _RuleRunner:
             result.severity = override
         return True
 
-    def _should_check(self, rule_obj: Rule, override: Severity | None) -> bool:
-        # ``app_config`` rules scan the whole app but are only dispatched on
-        # app.json, so its override must not hide findings in other files.
-        if rule_obj.target == APP_CONFIG_TARGET:
-            return self.config.may_apply_to_any_file(rule_obj)
-        return (override or rule_obj.default_severity) != Severity.OFF
-
     def _check_file(
         self, rules: list[Rule], file_path: Path, rel: str, content: str
     ) -> None:
@@ -806,9 +799,9 @@ class _RuleRunner:
         for rule_obj in rules:
             if not rule_obj.is_applicable_for_model(file_model):
                 continue
-            override = self.config.get_severity_override(rule_obj, rel)
-            if not self._should_check(rule_obj, override):
+            if not self.config.may_apply_to_any_file(rule_obj):
                 continue
+            override = self.config.get_severity_override(rule_obj, rel)
             for result in rule_obj.check(file_path, content, self.context):
                 if self._apply_result_overrides(
                     rule_obj, result, rel, override

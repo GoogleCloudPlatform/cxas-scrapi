@@ -22,7 +22,6 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cxas_scrapi.build.resource_pruning import matched_disabled_entries
 from cxas_scrapi.build.template_engine import matches_resource_ref
 from cxas_scrapi.utils.lint_rules.profile_context import (
     FIELD_AGENTS,
@@ -133,9 +132,7 @@ def _match_ref_value(
     disabled_ids = _expand_ref_forms(
         disabled_names, collection, app_resource_name
     )
-    if matched_disabled_entries(
-        ref_ids, disabled_ids, collection, app_resource_name
-    ):
+    if ref_ids & disabled_ids:
         return ref.rsplit("/", 1)[-1]
     return None
 

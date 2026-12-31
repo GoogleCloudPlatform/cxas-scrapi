@@ -1872,12 +1872,20 @@ def test_s012_child_file_preserves_parent_dir_per_file_downgrade(
     assert s012[0].severity == Severity.WARNING
 
 
-@pytest.mark.parametrize("pattern", ["tools/legacy_tool*", "tools/legacy_tool"])
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "tools/legacy_tool*",
+        "tools/legacy_tool",
+        "tools/legacy_tool/legacy_tool.json",
+        "tools/legacy_tool/*",
+    ],
+)
 def test_s012_global_off_with_per_file_reenable_fires(
     tmp_path: Path, pattern: str
 ) -> None:
     """Global ``rules: {S012: off}`` plus ``per_file`` re-enable on a parent
-    dir or glob still reports S012 when it emits the child manifest file."""
+    dir, glob, or child file still reports S012."""
     _make_app_with_missing_tool_code(tmp_path)
     (tmp_path / "cxaslint.yaml").write_text(
         yaml.safe_dump(
@@ -1901,6 +1909,56 @@ def test_s012_global_off_with_per_file_reenable_fires(
         specific_rules={"S012"},
     )
     s012 = [r for r in report.results if r.rule_id == "S012"]
+    assert len(s012) == 1
+    assert s012[0].severity == Severity.WARNING
+
+
+def test_s012_dir_level_off_suppresses_unless_child_overrides(
+    tmp_path: Path,
+) -> None:
+    """Directory-level ``per_file`` ``off`` suppresses child-file S012 findings
+    unless the child file itself specifies an override."""
+    _make_app_with_missing_tool_code(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump({"per_file": {"tools/legacy_tool": {"S012": "off"}}}),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S012"},
+    )
+    assert not [r for r in report.results if r.rule_id == "S012"]
+
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "per_file": {
+                    "tools/legacy_tool": {"S012": "off"},
+                    "tools/legacy_tool/legacy_tool.json": {"S012": "warning"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    config2 = LintConfig.load(tmp_path)
+    report2 = LintReport()
+    run_rules(
+        build_registry(),
+        config2,
+        build_context(tmp_path, config2, discovery),
+        discovery,
+        report2,
+        specific_rules={"S012"},
+    )
+    s012 = [r for r in report2.results if r.rule_id == "S012"]
     assert len(s012) == 1
     assert s012[0].severity == Severity.WARNING
 

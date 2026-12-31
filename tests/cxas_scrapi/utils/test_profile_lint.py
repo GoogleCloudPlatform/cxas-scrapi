@@ -2989,8 +2989,8 @@ def test_p004_cross_form_matching_with_app_resource_name(
 def test_p001_unicode_word_boundaries_and_trailing_slash_url(
     tmp_path: Path,
 ) -> None:
-    """P001 enforces Unicode word boundaries on non-ASCII tokens while keeping
-    trailing-slash URL prefixes matching deeper paths."""
+    """P001 enforces Unicode word boundaries on Latin/Greek/Cyrillic tokens
+    while still catching CJK/kana/Hangul and trailing-slash URL leaks."""
     manifests_dir = tmp_path / "manifests"
     _write_manifests(
         manifests_dir,
@@ -2998,7 +2998,8 @@ def test_p001_unicode_word_boundaries_and_trailing_slash_url(
         brand_2_display="Beta Bank",
     )
     _set_forbidden_tokens(
-        manifests_dir, ["Über", "Café", "https://beta.example/"]
+        manifests_dir,
+        ["Über", "Café", "贝塔银行", "ベータ銀行", "https://beta.example/"],
     )
 
     app_root = tmp_path / "app"
@@ -3019,9 +3020,14 @@ def test_p001_unicode_word_boundaries_and_trailing_slash_url(
     )
     assert not [r for r in clean_rep.results if r.rule_id == "P001"]
 
-    # Standalone Unicode tokens and trailing-slash URL prefix MUST still fire.
+    # Standalone Latin tokens, trailing-slash URLs, and CJK/kana/Hangul leaks
+    # without word spaces MUST all fire.
     instr.write_text(
-        "Visit Über and Café or https://beta.example/help.\n",
+        "Visit Über and Café or https://beta.example/help.\n"
+        "Beta Bankへようこそ。\n"
+        "欢迎来到贝塔银行的服务。\n"
+        "ベータ銀行へようこそ。\n"
+        "Beta Bank에 오신 것을 환영합니다.\n",
         encoding="utf-8",
     )
     dirty_rep = collect_lint_report(
@@ -3031,9 +3037,29 @@ def test_p001_unicode_word_boundaries_and_trailing_slash_url(
         channel="WEB",
     )
     msgs = " ".join(r.message for r in dirty_rep.results if r.rule_id == "P001")
-    assert "Über" in msgs
-    assert "Café" in msgs
-    assert "https://beta.example/" in msgs
+    for token in (
+        "Über",
+        "Café",
+        "https://beta.example/",
+        "Beta Bank",
+        "贝塔银行",
+        "ベータ銀行",
+    ):
+        assert token in msgs
+
+    # Verify Hangul-adjacent Latin brand leak fires in isolation as well.
+    instr.write_text("Beta Bank에 오신 것을 환영합니다.\n", encoding="utf-8")
+    hangul_rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="WEB",
+    )
+    assert any(
+        "Beta Bank" in r.message
+        for r in hangul_rep.results
+        if r.rule_id == "P001"
+    )
 
 
 def test_p003_skips_raw_core_and_checks_built_outputs(tmp_path: Path) -> None:
