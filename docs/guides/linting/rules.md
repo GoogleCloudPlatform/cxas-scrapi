@@ -676,7 +676,7 @@ Severities shown are the defaults. You can override any rule's severity in `cxas
 
     **P003 — unresolved-build-tags**
 
-    Catches unrendered build placeholders or conditional directives left behind in built output across shipped rendered files (`.txt`, `.md`, `.json`, `.yaml`, `.yml`, and extensionless OpenAPI schemas; skips `.py` files, which `cxas build` does not render).
+    Catches unrendered build placeholders or conditional directives left behind in built output across shipped rendered files (`.txt`, `.md`, `.json`, `.yaml`, `.yml`, and extensionless OpenAPI schemas; skips `.py` files, which `cxas build` does not render). Runs on built outputs (directories containing `.cxas-build-output`, `.cxas-build-manifest.json`, or `deployments/*.yaml` profile metadata) or when explicit `--manifests-dir` / `--profile` / `--channel` flags are supplied, and skips raw `core/` source trees.
 
     *Triggers:* Any `@@...@@` token, unclosed `@@profile.*`/`@@env.*`/`@@routing.*`/`@@build.*` token, or `{@start/end(Channel|Profile|AgentEnabled|ToolEnabled)_...}` directive.
 

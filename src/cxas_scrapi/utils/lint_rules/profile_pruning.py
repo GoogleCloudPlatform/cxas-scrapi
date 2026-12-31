@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -96,6 +96,31 @@ def _is_system_tool(entry: str, app_resource_name: str | None) -> bool:
     return False
 
 
+def _strip_app_resource_prefix(
+    value: str, collection: str, app_resource_name: str | None
+) -> str | None:
+    rel_prefix = f"{collection}/"
+    if value.startswith(rel_prefix):
+        return value.removeprefix(rel_prefix) or None
+    if app_resource_name is not None:
+        full_prefix = f"{app_resource_name.rstrip('/')}/{collection}/"
+        if value.startswith(full_prefix):
+            return value.removeprefix(full_prefix) or None
+        return None
+    return _extract_full_resource_id(value, collection)
+
+
+def _expand_ref_forms(
+    values: Iterable[str], collection: str, app_resource_name: str | None
+) -> frozenset[str]:
+    expanded = set(values)
+    for val in values:
+        short = _strip_app_resource_prefix(val, collection, app_resource_name)
+        if short is not None:
+            expanded.add(short)
+    return frozenset(expanded)
+
+
 def _match_ref_value(
     ref: Any,
     disabled_names: frozenset[str],
@@ -104,25 +129,14 @@ def _match_ref_value(
 ) -> str | None:
     if not isinstance(ref, str) or not disabled_names:
         return None
-    ref_ids = {ref}
-    if app_resource_name is None:
-        short = _extract_full_resource_id(ref, collection)
-        if short is not None:
-            ref_ids.add(short)
+    ref_ids = _expand_ref_forms((ref,), collection, app_resource_name)
+    disabled_ids = _expand_ref_forms(
+        disabled_names, collection, app_resource_name
+    )
     if matched_disabled_entries(
-        frozenset(ref_ids), disabled_names, collection, app_resource_name
+        ref_ids, disabled_ids, collection, app_resource_name
     ):
         return ref.rsplit("/", 1)[-1]
-    if app_resource_name is None:
-        disabled_shorts = frozenset(
-            s
-            for d in disabled_names
-            if (s := _extract_full_resource_id(d, collection)) is not None
-        )
-        if disabled_shorts and matched_disabled_entries(
-            frozenset(ref_ids), disabled_shorts, collection, None
-        ):
-            return ref.rsplit("/", 1)[-1]
     return None
 
 

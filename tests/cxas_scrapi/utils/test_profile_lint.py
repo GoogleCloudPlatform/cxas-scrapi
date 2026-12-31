@@ -27,8 +27,10 @@ import pytest
 import yaml
 
 from cxas_scrapi.build.builder import build_app
+from cxas_scrapi.build.output_fs import BUILD_MARKER_FILE
 from cxas_scrapi.cli import app as cli_app
 from cxas_scrapi.cli.main import get_parser
+from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
 from cxas_scrapi.utils.lint_rules.profile_context import (
     resolve_profile_context_checked,
 )
@@ -754,6 +756,7 @@ def test_p003_tags_and_zero_false_positives_on_valid_syntax(
     app_dir = tmp_path / "app"
     (app_dir / "agents" / "root_agent").mkdir(parents=True)
     (app_dir / "tools" / "py_tool" / "python_function").mkdir(parents=True)
+    (app_dir / BUILD_MARKER_FILE).write_text("", encoding="utf-8")
     (app_dir / "app.json").write_text(
         json.dumps({"displayName": "App", "rootAgent": "root_agent"}),
         encoding="utf-8",
@@ -1296,6 +1299,7 @@ def _make_ga_app_with_profile_violations(tmp_path: Path) -> Path:
     experimental profiles were enabled, plus cxaslint.yaml forcing P005 on."""
     app_dir = tmp_path / "ga_app"
     (app_dir / "agents" / "root_agent").mkdir(parents=True)
+    (app_dir / BUILD_MARKER_FILE).write_text("", encoding="utf-8")
     tool_names = [f"tool_{i}" for i in range(25)]
     for tname in tool_names:
         tdir = app_dir / "tools" / tname
@@ -2165,6 +2169,7 @@ def test_p003_flags_unclosed_and_malformed_conditional_tags(
     """P003 catches unclosed and malformed conditional build tags."""
     app_root = tmp_path / "app"
     (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / BUILD_MARKER_FILE).write_text("", encoding="utf-8")
     (app_root / "app.json").write_text(
         json.dumps({"displayName": "App", "rootAgent": "root_agent"}),
         encoding="utf-8",
@@ -2725,6 +2730,7 @@ def test_p003_catches_unquoted_token_in_extensionless_openapi_schema(
     valid YAML, so unquoted @@...@@ tags in OpenAPI schemas trigger P003."""
     app_root = tmp_path / "app"
     (app_root / "tools" / "api_tool" / "open_api_tool").mkdir(parents=True)
+    (app_root / BUILD_MARKER_FILE).write_text("", encoding="utf-8")
     (app_root / "app.json").write_text(
         json.dumps({"displayName": "App"}), encoding="utf-8"
     )
@@ -2880,3 +2886,194 @@ def test_invalid_manifests_dir_paths_fail_cleanly_with_setup_error(
         assert exc_info.value.code == 1
         payload = json.loads(capsys.readouterr().out)
         assert payload[0]["rule_id"] == "SETUP"
+
+
+@pytest.mark.parametrize(
+    ("disabled_tools", "agent_tool_ref", "should_match"),
+    [
+        (
+            ["tools/disabled_tool"],
+            "projects/p/locations/us/apps/a/tools/disabled_tool",
+            True,
+        ),
+        (
+            ["disabled_tool"],
+            "projects/p/locations/us/apps/a/tools/disabled_tool",
+            True,
+        ),
+        (
+            ["projects/p/locations/us/apps/a/tools/disabled_tool"],
+            "tools/disabled_tool",
+            True,
+        ),
+        (
+            ["projects/p/locations/us/apps/a/tools/disabled_tool"],
+            "disabled_tool",
+            True,
+        ),
+        (
+            ["tools/disabled_tool"],
+            "projects/other/locations/us/apps/b/tools/disabled_tool",
+            False,
+        ),
+        (
+            ["projects/other/locations/us/apps/b/tools/disabled_tool"],
+            "tools/disabled_tool",
+            False,
+        ),
+    ],
+)
+def test_p004_cross_form_matching_with_app_resource_name(
+    tmp_path: Path,
+    disabled_tools: list[str],
+    agent_tool_ref: str,
+    should_match: bool,
+) -> None:
+    """P004 matches relative and full CES refs for the same app when app.json
+    sets ``name``, without false-matching an unrelated app's resource name."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    policy_path = manifests_dir / "profiles" / "brand_1" / "channel_policy.yaml"
+    policy_path.write_text(
+        yaml.safe_dump(
+            {
+                "profile_id": "brand_1",
+                "channels": {
+                    "VOICE_TELEPHONY": {
+                        "disabled_tools": disabled_tools,
+                        "supported_modalities": ["AUDIO"],
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps(
+            {
+                "name": "projects/p/locations/us/apps/a",
+                "displayName": "Alpha Bank",
+                "rootAgent": "root_agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "tools": [agent_tool_ref],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="VOICE_TELEPHONY",
+    )
+    p004 = [r for r in rep.results if r.rule_id == "P004"]
+    assert bool(p004) is should_match
+
+
+def test_p001_unicode_word_boundaries_and_trailing_slash_url(
+    tmp_path: Path,
+) -> None:
+    """P001 enforces Unicode word boundaries on non-ASCII tokens while keeping
+    trailing-slash URL prefixes matching deeper paths."""
+    manifests_dir = tmp_path / "manifests"
+    _write_manifests(
+        manifests_dir,
+        brand_1_display="Alpha Bank",
+        brand_2_display="Beta Bank",
+    )
+    _set_forbidden_tokens(
+        manifests_dir, ["Über", "Café", "https://beta.example/"]
+    )
+
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps({"displayName": "Alpha Bank", "rootAgent": "root_agent"}),
+        encoding="utf-8",
+    )
+    instr = app_root / "agents" / "root_agent" / "instruction.txt"
+
+    # Substrings inside larger Unicode words must NOT false-positive.
+    instr.write_text("Sprechen wir darüber und caféine.\n", encoding="utf-8")
+    clean_rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="WEB",
+    )
+    assert not [r for r in clean_rep.results if r.rule_id == "P001"]
+
+    # Standalone Unicode tokens and trailing-slash URL prefix MUST still fire.
+    instr.write_text(
+        "Visit Über and Café or https://beta.example/help.\n",
+        encoding="utf-8",
+    )
+    dirty_rep = collect_lint_report(
+        app_root,
+        manifests_dir=manifests_dir,
+        profile="brand_1",
+        channel="WEB",
+    )
+    msgs = " ".join(r.message for r in dirty_rep.results if r.rule_id == "P001")
+    assert "Über" in msgs
+    assert "Café" in msgs
+    assert "https://beta.example/" in msgs
+
+
+def test_p003_skips_raw_core_and_checks_built_outputs(tmp_path: Path) -> None:
+    """P003 skips raw core/ source trees containing build placeholders, and
+    catches unresolved tags in built outputs."""
+    core_dir = tmp_path / "core"
+    (core_dir / "agents" / "root_agent").mkdir(parents=True)
+    (core_dir / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "@@profile.display_name@@",
+                "rootAgent": "root_agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (core_dir / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps({"displayName": "root_agent"}), encoding="utf-8"
+    )
+    (core_dir / "agents" / "root_agent" / "instruction.txt").write_text(
+        "Welcome to @@profile.display_name@@.\n"
+        "{@startChannel_WEB}Web text.{@endChannel_WEB}\n",
+        encoding="utf-8",
+    )
+
+    raw_rep = collect_lint_report(core_dir)
+    assert not [r for r in raw_rep.results if r.rule_id == "P003"]
+
+    # Marking the directory as a built output via BUILD_MANIFEST_FILENAME or
+    # BUILD_MARKER_FILE activates P003.
+    manifest_file = core_dir / BUILD_MANIFEST_FILENAME
+    manifest_file.write_text("{}", encoding="utf-8")
+    built_manifest_rep = collect_lint_report(core_dir)
+    p003_manifest = [
+        r for r in built_manifest_rep.results if r.rule_id == "P003"
+    ]
+    assert len(p003_manifest) == 4
+    manifest_file.unlink()
+
+    (core_dir / BUILD_MARKER_FILE).write_text("", encoding="utf-8")
+    built_marker_rep = collect_lint_report(core_dir)
+    p003_marker = [r for r in built_marker_rep.results if r.rule_id == "P003"]
+    assert len(p003_marker) == 4

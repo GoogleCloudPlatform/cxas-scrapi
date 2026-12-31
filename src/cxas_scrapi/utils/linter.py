@@ -488,14 +488,23 @@ class LintConfig:
 
         return config
 
-    def get_severity_override(
+    def get_per_file_severity_override(
         self, rule_obj: Rule, file_path: str = ""
     ) -> Severity | None:
-        """Return an explicit configured severity override, or None."""
+        """Return an explicit ``per_file`` severity override, or None."""
         for pattern, overrides in self.per_file.items():
             if fnmatch.fnmatch(file_path, pattern):  # noqa: SIM102
                 if rule_obj.id in overrides:
                     return Severity.from_str(overrides[rule_obj.id])
+        return None
+
+    def get_severity_override(
+        self, rule_obj: Rule, file_path: str = ""
+    ) -> Severity | None:
+        """Return an explicit configured severity override, or None."""
+        per_file = self.get_per_file_severity_override(rule_obj, file_path)
+        if per_file is not None:
+            return per_file
 
         if rule_obj.id in self.rules:
             return self.rules[rule_obj.id]
@@ -743,7 +752,7 @@ class _RuleRunner:
     def _normalize_result_file(self, res_file: str) -> str:
         path = Path(res_file)
         if not path.is_absolute():
-            return res_file
+            return res_file.replace("\\", "/")
         root = self.context.project_root
         # Prefer the unresolved path so a symlinked config keeps its own name.
         if not path.is_relative_to(root):
@@ -760,12 +769,22 @@ class _RuleRunner:
         rel: str,
         override: Severity | None,
     ) -> bool:
+        rel_posix = rel.replace("\\", "/")
         res_file = self._normalize_result_file(result.file)
-        if res_file and not PurePosixPath(rel).is_relative_to(res_file):
+        if res_file and res_file != rel_posix:
             if self.config.is_ignored(res_file):
                 return False
-            override = self.config.get_severity_override(rule_obj, res_file)
-        elif self.config.is_ignored(rel):
+            res_override = self.config.get_per_file_severity_override(
+                rule_obj, res_file
+            )
+            if res_override is not None:
+                override = res_override
+            elif not (
+                PurePosixPath(rel_posix).is_relative_to(res_file)
+                or PurePosixPath(res_file).is_relative_to(rel_posix)
+            ):
+                override = self.config.get_severity_override(rule_obj, res_file)
+        elif self.config.is_ignored(rel_posix):
             return False
         if (override or rule_obj.default_severity) == Severity.OFF:
             return False

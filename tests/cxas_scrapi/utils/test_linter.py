@@ -37,6 +37,7 @@ from cxas_scrapi.utils.linter import (
     Rule,
     RuleRegistry,
     Severity,
+    _RuleRunner,
     build_context,
     build_registry,
     get_toolset_tools,
@@ -1821,3 +1822,132 @@ def test_app_config_rule_ignore_app_json_still_checks_other_files(
     assert [r.file for r in report.results] == [
         "agents/root_agent/root_agent.json"
     ]
+
+
+def _make_app_with_missing_tool_code(tmp_path: Path) -> None:
+    (tmp_path / "tools" / "legacy_tool").mkdir(parents=True)
+    (tmp_path / "app.json").write_text(
+        json.dumps({"displayName": "App"}), encoding="utf-8"
+    )
+    (tmp_path / "tools" / "legacy_tool" / "legacy_tool.json").write_text(
+        json.dumps(
+            {
+                "displayName": "legacy_tool",
+                "pythonFunction": {
+                    "pythonCode": "tools/legacy_tool/missing.py"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_s012_child_file_preserves_parent_dir_per_file_downgrade(
+    tmp_path: Path,
+) -> None:
+    """S012 runs on dir ``tools/legacy_tool`` and emits child file
+    ``tools/legacy_tool/legacy_tool.json``; per_file downgrade on the parent
+    dir must still apply."""
+    _make_app_with_missing_tool_code(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {"per_file": {"tools/legacy_tool": {"S012": "warning"}}}
+        ),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S012"},
+    )
+    s012 = [r for r in report.results if r.rule_id == "S012"]
+    assert len(s012) == 1
+    assert s012[0].severity == Severity.WARNING
+
+
+@pytest.mark.parametrize("pattern", ["tools/legacy_tool*", "tools/legacy_tool"])
+def test_s012_global_off_with_per_file_reenable_fires(
+    tmp_path: Path, pattern: str
+) -> None:
+    """Global ``rules: {S012: off}`` plus ``per_file`` re-enable on a parent
+    dir or glob still reports S012 when it emits the child manifest file."""
+    _make_app_with_missing_tool_code(tmp_path)
+    (tmp_path / "cxaslint.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rules": {"S012": "off"},
+                "per_file": {pattern: {"S012": "warning"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = LintConfig.load(tmp_path)
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    ctx = build_context(tmp_path, config, discovery)
+    report = LintReport()
+    run_rules(
+        build_registry(),
+        config,
+        ctx,
+        discovery,
+        report,
+        specific_rules={"S012"},
+    )
+    s012 = [r for r in report.results if r.rule_id == "S012"]
+    assert len(s012) == 1
+    assert s012[0].severity == Severity.WARNING
+
+
+def test_apply_result_overrides_normalizes_windows_backslashes(
+    tmp_path: Path,
+) -> None:
+    """Windows-style backslash paths in ``rel`` preserve parent/child per_file
+    overrides."""
+    config = LintConfig(
+        rules={"S012": Severity.OFF},
+        per_file={"tools/legacy_tool": {"S012": "warning"}},
+    )
+    ctx = LintContext(
+        project_root=tmp_path,
+        app_dir=tmp_path,
+        evals_dir=tmp_path / "evals",
+        app_root=tmp_path,
+    )
+    runner = _RuleRunner(config, ctx, LintReport())
+    s012_rule = build_registry().get("S012")
+    assert s012_rule is not None
+
+    child_res = LintResult(
+        file="tools/legacy_tool/legacy_tool.json",
+        rule_id="S012",
+        severity=Severity.ERROR,
+        message="missing",
+    )
+    assert runner._apply_result_overrides(
+        s012_rule,
+        child_res,
+        r"tools\legacy_tool",
+        Severity.WARNING,
+    )
+    assert child_res.severity == Severity.WARNING
+
+    parent_res = LintResult(
+        file="tools/legacy_tool",
+        rule_id="S012",
+        severity=Severity.ERROR,
+        message="missing",
+    )
+    assert runner._apply_result_overrides(
+        s012_rule,
+        parent_res,
+        r"tools\legacy_tool\legacy_tool.json",
+        Severity.WARNING,
+    )
+    assert parent_res.severity == Severity.WARNING

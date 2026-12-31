@@ -40,8 +40,10 @@ from cxas_scrapi.build.brand_variables import (
     collect_foreign_identity_tokens,
     extract_file_strings,
 )
+from cxas_scrapi.build.output_fs import BUILD_MARKER_FILE
 from cxas_scrapi.build.template_engine import find_unrendered_conditionals
 from cxas_scrapi.build.tokens import find_dangling_tokens
+from cxas_scrapi.core.contracts import BUILD_MANIFEST_FILENAME
 from cxas_scrapi.utils.lint_rules.profile_context import (
     FIELD_AGENTS,
     FIELD_DISABLED,
@@ -52,6 +54,7 @@ from cxas_scrapi.utils.lint_rules.profile_context import (
     is_flat_config,
     iter_app_text_files,
     line_of,
+    read_deployment_metadata,
     read_text_safe,
     rel_path,
     resolve_profile_context_checked,
@@ -100,7 +103,7 @@ _LLM_PROMPT_SECURITY_KEYS: tuple[str, str] = (
 _CUSTOM_POLICY_KEYS: tuple[str, str] = ("customPolicy", "custom_policy")
 _MODALITY_TYPE_KEYS: tuple[str, str] = ("modalityType", "modality_type")
 
-_IDENT_CHAR = "[A-Za-z0-9_]"
+_IDENT_CHAR = r"\w"
 
 # Model values CES does not treat as a pinned GA model.
 _MODEL_ALIASES: frozenset[str] = frozenset({"default", "latest", "auto"})
@@ -286,6 +289,18 @@ class AgentToolCountCap(Rule):
         return results
 
 
+def _is_built_or_profile_target(app_root: Path, context: LintContext) -> bool:
+    if (
+        (app_root / BUILD_MARKER_FILE).is_file()
+        or (app_root / BUILD_MANIFEST_FILENAME).is_file()
+        or context.manifests_dir is not None
+        or context.profile_id is not None
+        or context.channel is not None
+    ):
+        return True
+    return read_deployment_metadata(app_root).profile_id is not None
+
+
 @rule("structure")
 class UnresolvedBuildTags(Rule):
     """P003: no unresolved profile build template tags in built output."""
@@ -304,6 +319,8 @@ class UnresolvedBuildTags(Rule):
         self, file_path: Path, content: str, context: LintContext
     ) -> list[LintResult]:
         app_root = context.app_root or file_path.parent
+        if not _is_built_or_profile_target(app_root, context):
+            return []
         results: list[LintResult] = []
         for path in iter_app_text_files(app_root, include_python=False):
             rel = rel_path(path, context)

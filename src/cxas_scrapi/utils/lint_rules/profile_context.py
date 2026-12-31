@@ -207,7 +207,7 @@ def _non_empty_str(raw: Any) -> str | None:
     return None
 
 
-def _read_deployment_metadata(app_root: Path) -> DeploymentMetadata:
+def read_deployment_metadata(app_root: Path) -> DeploymentMetadata:
     for dep in sorted(app_root.glob("deployments/*.yaml")):
         try:
             data = load_yaml_12(dep.read_text(encoding="utf-8")) or {}
@@ -374,7 +374,7 @@ def _resolve_profile_context_uncached(
         return None, explicit_profile, None, chan_err
 
     app_root = context.app_root or context.project_root
-    dep = _read_deployment_metadata(app_root)
+    dep = read_deployment_metadata(app_root)
     profile = explicit_profile or dep.profile_id
     channel = explicit_channel or dep.channel
 
