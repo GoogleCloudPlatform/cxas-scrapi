@@ -54,7 +54,15 @@ _EXPERIMENTAL_TOKENS: tuple[str, ...] = (
     "--deployment",
     "--app-version",
     "--governed-lock",
+    "--sync-deployments",
+    "--template",
     ENV_EXPERIMENTAL_PROFILES,
+)
+# Root parser already exposes global `--no-input`; subcommands only expose it
+# under `CXAS_EXPERIMENTAL_PROFILES`.
+_EXPERIMENTAL_SUBCOMMAND_TOKENS: tuple[str, ...] = (
+    *_EXPERIMENTAL_TOKENS,
+    "--no-input",
 )
 _EXPERIMENTAL_COMMANDS: tuple[str, ...] = ("build", "package")
 
@@ -109,7 +117,7 @@ def test_flag_off_subcommand_help_omits_experimental_surface_and_build_imports(
     help_text = _capture_flag_off_help(
         monkeypatch, capsys, [subcommand, "--help"]
     )
-    for token in (*_EXPERIMENTAL_TOKENS, *_EXPERIMENTAL_COMMANDS):
+    for token in (*_EXPERIMENTAL_SUBCOMMAND_TOKENS, *_EXPERIMENTAL_COMMANDS):
         assert token not in help_text
 
 
@@ -165,27 +173,42 @@ def test_flag_off_experimental_commands_emit_opt_in_hint(
 
 
 @pytest.mark.parametrize(
-    "flag_args",
+    "cli_args",
     [
-        pytest.param(["--archive", "bundle.zip"], id="archive"),
-        pytest.param(["--deployment", "prod-web"], id="deployment"),
+        pytest.param(["push", "--archive", "bundle.zip"], id="push_archive"),
         pytest.param(
-            ["--app-version", "projects/p/locations/us/apps/a/versions/v1"],
-            id="app_version",
+            ["push", "--deployment", "prod-web"], id="push_deployment"
         ),
-        pytest.param(["--governed-lock"], id="governed_lock"),
+        pytest.param(
+            [
+                "push",
+                "--app-version",
+                "projects/p/locations/us/apps/a/versions/v1",
+            ],
+            id="push_app_version",
+        ),
+        pytest.param(["push", "--governed-lock"], id="push_governed_lock"),
+        pytest.param(
+            ["push", "--sync-deployments"], id="push_sync_deployments"
+        ),
+        pytest.param(
+            ["pull", "my-app", "--sync-deployments"],
+            id="pull_sync_deployments",
+        ),
+        pytest.param(["init", "--template", "multibrand"], id="init_template"),
+        pytest.param(["init", "--no-input"], id="init_no_input"),
     ],
 )
-def test_flag_off_push_rejects_experimental_flags(
+def test_flag_off_rejects_experimental_flags(
     monkeypatch: pytest.MonkeyPatch,
-    flag_args: list[str],
+    cli_args: list[str],
 ) -> None:
     monkeypatch.delenv(ENV_EXPERIMENTAL_PROFILES, raising=False)
     clear_build_modules(monkeypatch)
 
     parser = cli_main.get_parser()
     with pytest.raises(SystemExit) as exc_info:
-        parser.parse_args(["push", *flag_args])
+        parser.parse_args(cli_args)
 
     assert exc_info.value.code == 2
     assert loaded_build_modules() == []

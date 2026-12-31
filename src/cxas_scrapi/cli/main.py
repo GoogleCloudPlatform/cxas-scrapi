@@ -3438,6 +3438,11 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     parser_pull.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow overwriting raw profile source without compiled markers.",
+    )
+    parser_pull.add_argument(
         "--accept-env-overrides",
         action="store_true",
         default=False,
@@ -3455,6 +3460,12 @@ def get_parser() -> argparse.ArgumentParser:
             "Console edits (requires a clean working tree)."
         ),
     )
+    if is_profiles_enabled():
+        parser_pull.add_argument(
+            "--sync-deployments",
+            action="store_true",
+            help="Export live CES Deployments to deployments/<id>.yaml.",
+        )
     _add_project_location_args(parser_pull, required=False)
     _add_env_args(parser_pull)
     parser_pull.set_defaults(func=app_pull)
@@ -3550,6 +3561,11 @@ def get_parser() -> argparse.ArgumentParser:
     )
     _add_env_args(parser_push, include_allow_protected=True)
     if is_profiles_enabled():
+        parser_push.add_argument(
+            "--sync-deployments",
+            action="store_true",
+            help="Sync deployments/*.yaml via CES Deployments API.",
+        )
         parser_push.add_argument(
             "--archive",
             help=(
@@ -3783,6 +3799,19 @@ def get_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite existing files without prompting.",
     )
+    if is_profiles_enabled():
+        parser_init.add_argument(
+            "--template",
+            choices=["default", "multibrand"],
+            default="default",
+            help="Starter template ('default' skills or 'multibrand').",
+        )
+        parser_init.add_argument(
+            "--no-input",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Fail instead of prompting when destination files exist.",
+        )
     parser_init.set_defaults(func=app_init)
 
     # Parser for 'create'

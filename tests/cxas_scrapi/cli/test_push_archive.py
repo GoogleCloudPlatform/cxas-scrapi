@@ -47,7 +47,12 @@ from google.cloud.ces_v1beta import types as ces_types
 
 from cxas_scrapi.build import builder
 from cxas_scrapi.cli import app as app_mod
-from cxas_scrapi.cli import archive_push, archive_verify, hot_patch_cli
+from cxas_scrapi.cli import (
+    archive_push,
+    archive_verify,
+    distribution_sync_cli,
+    hot_patch_cli,
+)
 from cxas_scrapi.cli import main as cli_main
 from cxas_scrapi.cli.push_common import preserved_cxas_metadata
 from cxas_scrapi.collab.drift import DriftEntry, DriftReport
@@ -73,6 +78,7 @@ from tests.cxas_scrapi.cli.cli_helpers import (
     RecordingAppsClient,
     clear_build_modules,
     loaded_build_modules,
+    write_dist_env,
 )
 
 if TYPE_CHECKING:
@@ -3842,3 +3848,181 @@ def test_archive_push_display_name_on_distributions_env_ignores_gecx_config(
         ("import_as_new_app", {"display_name": "Scratch Copy"})
     ]
     assert all(method != "import_app" for method, _ in client.calls)
+
+
+def _ms(
+    ch: str | None = None, dep: str | None = None, env: str = "prod"
+) -> Any:
+    kw = {"profile_id": "brand_a", "environment": env, "channel": ch}
+    return MemberSpec(**kw, deployment_id=dep)
+
+
+def _sns(zp: Path, **kw: Any) -> argparse.Namespace:
+    d = {"to": None, "app_name": None, "project_id": None, "location": None}
+    kw2 = d | {"env": "dev", "sync_deployments": True} | kw
+    return _archive_ns(zp, **kw2)
+
+
+def test_check_member_deployment_match_allows_and_rejects() -> None:
+    full = f"{_APP_NAME}/deployments/dep-v"
+    bad = f"{_APP_NAME}/deployments/dep-c"
+    ok = (
+        (_ms("VOICE_TELEPHONY", "dep-v"), "dep-v"),
+        (_ms("VOICE_TELEPHONY", "dep-v"), full),
+        (_ms("VOICE_TELEPHONY", full), "dep-v"),
+        (_ms(), "dep-any"),
+        (None, "dep-any"),
+        (_ms(dep="dep-v"), None),
+    )
+    for m, dep in ok:
+        archive_verify.check_member_deployment_match(m, dep)
+    bads = (
+        ("VOICE_TELEPHONY", "dep-c"),
+        ("VOICE_TELEPHONY", bad),
+        (None, "dep-c"),
+    )
+    for ch, dep in bads:
+        with pytest.raises(ValueError, match="dep-v") as exc:
+            archive_verify.check_member_deployment_match(_ms(ch, "dep-v"), dep)
+        msg = str(exc.value)
+        assert "brand_a" in msg
+        assert "dep-c" in msg
+        assert (ch in msg) if ch is not None else ("channel" not in msg)
+
+
+def test_push_archive_member_deployment_allowed_and_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    full = f"{_APP_NAME}/deployments/dep-v"
+    ok = (
+        (_ms("VOICE_TELEPHONY", "dep-v"), "dep-v", "dep-v"),
+        (_ms("VOICE_TELEPHONY", "dep-v"), full, "dep-v"),
+        (_ms(), "dep-any", "dep-any"),
+        (None, "dep-any", "dep-any"),
+    )
+    for i, (m, dep_arg, exp_id) in enumerate(ok):
+        d = tmp_path / f"ok{i}"
+        d.mkdir()
+        zp, raw = _make_member_archive(d, "m", member=m)
+        cli = _stub_versions_client(monkeypatch)
+        deps = _stub_deployments(monkeypatch)
+        _stub_resolve_app_args(monkeypatch, cli)
+        kw = {"to": _APP_NAME, "overwrite": True, "create_version": True}
+        args = _archive_ns(zp, deployment=dep_arg, **kw)
+        assert (app_mod.app_push(args), cli.uploaded_zips) == (_APP_NAME, [raw])
+        exp = (_APP_NAME, exp_id, _V1, f"{_APP_NAME}/deployments/{exp_id}")
+        assert deps == [exp]
+    bad_f = f"{_APP_NAME}/deployments/dep-c"
+    bads = (("dep-c", _APP_NAME), ("dep-c", _DISP), (bad_f, _APP_NAME))
+    for i, (dep_arg, to_arg) in enumerate(bads):
+        d = tmp_path / f"bad{i}"
+        d.mkdir()
+        mv = _ms("VOICE_TELEPHONY", "dep-v")
+        zp, _ = _make_member_archive(d, "mm", member=mv)
+        deps = _stub_deployments(monkeypatch)
+        kw = {"to": to_arg, "overwrite": True, "create_version": True}
+        args = _archive_ns(zp, deployment=dep_arg, **kw)
+        out = _assert_app_push_rejected_before_api(
+            monkeypatch, capsys, args, "dep-v"
+        )
+        assert all(t in out for t in ("brand_a", "VOICE_TELEPHONY", "dep-c"))
+        cli = _stub_versions_client(monkeypatch)
+        with pytest.raises(ValueError, match="dep-v") as exc:
+            _prepare_and_push_archive(zp, cli, args)
+        assert "dep-c" in str(exc.value)
+        assert (cli.calls, cli.uploaded_zips, deps) == ([], [], [])
+
+
+def _setup_sync(
+    tmp: Path,
+    *,
+    dedup: bool = True,
+    deps: tuple[str, ...] = ("digital-app", "voice-telephony"),
+    ch: str | None = None,
+) -> tuple[str, Path, Path, bytes]:
+    br = {"brand_a": ("dep-dig", "dep-voice")}
+    write_dist_env(tmp, "dev", br, draft=None, proj="test-proj")
+    m = _ms(ch, None, "dev")
+    bm = BuildManifest(member=m, deduped=dedup, deployments=deps)
+    files = {
+        "agent/app.yaml": "displayName: b\n",
+        f"agent/{BUILD_MANIFEST_FILENAME}": json.dumps(bm.to_dict()),
+    }
+    raw, zp = _make_zip_bytes(files), tmp / "brand_a.zip"
+    zp.write_bytes(raw)
+    dp, sha = artifact_descriptor_path(zp), hashlib.sha256(raw).hexdigest()
+    ArtifactDescriptor(member=m, zip_sha256=sha).save_json(dp)
+    return "projects/test-proj/locations/us/apps/acme-dev-brand-a", zp, dp, raw
+
+
+@pytest.mark.parametrize("create_ver", [True, False])
+def test_push_archive_sync_deployments_fanout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    create_ver: bool,
+) -> None:
+    app, zp, dp, raw = _setup_sync(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    orig = dp.read_text("utf-8")
+    cli = (
+        _stub_versions_client(monkeypatch, app)
+        if create_ver
+        else RecordingAppsClient(imported_app_name=app)
+    )
+    monkeypatch.setattr(app_mod, "Apps", lambda **_kw: cli)
+    created, updated, ex = [], [], (("dep-dig",) if create_ver else ())
+
+    def _mk(*, app_name: str, **_kw: Any) -> SimpleNamespace:
+        ex_l = [SimpleNamespace(name=f"{app_name}/deployments/{d}") for d in ex]
+        return SimpleNamespace(
+            list_deployments=lambda: ex_l,
+            create_deployment=lambda deployment_id=None, *, app_version, **_k: (
+                created.append((deployment_id, app_version))
+            ),
+            update_deployment=lambda deployment_id, *, app_version, **_k: (
+                updated.append((deployment_id, app_version))
+            ),
+        )
+
+    monkeypatch.setattr(distribution_sync_cli, "Deployments", _mk)
+    ver = f"{app}/versions/v1" if create_ver else f"{app}/versions/v42"
+    av = None if create_ver else ver
+    kw = {"overwrite": create_ver, "create_version": create_ver}
+    assert app_mod.app_push(_sns(zp, app_version=av, **kw)) == app
+    if create_ver:
+        assert (cli.uploaded_zips, updated) == ([raw], [("dep-dig", ver)])
+        assert created == [("dep-voice", ver)]
+        assert ArtifactDescriptor.load_json(dp).app_version == ver
+        assert "Synced brand 'brand_a' deployments" in capsys.readouterr().out
+    else:
+        assert created == [("dep-dig", ver), ("dep-voice", ver)]
+        assert (updated, dp.read_text("utf-8")) == ([], orig)
+
+
+def test_push_archive_sync_deployments_rejects_invalid_combos(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dv = "projects/test-proj/locations/us/apps/acme-dev-brand-a/versions/-"
+    c1 = "--sync-deployments cannot be combined with --deployment."
+    c2 = "does not cover all deployments"
+    cases = (
+        (False, {"create_version": True, "deployment": "dep-dig"}, c1, "err"),
+        (True, {"create_version": True}, c2, "out"),
+        (False, {"create_version": False}, "concrete app_version", "out"),
+        (False, {"app_version": dv}, "versions/-", "out"),
+    )
+    for i, (split, extra, match, stream) in enumerate(cases):
+        d = tmp_path / f"c{i}"
+        d.mkdir()
+        deps = ("digital-app",) if split else ("digital-app", "voice-telephony")
+        ch = "DIGITAL_APP" if split else None
+        _, zp, _, _ = _setup_sync(d, dedup=not split, deps=deps, ch=ch)
+        monkeypatch.chdir(d)
+        _assert_app_push_rejected_before_api(
+            monkeypatch, capsys, _sns(zp, **extra), match, stream=stream
+        )

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -35,9 +36,12 @@ from cxas_scrapi.collab.metadata import (
     METADATA_PREFIX,
     AppMetadataStore,
 )
+from cxas_scrapi.core.contracts import is_valid_ces_app_name
 from cxas_scrapi.utils.envs import (
     ENV_NAME_VAR,
+    ENVS_REL_DIR,
     EnvError,
+    EnvNotFoundError,
     ResolvedEnv,
     ResolvedRuntimeConfig,
     guard_env_var_conflict,
@@ -56,9 +60,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PushEnvContext",
+    "format_distribution_app_resource",
     "guard_push_protected",
     "has_env_configured",
     "lock_new_app",
+    "member_matches_env",
     "preserved_cxas_metadata",
     "resolve_distribution_target",
     "resolve_push_env",
@@ -187,6 +193,54 @@ class PushEnvContext:
     already_guarded: bool
 
 
+def _find_env_fallback_roots(start_dir: str | None) -> list[Path]:
+    """Return distinct candidate project roots containing ``envs/``."""
+    roots = [Path(start_dir).resolve().parent] if start_dir else []
+    roots.append(Path.cwd().resolve())
+    return list(dict.fromkeys(r for r in roots if (r / ENVS_REL_DIR).is_dir()))
+
+
+def _runtime_from_env(
+    env: ResolvedEnv, cli: dict[str, Any]
+) -> ResolvedRuntimeConfig:
+    proj = cli.get("project_id") or env.project_id
+    loc = cli.get("location") or env.location
+    aid = env.app_id
+    app_name = env.app_resource_name
+    if aid and not aid.startswith("projects/") and proj and loc:
+        app_name = f"projects/{proj}/locations/{loc}/apps/{aid}"
+    return ResolvedRuntimeConfig(
+        project_root=env.project_root,
+        env=env,
+        project_id=proj,
+        location=loc,
+        app_name=app_name,
+        display_name=env.display_name,
+        app_dir=str(env.app_dir) if env.app_dir else None,
+        env_file=str(env.env_file) if env.env_file else None,
+        warnings=list(env.warnings),
+    )
+
+
+def _resolve_push_runtime(
+    env_name: str | None, start_dir: str | None, cli: dict[str, Any]
+) -> ResolvedRuntimeConfig:
+    try:
+        return resolve_runtime_config(
+            env_name, start_dir=start_dir, cli_overrides=cli
+        )
+    except EnvNotFoundError as first_err:
+        for root in _find_env_fallback_roots(start_dir):
+            with contextlib.suppress(EnvNotFoundError):
+                return resolve_runtime_config(
+                    env_name, start_dir=root, cli_overrides=cli
+                )
+            with contextlib.suppress(EnvNotFoundError):
+                if env := load_env(env_name, project_root=root):
+                    return _runtime_from_env(env, cli)
+        raise first_err
+
+
 def _load_push_runtime(
     args: argparse.Namespace,
     include_local_paths: bool,
@@ -208,10 +262,8 @@ def _load_push_runtime(
         cli_overrides["app_dir"] = app_dir
         cli_overrides["env_file"] = getattr(args, "env_file", None)
     try:
-        runtime = resolve_runtime_config(
-            getattr(args, "env", None),
-            start_dir=start_dir,
-            cli_overrides=cli_overrides,
+        runtime = _resolve_push_runtime(
+            getattr(args, "env", None), start_dir, cli_overrides
         )
         if not (already_guarded or is_ephemeral):
             guard_env_var_conflict(
@@ -288,23 +340,13 @@ def resolve_push_env(
     )
 
 
-def _format_distribution_app_resource(
+def _resolve_dist_gcp(
     env: ResolvedEnv,
     profile_id: str,
-    args: argparse.Namespace,
-    *,
+    dist_gcp: Any,
     explicit_project_id: str | None,
     explicit_location: str | None,
-) -> str:
-    dist = env.distributions.get(profile_id)
-    if dist is None:
-        raise ValueError(
-            f"Profile '{profile_id}' from archive descriptor is not declared "
-            f"under 'distributions:' in environment '{env.name}'."
-        )
-    if dist.app_id.startswith("projects/"):
-        return dist.app_id
-    dist_gcp = dist.gcp
+) -> tuple[str, str]:
     project_id = (
         explicit_project_id
         or getattr(dist_gcp, "project_id", None)
@@ -322,12 +364,42 @@ def _format_distribution_app_resource(
             "(configure distributions.<profile>.gcp, env gcp, or pass "
             "--project-id and --location)."
         )
-    args.project_id = project_id
-    args.location = location
+    return project_id, location
+
+
+def format_distribution_app_resource(
+    env: ResolvedEnv,
+    profile_id: str,
+    args: argparse.Namespace | None = None,
+    *,
+    explicit_project_id: str | None = None,
+    explicit_location: str | None = None,
+) -> str:
+    """Resolve and validate the full CES app resource name for a distribution."""
+    dist = env.distributions.get(profile_id)
+    if dist is None:
+        raise ValueError(
+            f"Profile '{profile_id}' from archive descriptor is not declared "
+            f"under 'distributions:' in environment '{env.name}'."
+        )
+    if dist.app_id.startswith("projects/"):
+        clean = dist.app_id.strip("/")
+        if not is_valid_ces_app_name(clean):
+            raise ValueError(
+                f"Invalid app_id for '{profile_id}': {dist.app_id!r}."
+            )
+        return clean
+    project_id, location = _resolve_dist_gcp(
+        env, profile_id, dist.gcp, explicit_project_id, explicit_location
+    )
+    if args is not None:
+        args.project_id = project_id
+        args.location = location
     return f"projects/{project_id}/locations/{location}/apps/{dist.app_id}"
 
 
-def _member_matches_env(member_env: str, env: ResolvedEnv) -> bool:
+def member_matches_env(member_env: str, env: ResolvedEnv) -> bool:
+    """Return True if ``member_env`` resolves to the same env config as ``env``."""
     if member_env == env.name:
         return True
     resolved: ResolvedEnv | None = None
@@ -371,12 +443,12 @@ def resolve_distribution_target(
             "'app_id', and the archive descriptor has no build 'member' "
             "metadata; pass --to or --app-name explicitly."
         )
-    if not _member_matches_env(member.environment, env):
+    if not member_matches_env(member.environment, env):
         raise ValueError(
             f"Archive was built for environment '{member.environment}', not "
             f"--env '{env.name}'; pass --to or --app-name to override."
         )
-    return _format_distribution_app_resource(
+    return format_distribution_app_resource(
         env,
         member.profile_id,
         args,

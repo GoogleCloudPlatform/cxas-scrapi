@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -39,17 +40,26 @@ __all__ = [
     "ARTIFACT_DESCRIPTOR_SUFFIX",
     "BUILD_MANIFEST_FILENAME",
     "BUILD_MARKER_FILE",
+    "BUILD_TAG_RE",
+    "BUILD_TOKEN_RE",
+    "CHANNEL_PROFILE_TYPES",
     "CONTRACT_SCHEMA_VERSION",
+    "DEPLOYMENTS_SEGMENT",
     "MANIFEST_LOCKED_KEY",
     "MANIFEST_LOCK_POLICY_KEY",
     "MANIFEST_MODEL_PINS_KEY",
+    "VERSIONS_SEGMENT",
     "ArtifactDescriptor",
     "BuildManifest",
     "MemberSpec",
     "PythonLibSummary",
     "artifact_descriptor_path",
     "atomic_write_target",
+    "channel_slug",
     "is_build_output",
+    "is_valid_ces_app_name",
+    "reject_draft_app_version",
+    "validate_pinnable_app_version",
     "write_utf8_lf",
 ]
 
@@ -136,20 +146,90 @@ MANIFEST_LOCK_POLICY_KEY = "lock_policy"
 # Key inside serialized ``lock_policy`` JSON object holding the boolean.
 MANIFEST_LOCKED_KEY = "locked"
 MANIFEST_MODEL_PINS_KEY = "model_pins"
+DEPLOYMENTS_SEGMENT = "/deployments/"
+VERSIONS_SEGMENT = "/versions/"
+_CES_APP_LABELS = ("projects", "locations", "apps")
+_DRAFT_LITERALS = frozenset({"-", "versions/-"})
+_VER_LEAF_RE = re.compile(r"\A[^/\s]+\Z")
+CHANNEL_PROFILE_TYPES: dict[str, str] = {
+    "VOICE_TELEPHONY": "GOOGLE_TELEPHONY_PLATFORM",
+    "CONTACT_CENTER": "CONTACT_CENTER_AS_A_SERVICE",
+    "DIGITAL_APP": "WEB_UI",
+    "WEB": "WEB_UI",
+    "API": "API",
+}
+BUILD_TOKEN_RE = re.compile(r"@@([^@\s]+)@@")
+BUILD_TAG_RE = re.compile(r"\{@(start|end)([A-Z][A-Za-z0-9]*)_([^}\r\n]+)\}")
+
+
+def channel_slug(channel: str) -> str:
+    """Return lowercase hyphenated slug for a channel/deployment key."""
+    return channel.lower().replace("_", "-")
+
+
+def is_valid_ces_app_name(name: str) -> bool:
+    """Return ``True`` for ``projects/<p>/locations/<l>/apps/<a>``."""
+    parts = name.split("/")
+    ok = (
+        len(parts) == 2 * len(_CES_APP_LABELS)
+        and tuple(parts[::2]) == _CES_APP_LABELS
+    )
+    return ok and all(parts) and name.split() == [name]
+
+
+def reject_draft_app_version(app_version: str) -> str:
+    """Trim and reject draft version literals (``-`` / ``versions/-``)."""
+    s = app_version.strip()
+    if s in _DRAFT_LITERALS or s.endswith(f"{VERSIONS_SEGMENT}-"):
+        raise ValueError(
+            f"Refusing to pin --deployment to draft version '{s}'; "
+            "CES serves the mutable draft at 'versions/-'. Pass "
+            "--create-version to create a concrete immutable version first."
+        )
+    return s
+
+
+def validate_pinnable_app_version(
+    app_version: str | None, *, app_name: str | None = None
+) -> str:
+    """Return ``app_version`` when it names a concrete immutable version."""
+    s = app_version.strip() if isinstance(app_version, str) else ""
+    if not s:
+        raise ValueError(
+            "Cannot pin --deployment without a concrete app_version "
+            "(pass --create-version, a non-empty --app-version "
+            "'<app>/versions/<version_id>', or provide an artifact descriptor "
+            "with a concrete app_version)."
+        )
+    s = reject_draft_app_version(s)
+    prefix, sep, leaf = s.rpartition(VERSIONS_SEGMENT)
+    if not sep and "/" not in s:
+        raise ValueError(
+            f"app_version '{s}' must be a full "
+            "'<app>/versions/<version_id>' resource name (pass "
+            "--create-version or --app-version with a full resource name)."
+        )
+    if not all((sep, _VER_LEAF_RE.match(leaf), is_valid_ces_app_name(prefix))):
+        raise ValueError(
+            f"Invalid app_version '{s}': expected "
+            "'<app>/versions/<version_id>' with a single non-empty "
+            "concrete version ID."
+        )
+    if app_name and prefix != app_name:
+        raise ValueError(
+            f"app_version '{s}' belongs to a different app than target "
+            f"'{app_name}'."
+        )
+    return s
 
 
 def artifact_descriptor_path(zip_path: Path | str) -> Path:
     """Return the sibling ``.artifact.json`` path for ``zip_path``."""
-    path = Path(zip_path)
-    return path.with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
+    return Path(zip_path).with_suffix(ARTIFACT_DESCRIPTOR_SUFFIX)
 
 
 def is_build_output(app_dir: Path) -> bool:
-    """Return True if ``app_dir`` holds the ``cxas build`` ownership marker.
-
-    The marker must be a regular file, not a symlink; its contents are not
-    read.
-    """
+    """Return True if ``app_dir`` holds a non-symlink build output marker."""
     marker = Path(app_dir) / BUILD_MARKER_FILE
     return marker.is_file() and not marker.is_symlink()
 
@@ -188,7 +268,7 @@ def _optional_str(
     val = mapping.get(key)
     if val is None:
         return None
-    if not isinstance(val, str) or not val:
+    if not isinstance(val, str) or not val.strip():
         raise ValueError(f"{context} '{key}' must be a non-empty string.")
     return val
 

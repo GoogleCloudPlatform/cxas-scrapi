@@ -30,6 +30,9 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from cxas_scrapi.cli.raw_core_guard import enforce_raw_core_guard
+from cxas_scrapi.cli.utils import LazyCallable
+
 if TYPE_CHECKING:
     import argparse
     import contextlib
@@ -38,6 +41,17 @@ if TYPE_CHECKING:
     from cxas_scrapi.core.hot_patch import HotPatchReport
 
 console = Console()
+_resolve_app_root = LazyCallable(
+    "cxas_scrapi.core.hot_patch", "resolve_app_root"
+)
+
+
+def resolve_guard_app_root(app_dir: str | Path) -> Path:
+    """Resolve the hot-patch app root before running the raw-core guard."""
+    try:
+        return Path(_resolve_app_root(app_dir))
+    except (OSError, ValueError, RuntimeError):
+        return Path(app_dir)
 
 
 def _infer_app_identifier_from_workspace(app_dir: str) -> str | None:
@@ -310,6 +324,13 @@ def run_hot_patch_cli(
     | None = None,
 ) -> str | None:
     """Executes ``cxas push --patch`` from parsed CLI arguments."""
+    app_dir = getattr(args, "app_dir", None) or "."
+    enforce_raw_core_guard(
+        resolve_guard_app_root(app_dir),
+        command="cxas push --patch",
+        force=bool(getattr(args, "force", False)),
+    )
+
     from cxas_scrapi.core.hot_patch import (
         AppConfigOverrideBlockedError,
         EtagConflictError,
@@ -321,7 +342,6 @@ def run_hot_patch_cli(
     resolved_client, app_name = resolve_patch_target(
         args, apps_client=apps_client, target_app_name=target_app_name
     )
-    app_dir = getattr(args, "app_dir", None) or "."
 
     engine = HotPatchEngine(
         app_name=app_name,
@@ -389,6 +409,13 @@ def run_hot_patch_cli(
 
 def run_watch_cli(args: argparse.Namespace) -> None:
     """Executes ``cxas watch`` for live hot-reloading on file save."""
+    app_dir = getattr(args, "app_dir", None) or "."
+    enforce_raw_core_guard(
+        resolve_guard_app_root(app_dir),
+        command="cxas watch",
+        force=bool(getattr(args, "force", False)),
+    )
+
     from cxas_scrapi.core.hot_patch import (
         EtagConflictError,
         HotPatchApplyError,
@@ -400,7 +427,6 @@ def run_watch_cli(args: argparse.Namespace) -> None:
     )
 
     scoped_client, app_name = resolve_patch_target(args)
-    app_dir = getattr(args, "app_dir", None) or "."
     interval = max(0.1, float(getattr(args, "interval", 0.5) or 0.5))
     max_events = getattr(args, "max_events", None)
 
@@ -506,6 +532,11 @@ def attach_hot_patch_args(push_parser: argparse.ArgumentParser) -> None:
         "--expected-etag",
         help="Optional explicit etag to assert before applying --patch.",
     )
+    push_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow targeting raw profile source without compiled markers.",
+    )
 
 
 def register(subparsers: Any) -> None:
@@ -563,5 +594,10 @@ def register(subparsers: Any) -> None:
         type=int,
         default=None,
         help="Optional maximum patch events to process before exiting.",
+    )
+    parser_watch.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow watching raw profile source without compiled markers.",
     )
     parser_watch.set_defaults(func=run_watch_cli)

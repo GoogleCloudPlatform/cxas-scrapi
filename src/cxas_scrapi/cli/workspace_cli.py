@@ -20,6 +20,7 @@ import json
 import sys
 from typing import TYPE_CHECKING, Any
 
+from cxas_scrapi.cli.raw_core_guard import enforce_raw_core_guard
 from cxas_scrapi.collab import workspace as ws
 from cxas_scrapi.collab.metadata import current_user
 from cxas_scrapi.core.apps import Apps
@@ -123,8 +124,27 @@ def _print_table(rows: list[dict[str, Any]], columns: list[str]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_workspace_up_app_dir(args: argparse.Namespace) -> str:
+    """Resolve the local app directory targeted by ``cxas workspace up``."""
+    explicit_dir = getattr(args, "app_dir", None)
+    if explicit_dir:
+        return str(explicit_dir)
+    try:
+        resolved_env = load_env(getattr(args, "env", None))
+    except EnvError:
+        resolved_env = None
+    if resolved_env is not None and resolved_env.app_dir:
+        return str(resolved_env.app_dir)
+    return "."
+
+
 def workspace_up_cmd(args: argparse.Namespace) -> None:
     """Handle `cxas workspace up`."""
+    enforce_raw_core_guard(
+        _resolve_workspace_up_app_dir(args),
+        command="cxas workspace up",
+        force=bool(getattr(args, "force", False)),
+    )
     try:
         result = ws.workspace_up(
             app_dir=getattr(args, "app_dir", None),
@@ -465,6 +485,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         default=False,
         help="Allow creating/updating a workspace against a protected env.",
+    )
+    p_up.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow targeting a raw profile source directory without compiled "
+            "output markers."
+        ),
     )
     _add_project_location_env_args(p_up)
     p_up.set_defaults(func=workspace_up_cmd)

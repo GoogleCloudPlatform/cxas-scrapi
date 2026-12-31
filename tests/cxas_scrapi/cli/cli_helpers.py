@@ -26,6 +26,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
+import yaml
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -228,3 +230,65 @@ class RecordingAppsClient:
 
         _BoundRecordingVersions.recorder = self
         return _BoundRecordingVersions
+
+
+def make_raw_core_dir(root: Path, *, with_token: bool = False) -> Path:
+    """Create a raw ``core/`` dir beside sibling ``manifests/profiles/``."""
+    core = root / "core"
+    core.mkdir(parents=True, exist_ok=True)
+    (core / "app.json").write_text('{"displayName": "Core App"}', "utf-8")
+    if with_token:
+        tok = "@@profile.display_name@@"
+        (core / "global_instruction.txt").write_text(tok, "utf-8")
+    (root / "manifests/profiles").mkdir(parents=True, exist_ok=True)
+    return core
+
+
+def two_channel_deployments(
+    dig_id: str = "dep-dig", voice_id: str = "dep-voice"
+) -> dict[str, dict[str, str]]:
+    """Return a standard digital_app + voice_telephony deployments mapping."""
+    dig = {
+        "deployment_id": dig_id,
+        "channel": "DIGITAL_APP",
+        "modality": "TEXT",
+    }
+    voi = {
+        "deployment_id": voice_id,
+        "channel": "VOICE_TELEPHONY",
+        "modality": "AUDIO",
+    }
+    return {"digital_app": dig, "voice_telephony": voi}
+
+
+def write_dist_env(
+    root: Path,
+    name: str,
+    brands: dict[str, tuple[str, str]],
+    *,
+    draft: str | None = "digital_app",
+    proj: str = "p",
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    """Write ``envs/<name>/config.yaml`` with ``distributions:`` under ``root``."""
+    (root / ".git").mkdir(parents=True, exist_ok=True)
+    dists: dict[str, Any] = {}
+    for b, (dig, voi) in brands.items():
+        entry: dict[str, Any] = {
+            "app_id": f"${{namespace}}-{b.replace('_', '-')}",
+            "manifests": ["m.yaml"],
+            "deployments": two_channel_deployments(dig, voi),
+        }
+        if draft is not None:
+            entry["draft_member"] = draft
+        dists[b] = entry
+    cfg = {
+        "namespace": f"acme-{name}",
+        "gcp": {"project_id": proj, "location": "us"},
+        "distributions": dists,
+        **(extra or {}),
+    }
+    path = root / f"envs/{name}/config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return path

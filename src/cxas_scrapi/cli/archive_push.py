@@ -40,10 +40,15 @@ from cxas_scrapi.cli.archive_verify import (
     DEPLOYMENTS_SEGMENT,
     PreparedArchivePush,
     build_output_lock_dirs,
+    check_member_deployment_match,
     check_target_ownership,
     prepare_archive_push,
     validate_local_deployment_target,
     validate_push_flags,
+)
+from cxas_scrapi.cli.distribution_sync_cli import (
+    preflight_archive_brand_sync,
+    sync_archive_brand_deployments,
 )
 from cxas_scrapi.cli.push_common import (
     guard_push_protected,
@@ -213,6 +218,7 @@ def _run_post_upload_steps(
     ready: PreparedArchivePush,
     args: argparse.Namespace | None,
     *,
+    env: ResolvedEnv | None = None,
     clear_ephemeral_lock: Callable[[], None] | None = None,
 ) -> tuple[ArtifactDescriptor, Exception | None]:
     """Run version creation and/or deployment pinning after upload."""
@@ -227,6 +233,10 @@ def _run_post_upload_steps(
         if ready.deployment is not None and pin_version is not None:
             _pin_deployment_version(
                 apps_client, app_name, ready.deployment, pin_version
+            )
+        if ready.sync_deployments and pin_version is not None:
+            sync_archive_brand_deployments(
+                ready, env, apps_client, app_name, pin_version
             )
     except ARCHIVE_PUSH_ERRORS as exc:
         return descriptor, exc
@@ -278,6 +288,7 @@ def _finalize_archive_push(
     ready: PreparedArchivePush,
     args: argparse.Namespace | None,
     *,
+    env: ResolvedEnv | None = None,
     meta_store: AppMetadataStore | None = None,
     caller: str = "",
     clear_ephemeral_lock: Callable[[], None] | None = None,
@@ -293,6 +304,7 @@ def _finalize_archive_push(
         app_name,
         ready,
         args,
+        env=env,
         clear_ephemeral_lock=clear_ephemeral_lock,
     )
     save_error = _persist_descriptor_update(ready, descriptor)
@@ -398,6 +410,7 @@ def _complete_archive_upload(
     clear_ephemeral_lock: Callable[[], None],
     caller: str,
     want_locked: bool,
+    env: ResolvedEnv | None = None,
     strip_lock_policy: bool = False,
 ) -> None:
     effective_app, effective_store = _restore_post_import_metadata(
@@ -413,12 +426,17 @@ def _complete_archive_upload(
         strip_lock_policy=strip_lock_policy,
     )
     try:
-        if prepared.create_version or prepared.deployment is not None:
+        if (
+            prepared.create_version
+            or prepared.deployment is not None
+            or prepared.sync_deployments
+        ):
             _finalize_archive_push(
                 apps_client,
                 effective_app,
                 prepared,
                 args,
+                env=env,
                 meta_store=effective_store,
                 caller=caller,
                 clear_ephemeral_lock=clear_ephemeral_lock,
@@ -443,11 +461,18 @@ def push_archive(
 ) -> str | None:
     """Upload a verified ``.zip`` archive verbatim and update its descriptor."""
     if prepared.deployment is not None:
+        check_member_deployment_match(
+            prepared.verified.descriptor.member, prepared.deployment
+        )
         check_target_ownership(
             prepared.deployment,
             target_app_name,
             concrete_version=prepared.pin_version,
             create_version=prepared.create_version,
+        )
+    if prepared.sync_deployments:
+        preflight_archive_brand_sync(
+            prepared, env, target_app_name=target_app_name
         )
     want_locked, desired_lock = resolve_archive_lock_intent(
         args, env, governed_desired_lock=governed_desired_lock
@@ -540,6 +565,7 @@ def push_archive(
             clear_ephemeral_lock=clear_ephemeral_lock,
             caller=caller,
             want_locked=want_locked,
+            env=env,
             strip_lock_policy=strip_lock_policy,
         )
     return app_name
@@ -589,6 +615,10 @@ def dispatch_archive_push(args: argparse.Namespace) -> str | None:
             explicit_location=explicit_location,
         )
         validate_local_deployment_target(prepared, args, identifier=identifier)
+        if prepared.sync_deployments:
+            preflight_archive_brand_sync(
+                prepared, push_env, target_app_name=identifier
+            )
         print(f"Pushing archive {archive}...")
         apps_client, app_name, display_name = resolve_push_target(
             identifier, push_env.display_name_arg, args

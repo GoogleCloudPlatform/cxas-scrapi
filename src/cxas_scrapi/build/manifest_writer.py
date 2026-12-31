@@ -28,6 +28,7 @@ from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     BuildManifest,
     MemberSpec,
+    channel_slug,
     write_utf8_lf,
 )
 
@@ -47,7 +48,7 @@ def write_deployment_manifest(ctx: StagingContext) -> str:
         raise BuildError(
             f"Cannot create deployments directory '{dep_dir}': {exc}"
         ) from exc
-    slug = ctx.channel.lower().replace("_", "-")
+    slug = channel_slug(ctx.channel)
     dep_data: ConfigMap = {
         "displayName": f"{ctx.profile.display_name} {ctx.channel}",
         "profileId": ctx.profile.profile_id,
@@ -83,11 +84,13 @@ def write_build_manifest(
         if ctx.distribution is not None
         else ctx.resolved_env.app_id
     )
-    dep_id = (
-        ctx.deployment.deployment_id
-        if not brand_level and ctx.deployment is not None
-        else None
-    )
+    dep_id: str | None = None
+    if not brand_level:
+        dep_id = (
+            ctx.deployment.deployment_id
+            if ctx.deployment is not None
+            else ctx.channel_caps.deployment_id
+        )
     pins_dict = ctx.model_pins.to_dict() if ctx.model_pins is not None else None
     lock_policy = (
         ctx.resolved_env.locked if ctx.resolved_env.locked_configured else None

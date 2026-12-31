@@ -496,3 +496,32 @@ def test_build_manifest_rejects_invalid_model_pins_and_lock_policy(
                 member=MemberSpec(profile_id="b", environment="prod"),
                 **{init_kw: bad_val},
             )
+
+
+def test_member_spec_deployment_id_round_trip_compat_and_errors() -> None:
+    d = {
+        "profile_id": "a",
+        "environment": "prod",
+        "channel": "VOICE_TELEPHONY",
+        "deployment_id": "dep-v",
+    }
+    m = MemberSpec(**d)
+    assert m.to_dict() == d
+    assert MemberSpec.from_dict(d) == m
+    bare = MemberSpec(profile_id="a", environment="prod", deployment_id=None)
+    bd = bare.to_dict()
+    assert "deployment_id" not in bd
+    assert MemberSpec.from_dict(bd) == bare
+    assert MemberSpec.from_dict({**bd, "deployment_id": None}) == bare
+    leg_d = {
+        "schema_version": CONTRACT_SCHEMA_VERSION,
+        "zip_sha256": "a" * 64,
+        "member": {"profile_id": "a", "environment": "prod"},
+    }
+    leg = ArtifactDescriptor.from_dict(leg_d)
+    assert leg.member is not None
+    assert leg.member.deployment_id is None
+    for bad in ("", "   ", "\t\n", 123, True, ["dep-1"]):
+        row = {"profile_id": "a", "environment": "prod", "deployment_id": bad}
+        with pytest.raises(ValueError, match="deployment_id"):
+            MemberSpec.from_dict(row)

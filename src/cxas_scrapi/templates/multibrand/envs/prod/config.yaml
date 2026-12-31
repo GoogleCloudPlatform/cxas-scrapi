@@ -1,0 +1,7 @@
+extends: dev
+description: Production multi-brand environment
+protected: true
+locked: true
+namespace: multibrand-prod
+env_vars:
+  api: "https://api.example.com/{profile_slug}/{service}"

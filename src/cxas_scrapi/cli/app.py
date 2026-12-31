@@ -37,6 +37,7 @@ import yaml
 from google.api_core import exceptions as gexc
 from google.auth.exceptions import GoogleAuthError
 
+from cxas_scrapi.cli.init_multibrand import dispatch_app_init
 from cxas_scrapi.cli.push_common import (
     guard_push_protected,
     has_env_configured,
@@ -44,6 +45,10 @@ from cxas_scrapi.cli.push_common import (
     preserved_cxas_metadata,
     resolve_push_env,
     upload_app_bytes,
+)
+from cxas_scrapi.cli.raw_core_guard import (
+    enforce_pull_target_raw_core_guard,
+    enforce_raw_core_guard,
 )
 from cxas_scrapi.collab.drift import (
     DriftDetectedError,
@@ -68,6 +73,11 @@ from cxas_scrapi.collab.metadata import (
 from cxas_scrapi.core.apps import Apps
 from cxas_scrapi.core.common import Common
 from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
+from cxas_scrapi.core.deployment_sync import (
+    sync_pulled_deployments,
+    sync_pushed_deployments,
+    validate_deployments_dir,
+)
 from cxas_scrapi.core.versions import Versions
 from cxas_scrapi.utils.env_vars import (
     collect_env_var_declaration_names,
@@ -99,12 +109,19 @@ if TYPE_CHECKING:
     from cxas_scrapi.cli.archive_push import (
         dispatch_archive_push as _dispatch_archive_push,
     )
+    from cxas_scrapi.cli.distribution_sync_cli import (
+        dispatch_distribution_sync_push as _dispatch_distribution_sync_push,
+    )
     from cxas_scrapi.utils.linter import LintReport, RuleRegistry
 else:
     from cxas_scrapi.cli.utils import LazyCallable
 
     _dispatch_archive_push = LazyCallable(
         "cxas_scrapi.cli.archive_push", "dispatch_archive_push"
+    )
+    _dispatch_distribution_sync_push = LazyCallable(
+        "cxas_scrapi.cli.distribution_sync_cli",
+        "dispatch_distribution_sync_push",
     )
 
 logger = logging.getLogger(__name__)
@@ -450,6 +467,11 @@ def app_pull(args: argparse.Namespace) -> None:
         app_dir_name = resolved_app_dir.name
     dest_dir = dest_dir or "."
 
+    overwrite = bool(getattr(args, "overwrite", False))
+    force = bool(getattr(args, "force", False))
+    if overwrite:
+        enforce_pull_target_raw_core_guard(dest_dir, app_dir_name, force=force)
+
     branch_name = getattr(args, "branch", None)
     branch_work_dir: str | None = None
     if branch_name:
@@ -498,13 +520,15 @@ def app_pull(args: argparse.Namespace) -> None:
         apps_client,
         app_name,
         dest_dir,
-        getattr(args, "overwrite", False),
+        overwrite,
         app_version=app_version,
         app_dir_name=app_dir_name,
         env=env,
         accept_env_overrides=getattr(args, "accept_env_overrides", False),
         branch_name=branch_name,
         branch_work_dir=branch_work_dir,
+        args=args,
+        force=force,
     )
 
 
@@ -577,6 +601,8 @@ def _app_pull(
     accept_env_overrides: bool = False,
     branch_name: str | None = None,
     branch_work_dir: str | None = None,
+    args: argparse.Namespace | None = None,
+    force: bool = False,
 ) -> None:
     """Helper to pull an app from CXAS."""
     try:
@@ -606,15 +632,6 @@ def _app_pull(
         lro = apps_client.export_app(app_name=app_name, app_version=app_version)
         response = lro.result()
 
-        # Only create/switch the Git branch after export succeeds so a failed
-        # pull never leaves the user on an empty new branch.
-        if branch_name and branch_work_dir:
-            _checkout_pull_branch(branch_name, branch_work_dir)
-
-        # Determine the target directory
-        if not os.path.exists(target_dir):
-            os.makedirs(target_dir)
-
         # Extract content to target directory.
         top_dir = ""
         with zipfile.ZipFile(io.BytesIO(response.app_content)) as z:
@@ -638,6 +655,16 @@ def _app_pull(
                     os.path.join(target_dir, top_dir) if top_dir else target_dir
                 )
             )
+            if overwrite:
+                enforce_raw_core_guard(
+                    pulled_app_root,
+                    command="cxas pull --overwrite",
+                    force=force,
+                )
+            # Only create/switch branch and target dir after guards pass.
+            if branch_name and branch_work_dir:
+                _checkout_pull_branch(branch_name, branch_work_dir)
+            os.makedirs(target_dir, exist_ok=True)
             prev_env_vars = collect_env_var_declaration_names(pulled_app_root)
             prev_resource_placeholders = (
                 collect_tool_and_toolset_env_var_placeholders(pulled_app_root)
@@ -816,6 +843,9 @@ def _app_pull(
                     file=sys.stderr,
                 )
 
+        if args and getattr(args, "sync_deployments", False):
+            sync_pulled_deployments(apps_client, app_name, pulled_app_root)
+
         print("Successfully pulled app.")
 
     except Exception as e:
@@ -847,6 +877,8 @@ def app_push(args: argparse.Namespace) -> str | None:
     ) or getattr(args, "governed_lock", False):
         return _dispatch_archive_push(args)
 
+    explicit_project_id = getattr(args, "project_id", None)
+    explicit_location = getattr(args, "location", None)
     push_env = resolve_push_env(args, include_local_paths=True)
     env, app_dir, env_file = push_env.env, push_env.app_dir, push_env.env_file
     identifier = push_env.identifier
@@ -854,9 +886,22 @@ def app_push(args: argparse.Namespace) -> str | None:
     already_guarded = push_env.already_guarded
 
     if getattr(args, "patch", False):
+        if getattr(args, "sync_deployments", False):
+            print(
+                "Error: --sync-deployments cannot be combined with --patch.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         from cxas_scrapi.cli.hot_patch_cli import (  # noqa: PLC0415
+            resolve_guard_app_root,
             resolve_patch_target,
             run_hot_patch_cli,
+        )
+
+        enforce_raw_core_guard(
+            resolve_guard_app_root(app_dir),
+            command="cxas push --patch",
+            force=bool(getattr(args, "force", False)),
         )
 
         # Propagate resolved env fields onto args before invoking hot-patch.
@@ -962,6 +1007,34 @@ def app_push(args: argparse.Namespace) -> str | None:
         if mutated:
             _sync_hot_patch_manifest_etag(app_dir, patch_app_name, gate_apps)
         return patch_result
+
+    if (
+        is_profiles_enabled()
+        and getattr(args, "sync_deployments", False)
+        and env is not None
+        and env.distributions
+    ):
+        if (
+            getattr(args, "to", None) is not None
+            or getattr(args, "app_name", None) is not None
+            or getattr(args, "display_name", None) is not None
+            or getattr(args, "lint", False)
+            or getattr(args, "dry_run", False)
+        ):
+            print(
+                "Error: --to/--app-name/--display-name/--lint/--dry-run "
+                "cannot be combined with multi-brand distribution "
+                "--sync-deployments.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        _dispatch_distribution_sync_push(
+            args,
+            push_env,
+            explicit_project_id=explicit_project_id,
+            explicit_location=explicit_location,
+        )
+        return None
 
     if getattr(args, "dry_run", False):
         print("[DRY RUN] Resolved push configuration (no CES API calls):")
@@ -1713,6 +1786,10 @@ def _app_push(
     ]
 
     try:
+        if args and getattr(args, "sync_deployments", False):
+            # Fail on malformed deployment YAMLs before uploading the app.
+            validate_deployments_dir(Path(app_dir))
+
         for item in valid_roots:
             src_path = os.path.join(app_dir, item)
             if os.path.exists(src_path):
@@ -1919,6 +1996,20 @@ def _app_push(
                         f"{actual_display or version_display_name}"
                     )
                     args.created_version_name = version_name
+
+                if (
+                    args
+                    and getattr(args, "sync_deployments", False)
+                    and app_name
+                ):
+                    on_err = (
+                        (lambda: _record_post_push_baseline(quiet=True))
+                        if stripped_last_push
+                        else None
+                    )
+                    sync_pushed_deployments(
+                        apps_client, app_name, app_dir, on_error=on_err
+                    )
 
                 # Record stateless CES-side drift baseline (cxas.last_push).
                 _record_post_push_baseline()
@@ -2536,76 +2627,5 @@ def _lint_app_dir(
 
 
 def app_init(args: argparse.Namespace) -> None:
-    """Handles the 'init' command -- copies skill files."""
-
-    target_dir = Path(getattr(args, "target_dir", ".")).resolve()
-    force = getattr(args, "force", False)
-    skills_root = Path(sys.prefix) / "share" / "cxas-scrapi" / "skills"
-
-    if not skills_root.exists():
-        print(f"ERROR: Bundled skills not found at {skills_root}")
-        print(
-            "This may happen if cxas-scrapi was installed without skill data."
-        )
-        sys.exit(1)
-
-    overwrite_all = force
-    copied, skipped = 0, 0
-
-    for item in sorted(skills_root.iterdir()):
-        dest = target_dir / item.name
-        if dest.exists() and not overwrite_all:
-            choice = _prompt_overwrite(
-                item.name, getattr(args, "no_input", False)
-            )
-            if choice == "abort":
-                print("Aborted.")
-                sys.exit(0)
-            elif choice == "all":
-                overwrite_all = True
-            elif choice == "skip":
-                skipped += 1
-                print(f"  Skipped: {item.name}")
-                continue
-
-        if item.is_dir():
-            if dest.exists():
-                shutil.rmtree(dest)
-            shutil.copytree(item, dest)
-        else:
-            shutil.copy2(item, dest)
-
-        copied += 1
-        print(f"  Installed: {item.name}")
-
-    print(f"\nDone. {copied} installed, {skipped} skipped.")
-
-
-def _prompt_overwrite(name: str, no_input: bool = False) -> str:
-    """Prompt user for overwrite decision."""
-    if not sys.stdin.isatty() or no_input:
-        msg = (
-            f"ERROR: '{name}' already exists. "
-            "Non-interactive environment detected or --no-input specified."
-        )
-        print(msg, file=sys.stderr)
-        print("Use --force to overwrite.", file=sys.stderr)
-        sys.exit(1)
-
-    while True:
-        choice = (
-            input(
-                f"  '{name}' already exists. "
-                "[o]verwrite / [a]ll / [s]kip / [q]uit? "
-            )
-            .strip()
-            .lower()
-        )
-        if choice in ("o", "overwrite"):
-            return "yes"
-        if choice in ("a", "all"):
-            return "all"
-        if choice in ("s", "skip"):
-            return "skip"
-        if choice in ("q", "quit"):
-            return "abort"
+    """Handles the 'init' command -- copies skills or scaffolds templates."""
+    dispatch_app_init(args)

@@ -25,7 +25,11 @@ from unittest import mock
 import pytest
 from google.cloud.ces_v1beta import types
 
+from cxas_scrapi.cli import app as cli_app
+from cxas_scrapi.cli import hot_patch_cli
 from cxas_scrapi.cli import main as cli_main
+from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
+from tests.cxas_scrapi.cli.cli_helpers import make_raw_core_dir
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -867,3 +871,95 @@ def test_cxas_push_patch_noop_skips_lock_churn_and_preserves_console_drift(
         assert excinfo.value.code == 1
         assert backend.app.global_instruction == "Console hotfix!"
         assert backend.app.locked is True
+
+
+def _run_hot_guard(mode: str, app_dir: Path, *extra: str) -> None:
+    if mode == "watch":
+        w_argv = ["watch", "--app-dir", str(app_dir), "--to", APP_NAME, *extra]
+        hot_patch_cli.run_watch_cli(cli_main.get_parser().parse_args(w_argv))
+        return
+    p_args = _patch_args(app_dir, *extra)
+    if mode == "app_push":
+        cli_app.app_push(p_args)
+    else:
+        hot_patch_cli.run_hot_patch_cli(p_args)
+
+
+@pytest.mark.parametrize("mode", ["patch", "watch"])
+def test_hot_patch_and_watch_raw_core_guard_force_and_marker(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    ws = _setup_cli_workspace(make_raw_core_dir(tmp_path))
+    if mode == "patch":
+        _edit_billing(ws)
+    cmd = "cxas push --patch" if mode == "patch" else "cxas watch"
+    res_t = "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target"
+    with mock.patch(res_t) as m_r, pytest.raises(SystemExit) as exc:
+        _run_hot_guard(mode, ws)
+    err = capsys.readouterr().err
+    assert exc.value.code == 1
+    assert all(t in err for t in (cmd, "cxas build", "--force"))
+    m_r.assert_not_called()
+    sleep_t = "cxas_scrapi.cli.hot_patch_cli.time.sleep"
+    want = "Hot-patched billing prompt via cxas CLI!"
+    for use_mk in (False, True):
+        if use_mk:
+            (ws / BUILD_MARKER_FILE).write_text("compiled\n", "utf-8")
+            (ws / ".cxas/state_manifest.json").unlink(missing_ok=True)
+        bk, extra = _CliFakeBackend(), (() if use_mk else ("--force",))
+        ret = (_CliClientAdapter(bk), APP_NAME)
+        with (
+            mock.patch(res_t, return_value=ret) as m_ok,
+            mock.patch(sleep_t, side_effect=KeyboardInterrupt),
+        ):
+            _run_hot_guard(mode, ws, *extra)
+        m_ok.assert_called_once()
+        if mode == "patch":
+            assert bk.agent.instruction == want
+
+
+@pytest.mark.parametrize("mode", ["app_push", "patch", "watch"])
+def test_hot_patch_and_watch_guard_uses_resolved_app_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    res_t = "cxas_scrapi.cli.hot_patch_cli.resolve_patch_target"
+    proj_bad = tmp_path / "proj_bad"
+    _setup_cli_workspace(make_raw_core_dir(proj_bad, with_token=False))
+    with (
+        mock.patch(res_t) as m_r,
+        mock.patch("cxas_scrapi.cli.app.Apps") as m_apps,
+        pytest.raises(SystemExit) as exc,
+    ):
+        _run_hot_guard(mode, proj_bad)
+    err = capsys.readouterr().err
+    assert (exc.value.code, "raw profile source" in err) == (1, True)
+    m_r.assert_not_called()
+    m_apps.assert_not_called()
+    proj_ok = tmp_path / "proj_ok"
+    make_raw_core_dir(proj_ok, with_token=True)
+    built = proj_ok / "dist/brand/web"
+    built.mkdir(parents=True)
+    _setup_cli_workspace(built)
+    (built / BUILD_MARKER_FILE).write_text("compiled\n", "utf-8")
+    cfg = {"app_dir": "dist/brand/web", "app_name": APP_NAME}
+    (proj_ok / "gecx-config.json").write_text(json.dumps(cfg), "utf-8")
+    if mode != "watch":
+        _edit_billing(built)
+    bk, sleep_t = _CliFakeBackend(), "cxas_scrapi.cli.hot_patch_cli.time.sleep"
+    extra_ctx = (
+        mock.patch(sleep_t, side_effect=KeyboardInterrupt)
+        if mode == "watch"
+        else mock.patch("cxas_scrapi.cli.app.record_last_push")
+    )
+    ret = (_CliClientAdapter(bk), APP_NAME)
+    with (
+        mock.patch(res_t, return_value=ret) as m_ok,
+        mock.patch("cxas_scrapi.cli.app.Apps", return_value=_gate_apps({})),
+        extra_ctx,
+    ):
+        _run_hot_guard(mode, proj_ok)
+    assert m_ok.call_count == (2 if mode == "app_push" else 1)
+    if mode != "watch":
+        assert (
+            bk.agent.instruction == "Hot-patched billing prompt via cxas CLI!"
+        )

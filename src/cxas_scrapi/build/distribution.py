@@ -41,6 +41,7 @@ from cxas_scrapi.core.contracts import (
     BUILD_MANIFEST_FILENAME,
     BuildManifest,
     artifact_descriptor_path,
+    channel_slug,
 )
 from cxas_scrapi.core.packaging import package_app_archive
 
@@ -90,11 +91,6 @@ class StagedBuild:
     staged_zip: Path | None
     report: BuildReport
     dep_slug: str
-
-
-def channel_slug(name: str) -> str:
-    """Return canonical lowercase hyphenated slug for a channel/deployment."""
-    return name.lower().replace("_", "-")
 
 
 _BUILD_CHANNEL_SLUGS: frozenset[str] = frozenset(

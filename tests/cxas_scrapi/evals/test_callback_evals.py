@@ -15,10 +15,15 @@
 
 """Unit tests for the CallbackEvals testing utility."""
 
+import os
+import sys
+import types
 import typing
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
 
 from cxas_scrapi.evals.callback_evals import CallbackEvals
 
@@ -160,3 +165,94 @@ def test_run_python_unit_tests_in_dir_discovers_and_filters(
     assert by_name["test_ok"]["callback_type"] == "tool_unit_test"
     assert by_name["test_bad"]["status"] == "FAILED"
     assert "mismatch" in by_name["test_bad"]["error_message"]
+
+
+def _mk_cb(
+    d: Path, pfx: str = "hello", lib: bool = True, cb: str = "", tst: str = ""
+) -> tuple[Path, Path]:
+    if lib:
+        ld = d / "python_lib"
+        ld.mkdir(parents=True, exist_ok=True)
+        (ld / "__init__.py").write_text("", "utf-8")
+        (ld / "helpers.py").write_text(f'def greet(n): return "{pfx} " + n\n')
+    cbd = d / "agents/agentA/before_model_callbacks/cb1"
+    cbd.mkdir(parents=True, exist_ok=True)
+    cp, tp = cbd / "python_code.py", cbd / "test.py"
+    def_cb = (
+        "from python_lib.helpers import greet\ndef run_cb(n): return greet(n)\n"
+    )
+    def_t = f'from python_code import run_cb\ndef test_g(): assert run_cb("world") == "{pfx} world"\n'
+    cp.write_text(cb or def_cb, "utf-8")
+    tp.write_text(tst or def_t, "utf-8")
+    return cp, tp
+
+
+def test_raw_core_python_lib_import_isolation_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core = tmp_path / "core"
+    cp, tp = _mk_cb(core)
+    abs_core, orig_path, ev = (
+        os.path.abspath(str(core)),
+        sys.path.copy(),
+        CallbackEvals(),
+    )
+
+    def _run_dir(d: Path | str) -> str:
+        return str(
+            ev.test_all_callbacks_in_app_dir(app_dir=str(d)).iloc[0]["status"]
+        )
+
+    def _run_one(c: Path, t: Path, d: Path) -> list[dict[str, typing.Any]]:
+        a = (
+            c.read_text(),
+            t.read_text(),
+            str(t),
+            "agentA",
+            "before_model_callbacks",
+        )
+        return ev._run_test(*a, app_dir=d)
+
+    assert (_run_dir(core), abs_core in sys.path) == ("PASSED", False)
+    assert not any(m.partition(".")[0] == "python_lib" for m in sys.modules)
+    monkeypatch.chdir(tmp_path)
+    assert _run_dir("core") == "PASSED"
+    assert (_run_one(cp, tp, core)[0]["status"], abs_core in sys.path) == (
+        "PASSED",
+        False,
+    )
+    bad = tmp_path / "bad"
+    bad_t = 'from python_code import run_cb\ndef test_f(): assert run_cb("w") == "x"\n'
+    bcp, btp = _mk_cb(bad, tst=bad_t)
+    assert (_run_dir(bad), sys.path, "python_lib" in sys.modules) == (
+        "FAILED",
+        orig_path,
+        False,
+    )
+    stale_pkg = types.ModuleType("python_lib")
+    stale_mod: typing.Any = types.ModuleType("python_lib.helpers")
+    stale_mod.greet = lambda _: "stale"
+    monkeypatch.setitem(sys.modules, "python_lib", stale_pkg)
+    monkeypatch.setitem(sys.modules, "python_lib.helpers", stale_mod)
+    for name, pfx in (("core_a", "from_a"), ("core_b", "from_b")):
+        c = tmp_path / name
+        _mk_cb(c, pfx)
+        assert _run_dir(c) == "PASSED"
+        assert sys.modules["python_lib"] is stale_pkg
+        assert sys.modules["python_lib.helpers"] is stale_mod
+        assert os.path.abspath(str(c)) not in sys.path
+    plain = tmp_path / "plain"
+    abs_p = os.path.abspath(str(plain))
+    pt = f"import sys\nfrom python_code import noop\ndef test_p(): assert noop() and {abs_p!r} not in sys.path\n"
+    _mk_cb(plain, lib=False, cb="def noop(): return True\n", tst=pt)
+    assert _run_dir(plain) == "PASSED"
+    abs_bad = os.path.abspath(str(bad))
+
+    def _boom(*_a: typing.Any, **_kw: typing.Any) -> int:
+        assert (sys.path[1], "python_lib" in sys.modules) == (abs_bad, False)
+        raise RuntimeError("pytest crashed")
+
+    monkeypatch.setattr(pytest, "main", _boom)
+    with pytest.raises(RuntimeError, match="pytest crashed"):
+        _run_one(bcp, btp, bad)
+    assert (sys.path, sys.modules.get("python_lib")) == (orig_path, stale_pkg)

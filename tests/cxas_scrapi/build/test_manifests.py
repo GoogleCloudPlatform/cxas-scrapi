@@ -17,15 +17,16 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from cxas_scrapi.build.builder import build_all
+from cxas_scrapi.build.builder import build_all, build_app
 from cxas_scrapi.build.manifests import (
     CHANNEL_PROFILE_TYPES,
     FORBIDDEN_APP_KEYS,
     BuildChannel,
+    ChannelCapabilities,
     ContentBlockCatalog,
     ManifestError,
     ProfileIdentity,
@@ -35,10 +36,17 @@ from cxas_scrapi.build.manifests import (
     validate_app_overlay_mapping,
 )
 from cxas_scrapi.build.tokens import BuildError
+from cxas_scrapi.core.contracts import (
+    BUILD_MANIFEST_FILENAME,
+    ArtifactDescriptor,
+    BuildManifest,
+    artifact_descriptor_path,
+)
 from cxas_scrapi.core.deployments import Deployments
 from cxas_scrapi.utils.envs import load_env
 from cxas_scrapi.utils.linter import LintContext, build_registry
 from tests.cxas_scrapi import build_fixtures as _bf
+from tests.cxas_scrapi.cli.cli_helpers import two_channel_deployments
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -564,3 +572,50 @@ def test_profile_identity_accepts_forbidden_tokens_for_p001() -> None:
         ProfileIdentity(profile_id="b2", display_name="B").lint.forbidden_tokens
         == []
     )
+
+
+def test_channel_capabilities_deployment_id_and_precedence(
+    tmp_path: Path,
+) -> None:
+    assert ChannelCapabilities().deployment_id is None
+    assert ChannelCapabilities(deployment_id="dep-v").deployment_id == "dep-v"
+    for bad in ("", "   "):
+        with pytest.raises(ValueError, match="must not be blank"):
+            ChannelCapabilities(deployment_id=bad)
+    m = tmp_path / "m"
+    _write_min(m)
+    _write(m / _POL1, f"{_P1}channels:\n  WEB:\n    deployment_id: dep-web\n")
+    pol = load_manifests(m).policy("profile_1")
+    assert pol.channels["WEB"].deployment_id == "dep-web"
+    _write(m / _POL1, f'{_P1}channels:\n  WEB:\n    deployment_id: "   "\n')
+    _raises_manifest(m, "must not be blank")
+
+    def _ids(res: Any) -> tuple[str | None, str | None]:
+        assert res.zip_path is not None
+        d = ArtifactDescriptor.load_json(artifact_descriptor_path(res.zip_path))
+        bm = BuildManifest.load_json(res.out_dir / BUILD_MANIFEST_FILENAME)
+        assert d.member is not None
+        return bm.member.deployment_id, d.member.deployment_id
+
+    ws = _bf.make_build_workspace(tmp_path)
+    pol_rel = "profiles/profile_1/channel_policy.yaml"
+    upd = {"deployment_id": "dep-pol"}
+    ws.edit_m(pol_rel, lambda d: d["channels"]["VOICE_TELEPHONY"].update(upd))
+    r_v = ws.build(tmp_path / "ov", ch="VOICE_TELEPHONY", zip_=True)
+    r_d = ws.build(tmp_path / "od", ch="DIGITAL_APP", zip_=True)
+    assert (_ids(r_v), _ids(r_d)) == (("dep-pol", "dep-pol"), (None, None))
+    mans = [
+        "manifests/profiles/profile_1/identity.yaml",
+        f"manifests/{pol_rel}",
+    ]
+    p1 = {
+        "app_id": "${namespace}-p1",
+        "manifests": mans,
+        "deployments": two_channel_deployments("dep-dig", "dep-dist"),
+    }
+    ws.env_prod(namespace="ns", distributions={"profile_1": p1})
+    args = (ws.core, ws.manifests, "profile_1", "VOICE_TELEPHONY", "prod")
+    pr = build_app(
+        *args, tmp_path / "op", package_zip=True, project_root=tmp_path
+    )
+    assert _ids(pr) == ("dep-dist", "dep-dist")

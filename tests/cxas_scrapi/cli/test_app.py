@@ -29,6 +29,12 @@ from unittest import mock
 import pytest
 
 from cxas_scrapi.cli import app as cli_app
+from cxas_scrapi.core.contracts import BUILD_MARKER_FILE
+from cxas_scrapi.utils.feature_flags import ENV_EXPERIMENTAL_PROFILES
+from tests.cxas_scrapi.cli.cli_helpers import (
+    make_raw_core_dir,
+    write_dist_env,
+)
 
 
 @pytest.fixture
@@ -3323,3 +3329,183 @@ def test_display_name_only_env_never_mutates_gecx_config_app(
     mock_apps_client.delete_app.assert_called_once_with(
         app_name=alice_app.name, force=False
     )
+
+
+def test_app_pull_overwrite_raw_core_guard_pre_and_post_export(
+    mock_apps_client: typing.Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    core = make_raw_core_dir(tmp_path, with_token=True)
+    app, p = "projects/p/locations/us/apps/a1", main_cli_parser()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("core/app.json", '{"displayName": "Exported Core"}')
+    res = mock.MagicMock(app_content=buf.getvalue())
+    mock_apps_client.export_app.return_value.result.return_value = res
+
+    def _pull(*extra: str) -> None:
+        cli_app.app_pull(
+            p.parse_args(["pull", app, "--target-dir", str(tmp_path), *extra])
+        )
+
+    for extra in (("--app-dir-name", "core", "--overwrite"), ("--overwrite",)):
+        with pytest.raises(SystemExit) as exc:
+            _pull(*extra)
+        err = capsys.readouterr().err
+        assert (exc.value.code, "cxas pull --overwrite" in err) == (1, True)
+    assert mock_apps_client.export_app.call_count == 1
+    app_j = core / "app.json"
+    assert json.loads(app_j.read_text()) == {"displayName": "Core App"}
+    assert (core / "global_instruction.txt").is_file()
+    _pull("--app-dir-name", "core")
+    _pull("--overwrite", "--force")
+    assert json.loads(app_j.read_text()) == {"displayName": "Exported Core"}
+    (core / BUILD_MARKER_FILE).write_text("compiled\n", "utf-8")
+    _pull("--app-dir-name", "core", "--overwrite")
+    assert mock_apps_client.export_app.call_count == 4
+
+
+def test_app_push_patch_raw_core_guard_and_distribution_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    core = make_raw_core_dir(tmp_path, with_token=True)
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    app, p = "projects/p/locations/us/apps/a1", main_cli_parser()
+
+    def _forbid(*_a: typing.Any, **_kw: typing.Any) -> typing.Any:
+        raise AssertionError("No API or lock calls before guard")
+
+    for name in ("Apps", "fetch_existing_app_state", "atomic_push_lock"):
+        monkeypatch.setattr(cli_app, name, _forbid)
+    base = ["push", "--patch", "--app-dir", str(core), "--to", app]
+    c2 = "--sync-deployments cannot be combined with --patch"
+    for extra, exp in (([], "cxas push --patch"), (["--sync-deployments"], c2)):
+        with pytest.raises(SystemExit) as exc:
+            cli_app.app_push(p.parse_args([*base, *extra]))
+        assert (exc.value.code, exp in capsys.readouterr().err) == (1, True)
+    patch_fn = "cxas_scrapi.cli.hot_patch_cli.run_hot_patch_cli"
+    with mock.patch(patch_fn, return_value=app) as m_run:
+        argv = [*base, "--dry-run", "--force"]
+        assert cli_app.app_push(p.parse_args(argv)) == app
+    m_run.assert_called_once()
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    br = {"brand_alpha": ("dep-d", "dep-v")}
+    write_dist_env(tmp_path, "dev", br, draft=None, proj="demo")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    seen: list[tuple[typing.Any, typing.Any, dict[str, typing.Any]]] = []
+    target_attr = "_dispatch_distribution_sync_push"
+    monkeypatch.setattr(
+        cli_app, target_attr, lambda a, pe, **kw: seen.append((a, pe, kw))
+    )
+    argv = [
+        "push",
+        "--env",
+        "dev",
+        "--app-dir",
+        str(dist),
+        "--sync-deployments",
+    ]
+    assert cli_app.app_push(p.parse_args(argv)) is None
+    assert len(seen) == 1
+    assert seen[0][0].sync_deployments is True
+    assert (seen[0][1].env.name, seen[0][1].app_dir) == ("dev", str(dist))
+    assert seen[0][2] == {
+        "explicit_project_id": None,
+        "explicit_location": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--to", "projects/demo/locations/us/apps/override"],
+        ["--app-name", "projects/demo/locations/us/apps/override"],
+        ["--display-name", "Override"],
+        ["--lint"],
+    ],
+)
+def test_app_push_distribution_sync_rejects_conflicting_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra: list[str],
+) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    br = {"brand_alpha": ("dep-d", "dep-v")}
+    write_dist_env(tmp_path, "dev", br, draft=None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CXAS_ENV", raising=False)
+    monkeypatch.setenv(ENV_EXPERIMENTAL_PROFILES, "1")
+    seen: list[typing.Any] = []
+    target_attr = "_dispatch_distribution_sync_push"
+    monkeypatch.setattr(
+        cli_app, target_attr, lambda a, _pe, **_kw: seen.append(a)
+    )
+    argv = ["push", "--env", "dev", "--app-dir", str(dist)]
+    with pytest.raises(SystemExit) as exc:
+        cli_app.app_push(
+            main_cli_parser().parse_args([*argv, "--sync-deployments", *extra])
+        )
+    err = capsys.readouterr().err
+    assert (exc.value.code, seen, "--sync-deployments" in err) == (1, [], True)
+
+
+def test_app_pull_overwrite_target_dir_raw_core_and_branch_order(
+    mock_apps_client: typing.Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    core = make_raw_core_dir(tmp_path, with_token=True)
+    app, p = "projects/p/locations/us/apps/a1", main_cli_parser()
+
+    def _zip(entry: str) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(entry, '{"displayName": "Exported"}')
+        return buf.getvalue()
+
+    mock_apps_client.export_app.return_value.result.return_value = (
+        mock.MagicMock(app_content=_zip("RemoteApp/app.json"))
+    )
+    with pytest.raises(SystemExit) as exc1:
+        cli_app.app_pull(
+            p.parse_args(
+                ["pull", app, "--target-dir", str(core), "--overwrite"]
+            )
+        )
+    assert exc1.value.code == 1
+    assert "cxas pull --overwrite" in capsys.readouterr().err
+    mock_apps_client.export_app.assert_not_called()
+    assert not (core / "RemoteApp").exists()
+
+    mock_apps_client.export_app.return_value.result.return_value = (
+        mock.MagicMock(app_content=_zip("core/app.json"))
+    )
+    m_checkout = mock.MagicMock()
+    monkeypatch.setattr(
+        cli_app, "_validate_pull_branch", lambda *_a, **_kw: str(tmp_path)
+    )
+    monkeypatch.setattr(cli_app, "_checkout_pull_branch", m_checkout)
+    with pytest.raises(SystemExit) as exc2:
+        cli_app.app_pull(
+            p.parse_args(
+                [
+                    "pull",
+                    app,
+                    "--target-dir",
+                    str(tmp_path),
+                    "--overwrite",
+                    "--branch",
+                    "pull-br",
+                ]
+            )
+        )
+    assert exc2.value.code == 1
+    m_checkout.assert_not_called()
