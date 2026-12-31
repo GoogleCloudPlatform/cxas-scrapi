@@ -31,6 +31,7 @@ from cxas_scrapi.collab.metadata import (
     LAST_PUSH_KEY,
     LOCK_KEY,
     LOCK_POLICY_KEY,
+    LOCK_POLICY_MANAGED,
     METADATA_PREFIX,
     AppMetadataStore,
 )
@@ -449,7 +450,7 @@ def lock_new_app(apps_client: Apps, app_name: str, caller: str) -> None:
     store = AppMetadataStore(app_name, apps=apps_client, user=caller)
 
     def _set_managed_lock_policy(metadata: dict[str, Any]) -> None:
-        metadata[LOCK_POLICY_KEY] = "managed"
+        metadata[LOCK_POLICY_KEY] = LOCK_POLICY_MANAGED
 
     try:
         store.update(

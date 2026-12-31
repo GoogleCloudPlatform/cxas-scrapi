@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -63,6 +64,16 @@ def _is_not_type_checking_guard(test: ast.expr) -> bool:
         and isinstance(test.op, ast.Not)
         and _is_type_checking_atom(test.operand)
     )
+
+
+def parse_ast(content: str) -> ast.Module | None:
+    """Parse Python source into an AST, returning ``None`` on syntax errors."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            return ast.parse(content.removeprefix("\ufeff"))
+    except (SyntaxError, ValueError):
+        return None
 
 
 def _catches_import_error(exc_type: ast.expr | None) -> bool:
@@ -146,9 +157,8 @@ def collect_runtime_imports(source: str) -> list[RuntimeImport]:
 
     Returns ``[]`` for unparsable source.
     """
-    try:
-        tree = ast.parse(source.removeprefix("\ufeff"))
-    except (SyntaxError, ValueError):
+    tree = parse_ast(source)
+    if tree is None:
         return []
     visitor = _RuntimeImportVisitor()
     visitor.visit(tree)
@@ -159,4 +169,5 @@ __all__ = [
     "RuntimeImport",
     "collect_runtime_imports",
     "is_type_checking_guard",
+    "parse_ast",
 ]

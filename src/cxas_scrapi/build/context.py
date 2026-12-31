@@ -28,6 +28,7 @@ if TYPE_CHECKING:
         Manifests,
         ProfileIdentity,
     )
+    from cxas_scrapi.build.model_pins import ModelPins
     from cxas_scrapi.build.resource_identity import IdentitySnapshot
     from cxas_scrapi.build.template_engine import BuildRenderer
     from cxas_scrapi.core.contracts import PythonLibSummary
@@ -74,3 +75,4 @@ class StagingContext:
     )
     surviving_agents: frozenset[str] = field(default_factory=frozenset)
     python_lib: PythonLibSummary | None = None
+    model_pins: ModelPins | None = None

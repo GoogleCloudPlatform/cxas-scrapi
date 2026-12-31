@@ -145,6 +145,7 @@ class ResolvedEnv:
     chain: list[Path] = field(default_factory=list)
     protected: bool = False
     locked: bool = False
+    locked_configured: bool = False
     namespace: str | None = None
     gcp: GcpConfig = field(default_factory=GcpConfig)
     app_id: str | None = None
@@ -1265,6 +1266,7 @@ def _load_env_with_roots(
         chain=chain,
         protected=bool(merged.get("protected", False)),
         locked=bool(merged.get("locked", False)),
+        locked_configured="locked" in merged,
         namespace=namespace,
         gcp=gcp,
         app_id=merged.get("app_id"),

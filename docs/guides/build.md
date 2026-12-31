@@ -28,7 +28,7 @@ manifests/
 
 ### `profiles/<brand>/identity.yaml`
 
-Domain-owned profile identity, grouped `profile_variables` (persona, lexicon, URLs), and `settings` (explicit `languages` — optional, defaults to `tts_voices` keys — and TTS voice bindings):
+Domain-owned profile identity, grouped `profile_variables` (persona, lexicon, URLs), `settings` (explicit `languages` — optional, defaults to `tts_voices` keys — and TTS voice bindings), and optional `lint` settings (`forbidden_tokens` and opt-in `enforce_runtime_guardrail: true`):
 
 ```yaml
 profile_id: profile_1
@@ -43,7 +43,12 @@ settings:
   languages: ["en"]
   tts_voices:
     en: { voice: en-US-Standard-A, speaking_rate: 1.0 }
+lint:
+  forbidden_tokens: ["Rival Brand"]
+  enforce_runtime_guardrail: false  # set true to synthesize a contentFilter guardrail
 ```
+
+When `lint.enforce_runtime_guardrail: true` is set with non-empty `lint.forbidden_tokens`, `cxas build` synthesizes `guardrails/profile_forbidden_tokens/profile_forbidden_tokens.json` (`contentFilter` with `matchType: WORD_BOUNDARY_STRING_MATCH` and `bannedContentsInAgentResponse`) and appends `profile_forbidden_tokens` to `app.{json,yaml,yml}` `guardrails`. Both the build's cross-profile leak check and `cxas lint` `P001` exempt that synthesized guardrail file only when `enforce_runtime_guardrail: true`. Setting `enforce_runtime_guardrail: true` when `core/guardrails/profile_forbidden_tokens/` already exists fails closed.
 
 ### `profiles/<brand>/channel_policy.yaml`
 
@@ -64,10 +69,11 @@ channels:
 
 ### `envs/<name>/config.yaml`
 
-Environment configs declare `namespace`, `env_vars` (merged into `environment.json` and exposed as `@@env.<key>@@` / `@@env.<key>:<service>@@` templates), `models.default.{agent,guardrail,data_store}` defaults, `overrides.app.json` overlays, and `distributions.<brand>` targets:
+Environment configs declare `namespace`, optional `locked: true|false` governance policy, `env_vars` (merged into `environment.json` and exposed as `@@env.<key>@@` / `@@env.<key>:<service>@@` templates), `models.{agent,guardrail,data_store}` pins (and/or `models.default.{agent,guardrail,data_store}` soft defaults), `overrides.app.json` overlays, and `distributions.<brand>` targets:
 
 ```yaml
 namespace: acme-prod
+locked: true
 gcp:
   project_id: example-prod-project
   location: us-central1
@@ -75,8 +81,11 @@ env_vars:
   api: https://api.example.com/{env}/{service}
   endpoint_region: us-central1
 models:
-  default:
-    agent: { model: gemini-2.5-flash, temperature: 0.2 }
+  agent: gemini-2.5-flash       # pins app.{json,yaml,yml} without stamping agents/*/*
+  guardrail: gemini-2.5-flash-lite
+  data_store: gemini-2.5-flash
+  default:                      # optional soft defaults; default.agent.model stamps agents/*/*
+    agent: { temperature: 0.2 } # prefer models.agent above so Deployment.model_settings isn't shadowed
     guardrail: { model: gemini-2.5-flash-lite }
     data_store: { model: gemini-2.5-flash }
 overrides:
@@ -105,11 +114,12 @@ distributions:
         model_settings: { model: gemini-live-2.5-flash }
 ```
 
-Full CES `App` proto/schema linting is `cxas lint`'s responsibility. `build_app` and `build_all` validate manifest schemas, token resolution, `rootAgent` alignment (rejecting top-level `snake_case` `root_agent` and forbidden server-managed keys), shipped `profile_*` Python references, and cross-profile identity leaks. When `overrides.app.json` / `overrides.app.yaml` is present, overlays apply in order (later layers win):
+Full CES `App` proto/schema linting is `cxas lint`'s responsibility. `build_app` and `build_all` validate manifest schemas, token resolution, `rootAgent` alignment (rejecting top-level `snake_case` `root_agent` and forbidden server-managed keys), shipped `profile` (and legacy `profile_*`) Python references, and cross-profile identity leaks. When `overrides.app.json` / `overrides.app.yaml` is present, overlays apply in order (later layers win):
 
 1. `core/app.{json,yaml,yml}` (after token/conditional rendering)
-2. `envs/<name>/config.yaml` `overrides.app.{json,yaml}` (tokens and conditionals rendered before merging)
-3. Profile-derived settings (`rootAgent` from channel `entry_agent`, `audioProcessingConfig.synthesizeSpeechConfigs`, `languageSettings`) and `deployment.model_settings`
+2. `envs/<name>/config.yaml` `overrides.app.{json,yaml}` (tokens and conditionals rendered before merging; cannot set `modelSettings.model` or `modelSettings: null` when `models.agent` is pinned)
+3. Profile-derived settings (`rootAgent` from channel `entry_agent`, `audioProcessingConfig.synthesizeSpeechConfigs`, `languageSettings`), opt-in `profile_forbidden_tokens` guardrail attachment, packed `profile` variable declaration, and `deployment.model_settings`
+4. Per-environment `models.{agent,guardrail,data_store}` pins: `models.agent` pins `app.{json,yaml,yml}` `modelSettings.model` without stamping `agents/*/*` (preserving per-agent overrides and never clobbering an explicit `deployment.model_settings.model`); `models.guardrail` pins `llmPolicy` and `llmPromptSecurity.customPolicy` guardrails (skipping `contentFilter`); `models.data_store` pins enabled `rewriterConfig` / `summarizationConfig` entries under `dataStoreTool.modalityConfigs` (skipping `disabled: true`).
 
 `app.{json,yaml,yml}` always remains **channel-neutral**: `defaultChannelProfile` is never baked into `app.json`, so deployments that produce identical staged trees share a single `AppVersion` bundle.
 
@@ -176,10 +186,11 @@ artifact directories work cleanly:
 ```bash
 cxas push --archive dist/profile_1_web.zip --to my-ces-app [--create-version --deployment <id>]
 cxas push --archive dist/profile_1_web.zip --env prod --allow-protected --with-lock --on-console-diff=fail --create-version --deployment <id>
+cxas push --archive dist/profile_1_web.zip --env prod --allow-protected --governed-lock --create-version --deployment <id>
 cxas push --archive dist/profile_1_web.zip --to my-ces-app --deployment <id> --app-version <app>/versions/<version_id>
 ```
 
-`cxas push --archive` supports `--env` / `CXAS_ENV` target resolution, `--allow-protected` / `CXAS_ALLOW_PROTECTED`, `--with-lock` (including `locked: true` environments), and `--on-console-diff`, while preserving server-side `App.metadata["cxas.*"]` collaboration/workspace metadata across `ImportApp` and updating the `cxas.last_push` drift baseline. When `--env` defines `distributions:` with no top-level `app_id` and no explicit `--to`/`--app-name`/`--display-name` is passed, target resolution looks up `distributions.<member.profile_id>` (combining `--project-id`/`--location`, `distribution.gcp`, and `env.gcp`, without falling back to `gecx-config.json`) and fails closed if the archive lacks `member` metadata, was built for a different environment, is missing from `distributions:`, or lacks GCP coordinates. Because the archive bytes are uploaded verbatim, auto-resolved `environment.json` and `app_dir` from `--env` are ignored. Local-source and incompatible push flags (`--app-dir`, `--env-file`, `--lint`, `--dry-run`, `--patch`, `--fail-if-version-exists`) are rejected with `--archive`.
+`cxas push --archive` supports `--env` / `CXAS_ENV` target resolution, `--allow-protected` / `CXAS_ALLOW_PROTECTED`, `--with-lock` (including `locked: true` environments), `--governed-lock`, and `--on-console-diff`, while preserving server-side `App.metadata["cxas.*"]` collaboration/workspace metadata across `ImportApp` and updating the `cxas.last_push` drift baseline. When `envs/<name>/config.yaml` declares `locked: true|false`, `cxas build` records `lock_policy: {"locked": true|false}` in `.cxas-build-manifest.json`; passing `--governed-lock` enforces that manifest policy during push (CAS-unlocking managed resting locks for import and locking or leaving unlocked to match the declared policy; when `locked: false` runs against an app where the caller holds an explicit `cxas app-lock` lease, the lease and its native lock are preserved with a printed note; cannot be combined with `--with-lock`). For manual lock administration outside push, use `cxas app-lock`, `cxas app-unlock`, and `cxas app-lock-status`. When `--env` defines `distributions:` with no top-level `app_id` and no explicit `--to`/`--app-name`/`--display-name` is passed, target resolution looks up `distributions.<member.profile_id>` (combining `--project-id`/`--location`, `distribution.gcp`, and `env.gcp`, without falling back to `gecx-config.json`) and fails closed if the archive lacks `member` metadata, was built for a different environment, is missing from `distributions:`, or lacks GCP coordinates. Because the archive bytes are uploaded verbatim, auto-resolved `environment.json` and `app_dir` from `--env` are ignored. Local-source and incompatible push flags (`--app-dir`, `--env-file`, `--lint`, `--dry-run`, `--patch`, `--fail-if-version-exists`) are rejected with `--archive`.
 
 ## Python API & SHA-Dedupe Packaging
 
@@ -208,18 +219,22 @@ Output is staged and swapped atomically (including distribution ZIPs/descriptors
 
 Tokens and build-time conditional blocks resolve across `.json`, `.yaml`/`.yml`, `.txt`/`.md`, and extensionless OpenAPI schema files under archive roots (or referenced by manifests). Note that `.md` files inside archive roots (for example `agents/<id>/README.md` or `tools/<id>/README.md`) are rendered too, so avoid unescaped example `{@start...}` tags or `@@...@@` tokens inside archive-root `.md` files. Leftover `@@...@@` tokens or non-`Modality` conditional markers in any other shipped non-`.py` file fail closed. Quote `@@...@@` YAML scalars (e.g. `url: "@@routing.api_base@@"`). Tokens inside removed conditional branches are not evaluated.
 
-Python (`.py`) files are **copied verbatim** without token substitution or conditional block stripping, except that entrypoints importing `python_lib` get an embedded [shared Python bundle](#shared-python-bundler). Read build-injected `profile_*` app variables at runtime instead:
+Python (`.py`) files are **copied verbatim** without token substitution or conditional block stripping, except that entrypoints importing `python_lib` get an embedded [shared Python bundle](#shared-python-bundler). Read the build-injected `profile` `OBJECT` app variable at runtime instead (packing all runtime profile fields into **1** `variableDeclarations` slot so apps stay well below the CES 100-variable cap):
 
 ```python
-brand_name = context.get_variable("profile_display_name")
+profile = context.get_variable("profile") or {}
+brand_name = profile["display_name"]
+account_term = profile["lexicon"]["account"]
 greeting = f"Welcome to {brand_name}"
 ```
+
+The `profile` object always includes `id`, `display_name`, `environment`, `lexicon`, and `urls`; it includes `channel` on single-target builds (omitted on channel-neutral `distributions:` builds) and `assistant_title`, `legal_entity`, and `tone_guidelines` when set. The variable name `"profile"` is reserved for this build-injected `OBJECT` variable: declaring a custom app variable named `"profile"` fails the build. `cxas build` statically checks Python lookups against `profile` (validating chained and locally bound string-literal keys while allowing dynamic keys) and rejects legacy undeclared flat `profile_*` variable references.
 
 - **Profile**: `@@profile.{profile_id,display_name,assistant_title,legal_entity,tone_guidelines}@@`, `@@profile.lexicon.<key>@@`, `@@profile.urls.<key>@@`
 - **Global identity block**: `@@profile.identity_block@@` in `global_instruction.txt` (prepended if omitted)
 - **Routing & build metadata**: `@@routing.<key>@@`, `@@build.channel@@`, `@@build.environment@@`
 - **Environment templates**: `@@env.<key>@@` and `@@env.<key>:<service>@@` (from `env_vars:` string templates supporting `{profile}`, `{profile_slug}`, `{env}`, `{channel}`, `{service}`); string values from a sibling `envs/<name>/environment.json` are exposed verbatim as `@@env.<key>@@` (literal `{...}` braces allowed) unless `env_vars` overrides or tombstones the key (a tombstoned key makes `@@env.<key>@@` unresolved and fails the build)
-- `models.default.*` and `deployment.model_settings` values are token-rendered too. `models.default.agent` applies to `agents/<name>/<name>.{json,yaml,yml}` manifests, `guardrail` only to guardrail manifests with an `llmPolicy`, and `data_store` only to enabled `rewriterConfig` / `summarizationConfig` entries under `dataStoreTool.modalityConfigs` (since CES `DataStoreTool` has no top-level `modelSettings` field)
+- `models.{agent,guardrail,data_store}`, `models.default.*`, and `deployment.model_settings` values are token-rendered too. `models.agent` pins `app.{json,yaml,yml}` `modelSettings.model` (leaving per-agent overrides untouched), `models.guardrail` pins `llmPolicy` and `llmPromptSecurity.customPolicy` guardrails, and `models.data_store` pins enabled `rewriterConfig` / `summarizationConfig` entries under `dataStoreTool.modalityConfigs`. `models.default.agent` applies soft defaults to `agents/<name>/<name>.{json,yaml,yml}` manifests, `models.default.guardrail` to `llmPolicy` guardrails, and `models.default.data_store` to enabled `rewriterConfig` / `summarizationConfig` entries (since CES `DataStoreTool` has no top-level `modelSettings` field)
 
 Conditional blocks let shared prompts and config files branch cleanly by
 channel, profile, or active resource without runtime branching:
@@ -244,7 +259,7 @@ Each built app directory includes:
 - Channel-neutral `app.{json,yaml,yml}` (`synthesizeSpeechConfigs`, `languageSettings`, and `rootAgent` synced to any configured `entry_agent`, which must match a staged agent under `agents/`—a surviving one when agent pruning is active—without `defaultChannelProfile`)
 - Merged `environment.json` (merge order: `core/environment.json` -> sibling `envs/<name>/environment.json` -> `env_vars` -> `distribution.env_vars`; later layers win and explicit `null` deletes the key from earlier layers, including `core/environment.json`; pruned `agents`/`tools` entries are dropped)
 - Generated `deployments/<channel-slug>.yaml` **build metadata** (`profileId`, `channelProfile`, countries, languages, modalities, `entryAgent`; local metadata excluded from ZIPs, **not** a live CES Deployment)
-- `.cxas-build-manifest.json` (schema version, member metadata, optional SHA-dedupe `deduped`, `bundle_sha256`, `artifact_path`, `deployments`, and `python_lib` bundle summary when present)
+- `.cxas-build-manifest.json` (schema version, member metadata, optional SHA-dedupe `deduped`, `bundle_sha256`, `artifact_path`, `deployments`, `python_lib` bundle summary, `model_pins`, and `lock_policy` when configured)
 - `<out_root>/<brand>.zip` (deduplicated) or `<out_root>/<brand>-<ch>.zip` (per-deployment) when `package_zip=True` (or `<profile_id>_<channel-slug>.zip` and `.artifact.json` for single-target builds)
 
 ## Shared Python Bundler
@@ -304,4 +319,6 @@ or, with `--native-python-env`, are left to `pythonEnvFiles/`.
 
 The matching `C025` (`shared-python-bundle-integrity`) lint rule re-checks
 built apps for missing, stale, or malformed bundle blocks and is gated behind
-`CXAS_EXPERIMENTAL_PROFILES=1`.
+`CXAS_EXPERIMENTAL_PROFILES=1`. `C019` (`sandbox-typing-and-imports`) also
+lints `python_lib/` source files directly and inspects bundled `_modules`
+inside `CXAS BUNDLE` blocks in callbacks and Python tools.

@@ -88,6 +88,10 @@ def write_build_manifest(
         if not brand_level and ctx.deployment is not None
         else None
     )
+    pins_dict = ctx.model_pins.to_dict() if ctx.model_pins is not None else None
+    lock_policy = (
+        ctx.resolved_env.locked if ctx.resolved_env.locked_configured else None
+    )
     manifest = BuildManifest(
         member=MemberSpec(
             profile_id=ctx.profile.profile_id,
@@ -101,6 +105,8 @@ def write_build_manifest(
         artifact_path=artifact_path,
         deployments=deployments,
         python_lib=ctx.python_lib,
+        model_pins=pins_dict or None,
+        lock_policy=lock_policy,
     )
     target_dir = dest_dir if dest_dir is not None else ctx.staging_dir
     manifest_path = target_dir / BUILD_MANIFEST_FILENAME

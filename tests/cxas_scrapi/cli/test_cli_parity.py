@@ -23,9 +23,9 @@ Verifies that with ``CXAS_EXPERIMENTAL_PROFILES`` unset:
      ``cxas_scrapi.build`` modules.
   3. ``cxas build`` and ``cxas package`` exit 2 with the exact opt-in hint on
      stderr and import zero ``cxas_scrapi.build`` modules.
-  4. ``cxas push --archive``, ``--deployment``, and ``--app-version`` are
-     rejected by the parser (exit 2) and import zero ``cxas_scrapi.build``
-     modules.
+  4. ``cxas push --archive``, ``--deployment``, ``--app-version``, and
+     ``--governed-lock`` are rejected by the parser (exit 2) and import zero
+     ``cxas_scrapi.build`` modules.
 """
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ _EXPERIMENTAL_TOKENS: tuple[str, ...] = (
     "--archive",
     "--deployment",
     "--app-version",
+    "--governed-lock",
     ENV_EXPERIMENTAL_PROFILES,
 )
 _EXPERIMENTAL_COMMANDS: tuple[str, ...] = ("build", "package")
@@ -172,6 +173,7 @@ def test_flag_off_experimental_commands_emit_opt_in_hint(
             ["--app-version", "projects/p/locations/us/apps/a/versions/v1"],
             id="app_version",
         ),
+        pytest.param(["--governed-lock"], id="governed_lock"),
     ],
 )
 def test_flag_off_push_rejects_experimental_flags(

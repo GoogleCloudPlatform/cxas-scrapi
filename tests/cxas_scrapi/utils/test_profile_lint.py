@@ -3084,3 +3084,141 @@ def test_p003_skips_raw_core_and_checks_built_outputs(tmp_path: Path) -> None:
     built_marker_rep = collect_lint_report(core_dir)
     p003_marker = [r for r in built_marker_rep.results if r.rule_id == "P003"]
     assert len(p003_marker) == 4
+
+
+def test_p005_flags_stale_snake_case_model_settings_alongside_camel_case(
+    tmp_path: Path,
+) -> None:
+    """P005 checks both modelSettings and model_settings so a stale snake_case
+    model is not masked by a valid camelCase sibling."""
+    app_root = tmp_path / "app"
+    (app_root / "agents" / "root_agent").mkdir(parents=True)
+    (app_root / "app.json").write_text(
+        json.dumps(
+            {
+                "displayName": "App",
+                "rootAgent": "root_agent",
+                "modelSettings": {"model": "gemini-2.5-flash"},
+                "model_settings": {"model": "gemini-2.0-flash"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app_root / "agents" / "root_agent" / "root_agent.json").write_text(
+        json.dumps(
+            {
+                "displayName": "root_agent",
+                "modelSettings": {"temperature": 0.2},
+                "model_settings": {"model": "default"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep = collect_lint_report(app_root)
+    p005 = [r for r in rep.results if r.rule_id == "P005"]
+    assert len(p005) == 2
+    msgs = " ".join(r.message for r in p005)
+    assert "deprecated" in msgs
+    assert "alias" in msgs
+
+
+@pytest.mark.parametrize("enforce", [True, False], ids=["opt_in", "opt_out"])
+def test_p001_exempts_profile_forbidden_tokens_guardrail_only_when_opted_in(
+    tmp_path: Path, enforce: bool
+) -> None:
+    """P001 skips guardrails/profile_forbidden_tokens/...json ONLY when
+    lint.enforce_runtime_guardrail is true."""
+    core_dir, manifests_dir = _make_profile_workspace(tmp_path)
+    identity = manifests_dir / "profiles" / "brand_1" / "identity.yaml"
+    doc = yaml.safe_load(identity.read_text("utf-8"))
+    doc["lint"] = {
+        "forbidden_tokens": ["Beta Bank", "RivalCorp"],
+        "enforce_runtime_guardrail": enforce,
+    }
+    identity.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    out_dir = tmp_path / "built"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
+    gr_path = (
+        out_dir
+        / "guardrails"
+        / "profile_forbidden_tokens"
+        / "profile_forbidden_tokens.json"
+    )
+    if not enforce:
+        assert not gr_path.exists()
+        gr_path.parent.mkdir(parents=True, exist_ok=True)
+        gr_path.write_text(
+            json.dumps(
+                {
+                    "displayName": "profile_forbidden_tokens",
+                    "contentFilter": {
+                        "bannedContentsInAgentResponse": [
+                            "Beta Bank",
+                            "RivalCorp",
+                        ],
+                        "matchType": "WORD_BOUNDARY_STRING_MATCH",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        assert gr_path.is_file()
+
+    rep = collect_lint_report(out_dir, manifests_dir=manifests_dir)
+    p001 = [r for r in rep.results if r.rule_id == "P001"]
+    if enforce:
+        assert p001 == []
+    else:
+        assert len(p001) == 2
+        assert all("profile_forbidden_tokens.json" in r.file for r in p001)
+
+
+@pytest.mark.parametrize("tokens", [[], ["   "]], ids=["empty", "blank_only"])
+def test_p001_flags_handwritten_guardrail_when_enforce_true_but_tokens_empty(
+    tmp_path: Path, tokens: list[str]
+) -> None:
+    """P001 exempts guardrails/profile_forbidden_tokens/...json ONLY when
+    resolved_forbidden_tokens(profile) is non-empty."""
+    core_dir, manifests_dir = _make_extended_workspace(
+        tmp_path,
+        brand_1_display="Profile One",
+        brand_2_display="Profile Two",
+    )
+    identity = manifests_dir / "profiles" / "brand_1" / "identity.yaml"
+    doc = yaml.safe_load(identity.read_text("utf-8"))
+    doc["lint"] = {
+        "forbidden_tokens": tokens,
+        "enforce_runtime_guardrail": True,
+    }
+    identity.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    out_dir = tmp_path / "built"
+    build_app(core_dir, manifests_dir, "brand_1", "WEB", "prod", out_dir)
+    gr_path = (
+        out_dir
+        / "guardrails"
+        / "profile_forbidden_tokens"
+        / "profile_forbidden_tokens.json"
+    )
+    assert not gr_path.exists()
+    gr_path.parent.mkdir(parents=True, exist_ok=True)
+    gr_path.write_text(
+        json.dumps(
+            {
+                "displayName": "profile_forbidden_tokens",
+                "contentFilter": {
+                    "bannedContentsInAgentResponse": ["Profile Two"],
+                    "matchType": "WORD_BOUNDARY_STRING_MATCH",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = collect_lint_report(out_dir, manifests_dir=manifests_dir)
+    p001 = [r for r in rep.results if r.rule_id == "P001"]
+    assert len(p001) == 1
+    assert "profile_forbidden_tokens.json" in p001[0].file
+    assert "Profile Two" in p001[0].message

@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 from google.api_core import exceptions as gexc
+from google.auth.exceptions import GoogleAuthError
 
 from cxas_scrapi.cli.push_common import (
     guard_push_protected,
@@ -53,13 +54,15 @@ from cxas_scrapi.collab.drift import (
 from cxas_scrapi.collab.metadata import (
     LOCK_KEY,
     LOCK_POLICY_KEY,
+    LOCK_POLICY_MANAGED,
     METADATA_PREFIX,
     AppMetadataStore,
+    ConcurrentModificationError,
     LockHeldError,
-    _decode_cxas,
     _now,
     _to_iso,
     current_user,
+    decode_cxas_keys,
     preserve_cxas_keys,
 )
 from cxas_scrapi.core.apps import Apps
@@ -108,6 +111,8 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_PUSH_DISPLAY_NAME = "Pushed Agent"
 _ARCHIVE_OPTION_ATTRS = ("archive", "deployment", "app_version")
+_UNLOCK_CLEAR_ATTEMPTS = 3
+_UNLOCK_CLEAR_BACKOFF_S = 0.25
 
 # Top-level folders and files that CES ExportApp omits entirely once their last
 # resource is deleted. Folders present in the new export are pruned
@@ -837,7 +842,9 @@ def resolve_push_target(
 
 def app_push(args: argparse.Namespace) -> str | None:
     """Handles the 'push' command."""
-    if any(getattr(args, a, None) is not None for a in _ARCHIVE_OPTION_ATTRS):
+    if any(
+        getattr(args, a, None) is not None for a in _ARCHIVE_OPTION_ATTRS
+    ) or getattr(args, "governed_lock", False):
         return _dispatch_archive_push(args)
 
     push_env = resolve_push_env(args, include_local_paths=True)
@@ -1111,7 +1118,7 @@ def fetch_existing_app_state(
     raw_etag = getattr(existing, "etag", "")
     clean_etag = raw_etag if isinstance(raw_etag, str) else ""
     active_lock = AppMetadataStore._active_lock(
-        _decode_cxas(clean_meta).get(LOCK_KEY)
+        decode_cxas_keys(clean_meta).get(LOCK_KEY)
     )
     return ExistingAppState(
         clean_meta, native_locked, active_lock, exists=True, etag=clean_etag
@@ -1191,6 +1198,32 @@ def _same_lock(a: Any, b: Any) -> bool:
     )
 
 
+def _clear_ephemeral_lock_with_retry(
+    clear_fn: Callable[[], None], app_name: str
+) -> None:
+    """Clear an ephemeral push lease on success with bounded retries."""
+    for attempt in range(_UNLOCK_CLEAR_ATTEMPTS):
+        try:
+            clear_fn()
+            return
+        except (
+            gexc.GoogleAPIError,
+            GoogleAuthError,
+            ConcurrentModificationError,
+            OSError,
+        ) as err:
+            if attempt < _UNLOCK_CLEAR_ATTEMPTS - 1:
+                time.sleep(_UNLOCK_CLEAR_BACKOFF_S * 2**attempt)
+                continue
+            msg = (
+                f"Push to {app_name} succeeded and the app is unlocked, but "
+                f"clearing cxas.lock failed after {_UNLOCK_CLEAR_ATTEMPTS} "
+                f"attempts ({err}). Run `cxas app-unlock` to clear the lease."
+            )
+            logger.warning("%s", msg)
+            print(f"Warning: {msg}", file=sys.stderr)
+
+
 @contextlib.contextmanager
 def atomic_push_lock(
     *,
@@ -1199,15 +1232,17 @@ def atomic_push_lock(
     was_natively_locked: bool,
     active_lock: dict[str, Any] | None,
     caller: str,
+    unlock_on_success: bool = False,
 ) -> Iterator[tuple[bool, dict[str, Any] | None, Callable[[], None]]]:
-    """Context manager for lock-safe pushes: CAS check/unlock -> push -> re-lock.
+    """CAS check/unlock -> push -> re-lock (or unlock when requested).
 
-    Yields ``(ignore_app_lock, active_push_lock, clear_ephemeral_lock)`` so
-    callers can inject the in-flight ``cxas.lock`` into staged config during
-    ``Apps.import_app()`` and clear an ephemeral ``--with-lock`` lease right
-    before ``Versions.create_version()`` runs. Always yields
-    ``ignore_app_lock=False`` after unlocking so any concurrent forced lock
-    taken during staging/upload fails closed at ``ImportApp``.
+    Yields ``(ignore_app_lock, active_push_lock, clear_ephemeral_lock)`` with
+    ``ignore_app_lock=False`` so concurrent forced locks fail closed at import.
+    On exit, failures (or ``unlock_on_success=False``) restore the native lock
+    (falling back to best-effort re-lock unless ownership was lost); when
+    ``unlock_on_success=True`` and an ephemeral lease was acquired, success
+    clears ``cxas.lock`` with bounded retries (warning to run
+    ``cxas app-unlock`` without re-locking or failing if retries exhaust).
     """
 
     def _noop() -> None:
@@ -1317,12 +1352,15 @@ def atomic_push_lock(
     except gexc.NotFound:
         # App does not exist yet (first push to a configured app_id): skip
         # pre-push unlock and natively lock the app once import creates it.
+        if unlock_on_success:
+            yield False, None, _noop
+            return
         try:
             yield False, None, _noop
         finally:
 
             def _set_policy_lock(d: dict[str, Any]) -> None:
-                d[LOCK_POLICY_KEY] = "managed"
+                d[LOCK_POLICY_KEY] = LOCK_POLICY_MANAGED
 
             try:
                 meta_store.update(
@@ -1342,7 +1380,7 @@ def atomic_push_lock(
 
     def _clear_ephemeral_lock() -> None:
         nonlocal ephemeral_cleared, ownership_lost
-        if not acquired_for_push:
+        if not acquired_for_push or ephemeral_cleared or ownership_lost:
             return
 
         def _pop_ephemeral(d: dict[str, Any]) -> None:
@@ -1350,23 +1388,33 @@ def atomic_push_lock(
             if current_lock is None or not _same_lock(current_lock, held_lock):
                 raise _LockOwnershipLost
             d.pop(LOCK_KEY, None)
+            d.pop(LOCK_POLICY_KEY, None)
 
         try:
             meta_store.update(
-                _pop_ephemeral, native_lock=False, check_lock=False
+                _pop_ephemeral,
+                native_lock=False,
+                check_lock=False,
+                _forbid_untracked_native_lock=True,
             )
             ephemeral_cleared = True
-        except _LockOwnershipLost:
+        except (_LockOwnershipLost, LockHeldError):
             ownership_lost = True
             logger.warning(
                 "Lock ownership changed during --with-lock push; keeping the "
-                "current lock state untouched before version creation."
+                "current lock state untouched."
             )
 
+    succeeded = False
     try:
         yield False, held_lock, _clear_ephemeral_lock
+        succeeded = True
     finally:
-        if ownership_lost:
+        if succeeded and unlock_on_success and acquired_for_push:
+            _clear_ephemeral_lock_with_retry(
+                _clear_ephemeral_lock, meta_store.app_name
+            )
+        elif ownership_lost:
             logger.warning(
                 "Lock ownership was lost during --with-lock push; skipping "
                 "lock restoration to avoid clobbering the current lock state."
@@ -1384,7 +1432,7 @@ def atomic_push_lock(
                     raise _LockOwnershipLost
                 if acquired_for_push:
                     d.pop(LOCK_KEY, None)
-                    d[LOCK_POLICY_KEY] = "managed"
+                    d[LOCK_POLICY_KEY] = LOCK_POLICY_MANAGED
                 elif held_lock is not None:
                     d[LOCK_KEY] = held_lock
 
@@ -1412,30 +1460,26 @@ def atomic_push_lock(
 # Backward-compatibility aliases for existing test callers (test_lock_and_release.py).
 _safe_existing_app_state = fetch_existing_app_state
 _atomic_push_lock = atomic_push_lock
-# Public re-export of collab metadata decoder for archive push without modifying collab/metadata.py.
-decode_cxas_keys = _decode_cxas
 
 
-def enforce_push_gates(
+def _enforce_lock_gate(
     *,
     app_name: str | None,
-    meta_store: AppMetadataStore | None,
     existing_meta: Mapping[str, str],
     is_natively_locked: bool,
     active_lock: dict[str, Any] | None,
     caller: str,
     with_lock: bool,
-    on_console_diff: str,
-    app_exists: bool = True,
+    allow_managed_unlock: bool,
 ) -> None:
-    """Lock and console-diff gates shared by full and ``--patch`` pushes."""
+    """Enforce foreign, untracked Console, and native edit lock gates."""
     # 1. Enforce foreign edit lock (never overridden even by --force).
     if active_lock and active_lock.get("by") != caller:
         err = LockHeldError(active_lock)
         print(f"Error: {err}", file=sys.stderr)
         sys.exit(1)
 
-    has_lock_policy = bool(_decode_cxas(existing_meta).get(LOCK_POLICY_KEY))
+    has_lock_policy = bool(decode_cxas_keys(existing_meta).get(LOCK_POLICY_KEY))
     if (
         app_name
         and is_natively_locked
@@ -1454,6 +1498,7 @@ def enforce_push_gates(
         app_name
         and is_natively_locked
         and not with_lock
+        and not allow_managed_unlock
         and not (active_lock and active_lock.get("by") == caller)
     ):
         print(
@@ -1463,6 +1508,31 @@ def enforce_push_gates(
             file=sys.stderr,
         )
         sys.exit(1)
+
+
+def enforce_push_gates(
+    *,
+    app_name: str | None,
+    meta_store: AppMetadataStore | None,
+    existing_meta: Mapping[str, str],
+    is_natively_locked: bool,
+    active_lock: dict[str, Any] | None,
+    caller: str,
+    with_lock: bool,
+    on_console_diff: str,
+    app_exists: bool = True,
+    allow_managed_unlock: bool = False,
+) -> None:
+    """Lock and console-diff gates shared by full and ``--patch`` pushes."""
+    _enforce_lock_gate(
+        app_name=app_name,
+        existing_meta=existing_meta,
+        is_natively_locked=is_natively_locked,
+        active_lock=active_lock,
+        caller=caller,
+        with_lock=with_lock,
+        allow_managed_unlock=allow_managed_unlock,
+    )
 
     # 2. Stateless CES-side drift gate against cxas.last_push. Without a
     # baseline on an existing app, --on-console-diff=fail still checks for

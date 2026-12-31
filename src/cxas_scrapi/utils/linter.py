@@ -272,10 +272,10 @@ class Rule(ABC):
 # ── Decorator-Based Auto-Registration ───────────────────────────────────
 
 _RULE_REGISTRY: dict[str, list[Rule]] = defaultdict(list)
-# Dedup key is (rule_id, category) so the same id may register under
-# multiple categories (e.g. V100 across callbacks/tools/evals) while
-# repeated imports of the same rule still no-op.
-_REGISTERED_IDS: set[tuple[str, str]] = set()
+# Dedup key is (rule_id, category, target) so the same id may register across
+# multiple categories or targets (e.g. C019 on callbacks, tools, python_lib)
+# while repeated imports of the same rule still no-op.
+_REGISTERED_IDS: set[tuple[str, str, str]] = set()
 
 
 def rule(
@@ -284,10 +284,10 @@ def rule(
 ) -> typing.Any:
     """Class decorator that auto-registers a Rule into its category.
 
-    Duplicate ``(rule_id, category)`` pairs are silently ignored so
+    Duplicate ``(rule_id, category, target)`` tuples are silently ignored so
     that repeated imports (or test-time ``@rule`` usage) never produce
     duplicates. The same ``rule_id`` MAY register under different
-    categories — useful for cross-surface rules.
+    categories or targets — useful for cross-surface rules.
 
     Usage::
 
@@ -309,7 +309,7 @@ def rule(
         elif isinstance(getattr(cls, "models", None), str):
             cls.models = [cls.models]
         instance = cls()
-        key = (instance.id, category)
+        key = (instance.id, category, instance.target)
         if key not in _REGISTERED_IDS:
             _REGISTERED_IDS.add(key)
             _RULE_REGISTRY[category].append(instance)
@@ -344,24 +344,26 @@ def reset_registry() -> None:
 class RuleRegistry:
     """Holds all registered rules and applies config overrides.
 
-    Internally keyed by ``(rule_id, category)`` so the same id may
-    appear under multiple categories. ``get(rule_id)`` returns the
-    first match by id for back-compat with callers that expect
+    Internally keyed by ``(rule_id, category, target)`` so the same id may
+    appear under multiple categories or dispatch targets. ``get(rule_id)``
+    returns the first match by id for back-compat with callers that expect
     unique ids (V001-V007 single-resource validation).
     """
 
     def __init__(self) -> None:
-        self._rules: dict[tuple[str, str], Rule] = {}
+        self._rules: dict[tuple[str, str, str], Rule] = {}
 
     def register(self, rule_obj: Rule) -> None:
-        self._rules[(rule_obj.id, rule_obj.category)] = rule_obj
+        self._rules[(rule_obj.id, rule_obj.category, rule_obj.target)] = (
+            rule_obj
+        )
 
     def register_all(self, rules: list[Rule]) -> None:
         for r in rules:
             self.register(r)
 
     def get(self, rule_id: str) -> Rule | None:
-        for (rid, _cat), r in self._rules.items():
+        for (rid, _cat, _target), r in self._rules.items():
             if rid == rule_id and _is_rule_active(r):
                 return r
         return None
@@ -370,7 +372,8 @@ class RuleRegistry:
         return [
             r
             for r in sorted(
-                self._rules.values(), key=lambda r: (r.id, r.category)
+                self._rules.values(),
+                key=lambda r: (r.id, r.category, r.target),
             )
             if _is_rule_active(r)
         ]
@@ -396,19 +399,26 @@ class RuleRegistry:
             ]
         return [r for r in self.all_rules() if r.is_applicable_for_model(model)]
 
-    def list_rules(
-        self, model: str | None = None, model_only: bool = False
-    ) -> None:
-        """Print all registered rules, optionally filtered by model."""
-        current_cat = ""
+    def _select_listed_rules(
+        self, model: str | None, model_only: bool
+    ) -> list[Rule]:
         if model:
             rules = self.rules_for_model(model, model_only=model_only)
         elif model_only:
             rules = [r for r in self.all_rules() if r.models]
         else:
             rules = self.all_rules()
-
+        deduped: dict[tuple[str, str], Rule] = {}
         for r in rules:
+            deduped.setdefault((r.id, r.category), r)
+        return list(deduped.values())
+
+    def list_rules(
+        self, model: str | None = None, model_only: bool = False
+    ) -> None:
+        """Print all registered rules, optionally filtered by model."""
+        current_cat = ""
+        for r in self._select_listed_rules(model, model_only):
             if r.category != current_cat:
                 current_cat = r.category
                 print(f"\n  {current_cat.upper()}")
@@ -823,6 +833,7 @@ def _target_files(discovery: Discovery) -> dict[str, dict[str, Path]]:
         "evaluation_config": discovery.discover_evaluations(),
         "eval_expectation_config": discovery.discover_evaluation_expectations(),
         "eval_dataset_config": discovery.discover_evaluation_datasets(),
+        "python_lib": discovery.discover_python_lib(),
     }
     app_cfg = discovery.discover_app_config()
     if app_cfg:

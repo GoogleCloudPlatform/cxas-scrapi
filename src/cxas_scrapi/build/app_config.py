@@ -25,15 +25,20 @@ from typing import TYPE_CHECKING, Any
 from cxas_scrapi.build.brand_variables import (
     check_cross_profile_identity_leaks,
     check_python_brand_var_refs,
-    collect_declared_variable_names,
+    collect_declared_variable_defaults,
+    collect_known_profile_nested_keys,
     merge_brand_variable_declarations,
 )
 from cxas_scrapi.build.config_io import read_config_data
+from cxas_scrapi.build.forbidden_tokens_guardrail import (
+    attach_forbidden_tokens_guardrail,
+)
 from cxas_scrapi.build.manifests import (
     FIELD_ENV_APP,
     ProfileIdentity,
     validate_app_overlay_mapping,
 )
+from cxas_scrapi.build.model_pins import validate_app_model_pin_conflict
 from cxas_scrapi.build.resource_identity import collect_raw_identity_ids
 from cxas_scrapi.build.resource_pruning import (
     iter_resource_entries,
@@ -46,6 +51,7 @@ from cxas_scrapi.build.template_engine import (
 )
 from cxas_scrapi.build.tokens import BuildError
 from cxas_scrapi.core.app_tree import is_openapi_schema_document
+from cxas_scrapi.utils.app_layout import GUARDRAILS_DIRNAME
 from cxas_scrapi.utils.yaml_utils import (
     APP_CONFIG_FILENAMES,
     DATA_STORE_SUBCONFIG_KEYS,
@@ -77,10 +83,9 @@ _KEY_DISABLED = "disabled"
 _KEY_AUDIO_PROCESSING_CONFIG = "audioProcessingConfig"
 _KEY_SYNTHESIZE_SPEECH_CONFIGS = "synthesizeSpeechConfigs"
 _KEY_LANGUAGE_SETTINGS = "languageSettings"
-_GUARDRAILS_DIRNAME = "guardrails"
 _MODEL_DEFAULT_KEYS: dict[str, str] = {
     AGENTS_DIR: "agent",
-    _GUARDRAILS_DIRNAME: "guardrail",
+    GUARDRAILS_DIRNAME: "guardrail",
     TOOLS_DIR: "data_store",
 }
 
@@ -277,6 +282,13 @@ def _apply_env_app_overlay(
         validate_app_overlay_mapping(rendered_layer)
     except ValueError as exc:
         raise BuildError(f"{source_label}: {exc}") from exc
+    if ctx.model_pins and ctx.model_pins.agent:
+        try:
+            validate_app_model_pin_conflict(
+                rendered_layer, prefix=f"{source_label}: overrides.app"
+            )
+        except ValueError as exc:
+            raise BuildError(str(exc)) from exc
     _reject_snake_root_agent(rendered_layer, source_label)
     root_agent_source = (
         (source_label, rendered_layer[KEY_ROOT_AGENT] is None)
@@ -355,7 +367,7 @@ def _collect_data_store_model_containers(ds_tool: ConfigMap) -> list[ConfigMap]:
 def _model_defaults_targets(data: ConfigMap, top: str) -> list[ConfigMap]:
     if top == AGENTS_DIR:
         return [data]
-    if top == _GUARDRAILS_DIRNAME:
+    if top == GUARDRAILS_DIRNAME:
         policy = _get_mapping_field(data, LLM_POLICY_KEYS)
         return [policy] if isinstance(policy, dict) else []
     ds_tool = _get_mapping_field(data, DATA_STORE_TOOL_KEYS)
@@ -433,12 +445,14 @@ def finalize_app_config(
     if entry:
         data[KEY_ROOT_AGENT] = entry
     prof_changed = _apply_profile_sections(data, ctx.profile)
+    guardrail_changed = attach_forbidden_tokens_guardrail(data, ctx.profile)
     brand_changed = merge_brand_variable_declarations(data, ctx.brand_variables)
     dep_ms_changed = _apply_deployment_model_settings(data, ctx)
     return (
         data,
         layered
         or prof_changed
+        or guardrail_changed
         or root_changed
         or brand_changed
         or dep_ms_changed,
@@ -484,12 +498,15 @@ def validate_final_app_configs(
         )
     for p in paths:
         _validate_single_app_config(p, ctx)
-    declared_vars = collect_declared_variable_names(paths)
+    declared_defaults = collect_declared_variable_defaults(paths)
     check_python_brand_var_refs(
         ctx.staging_dir,
-        declared_vars,
+        declared_defaults,
         extra_files=extra_files,
         extra_sources=extra_sources,
+        known_nested_keys=collect_known_profile_nested_keys(
+            ctx.manifests.profiles
+        ),
     )
     check_cross_profile_identity_leaks(
         ctx.staging_dir,

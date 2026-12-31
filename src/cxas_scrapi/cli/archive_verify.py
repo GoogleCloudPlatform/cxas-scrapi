@@ -431,25 +431,41 @@ def _validate_archive_flag_combinations(
             )
 
 
+def _first_archive_only_flag(args: argparse.Namespace) -> str | None:
+    if getattr(args, "deployment", None) is not None:
+        return "--deployment"
+    if getattr(args, "app_version", None) is not None:
+        return "--app-version"
+    if getattr(args, "governed_lock", False):
+        return "--governed-lock"
+    return None
+
+
 def validate_push_flags(args: argparse.Namespace) -> None:
     """Reject mutually incompatible ``cxas push`` archive/deployment flags."""
     has_archive = getattr(args, "archive", None) is not None
-    has_deployment = getattr(args, "deployment", None) is not None
-    has_app_version = getattr(args, "app_version", None) is not None
-    has_archive_opt = any((has_archive, has_deployment, has_app_version))
-    if getattr(args, "patch", False) and has_archive_opt:
+    archive_only_flag = _first_archive_only_flag(args)
+    if getattr(args, "patch", False) and (has_archive or archive_only_flag):
         raise ValueError(
-            "--patch cannot be combined with --archive, --deployment, or "
-            "--app-version."
+            "--patch cannot be combined with --archive, --deployment, "
+            "--app-version, or --governed-lock."
         )
-    if has_deployment and not has_archive:
-        raise ValueError("--deployment requires --archive.")
-    if has_app_version and not has_archive:
-        raise ValueError("--app-version requires --archive.")
-    if has_archive:
-        _validate_archive_flag_combinations(
-            args, has_deployment=has_deployment, has_app_version=has_app_version
+    if not has_archive:
+        if archive_only_flag is not None:
+            raise ValueError(f"{archive_only_flag} requires --archive.")
+        return
+    if getattr(args, "governed_lock", False) and getattr(
+        args, "with_lock", False
+    ):
+        raise ValueError(
+            "--governed-lock cannot be combined with --with-lock "
+            "(the archive manifest lock_policy controls locking)."
         )
+    _validate_archive_flag_combinations(
+        args,
+        has_deployment=getattr(args, "deployment", None) is not None,
+        has_app_version=getattr(args, "app_version", None) is not None,
+    )
 
 
 def validate_local_deployment_target(

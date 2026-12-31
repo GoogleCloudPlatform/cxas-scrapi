@@ -16,6 +16,7 @@
 """Tests for the linter framework, configuration, discovery, and runner."""
 
 import json
+import os
 import typing
 from pathlib import Path
 
@@ -209,7 +210,7 @@ def test_rule_decorator_deduplication() -> None:
     from cxas_scrapi.utils.linter import _REGISTERED_IDS  # noqa: PLC0415
 
     _RULE_REGISTRY["test_dedup"] = []
-    _REGISTERED_IDS.discard(("XDUP001", "test_dedup"))
+    _REGISTERED_IDS.discard(("XDUP001", "test_dedup", ""))
 
 
 def test_reset_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -254,16 +255,16 @@ def test_reset_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     registry_restored = build_registry()
     restored_rules = registry_restored.all_rules()
     assert len(restored_rules) == initial_count
-    assert len(restored_rules) == 111  # noqa: PLR2004
+    assert len(restored_rules) == 112  # noqa: PLR2004
     assert {"V008", "S014", "A019", "S020"} <= {r.id for r in restored_rules}
 
     # Dynamic toggle to experimental profiles ON exposes C025 and P001-P006.
     monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
     exp_rules = build_registry().all_rules()
-    assert len(exp_rules) == 118  # noqa: PLR2004
+    assert len(exp_rules) == 119  # noqa: PLR2004
     assert "C025" in {r.id for r in exp_rules}
     monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
-    assert len(build_registry().all_rules()) == 111  # noqa: PLR2004
+    assert len(build_registry().all_rules()) == 112  # noqa: PLR2004
 
 
 # ── LintConfig ───────────────────────────────────────────────────────────
@@ -611,19 +612,19 @@ def test_build_registry_all_rules(monkeypatch: pytest.MonkeyPatch) -> None:
     ga_registry = build_registry()
     ga_rules = ga_registry.all_rules()
     assert {"V008", "S014", "A019", "S020"} <= {r.id for r in ga_rules}
-    assert len(ga_rules) == 111  # noqa: PLR2004
+    assert len(ga_rules) == 112  # noqa: PLR2004
     for pid in ("C025", "P001", "P002", "P003", "P004", "P005", "P006"):
         assert ga_registry.get(pid) is None
 
     monkeypatch.setenv("CXAS_EXPERIMENTAL_PROFILES", "1")
     profiles_registry = build_registry()
-    assert len(profiles_registry.all_rules()) == 118  # noqa: PLR2004
+    assert len(profiles_registry.all_rules()) == 119  # noqa: PLR2004
     for pid in ("C025", "P001", "P002", "P003", "P004", "P005", "P006"):
         assert profiles_registry.get(pid) is not None
 
     # Disabling the flag dynamically hides experimental rules on an existing registry.
     monkeypatch.delenv("CXAS_EXPERIMENTAL_PROFILES", raising=False)
-    assert len(profiles_registry.all_rules()) == 111  # noqa: PLR2004
+    assert len(profiles_registry.all_rules()) == 112  # noqa: PLR2004
     for pid in ("C025", "P001", "P002", "P003", "P004", "P005", "P006"):
         assert profiles_registry.get(pid) is None
 
@@ -834,7 +835,7 @@ def test_structure_rules_dispatched_by_target(tmp_path: typing.Any) -> None:
     _RULE_REGISTRY["structure"] = [
         r for r in _RULE_REGISTRY["structure"] if r.id != "S999"
     ]
-    _REGISTERED_IDS.discard(("S999", "structure"))
+    _REGISTERED_IDS.discard(("S999", "structure", "agent_config"))
 
 
 # ── Model-Specific Lint Rules Tests ──────────────────────────────────────
@@ -925,7 +926,7 @@ def test_rule_decorator_with_models() -> None:
     _RULE_REGISTRY["instructions"] = [
         r for r in _RULE_REGISTRY["instructions"] if r.id != "M004"
     ]
-    _REGISTERED_IDS.discard(("M004", "instructions"))
+    _REGISTERED_IDS.discard(("M004", "instructions", ""))
 
 
 def test_discovery_and_context_model_resolution(tmp_path: typing.Any) -> None:
@@ -1162,9 +1163,9 @@ def test_run_rules_with_model_filtering(tmp_path: typing.Any) -> None:
         for r in _RULE_REGISTRY["instructions"]
         if r.id not in {"M101", "M102", "M103"}
     ]
-    _REGISTERED_IDS.discard(("M101", "instructions"))
-    _REGISTERED_IDS.discard(("M102", "instructions"))
-    _REGISTERED_IDS.discard(("M103", "instructions"))
+    _REGISTERED_IDS.discard(("M101", "instructions", ""))
+    _REGISTERED_IDS.discard(("M102", "instructions", ""))
+    _REGISTERED_IDS.discard(("M103", "instructions", ""))
 
 
 def test_rules_for_model() -> None:
@@ -2089,3 +2090,82 @@ def test_t008_dispatch_file_per_file_off_and_reported_file_override(
     t008 = [r for r in report2.results if r.rule_id == "T008"]
     assert len(t008) == 1
     assert t008[0].severity == Severity.ERROR
+
+
+def test_discovery_python_lib(tmp_path: Path) -> None:
+    _make_app(tmp_path, agents=["root_agent"])
+    discovery = Discovery(tmp_path, tmp_path / "evals")
+    assert discovery.discover_python_lib() == {}
+
+    py_lib = tmp_path / "python_lib"
+    files = {
+        "z_mod.py": "Z = 1\n",
+        "a_mod.py": "A = 1\n",
+        "subpkg/__init__.py": "",
+        "subpkg/helper.py": "H = 1\n",
+        "notes.txt": "ignored\n",
+        ".secret.py": "S = 1\n",
+        "__pycache__/cached.py": "C = 1\n",
+        ".hidden/skip.py": "K = 1\n",
+    }
+    for rel, body in files.items():
+        p = py_lib / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("O = 1\n", encoding="utf-8")
+    os.symlink(outside, py_lib / "escape.py")
+    os.symlink(tmp_path / "missing.py", py_lib / "broken.py")
+
+    discovered = discovery.discover_python_lib()
+    assert list(discovered.keys()) == [
+        "a_mod.py",
+        "subpkg/__init__.py",
+        "subpkg/helper.py",
+        "z_mod.py",
+    ]
+    assert discovered["subpkg/helper.py"] == py_lib / "subpkg" / "helper.py"
+
+
+def test_c019_registry_list_rules_and_config_overrides(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    registry = build_registry()
+    c019_rules = [r for r in registry.all_rules() if r.id == "C019"]
+    assert [(r.category, r.target) for r in c019_rules] == [
+        ("callbacks", ""),
+        ("callbacks", "python_lib"),
+        ("tools", ""),
+    ]
+    registry.list_rules()
+    c019_lines = [
+        ln for ln in capsys.readouterr().out.splitlines() if "C019" in ln
+    ]
+    assert len(c019_lines) == 2  # noqa: PLR2004
+
+    _make_app(tmp_path, agents=["root_agent"])
+    py_lib = tmp_path / "python_lib"
+    py_lib.mkdir()
+    (py_lib / "bad.py").write_text("import requests\n", encoding="utf-8")
+    disc = Discovery(tmp_path, tmp_path / "evals")
+    for cfg_data, expected in (
+        ({"rules": {"C019": "off"}}, []),
+        (
+            {"per_file": {"python_lib/**": {"C019": "warning"}}},
+            [("python_lib/bad.py", Severity.WARNING)],
+        ),
+    ):
+        (tmp_path / "cxaslint.yaml").write_text(
+            yaml.safe_dump(cfg_data), encoding="utf-8"
+        )
+        cfg = LintConfig.load(tmp_path)
+        rep = LintReport()
+        run_rules(
+            registry,
+            cfg,
+            build_context(tmp_path, cfg, disc),
+            disc,
+            rep,
+            specific_rules={"C019"},
+        )
+        assert [(r.file, r.severity) for r in rep.results] == expected

@@ -3574,6 +3574,16 @@ def get_parser() -> argparse.ArgumentParser:
                 "pushing --archive (avoids relying on descriptor state)."
             ),
         )
+        parser_push.add_argument(
+            "--governed-lock",
+            action="store_true",
+            default=False,
+            help=(
+                "Enforce the lock_policy declared in the packaged archive's "
+                ".cxas-build-manifest.json (unlocks for import and locks or "
+                "leaves unlocked per policy)."
+            ),
+        )
     parser_push.set_defaults(func=app_push)
 
     # Parser for 'lint'

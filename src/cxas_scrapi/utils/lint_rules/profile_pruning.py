@@ -23,13 +23,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cxas_scrapi.build.template_engine import matches_resource_ref
-from cxas_scrapi.utils.lint_rules.profile_context import (
-    FIELD_AGENTS,
-    FIELD_TOOLS,
-    INSTRUCTION_TEXT_SUFFIXES,
+from cxas_scrapi.utils.app_layout import (
+    AGENTS_DIRNAME,
+    TOOLS_DIRNAME,
     find_app_config,
     find_resource_config,
     is_flat_config,
+)
+from cxas_scrapi.utils.lint_rules.profile_context import (
+    INSTRUCTION_TEXT_SUFFIXES,
     iter_app_text_files,
     line_of,
     read_text_safe,
@@ -84,12 +86,12 @@ def _is_system_tool(entry: str, app_resource_name: str | None) -> bool:
     if matches_resource_ref(
         entry,
         CES_PLATFORM_SYSTEM_TOOLS,
-        FIELD_TOOLS,
+        TOOLS_DIRNAME,
         app_resource_name=app_resource_name,
     ):
         return True
     if app_resource_name is None:
-        return _extract_full_resource_id(entry, FIELD_TOOLS) in (
+        return _extract_full_resource_id(entry, TOOLS_DIRNAME) in (
             CES_PLATFORM_SYSTEM_TOOLS
         )
     return False
@@ -225,7 +227,7 @@ def _check_pruned_resource_entries(
     flag: _FlagFn,
     app_resource_name: str | None = None,
 ) -> None:
-    for kind, sub in (("agent", FIELD_AGENTS), ("tool", FIELD_TOOLS)):
+    for kind, sub in (("agent", AGENTS_DIRNAME), ("tool", TOOLS_DIRNAME)):
         sub_dir = app_root / sub
         if sub_dir.is_dir():
             _check_pruned_resource_dir(
@@ -275,7 +277,10 @@ def _check_pruned_env_json(
     if not env_json.is_file():
         return
     env_data = load_config_dict(env_json) or {}
-    for kind, section_key in (("agent", FIELD_AGENTS), ("tool", FIELD_TOOLS)):
+    for kind, section_key in (
+        ("agent", AGENTS_DIRNAME),
+        ("tool", TOOLS_DIRNAME),
+    ):
         _check_pruned_ref_collection(
             env_json,
             env_data.get(section_key),
@@ -305,7 +310,7 @@ def _check_pruned_transfer_rules(
             matched = _match_ref_value(
                 item.get(child_key),
                 disabled_agents,
-                FIELD_AGENTS,
+                AGENTS_DIRNAME,
                 app_resource_name,
             )
             if matched is not None:
@@ -328,7 +333,7 @@ def _flag_instruction_text_refs(
     for m in _INSTRUCTION_REF_RE.finditer(text):
         kind = m.group(1).lower()
         ref_name = m.group(2).strip()
-        collection = FIELD_AGENTS if kind == "agent" else FIELD_TOOLS
+        collection = AGENTS_DIRNAME if kind == "agent" else TOOLS_DIRNAME
         matched = _match_ref_value(
             ref_name, disabled[kind], collection, app_resource_name
         )
@@ -351,7 +356,7 @@ def _check_pruned_config_refs(
         app_data = load_config_dict(app_cfg) or {}
         root_agent = get_field(app_data, ROOT_AGENT_KEYS)
         matched_root = _match_ref_value(
-            root_agent, disabled["agent"], FIELD_AGENTS, app_resource_name
+            root_agent, disabled["agent"], AGENTS_DIRNAME, app_resource_name
         )
         if matched_root is not None:
             flag(
@@ -370,13 +375,13 @@ def _check_pruned_config_refs(
                 with_line=False,
             )
     _check_pruned_env_json(app_root, disabled, flag, app_resource_name)
-    for _, agent_cfg in iter_category_manifests(app_root, FIELD_AGENTS):
+    for _, agent_cfg in iter_category_manifests(app_root, AGENTS_DIRNAME):
         data = load_config_dict(agent_cfg) or {}
         _check_pruned_ref_collection(
             agent_cfg,
-            data.get(FIELD_TOOLS),
+            data.get(TOOLS_DIRNAME),
             "tool",
-            FIELD_TOOLS,
+            TOOLS_DIRNAME,
             disabled["tool"],
             flag,
             app_resource_name,
@@ -385,7 +390,7 @@ def _check_pruned_config_refs(
             agent_cfg,
             get_field(data, CHILD_AGENT_LIST_KEYS),
             "agent",
-            FIELD_AGENTS,
+            AGENTS_DIRNAME,
             disabled["agent"],
             flag,
             app_resource_name,
@@ -627,7 +632,7 @@ class UnreachableAgent(Rule):
         if not isinstance(root_ref, str) or not root_ref.strip():
             return []
         app_root = context.app_root or file_path.parent
-        manifests = list(iter_category_manifests(app_root, FIELD_AGENTS))
+        manifests = list(iter_category_manifests(app_root, AGENTS_DIRNAME))
         if not manifests:
             return []
 
