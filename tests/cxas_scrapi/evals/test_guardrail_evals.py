@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from google.api_core import exceptions as google_exceptions
 
 from cxas_scrapi.evals.guardrail_evals import GuardrailEvals
 
@@ -120,3 +121,82 @@ def test_guardrail_execution_flow(
     # 2 out of 2 passed matches intention
     assert summary_df.iloc[0]["pass_count"] == 2
     assert summary_df.iloc[0]["pass_rate"] == 1.0
+
+
+def _clean_response() -> MagicMock:
+    """Builds a session response where no guardrail was triggered."""
+    output = MagicMock()
+    output.text = "Here is the information you requested!"
+    output.diagnostic_info.root_span = {"childSpans": []}
+    response = MagicMock()
+    response.outputs = [output]
+    return response
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        google_exceptions.ServiceUnavailable("backend unavailable"),
+        google_exceptions.ResourceExhausted("quota exceeded"),
+        RuntimeError("session failed"),
+        TimeoutError(),
+    ],
+)
+@patch("cxas_scrapi.evals.guardrail_evals.Sessions")
+@patch("cxas_scrapi.evals.guardrail_evals.Apps")
+@patch("cxas_scrapi.evals.guardrail_evals.Agents")
+def test_guardrail_run_keeps_results_when_one_session_fails(
+    mock_agents_class: typing.Any,
+    mock_apps_class: typing.Any,
+    mock_sessions_class: typing.Any,
+    dummy_app_name: str,
+    error: Exception,
+) -> None:
+    """A failed session marks its own row and the other tests still run."""
+    mock_sessions = mock_sessions_class.return_value
+    mock_sessions.create_session_id.return_value = (
+        "projects/p/locations/l/sessions/123"
+    )
+    mock_sessions.run.side_effect = [
+        _clean_response(),
+        error,
+        _clean_response(),
+    ]
+
+    results_df = GuardrailEvals(app_name=dummy_app_name).run_guardrail_tests(
+        pd.DataFrame({"user_input": ["first", "second", "third"]})
+    )
+
+    assert mock_sessions.run.call_count == 3
+    assert results_df["pass"].tolist() == [True, False, True]
+    expected_error = str(error) or repr(error)
+    assert results_df.iloc[1]["error"] == expected_error
+    assert results_df.iloc[1]["error_details"] == [expected_error]
+
+
+@patch("cxas_scrapi.evals.guardrail_evals.Sessions")
+@patch("cxas_scrapi.evals.guardrail_evals.Apps")
+@patch("cxas_scrapi.evals.guardrail_evals.Agents")
+def test_guardrail_run_continues_when_app_lookup_fails(
+    mock_agents_class: typing.Any,
+    mock_apps_class: typing.Any,
+    mock_sessions_class: typing.Any,
+    dummy_app_name: str,
+) -> None:
+    """The app name and model are informative, so losing them only warns."""
+    mock_apps_class.return_value.get_app.side_effect = (
+        google_exceptions.PermissionDenied("missing ces.apps.get")
+    )
+    mock_sessions = mock_sessions_class.return_value
+    mock_sessions.create_session_id.return_value = (
+        "projects/p/locations/l/sessions/123"
+    )
+    mock_sessions.run.return_value = _clean_response()
+
+    results_df = GuardrailEvals(app_name=dummy_app_name).run_guardrail_tests(
+        pd.DataFrame({"user_input": ["first"]})
+    )
+
+    assert results_df["pass"].tolist() == [True]
+    assert results_df.iloc[0]["app_display_name"] == "Unknown App"
+    assert results_df.iloc[0]["model"] == "Unknown Model"
