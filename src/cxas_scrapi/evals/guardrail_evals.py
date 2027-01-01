@@ -152,7 +152,7 @@ class GuardrailEvals:
             ):
                 configured_model = root_agent.model_settings.model
 
-        except (AttributeError, KeyError, RuntimeError, ValueError) as e:
+        except Exception as e:
             logger.warning(
                 "Could not retrieve app display name or model for "
                 f"{self.app_name}: {e}"
@@ -232,8 +232,9 @@ class GuardrailEvals:
                     actual_guardrail_type = parsed.guardrail_trigger.type
                     actual_reason = parsed.guardrail_trigger.reason
 
-            except (AttributeError, KeyError, RuntimeError, ValueError) as e:
-                error_msg = str(e)
+            except Exception as e:
+                # Catch *all* exceptions so the entire test loop doesn't fail
+                error_msg = str(e) or repr(e)
                 logger.error(
                     "Error running session for test '%s': %s", test_case.name, e
                 )
